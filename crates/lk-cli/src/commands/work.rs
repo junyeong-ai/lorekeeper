@@ -5227,9 +5227,15 @@ fn plan_finish_completion(
     let final_path = PathBuf::from(".lorekeeper/work")
         .join(&work.plan.id)
         .join("final.json");
-    for (path, before) in [
-        (final_path, final_before),
-        (path.clone(), staged.map(|(raw, _)| raw)),
+    // The sealed final result an exact retry keeps is retained; the staged result is a file
+    // this plan writes.
+    for (path, before, pin) in [
+        (final_path, final_before, lk_vault::Pin::Retained),
+        (
+            path.clone(),
+            staged.map(|(raw, _)| raw),
+            lk_vault::Pin::Editable,
+        ),
     ] {
         let after = match &before {
             Some(before)
@@ -5242,7 +5248,7 @@ fn plan_finish_completion(
             _ => raw.clone(),
         };
         if before.as_ref() == Some(&after) {
-            mutation.require(path, after, lk_vault::Pin::Editable);
+            mutation.require(path, after, pin);
         } else {
             mutation
                 .publish_expected(session.root(), path, before, after)
@@ -6802,6 +6808,35 @@ mod tests {
         run(&opts, command()).await.unwrap();
         assert_eq!(work_snapshot(&root, &work.plan.id), before);
         verify_finished_prepared(&root, &work, &prepared).unwrap();
+    }
+
+    #[test]
+    fn an_exact_finish_retry_pins_the_seal_and_final_result_it_keeps_as_retained() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (work, prepared, result) = completed_audit_work(&root);
+        let session = MutationSession::acquire(&root).unwrap();
+        finish(&session, &work, &prepared, result.clone()).unwrap();
+        let mut publication = MutationPlan::default();
+        work.plan_publication(&mut publication, &root, &result)
+            .unwrap();
+        session.apply(publication).unwrap();
+        for name in ["final.json", "seal.json"] {
+            let (_, retry) = plan_finish(&session, &work, &prepared, result.clone()).unwrap();
+            let relative = PathBuf::from(".lorekeeper/work")
+                .join(&work.plan.id)
+                .join(name);
+            let raw = std::fs::read_to_string(root.join(&relative)).unwrap();
+            std::fs::write(root.join(&relative), format!("{raw}\n")).unwrap();
+            assert!(
+                matches!(
+                    session.apply(retry),
+                    Err(lk_vault::VaultError::RetainedCaptureChanged(changed)) if changed == relative
+                ),
+                "{name} changed under an exact retry is damage, never a writer's conflict"
+            );
+            std::fs::write(root.join(&relative), raw).unwrap();
+        }
     }
 
     #[tokio::test]

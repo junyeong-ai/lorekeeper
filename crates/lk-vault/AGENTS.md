@@ -64,7 +64,9 @@ canonical; SQLite navigation is derived.
   manifest, observations, seal and publication receipts), whose difference or absence in
   preflight or recovery is the integrity failure `RetainedCaptureChanged`. A capture that
   collects bytes for later guards keeps each entry's pin with it (`Pinned`), so whoever
-  guards them cannot choose another; the file a plan itself writes stays editable.
+  guards them cannot choose another; the file a plan itself writes stays editable, while an
+  exact retry that keeps a retained artifact's bytes (an observation, a seal, a final result)
+  pins it retained.
 - `MutationClaim` acquires the same writer boundary without reading or recovering
   journals. Installation uses it for settlement inspection and replacement; it is
   not a publication session and must be released before schema publication.

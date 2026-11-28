@@ -564,11 +564,12 @@ impl CompletedWork {
         for (path, raw) in self.guards {
             mutation.require_pinned(path, raw);
         }
+        // An exact retry keeps the seal's bytes: it is a retained dependency, not a write.
         if unchanged {
             mutation.require(
                 path,
                 before.expect("unchanged seal was captured"),
-                lk_vault::Pin::Editable,
+                lk_vault::Pin::Retained,
             );
         } else {
             mutation
@@ -1854,11 +1855,12 @@ impl Work {
                 mutation.require(dependency, raw, lk_vault::Pin::Retained);
             }
         }
+        // An exact retry keeps the observation's bytes: a retained dependency, not a write.
         if unchanged {
             mutation.require(
                 path,
                 before.ok_or_else(|| fail("recorded observation snapshot is missing"))?,
-                lk_vault::Pin::Editable,
+                lk_vault::Pin::Retained,
             );
         } else {
             mutation
@@ -3670,7 +3672,14 @@ mod tests {
             .plan_record(&session, output, &source, None, Vec::new())
             .unwrap();
         std::fs::write(&path, format!("{before}\n")).unwrap();
-        assert!(session.apply(mutation).is_err());
+        let relative = output_path(&work.plan.id, node).unwrap();
+        assert!(
+            matches!(
+                session.apply(mutation),
+                Err(lk_vault::VaultError::RetainedCaptureChanged(changed)) if changed == relative
+            ),
+            "an exact retry pins the observation it keeps as retained"
+        );
         assert_eq!(
             std::fs::read_to_string(path).unwrap(),
             format!("{before}\n")
