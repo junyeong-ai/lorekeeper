@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # The same real external-tool contract test runs locally and in CI. Runtime admits
-# >=0.69 without an upper bound; the gate pins the floor and its nearest predecessor.
+# >=0.69 without an upper bound; the gate pins the newest 0.69 release, whose command
+# grammar and envelope schema nodex's contract gate holds byte-identical to the floor's,
+# and the floor's nearest predecessor.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -20,19 +22,19 @@ else
         Darwin-*)
             target=universal-apple-darwin
             extension=tar.gz
-            supported_sha=5c19932c6a35a64cfe50982c4d5a1924167f69d9bdd76168624ca90731de7027
+            supported_sha=b25f907205914f95d6bc9a36d9417212211e9bc9de69d81cfc013c2d761184ae
             unsupported_sha=cb50a1ac25625e0cf5c97f3728dc693d740ffc172d58f89a3c34fe22b2c1364f
             ;;
         Linux-x86_64)
             target=x86_64-unknown-linux-musl
             extension=tar.gz
-            supported_sha=c4a5a034bdb0f3c65a6e8c3f14d8e8e9c8032ae95ce55bed756f7057c2dc6d17
+            supported_sha=af94e79186f68cd842344716933eeea4cefffc63c6a1a5bff1de011d697dc968
             unsupported_sha=191f5d4cb89e9b02c7cddfa4d2d2dfa5a7db90e8bd7e065b820ff018faf60677
             ;;
         MINGW*-x86_64|MSYS*-x86_64)
             target=x86_64-pc-windows-msvc
             extension=zip
-            supported_sha=6cf6b17a8ccbed78debbc2ae20e56e7087f83a8fc160a57051ed13adf9d55de7
+            supported_sha=e553ae260a946e07e3bc1df9b657c57f7372602bf448be6b6d7f4210b5ca3a37
             unsupported_sha=44530846fe657307ee7542bd4a5c14ded9019a5814b16088793b31ec328c8f2e
             ;;
         *)
@@ -41,7 +43,7 @@ else
             ;;
     esac
     stage="$(mktemp -d)"
-    for version in 0.68.0 0.69.0; do
+    for version in 0.68.0 0.69.1; do
         directory="$stage/$version"
         mkdir "$directory"
         archive="$directory/nodex.$extension"
@@ -64,7 +66,7 @@ else
             tar -xzOf "$archive" nodex > "$binary"
             chmod 700 "$binary"
         fi
-        if [ "$version" = 0.69.0 ]; then supported="$binary"; else unsupported="$binary"; fi
+        if [ "$version" = 0.69.1 ]; then supported="$binary"; else unsupported="$binary"; fi
     done
 fi
 
