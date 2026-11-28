@@ -41,6 +41,7 @@ pub(crate) use output::result_bytes as output_result_bytes;
 pub(crate) use output::retention_overhead as question_retention_overhead;
 #[cfg(unix)]
 pub(super) use refinement::RefinementPreview;
+pub(super) use retention::is_empty_work_directory;
 pub(crate) use retention::prune_published;
 
 #[derive(Debug)]

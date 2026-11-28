@@ -19,7 +19,9 @@ pub(crate) struct WorkRetention {
     pub selection_guards: MutationPlan,
 }
 
-fn is_empty_work_directory(directory: &Path) -> miette::Result<bool> {
+/// Whether a Work directory holds nothing but an empty `nodes/`: what removing a Work's
+/// artifacts leaves before its directories are removed, which holds no Work.
+pub(in crate::commands::work) fn is_empty_work_directory(directory: &Path) -> miette::Result<bool> {
     for entry in std::fs::read_dir(directory).map_err(fail)? {
         let entry = entry.map_err(fail)?;
         if entry.file_name() != "nodes" || !entry.file_type().map_err(fail)?.is_dir() {

@@ -344,7 +344,7 @@ fn planned(
     // A Work directory of this reading that holds artifacts without its manifest lost it:
     // damaged retained Work, which a new plan (or the whole-input route) must not replace.
     for work in [&byte_only, &current, &byte_filled] {
-        if has_entries(&root.join(".lorekeeper/work").join(&work.plan.id))? {
+        if holds_work_artifacts(&root.join(".lorekeeper/work").join(&work.plan.id))? {
             return Err(publication_rejection(
                 RejectionKind::RetainedWorkInvalid,
                 format!(
@@ -434,10 +434,11 @@ fn persist_prepared(
     Ok(work)
 }
 
-/// Whether `directory` exists and holds an entry.
-fn has_entries(directory: &Path) -> miette::Result<bool> {
-    match std::fs::read_dir(directory) {
-        Ok(mut entries) => Ok(entries.next().transpose().into_diagnostic()?.is_some()),
+/// Whether a Work directory exists and holds artifacts, judged as retention judges an empty one
+/// (`state::is_empty_work_directory`).
+fn holds_work_artifacts(directory: &Path) -> miette::Result<bool> {
+    match std::fs::symlink_metadata(directory) {
+        Ok(_) => Ok(!state::is_empty_work_directory(directory)?),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error).into_diagnostic(),
     }
@@ -6620,9 +6621,10 @@ mod tests {
             "a single-part Work that lost its manifest beside its other artifacts is damage, never whole input"
         );
         std::fs::remove_file(manifest.with_file_name("seal.json")).unwrap();
+        std::fs::create_dir_all(manifest.with_file_name("nodes")).unwrap();
         assert!(
             apply(drafted(&current)).is_ok(),
-            "a Work directory left empty holds no Work"
+            "a Work directory retention left with only an empty nodes/ holds no Work"
         );
     }
 
