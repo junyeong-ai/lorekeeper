@@ -118,7 +118,9 @@ paths:
   Failed reads, publication conflicts and checks that could not complete stay fatal.
   Navigation refresh stays a child process so cancellation can stop its capture; its
   capture-changed exit (`wiki refresh`, 75) records the stage failed and continues
-  without halting or pausing, keeping the previous snapshot for a later run.
+  without halting or pausing, keeping the previous snapshot for a later run; any other
+  failure reports its kind and error through the child report like every child the run
+  starts.
   Their stage records carry the counts and the first skipped pages; `lore graph lint`
   and `lore graph backlinks-sync --dry-run` report the rest.
   Queue retirement runs inside the run under its own writer claim, after the first

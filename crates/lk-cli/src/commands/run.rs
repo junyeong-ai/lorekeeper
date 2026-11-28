@@ -1777,13 +1777,10 @@ mod native {
                 return false;
             }
             self.configure_child(&mut command);
-            // The child writes its classified failure into this file (`drift::ChildFailure`),
-            // which the run creates exclusively and reads back through its own descriptor.
-            let mut report = match tempfile::NamedTempFile::new() {
+            let mut report = match crate::commands::drift::failure_report(&mut command) {
                 Ok(file) => file,
                 Err(error) => return self.failure(name, typed_error(error)),
             };
-            command.env(crate::commands::drift::CHILD_FAILURE_ENV, report.path());
             let completed = self
                 .supervisor
                 .run_request(
@@ -1794,7 +1791,7 @@ mod native {
                     execution::ChildOutput::Forward,
                 )
                 .await;
-            self.settle_child(name, completed, Some(report.as_file_mut()))
+            self.settle_child(name, completed, report.as_file_mut())
         }
 
         /// Records a finished child. Under the lease a failed child halts the job as the kind
@@ -1804,7 +1801,7 @@ mod native {
             &mut self,
             name: &str,
             completed: miette::Result<execution::ChildResult>,
-            report: Option<&mut std::fs::File>,
+            report: &mut std::fs::File,
         ) -> bool {
             let completed = match completed {
                 Ok(result) if result.cancelled => {
@@ -1816,7 +1813,7 @@ mod native {
                 // The stage keeps the error the child reported, which decided its kind, ahead of
                 // its process status.
                 Ok(result) if self.lease.is_some() => {
-                    match report.and_then(crate::commands::drift::load_child_failure) {
+                    match crate::commands::drift::load_child_failure(report) {
                         Some(failure) => {
                             let detail = match result.detail {
                                 Some(status) => format!("{}; {status}", failure.detail),
@@ -1885,6 +1882,10 @@ mod native {
                 Err(error) => return self.failure(name, error),
             };
             self.configure_child(&mut command);
+            let mut report = match crate::commands::drift::failure_report(&mut command) {
+                Ok(file) => file,
+                Err(error) => return self.failure(name, typed_error(error)),
+            };
             let completed = self
                 .supervisor
                 .run_request(command, None, None, None, execution::ChildOutput::Forward)
@@ -1902,7 +1903,7 @@ mod native {
                     );
                     self.configuration_is_current()
                 }
-                completed => self.settle_child(name, completed, None),
+                completed => self.settle_child(name, completed, report.as_file_mut()),
             }
         }
 

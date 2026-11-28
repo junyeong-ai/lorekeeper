@@ -126,6 +126,17 @@ fn open_report(_: &std::path::Path) -> std::io::Result<std::fs::File> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
+/// Names a fresh report for the child `command` starts: created exclusively by the run (0600)
+/// and kept open, so `load_child_failure` reads what the child wrote through this descriptor.
+#[cfg(unix)]
+pub(crate) fn failure_report(
+    command: &mut tokio::process::Command,
+) -> std::io::Result<tempfile::NamedTempFile> {
+    let report = tempfile::NamedTempFile::new()?;
+    command.env(CHILD_FAILURE_ENV, report.path());
+    Ok(report)
+}
+
 /// The failure a child wrote into `report`, the file the run created and kept open: none when
 /// it wrote nothing or something else.
 #[cfg(unix)]
