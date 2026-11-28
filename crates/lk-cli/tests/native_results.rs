@@ -167,6 +167,7 @@ if request.get('schema') in ['native-selected-results-v4','native-finalize-resul
                     value['gap_claims']=['The protocol is deployed in production.']
         if mode=='metadata': value['task_id']='forged'
         if mode=='oversized': value={'synthesis':'x'*40000,'related':None}
+        if mode=='missing-related' and 'blocked' in target: value.pop('related', None)
         if mode=='invalid-body' and ('blocked' in target or 'frontier' in target):
             value={'synthesis':'## Unexpected section\nEscaped body.','related':None}
         results.append({'status':'complete','value':value,'reason':None})
@@ -2220,11 +2221,9 @@ fn discovery_recovery_refuses_invalid_queries_non_extraction_and_changed_target(
             let (task, _) = fixture.add("recover", kind, false);
             std::fs::write(fixture.root().join("mode"), mode).unwrap();
             let report = fixture.run();
-            assert_eq!(
-                report["halted"],
-                mode != "discovery-target-drift",
-                "{engine}/{mode}: {report}"
-            );
+            // Each reply is attributed to its task: an invalid recovery is that task's
+            // rejection and a drifted target its replan; neither stops the run.
+            assert_eq!(report["halted"], false, "{engine}/{mode}: {report}");
             assert!(!fixture.done(&task));
             assert!(!fixture.recovery(&task).exists());
         }
@@ -2423,13 +2422,49 @@ fn native_generation_rejects_ambiguous_results_without_staging_on_both_hosts() {
 #[test]
 fn malformed_missing_oversized_and_changed_scope_results_never_publish() {
     for engine in ["codex", "claude-code"] {
-        for mode in ["metadata", "wrong-count", "prose", "oversized"] {
+        // A reply the run cannot attribute to a task stops the run: a wrong result count, no
+        // result at all, or an output over the request's allowance, which is never read.
+        for mode in ["wrong-count", "prose", "oversized"] {
             let fixture = Fixture::new(engine);
             let (task, _) = fixture.add("subject", lk_queue::TaskKind::SynthesizeConcept, false);
             std::fs::write(fixture.root().join("mode"), mode).unwrap();
             let report = fixture.run();
             assert_eq!(report["halted"], true, "{engine}/{mode}: {report}");
             assert!(!fixture.done(&task));
+        }
+        // A reply attributed to its task that breaks the result contract is that task's
+        // rejection; an independent task still publishes.
+        for (mode, target) in [("metadata", "subject"), ("missing-related", "blocked")] {
+            for planned in [false, true] {
+                let fixture = Fixture::new(engine);
+                let (task, _) = fixture.add(target, lk_queue::TaskKind::SynthesizeConcept, planned);
+                let (independent, _) = (mode == "missing-related")
+                    .then(|| fixture.add("z-ready", lk_queue::TaskKind::SynthesizeConcept, planned))
+                    .unzip();
+                std::fs::write(fixture.root().join("mode"), mode).unwrap();
+                let report = fixture.run();
+                assert_eq!(
+                    report["halted"], false,
+                    "{engine}/{mode}/{planned}: {report}"
+                );
+                assert!(!fixture.done(&task), "{engine}/{mode}/{planned}: {report}");
+                if let Some(independent) = independent {
+                    assert!(
+                        fixture.done(&independent),
+                        "{engine}/{mode}/{planned}: {report}"
+                    );
+                }
+                assert!(
+                    report["stages"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|stage| stage["detail"].as_str().is_some_and(
+                            |detail| detail.contains("native reply breaks its result contract")
+                        )),
+                    "{engine}/{mode}/{planned}: {report}"
+                );
+            }
         }
         for mode in ["changed-target", "changed-review"] {
             let fixture = Fixture::new(engine);

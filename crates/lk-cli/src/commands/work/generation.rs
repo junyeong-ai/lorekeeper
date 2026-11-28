@@ -95,6 +95,12 @@ pub(in crate::commands) fn replies(value: Value, count: usize) -> miette::Result
     Ok(reply.results)
 }
 
+fn invalid_reply(detail: impl std::fmt::Display) -> miette::Result<Outcome> {
+    Ok(Outcome::Rejected(
+        rejection::ProposalRejection::invalid_reply(detail),
+    ))
+}
+
 pub(super) fn assemble(
     task: &QueueTask,
     subject: &Subject,
@@ -104,12 +110,17 @@ pub(super) fn assemble(
     reply: Value,
     max_result_bytes: usize,
 ) -> miette::Result<Outcome> {
+    // The reply is already attributed to this task, so a reply that breaks the result contract
+    // is this task's rejection; only a reply the run cannot attribute stops it.
     for key in ["status", "value", "reason"] {
         if reply.get(key).is_none() {
-            return Err(miette::miette!("missing native result field: {key}"));
+            return invalid_reply(format!("missing native result field: {key}"));
         }
     }
-    let reply: Reply = serde_json::from_value(reply).into_diagnostic()?;
+    let reply: Reply = match serde_json::from_value(reply) {
+        Ok(reply) => reply,
+        Err(error) => return invalid_reply(error),
+    };
     let semantic = match (reply.status.as_str(), reply.value, reply.reason) {
         ("needs-action", None, Some(reason)) if !reason.trim().is_empty() => {
             return Ok(Outcome::NeedsAction(reason));
@@ -117,15 +128,23 @@ pub(super) fn assemble(
         ("needs-discovery", Some(value), Some(reason))
             if task.kind == TaskKind::ExtractConcepts && !reason.trim().is_empty() =>
         {
-            let recovery: super::discovery::recovery::Recovery =
-                serde_json::from_value(value).into_diagnostic()?;
-            return Ok(Outcome::NeedsDiscovery(recovery.validate()?, reason));
+            let recovery: super::discovery::recovery::Recovery = match serde_json::from_value(value)
+            {
+                Ok(recovery) => recovery,
+                Err(error) => return invalid_reply(error),
+            };
+            return match recovery.validate() {
+                Ok(recovery) => Ok(Outcome::NeedsDiscovery(recovery, reason)),
+                Err(error) => invalid_reply(error),
+            };
         }
         ("needs-review", Some(value), Some(reason))
             if task.kind == TaskKind::SynthesizeConcept && !reason.trim().is_empty() =>
         {
-            let proposal: super::review::ReviewProposal =
-                serde_json::from_value(value).into_diagnostic()?;
+            let proposal: super::review::ReviewProposal = match serde_json::from_value(value) {
+                Ok(proposal) => proposal,
+                Err(error) => return invalid_reply(error),
+            };
             // The synthesis a proposal carries answers to the contract of a complete reply, so
             // one that contract refuses refuses the whole reply the same way.
             let synthesis = match assemble(
@@ -148,11 +167,7 @@ pub(super) fn assemble(
             return Ok(Outcome::NeedsReview(proposal, reason, synthesis));
         }
         ("complete", Some(value), None) if value.is_object() => value,
-        _ => {
-            return Err(miette::miette!(
-                "native result has conflicting or unknown states"
-            ));
-        }
+        _ => return invalid_reply("native result has conflicting or unknown states"),
     };
     let Subject::Queue {
         task_id,
@@ -190,7 +205,10 @@ pub(super) fn assemble(
                 synthesis: Option<String>,
                 rss_evidence: Vec<lk_core::rss_evidence::RssEventSelection>,
             }
-            let value: Extraction = serde_json::from_value(semantic).into_diagnostic()?;
+            let value: Extraction = match serde_json::from_value(semantic) {
+                Ok(value) => value,
+                Err(error) => return invalid_reply(error),
+            };
             let concepts = value
                 .concepts
                 .into_iter()
@@ -244,11 +262,12 @@ pub(super) fn assemble(
                 gap_claims: Option<Vec<String>>,
             }
             if semantic.get("related").is_none() {
-                return Err(miette::miette!(
-                    "native synthesis requires explicit related body or null"
-                ));
+                return invalid_reply("native synthesis requires explicit related body or null");
             }
-            let mut value: Synthesis = serde_json::from_value(semantic).into_diagnostic()?;
+            let mut value: Synthesis = match serde_json::from_value(semantic) {
+                Ok(value) => value,
+                Err(error) => return invalid_reply(error),
+            };
             if let Some(refs) = &mut value.review_refs {
                 refs.sort();
             }
@@ -280,9 +299,7 @@ pub(super) fn assemble(
         _ => return Err(miette::miette!("task uses the section generation contract")),
     };
     if serde_json::to_vec(&result).into_diagnostic()?.len() > max_result_bytes {
-        return Err(miette::miette!(
-            "assembled native result exceeds max_result_bytes"
-        ));
+        return invalid_reply("assembled native result exceeds max_result_bytes");
     }
     if let Some(error) = body_error {
         return Ok(Outcome::NeedsAction(format!(
@@ -854,7 +871,7 @@ mod tests {
                     valid || matches!(result, Outcome::NeedsAction(_)),
                     "{field}/{body:?}"
                 );
-                assert!(
+                assert!(matches!(
                     assemble(
                         &task,
                         &subject,
@@ -863,9 +880,11 @@ mod tests {
                         &Owners::default(),
                         reply,
                         1
-                    )
-                    .is_err()
-                );
+                    ),
+                    Ok(Outcome::Rejected(
+                        rejection::ProposalRejection::InvalidReply { .. }
+                    ))
+                ));
             }
         }
     }
@@ -931,7 +950,12 @@ mod tests {
         );
         assert!(serde_json::to_vec(&result).unwrap().len() <= 4096);
         reply["value"]["task_id"] = json!("forged");
-        assert!(assemble(&task, &subject, &binding, &revision, &owners, reply, 4096).is_err());
+        assert!(matches!(
+            assemble(&task, &subject, &binding, &revision, &owners, reply, 4096),
+            Ok(Outcome::Rejected(
+                rejection::ProposalRejection::InvalidReply { .. }
+            ))
+        ));
         assert!(response_limit(&task, &subject, &binding, &revision, &owners, 10).is_err());
     }
 }

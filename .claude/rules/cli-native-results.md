@@ -204,8 +204,12 @@ paths:
   holds survive instruction changes. The same per-task receipt holds a confirmed
   timeout/numeric exit of a tool-enabled selected, bounded result or bounded section
   finalizer for its exact input. Receipts are strict native-generation-rejection-v2 with a
-  typed proposal or invocation cause; a proposal is refused for an unknown owner reference
-  or by publication guards while its input is current. v1 proposal receipts are read
+  typed proposal or invocation cause; a proposal is refused for an unknown owner reference,
+  by publication guards while its input is current, or because the reply attributed to the
+  task breaks its result contract (`invalid-reply`: a missing or malformed field, an
+  unknown state, an invalid recovery or review proposal, a result over `max_result_bytes`).
+  A reply the run cannot attribute to a task (a wrong result count, output that is not the
+  result JSON, output over the request's allowance) stays a fault. v1 proposal receipts are read
   without rewriting and earlier readers refuse v2. `work retry-generation` requires the exact current
   task/input; dry runs never recover or write, and clearing a receipt invokes no host.
   Pending tasks protect receipts during pruning; corrupt state and transport failures

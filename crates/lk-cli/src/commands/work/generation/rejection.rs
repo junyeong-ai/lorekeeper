@@ -21,6 +21,11 @@ const PROPOSAL_SCHEMA: &str = "native-generation-rejection-v1";
 #[serde(tag = "reason", rename_all = "kebab-case", deny_unknown_fields)]
 pub(in crate::commands) enum ProposalRejection {
     UnknownOwnerReference,
+    /// The reply answering this task breaks its result contract (a missing or malformed
+    /// field, an unknown state, a result over its byte bound).
+    InvalidReply {
+        detail: String,
+    },
     /// Publication guards refused the assembled result although its captured input was current.
     PublicationGuard {
         kind: crate::commands::queue::application::RejectionKind,
@@ -28,11 +33,32 @@ pub(in crate::commands) enum ProposalRejection {
     },
 }
 
+impl ProposalRejection {
+    /// The longest contract detail a rejection keeps, at a character boundary.
+    const MAX_DETAIL_BYTES: usize = 1024;
+
+    pub(in crate::commands) fn invalid_reply(detail: impl std::fmt::Display) -> Self {
+        let mut detail = detail.to_string();
+        if detail.len() > Self::MAX_DETAIL_BYTES {
+            let mut end = Self::MAX_DETAIL_BYTES - '…'.len_utf8();
+            while !detail.is_char_boundary(end) {
+                end -= 1;
+            }
+            detail.truncate(end);
+            detail.push('…');
+        }
+        Self::InvalidReply { detail }
+    }
+}
+
 impl std::fmt::Display for ProposalRejection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnknownOwnerReference => {
                 f.write_str("native reuse reference is outside the admitted owner roster")
+            }
+            Self::InvalidReply { detail } => {
+                write!(f, "native reply breaks its result contract: {detail}")
             }
             Self::PublicationGuard { detail, .. } => {
                 write!(
@@ -111,7 +137,7 @@ impl Cause {
             } => {
                 if !is_revision(reply_revision, 64)
                     || *reply_bytes == 0
-                    || matches!(rejection, ProposalRejection::PublicationGuard { detail, .. } if detail.trim().is_empty())
+                    || matches!(rejection, ProposalRejection::PublicationGuard { detail, .. } | ProposalRejection::InvalidReply { detail } if detail.trim().is_empty())
                 {
                     return Err(miette::miette!(
                         "invalid native generation rejection identity"
