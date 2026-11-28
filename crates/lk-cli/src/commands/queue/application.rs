@@ -14,9 +14,9 @@ pub(in crate::commands) enum RejectionKind {
     EvidenceScopeChanged,
     TargetChanged,
     /// Retained Work or screening state cannot prove what the result claims: a stored Work lost
-    /// its manifest, its completion seal is missing or disagrees with the result, its reduction
-    /// is incomplete, or a sealed roster or roster decision it names is gone. An integrity
-    /// failure, never an input change.
+    /// its manifest, its completion seal or retained final result is missing or disagrees with
+    /// the result, its reduction is incomplete, or a sealed roster or roster decision it names
+    /// is gone. An integrity failure, never an input change.
     RetainedWorkInvalid,
     ConflictingProposals,
     InvalidProposalIdentity,

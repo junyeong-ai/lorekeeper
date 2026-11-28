@@ -1540,11 +1540,20 @@ fn multipart_extraction_requires_completed_work_without_poisoning_valid_results(
     }
 }
 
-#[test]
-fn sealed_synthesis_requires_exact_read_source_bytes_even_when_authored_revision_is_unchanged() {
-    let ws = Workspace::new();
-    bounded_config(&ws);
-    let source_path = "wiki/documents/source.md";
+struct SealedSynthesis {
+    work_id: String,
+    source: String,
+    body: String,
+}
+
+const SEALED_SOURCE: &str = "wiki/documents/source.md";
+const SEALED_TARGET: &str = "wiki/concepts/topic.md";
+
+/// Plan, observe and finish a multipart synthesis Work for one large source, staging its
+/// sealed result for queue application.
+fn finish_bounded_synthesis(ws: &Workspace) -> SealedSynthesis {
+    bounded_config(ws);
+    let source_path = SEALED_SOURCE;
     let source = format!(
         "---\ntype: document\nupdated: 2026-01-01\n---\nSee [Topic](../concepts/topic.md).\n{}",
         "Complete source evidence.\n\n".repeat(1000)
@@ -1553,7 +1562,7 @@ fn sealed_synthesis_requires_exact_read_source_bytes_even_when_authored_revision
     let parsed = lk_core::frontmatter::parse_page(&source).unwrap();
     let citation = lk_core::concept::Citation::new(Path::new(source_path), &parsed);
     let hash = lk_core::concept::citation_digest(std::slice::from_ref(&citation));
-    let target = "wiki/concepts/topic.md";
+    let target = SEALED_TARGET;
     let body = format!(
         "---\ntype: concept\nllm_inputs:\n  synthesis: {hash}\n---\n## Synthesis\nPrior claim.\n\n## Related\n"
     );
@@ -1561,11 +1570,11 @@ fn sealed_synthesis_requires_exact_read_source_bytes_even_when_authored_revision
     let task = serde_json::json!({"task_id":"syn-large", "kind":"synthesize-concept", "created_at":"2026-10-16T00:00:00Z", "cache_hash":hash,
         "input":{"locale":"en","citations":[citation],"related_anchor":"## Related"}, "target":{"vault_path":target,"kind":"concept-synthesis","anchor":"## Synthesis"}});
     ws.write(".lorekeeper/queue/syn-large.jsonl", &task.to_string());
-    let planned = work_json(&ws, &["work", "plan", "--task-id", "syn-large"]);
+    let planned = work_json(ws, &["work", "plan", "--task-id", "syn-large"]);
     assert!(planned["parts"].as_u64().unwrap() > 1);
     let work_id = planned["work_id"].as_str().unwrap();
     loop {
-        let progress = work_json(&ws, &["work", "status", work_id]);
+        let progress = work_json(ws, &["work", "status", work_id]);
         if progress["complete"] == true {
             break;
         }
@@ -1573,7 +1582,7 @@ fn sealed_synthesis_requires_exact_read_source_bytes_even_when_authored_revision
         assert!(!nodes.is_empty());
         for node in nodes {
             let node_id = node.as_str().unwrap();
-            let input = work_json(&ws, &["work", "read", work_id, node_id]);
+            let input = work_json(ws, &["work", "read", work_id, node_id]);
             let observation = serde_json::json!({"work_id":work_id,"node_id":node_id,
                 "input_revision":input["input_revision"],"summary":"Deterministic fixture observation for the complete selected ranges.",
                 "findings":[],"unresolved":[],"resolutions":[]});
@@ -1582,7 +1591,7 @@ fn sealed_synthesis_requires_exact_read_source_bytes_even_when_authored_revision
                 &observation.to_string(),
             );
             let file = ws.vault().join(".lorekeeper/fixture-observation.json");
-            work_json(&ws, &["work", "record", "--file", file.to_str().unwrap()]);
+            work_json(ws, &["work", "record", "--file", file.to_str().unwrap()]);
         }
     }
     let result = serde_json::json!({"task_id":"syn-large","cache_hash":hash,"context_revision":planned["context_revision"],
@@ -1591,7 +1600,7 @@ fn sealed_synthesis_requires_exact_read_source_bytes_even_when_authored_revision
     ws.write(".lorekeeper/fixture-final.json", &result.to_string());
     let file = ws.vault().join(".lorekeeper/fixture-final.json");
     work_json(
-        &ws,
+        ws,
         &["work", "finish", work_id, "--file", file.to_str().unwrap()],
     );
     let preview = ws.run(&["queue", "apply", "--dry-run"]);
@@ -1600,6 +1609,19 @@ fn sealed_synthesis_requires_exact_read_source_bytes_even_when_authored_revision
         "{}",
         String::from_utf8_lossy(&preview.stderr)
     );
+    SealedSynthesis {
+        work_id: work_id.to_owned(),
+        source,
+        body,
+    }
+}
+
+#[test]
+fn sealed_synthesis_requires_exact_read_source_bytes_even_when_authored_revision_is_unchanged() {
+    let ws = Workspace::new();
+    let SealedSynthesis { source, body, .. } = finish_bounded_synthesis(&ws);
+    let (source_path, target) = (SEALED_SOURCE, SEALED_TARGET);
+    let parsed = lk_core::frontmatter::parse_page(&source).unwrap();
     let changed = source.replace("updated: 2026-01-01", "updated: 2026-01-02");
     assert_eq!(
         lk_core::concept::source_revision(&parsed),
@@ -1617,6 +1639,36 @@ fn sealed_synthesis_requires_exact_read_source_bytes_even_when_authored_revision
         Some(1),
         "the request is drafted again"
     );
+}
+
+#[test]
+fn bounded_publication_requires_the_final_result_its_work_sealed() {
+    for damage in ["changed", "missing"] {
+        let ws = Workspace::new();
+        let sealed = finish_bounded_synthesis(&ws);
+        let final_path = format!(".lorekeeper/work/{}/final.json", sealed.work_id);
+        if damage == "changed" {
+            let mut result: serde_json::Value =
+                serde_json::from_str(&ws.read(&final_path)).unwrap();
+            result["synthesis"] = "A claim the seal never named.".into();
+            ws.write(&final_path, &result.to_string());
+        } else {
+            std::fs::remove_file(ws.vault().join(&final_path)).unwrap();
+        }
+        let output = ws.run(&["queue", "apply"]);
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success(), "{damage}: {diagnostic}");
+        assert!(
+            diagnostic.contains("retained final result"),
+            "{damage}: {diagnostic}"
+        );
+        assert_eq!(ws.read(SEALED_TARGET), sealed.body, "{damage}");
+        assert_eq!(
+            json_files(&results_dir(&ws)).len(),
+            1,
+            "{damage}: the staged result stays for repair"
+        );
+    }
 }
 
 /// `queue prune`'s `--json` envelope carries the same verdict as its exit code.

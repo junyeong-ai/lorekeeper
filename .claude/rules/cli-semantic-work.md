@@ -209,7 +209,10 @@ paths:
   when its unused root reduction is unfinished. Historical inconsistent state refuses
   rather than being repaired or given a new identity.
 - Completion requires exact sealed typed results and source/work guards in the canonical
-  publication journal. Keep the queue target's guard in its publication edit: a separate
+  publication journal. The seal names its result by revision, so bounded queue
+  publication also requires the Work's retained `final.json` to hold the published value
+  and guards those bytes `Retained`; a missing or different final result is
+  `RetainedWorkInvalid`. Keep the queue target's guard in its publication edit: a separate
   unchanged guard for the same target would reject the journal's own recovery.
 - Load canonical final/staged results through direct-file and vault-address checks before
   reading, including existing destinations during finalization. Never overwrite a staged

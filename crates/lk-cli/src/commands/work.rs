@@ -509,6 +509,27 @@ fn guard_prepared(
                 None => error,
             },
         )?;
+    // The seal names the result by revision; the retained final result is the value it sealed.
+    let final_path = Path::new(".lorekeeper/work")
+        .join(&work.plan.id)
+        .join("final.json");
+    match state::load_result(root, &final_path)? {
+        Some((final_raw, sealed)) if sealed == result => {
+            mutation.require(final_path, final_raw, lk_vault::Pin::Retained);
+        }
+        Some(_) => {
+            return Err(publication_rejection(
+                RejectionKind::RetainedWorkInvalid,
+                "bounded work's retained final result differs from the sealed result",
+            ));
+        }
+        None => {
+            return Err(publication_rejection(
+                RejectionKind::RetainedWorkInvalid,
+                "bounded work's retained final result is missing beside its seal",
+            ));
+        }
+    }
     if matches!(prepared.subject, Subject::Audit { .. }) {
         prepared.validate_audit_result(&result)?;
     }
