@@ -4219,6 +4219,55 @@ pub(super) fn hold_section(
     failure: state::InvocationFailure,
     read: &lk_vault::ReadControl,
 ) -> miette::Result<Option<String>> {
+    record_section_hold(
+        session,
+        config,
+        config_revision,
+        id,
+        section,
+        generation::rejection::Cause::invocation(failure),
+        read,
+    )
+}
+
+/// Rejects a bounded section finalizer's `reply` that breaks its result contract, for its exact
+/// current input, as `hold_section` holds a failed one; `work retry-generation` clears it.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn reject_section(
+    session: &lk_vault::MutationSession,
+    config: &lk_core::config::Config,
+    config_revision: &str,
+    id: &str,
+    section: &SectionFinalization,
+    reply: Value,
+    detail: &str,
+    read: &lk_vault::ReadControl,
+) -> miette::Result<Option<String>> {
+    record_section_hold(
+        session,
+        config,
+        config_revision,
+        id,
+        section,
+        generation::rejection::Cause::proposal(
+            reply,
+            generation::rejection::ProposalRejection::invalid_reply(detail),
+        )?,
+        read,
+    )
+}
+
+#[cfg(unix)]
+fn record_section_hold(
+    session: &lk_vault::MutationSession,
+    config: &lk_core::config::Config,
+    config_revision: &str,
+    id: &str,
+    section: &SectionFinalization,
+    cause: generation::rejection::Cause,
+    read: &lk_vault::ReadControl,
+) -> miette::Result<Option<String>> {
     let root = session.root();
     let (work, prepared) = match load_controlled(root, config, config_revision, id, read) {
         Ok(loaded) => loaded,
@@ -4253,7 +4302,7 @@ pub(super) fn hold_section(
             },
             request: &section.request,
         },
-        generation::rejection::Cause::invocation(failure),
+        cause,
         &mut plan,
     )?;
     session.apply(plan).map_err(crate::commands::typed_error)?;

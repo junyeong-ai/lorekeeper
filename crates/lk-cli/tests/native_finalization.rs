@@ -1266,10 +1266,20 @@ fn rejected_structured_finalizers_never_fall_back_or_mark_completion() {
             assert!(!fixture.work_path(&plan, "final.json").exists(), "{mode}");
             // Codex reads only its result file, so printed text leaves it without an answer.
             let answerless = mode == "exit" || (engine == "codex" && mode == "malformed");
+            assert_eq!(
+                fixture
+                    .root()
+                    .join("vault/.lorekeeper/queue/generation-rejections")
+                    .exists(),
+                mode == "forged-guards" || answerless,
+                "{mode}"
+            );
             // A held needs-action stays zero-call; a run without admissible work probes an
             // unanswered hold once.
             let probes = usize::from(answerless);
-            if mode == "section-boundary" || answerless {
+            // A result object that breaks its contract is its task's rejection; output that is
+            // no result object, or over its allowance, stops the run.
+            if matches!(mode, "section-boundary" | "forged-guards") || answerless {
                 assert_eq!(report["halted"], false, "{report}");
                 let (_, again) = fixture.run();
                 assert_eq!(again["semantic_calls"], probes, "{again}");

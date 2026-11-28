@@ -4294,6 +4294,59 @@ mod native {
             }
         }
 
+        /// Holds a bounded section reply that breaks its result contract as that task's rejection,
+        /// for its exact current input.
+        async fn reject_section(
+            &mut self,
+            id: &str,
+            section: &crate::commands::work::SectionFinalization,
+            reply: serde_json::Value,
+            breach: miette::Report,
+            metrics: &mut WorkStepMetrics,
+        ) -> WorkStep {
+            let started = Instant::now();
+            let Some((session, _)) = self.mutation_session("bounded section rejection").await
+            else {
+                return WorkStep::Failed;
+            };
+            let held = crate::commands::work::reject_section(
+                &session,
+                &self.config,
+                &self.config_revision,
+                id,
+                section,
+                reply,
+                &breach.to_string(),
+                self.supervisor.read_control(),
+            );
+            drop(session);
+            metrics.revalidation_record_duration_ms = Some(started.elapsed().as_millis() as u64);
+            match held {
+                Ok(Some(reason)) => {
+                    self.record(
+                        "bounded section rejection",
+                        StageState::Skipped,
+                        Some(reason.clone()),
+                    );
+                    self.replan_after_hold();
+                    WorkStep::Deferred(reason)
+                }
+                Ok(None) => {
+                    metrics.outcome = WorkOutcome::InputsChanged;
+                    self.finalization_inputs_changed(
+                        "bounded section inputs changed",
+                        miette::miette!(
+                            "{breach}; its inputs changed before the reply was held, so fresh preparation replaces the request"
+                        ),
+                    )
+                }
+                Err(error) => {
+                    self.failure("bounded section rejection", error);
+                    WorkStep::Failed
+                }
+            }
+        }
+
         /// Discards a queue finalizer step whose fresh guard found changed inputs; its answer, if
         /// any, is never relabeled. Each target may replan once per run, then defers.
         /// Bounded Work whose inputs changed before or after its host: audit Work replans under
@@ -4763,8 +4816,9 @@ mod native {
             metrics.revalidation_record_duration_ms = Some(started.elapsed().as_millis() as u64);
             match result {
                 Ok(Some(reason)) => {
+                    self.result.work_telemetry.retained_progress.action_receipts +=
+                        usize::from(matches!(held, WorkOutcome::NeedsAction));
                     metrics.outcome = held;
-                    self.result.work_telemetry.retained_progress.action_receipts += 1;
                     self.record(
                         "whole-section action",
                         StageState::Skipped,
@@ -4824,13 +4878,21 @@ mod native {
                 }
                 None => return WorkStep::Failed,
             };
+            // The one reply answers this task: a result object that breaks its contract is the
+            // task's rejection, while output that is no result object stops the run.
+            let reply = value.is_object().then(|| value.clone());
             let (response, bytes) =
                 match execution::finalization::decode_value(value, &section.request) {
                     Ok(decoded) => decoded,
                     Err(error) => {
                         metrics.outcome = WorkOutcome::Rejected;
-                        self.failure("bounded section finalization", error);
-                        return WorkStep::Failed;
+                        let Some(reply) = reply else {
+                            self.failure("bounded section finalization", error);
+                            return WorkStep::Failed;
+                        };
+                        return self
+                            .reject_section(id, &section, reply, error, metrics)
+                            .await;
                     }
                 };
             metrics.result_json_bytes = Some(bytes);
@@ -4884,8 +4946,9 @@ mod native {
             match finished {
                 Ok(()) => match action {
                     Some((reason, outcome)) => {
+                        self.result.work_telemetry.retained_progress.action_receipts +=
+                            usize::from(matches!(outcome, WorkOutcome::NeedsAction));
                         metrics.outcome = outcome;
-                        self.result.work_telemetry.retained_progress.action_receipts += 1;
                         self.record(
                             "bounded section action",
                             StageState::Skipped,

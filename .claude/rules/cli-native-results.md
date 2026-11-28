@@ -277,7 +277,10 @@ paths:
   complete semantic and assembled-result bounds stay separate. Fresh request/root
   comparison precedes sealing/staging. Native results use the shared Markdown body
   validator before staging. Structurally invalid decoded bodies retain exact
-  request-bound actions; malformed responses remain failures. Native workers do not run
+  request-bound actions, which earn no action progress. A bounded section finalizer's result
+  object that breaks its contract (a missing or unknown field, conflicting states) is that
+  task's `invalid-reply` generation rejection, since its one reply answers the task; output
+  that is no result object remains a failure. Native workers do not run
   work finish/apply. Standalone record/result contracts, inherited prepared finish pins
   and saved Work remain unchanged. Exact request-bound action receipts suppress
   unchanged native calls; unknown/corrupt state refuses and pending identities protect
