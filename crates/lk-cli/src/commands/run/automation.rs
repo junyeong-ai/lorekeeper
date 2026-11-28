@@ -126,7 +126,7 @@ impl Usage {
             && schema != USAGE_SCHEMA
         {
             return Err(miette::miette!(
-                "automation usage schema `{schema}` is not read (only `{USAGE_SCHEMA}`); restore the current ledger, or remove {USAGE_PATH} to start the UTC day's accounting without its reservations"
+                "automation usage schema `{schema}` is not read (only `{USAGE_SCHEMA}`); restore the current ledger, or remove {USAGE_PATH} to start the UTC day's accounting without its reservations or recorded pauses"
             ));
         }
         let mut usage = serde_json::from_value::<Self>(value)
