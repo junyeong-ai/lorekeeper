@@ -344,17 +344,23 @@ fn planned(
     // A Work directory of this reading that holds artifacts without its manifest lost it:
     // damaged retained Work, which a new plan (or the whole-input route) must not replace.
     for work in [&byte_only, &current, &byte_filled] {
-        if holds_work_artifacts(&root.join(".lorekeeper/work").join(&work.plan.id))? {
-            return Err(publication_rejection(
-                RejectionKind::RetainedWorkInvalid,
-                format!(
-                    "stored work {} lost its manifest beside its other artifacts; repair or remove it",
-                    work.plan.id
-                ),
-            ));
-        }
+        refuse_lost_manifest(root, &work.plan.id)?;
     }
     Ok(Planned::New(current))
+}
+
+/// Refuses a Work directory that holds artifacts without its manifest: damaged retained Work
+/// (`RetainedWorkInvalid`), never one a new plan or the whole-input route may replace.
+fn refuse_lost_manifest(root: &Path, id: &str) -> miette::Result<()> {
+    if holds_work_artifacts(&root.join(".lorekeeper/work").join(id))? {
+        return Err(publication_rejection(
+            RejectionKind::RetainedWorkInvalid,
+            format!(
+                "stored work {id} lost its manifest beside its other artifacts; repair or remove it"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn expected_partitioned(
@@ -391,13 +397,16 @@ fn expected_partitioned(
     let path = lk_vault::page_path(
         root,
         &Path::new(".lorekeeper/work")
-            .join(legacy_id)
+            .join(&legacy_id)
             .join("plan.json"),
     )
     .into_diagnostic()?;
     match std::fs::symlink_metadata(path) {
         Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(current),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            refuse_lost_manifest(root, &legacy_id)?;
+            return Ok(current);
+        }
         Err(error) => return Err(error).into_diagnostic(),
     }
     let legacy = Work::build_partitioned(
@@ -460,6 +469,9 @@ fn guard_prepared(
         Err(error)
             if error.kind() == std::io::ErrorKind::NotFound && expected.plan.parts.len() == 1 =>
         {
+            // The manifest can vanish after `expected` chose this Work; its other artifacts
+            // still say it was stored.
+            refuse_lost_manifest(root, &expected.plan.id)?;
             prepared.guard_beyond_pages(mutation);
             return Ok(false);
         }
@@ -6615,12 +6627,32 @@ mod tests {
         .unwrap();
         drop(session);
         assert_eq!(stored.plan.parts.len(), 1);
+        let mut chosen_from = current.clone();
+        let chosen = expected(&root, &mut chosen_from, &config, &config_revision).unwrap();
+        assert_eq!(chosen, stored);
         let manifest = root
             .join(".lorekeeper/work")
             .join(&stored.plan.id)
             .join("plan.json");
         std::fs::remove_file(&manifest).unwrap();
         std::fs::write(manifest.with_file_name("seal.json"), "{}").unwrap();
+        assert_eq!(
+            guard_prepared(
+                &root,
+                chosen,
+                chosen_from,
+                drafted(&current),
+                &mut lk_vault::MutationPlan::default(),
+            )
+            .err()
+            .and_then(|error| {
+                error
+                    .downcast_ref::<super::super::queue::application::PublicationRejection>()
+                    .map(|rejection| rejection.kind)
+            }),
+            Some(RejectionKind::RetainedWorkInvalid),
+            "a manifest lost after the Work was chosen is damage at publication too"
+        );
         assert_eq!(
             rejection(drafted(&current)),
             Some(RejectionKind::RetainedWorkInvalid),
@@ -6631,6 +6663,38 @@ mod tests {
         assert!(
             apply(drafted(&current)).is_ok(),
             "a Work directory retention left with only an empty nodes/ holds no Work"
+        );
+
+        let current =
+            resources::task_with_discovery(&root, &config, &task.task_id, &discovery).unwrap();
+        let legacy_revision = current.legacy_revision(&config_revision).unwrap();
+        assert_ne!(legacy_revision, current.revision(&config_revision).unwrap());
+        let session = MutationSession::acquire(&root).unwrap();
+        let legacy = Work::create(
+            &session,
+            &current.resources,
+            &legacy_revision,
+            current.context.clone(),
+            limits(&config).unwrap(),
+        )
+        .unwrap();
+        drop(session);
+        let mut chosen_from = current.clone();
+        assert_eq!(
+            expected(&root, &mut chosen_from, &config, &config_revision).unwrap(),
+            legacy,
+            "a Work stored under the legacy revision continues"
+        );
+        let manifest = root
+            .join(".lorekeeper/work")
+            .join(&legacy.plan.id)
+            .join("plan.json");
+        std::fs::remove_file(&manifest).unwrap();
+        std::fs::write(manifest.with_file_name("seal.json"), "{}").unwrap();
+        assert_eq!(
+            rejection(drafted(&current)),
+            Some(RejectionKind::RetainedWorkInvalid),
+            "a legacy-revision Work that lost its manifest is damage too"
         );
     }
 
