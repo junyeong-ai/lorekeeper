@@ -170,10 +170,19 @@ pub enum TaskStatus {
 }
 
 /// A target that reads as not found: `MissingTarget` when nothing is there, `InvalidTarget`
-/// when a link at the address still names an entry whose destination is gone.
+/// when a link at the address or at one of its ancestors still names an entry whose
+/// destination is gone.
 fn missing_or_dangling(root: &Path, target: &Path) -> TaskStatus {
-    if std::fs::symlink_metadata(root.join(target))
-        .is_ok_and(|metadata| metadata.file_type().is_symlink())
+    let dangling = |prefix: &Path| {
+        let path = root.join(prefix);
+        std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink())
+            && std::fs::metadata(&path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    };
+    if target
+        .ancestors()
+        .filter(|prefix| !prefix.as_os_str().is_empty())
+        .any(dangling)
     {
         TaskStatus::InvalidTarget
     } else {
@@ -3680,6 +3689,25 @@ mod tests {
         assert_eq!(
             classify_task(dir.path(), &t).unwrap(),
             TaskStatus::InvalidTarget
+        );
+
+        let ancestor = TempDir::new().unwrap();
+        std::fs::create_dir_all(ancestor.path().join("daily")).unwrap();
+        std::os::unix::fs::symlink(
+            ancestor.path().join("daily/removed"),
+            ancestor.path().join("daily/s"),
+        )
+        .unwrap();
+        assert_eq!(
+            classify_task(ancestor.path(), &t).unwrap(),
+            TaskStatus::InvalidTarget,
+            "a dangling directory link above the target is no removed page either"
+        );
+        std::fs::create_dir(ancestor.path().join("daily/removed")).unwrap();
+        assert_eq!(
+            classify_task(ancestor.path(), &t).unwrap(),
+            TaskStatus::MissingTarget,
+            "a directory link that resolves leaves an absent page missing"
         );
     }
 
