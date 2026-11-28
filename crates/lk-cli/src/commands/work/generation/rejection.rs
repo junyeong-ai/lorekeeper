@@ -97,7 +97,9 @@ pub(in crate::commands::work) enum Cause {
         rejection: ProposalRejection,
         reply_revision: String,
         reply_bytes: usize,
-        reply: Option<Value>,
+        /// The reply itself when it fits `MAX_REPLY_BYTES`, null beyond it: `reply_bytes`
+        /// tells which, so a reply that was itself null reads back as that reply.
+        reply: Value,
     },
     Invocation {
         failure: InvocationFailure,
@@ -123,7 +125,11 @@ impl Cause {
             rejection,
             reply_revision: super::digest(&reply)?,
             reply_bytes,
-            reply: (reply_bytes <= MAX_REPLY_BYTES).then_some(reply),
+            reply: if reply_bytes <= MAX_REPLY_BYTES {
+                reply
+            } else {
+                Value::Null
+            },
         })
     }
 
@@ -143,18 +149,18 @@ impl Cause {
                         "invalid native generation rejection identity"
                     ));
                 }
-                if let Some(reply) = reply {
-                    if serde_json::to_vec(reply).into_diagnostic()?.len() != *reply_bytes
-                        || *reply_bytes > MAX_REPLY_BYTES
-                        || super::digest(reply)? != *reply_revision
-                    {
-                        return Err(miette::miette!(
-                            "native generation rejection reply differs from its guard"
-                        ));
-                    }
-                } else if *reply_bytes <= MAX_REPLY_BYTES {
+                let retained = *reply_bytes <= MAX_REPLY_BYTES;
+                if retained
+                    && (serde_json::to_vec(reply).into_diagnostic()?.len() != *reply_bytes
+                        || super::digest(reply)? != *reply_revision)
+                {
                     return Err(miette::miette!(
-                        "native generation rejection omitted its bounded reply"
+                        "native generation rejection reply differs from its guard"
+                    ));
+                }
+                if !retained && !reply.is_null() {
+                    return Err(miette::miette!(
+                        "native generation rejection retained a reply beyond its bound"
                     ));
                 }
                 Ok(())
@@ -186,7 +192,7 @@ struct ProposalReceipt {
     rejection: ProposalRejection,
     reply_revision: String,
     reply_bytes: usize,
-    reply: Option<Value>,
+    reply: Value,
 }
 
 impl ProposalReceipt {
@@ -247,6 +253,13 @@ fn read(root: &Path, path: &Path) -> miette::Result<Option<(String, Receipt)>> {
     file.take((MAX_BYTES + 1) as u64)
         .read_to_string(&mut raw)
         .into_diagnostic()?;
+    let receipt = parse(&raw, path)?;
+    Ok(Some((raw, receipt)))
+}
+
+/// The receipt `raw` holds at `path`, checked as every reader checks it; a writer checks its
+/// own bytes the same way, so it never stores a receipt that reads back as corrupt.
+fn parse(raw: &str, path: &Path) -> miette::Result<Receipt> {
     if raw.len() > MAX_BYTES {
         return Err(miette::miette!(
             "native generation rejection exceeds its storage bound"
@@ -272,7 +285,7 @@ fn read(root: &Path, path: &Path) -> miette::Result<Option<(String, Receipt)>> {
         ));
     }
     receipt.cause.validate()?;
-    Ok(Some((raw, receipt)))
+    Ok(receipt)
 }
 
 pub(in crate::commands::work) fn held(
@@ -415,13 +428,8 @@ pub(in crate::commands::work) fn plan_record(
         request_revision,
         cause,
     };
-    receipt.cause.validate()?;
     let raw = serde_json::to_string(&receipt).into_diagnostic()?;
-    if raw.len() > MAX_BYTES {
-        return Err(miette::miette!(
-            "native generation rejection exceeds its storage bound"
-        ));
-    }
+    parse(&raw, &destination)?;
     let reason = format!(
         "{}; retained native generation input {}",
         receipt.cause, receipt.input_revision
@@ -644,6 +652,42 @@ mod tests {
         std::fs::write(root.join(&destination), raw).unwrap();
         assert!(held(root, &task, &"b".repeat(64)).is_err());
         std::fs::write(root.join(&destination), " ".repeat(MAX_BYTES + 1)).unwrap();
+        assert!(held(root, &task, &"b".repeat(64)).is_err());
+    }
+
+    #[test]
+    fn a_null_reply_reads_back_as_written_and_an_oversized_reply_is_never_retained() {
+        let (directory, task, destination, _) = fixture();
+        let root = directory.path();
+        let oversized = Value::String("x".repeat(MAX_REPLY_BYTES));
+        for reply in [Value::Null, oversized.clone()] {
+            let receipt = Receipt {
+                schema: Schema::V2,
+                task_id: task.task_id.clone(),
+                cache_hash: task.cache_hash.clone(),
+                input_revision: "b".repeat(64),
+                input: Input::Selected,
+                request_revision: "c".repeat(64),
+                cause: Cause::proposal(
+                    reply,
+                    ProposalRejection::invalid_reply("missing native result field: status"),
+                )
+                .unwrap(),
+            };
+            let raw = serde_json::to_string(&receipt).unwrap();
+            parse(&raw, &destination).unwrap();
+            std::fs::write(root.join(&destination), &raw).unwrap();
+            let reason = held(root, &task, &"b".repeat(64)).unwrap().unwrap();
+            assert!(reason.contains("breaks its result contract"), "{reason}");
+        }
+        let mut receipt: Value =
+            serde_json::from_slice(&std::fs::read(root.join(&destination)).unwrap()).unwrap();
+        receipt["cause"]["reply"] = oversized;
+        std::fs::write(
+            root.join(&destination),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
         assert!(held(root, &task, &"b".repeat(64)).is_err());
     }
 }

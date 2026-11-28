@@ -102,6 +102,8 @@ if request.get('schema') in ['native-selected-results-v4','native-finalize-resul
                 if mode=='discovery-target-drift':
                     path=root/'vault'/target; path.write_text(path.read_text()+'\nExternal change.\n')
                 results.append({'status':'needs-discovery','value':value,'reason':'Explicit fresh owner discovery is required.'}); continue
+        if mode=='null-reply' and 'blocked' in target:
+            results.append(None); continue
         if (mode.startswith('frontier-action') and 'frontier' in target) or (mode=='action' and 'blocked' in target) or (mode=='batch-capacity' and 'blocked' in target and request['max_response_bytes'] < item['max_response_bytes']):
             results.append({'status':'needs-action','value':None,'reason':'A scoped review action is required.'}); continue
         if mode.startswith('needs-review') and task['kind']=='synthesize-concept':
@@ -2433,12 +2435,17 @@ fn malformed_missing_oversized_and_changed_scope_results_never_publish() {
             assert!(!fixture.done(&task));
         }
         // A reply attributed to its task that breaks the result contract is that task's
-        // rejection; an independent task still publishes.
-        for (mode, target) in [("metadata", "subject"), ("missing-related", "blocked")] {
+        // rejection; an independent task still publishes, and the rejection reads back as
+        // written: the next run holds the task without a call and its retry is available.
+        for (mode, target) in [
+            ("metadata", "subject"),
+            ("missing-related", "blocked"),
+            ("null-reply", "blocked"),
+        ] {
             for planned in [false, true] {
                 let fixture = Fixture::new(engine);
                 let (task, _) = fixture.add(target, lk_queue::TaskKind::SynthesizeConcept, planned);
-                let (independent, _) = (mode == "missing-related")
+                let (independent, _) = (mode != "metadata")
                     .then(|| fixture.add("z-ready", lk_queue::TaskKind::SynthesizeConcept, planned))
                     .unzip();
                 std::fs::write(fixture.root().join("mode"), mode).unwrap();
@@ -2463,6 +2470,40 @@ fn malformed_missing_oversized_and_changed_scope_results_never_publish() {
                             |detail| detail.contains("native reply breaks its result contract")
                         )),
                     "{engine}/{mode}/{planned}: {report}"
+                );
+                let report = fixture.run();
+                assert_eq!(
+                    (report["halted"].clone(), report["semantic_calls"].clone()),
+                    (json!(false), json!(0)),
+                    "{engine}/{mode}/{planned}: {report}"
+                );
+                let store = fixture
+                    .root()
+                    .join("vault/.lorekeeper/queue/generation-rejections");
+                let path = std::fs::read_dir(store)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path();
+                let receipt: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+                let output = fixture
+                    .command()
+                    .args([
+                        "work",
+                        "retry-generation",
+                        "--task-id",
+                        &task.task_id,
+                        "--input-revision",
+                        receipt["input_revision"].as_str().unwrap(),
+                        "--dry-run",
+                    ])
+                    .output()
+                    .unwrap();
+                assert!(
+                    output.status.success(),
+                    "{engine}/{mode}/{planned}: {}",
+                    String::from_utf8_lossy(&output.stderr)
                 );
             }
         }

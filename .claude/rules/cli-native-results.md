@@ -209,7 +209,10 @@ paths:
   task breaks its result contract (`invalid-reply`: a missing or malformed field, an
   unknown state, an invalid recovery or review proposal, a result over `max_result_bytes`).
   A reply the run cannot attribute to a task (a wrong result count, output that is not the
-  result JSON, output over the request's allowance) stays a fault. v1 proposal receipts are read
+  result JSON, output over the request's allowance) stays a fault. A proposal cause keeps the
+  reply itself while it fits 16 KiB and null beyond that bound; `reply_bytes` tells which, so
+  a reply that was itself null reads back as that reply. A writer checks a receipt's bytes as
+  every reader does before storing them. v1 proposal receipts are read
   without rewriting and earlier readers refuse v2. `work retry-generation` requires the exact current
   task/input; dry runs never recover or write, and clearing a receipt invokes no host.
   Pending tasks protect receipts during pruning; corrupt state and transport failures
