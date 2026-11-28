@@ -121,7 +121,9 @@ canonical; SQLite navigation is derived.
   synthesis cites it. It is current while its origin page binds the event to a subject
   (`RssEvidenceCapture`), changed once no subject binding remains, and its retained payload
   in the original store is its archive. Curation guards the origin page with the manifests
-  and payload that proved the binding, and archives nothing; a removed origin's retained
+  and payload that proved the binding, and archives nothing; a loaded citation lists those
+  files with their pins (`RssCitationInput::pins`: the origin editable, the manifests and
+  payload retained) for a capture that guards them later; a removed origin's retained
   payload stands in only for a pin the review already recorded, because the payload proves
   the event, not its binding. Loading a citation whose origin page is gone or no longer
   binds the concept to that event is `VaultError::RssOriginChanged`, an edit of an editable

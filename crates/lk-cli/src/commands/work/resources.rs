@@ -468,13 +468,23 @@ impl SourceChanged {
 impl std::error::Error for SourceChanged {}
 impl miette::Diagnostic for SourceChanged {}
 
-/// A capture read that differs from the bytes its inputs pinned: an editable page's drift
-/// (`SourceChanged`), or an integrity failure for an immutable capture.
-fn changed(authority: SemanticAuthority, detail: String) -> miette::Report {
+/// What a read under `authority` pins: an immutable capture is retained.
+fn pin_for(authority: SemanticAuthority) -> lk_vault::Pin {
     if authority.is_editable() {
-        miette::Report::new(SourceChanged(detail))
+        lk_vault::Pin::Editable
     } else {
-        miette::miette!("immutable {authority:?} capture differs from its pinned bytes; {detail}")
+        lk_vault::Pin::Retained
+    }
+}
+
+/// A capture read that differs from the bytes its inputs pinned: an editable page's drift
+/// (`SourceChanged`), or an integrity failure for a retained capture.
+fn changed(pin: lk_vault::Pin, detail: String) -> miette::Report {
+    match pin {
+        lk_vault::Pin::Editable => miette::Report::new(SourceChanged(detail)),
+        lk_vault::Pin::Retained => {
+            miette::miette!("immutable capture differs from its pinned bytes; {detail}")
+        }
     }
 }
 
@@ -564,7 +574,7 @@ impl<'a> Capture<'a> {
         let exact = file_revision(&raw);
         if expected_file.is_some_and(|expected| expected != exact) {
             return Err(changed(
-                authority,
+                pin_for(authority),
                 format!("semantic source changed: {path}"),
             ));
         }
@@ -572,7 +582,7 @@ impl<'a> Capture<'a> {
             let parsed = lk_vault::parse_page(&raw).map_err(|e| miette::miette!("{path}: {e}"))?;
             if source_revision(&parsed) != expected {
                 return Err(changed(
-                    authority,
+                    pin_for(authority),
                     format!("semantic authored source changed: {path}"),
                 ));
             }
@@ -587,33 +597,15 @@ impl<'a> Capture<'a> {
         raw: String,
         authority: SemanticAuthority,
     ) -> miette::Result<()> {
-        if self
-            .pages
-            .get(&relative)
-            .is_some_and(|prior| prior.raw != raw)
-        {
-            return Err(changed(
-                authority,
-                format!(
-                    "semantic source changed during capture: {}",
-                    relative.display()
-                ),
-            ));
-        }
         let address = lk_core::vault_path::address(&relative);
-        if authority != SemanticAuthority::Context {
-            self.strict_reads.insert(address.clone());
-        }
         let text = match authority {
             SemanticAuthority::Context => self.reading.text(&raw),
             _ => raw.clone(),
         };
-        let pin = if authority.is_editable() {
-            lk_vault::Pin::Editable
-        } else {
-            lk_vault::Pin::Retained
-        };
-        self.pages.insert(relative, lk_vault::Pinned::new(raw, pin));
+        self.pin(relative, lk_vault::Pinned::new(raw, pin_for(authority)))?;
+        if authority != SemanticAuthority::Context {
+            self.strict_reads.insert(address.clone());
+        }
         self.resources
             .entry(address.clone())
             .or_insert_with(|| SemanticResource {
@@ -622,6 +614,22 @@ impl<'a> Capture<'a> {
                 authority,
                 text,
             });
+        Ok(())
+    }
+
+    /// Keeps bytes the capture read for its guards, each by what it pins. Bytes read again
+    /// differently are an editable page's drift or a retained capture's integrity failure.
+    fn pin(&mut self, relative: PathBuf, pinned: lk_vault::Pinned) -> miette::Result<()> {
+        if let Some(prior) = self.pages.get(&relative)
+            && prior.raw != pinned.raw
+        {
+            let detail = format!(
+                "semantic source changed during capture: {}",
+                relative.display()
+            );
+            return Err(changed(pinned.pin, detail));
+        }
+        self.pages.insert(relative, pinned);
         Ok(())
     }
 
@@ -647,6 +655,7 @@ impl<'a> Capture<'a> {
                 }
                 Err(error) => return Err(error).into_diagnostic(),
             };
+            let pins = input.pins();
             self.insert_page(
                 input.origin_owner,
                 input.origin.as_str().to_owned(),
@@ -657,6 +666,10 @@ impl<'a> Capture<'a> {
                 input.payload.as_str().to_owned(),
                 SemanticAuthority::RssEvent,
             )?;
+            // The manifests that proved the binding are read but never presented as a resource.
+            for (path, pinned) in pins {
+                self.pin(path, pinned)?;
+            }
         } else {
             self.page(
                 &citation.path,
@@ -2529,6 +2542,90 @@ mod tests {
         {
             assert_eq!(&load(other).unwrap().text, text);
         }
+    }
+
+    #[test]
+    fn an_rss_citation_keeps_the_manifests_proving_its_binding_as_retained_guards() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let config_path = root.join("config.yaml");
+        std::fs::write(&config_path, "vault:\n  root: .\n  locale: en\nidentity: {name: Test, email: test@example.com}\nsources:\n  notes:\n    type: manual\n    enabled: false\n    params: {inbox_dir: inbox}\n").unwrap();
+        let config = Config::load(&config_path).unwrap();
+        let event: lk_core::event::Event = serde_json::from_value(json!({
+            "id":"rss:2026-10-18:0000000000000001","source_id":"rss","source_type":"rss",
+            "timestamp":"2026-10-18T00:00:00Z","date":"2026-10-18","title":"Title","body":"Original evidence.",
+            "url":"https://example.com","author":null,"labels":[],"category":null,
+            "performance_category":null,"is_self":false,"is_personal":false,"metadata":{}
+        }))
+        .unwrap();
+        let capture = lk_core::rss_original::RssOriginalCapture::from_events(&[&event]).unwrap();
+        let session = lk_vault::MutationSession::acquire(&root).unwrap();
+        let reference = lk_vault::publish_rss_original(&session, &capture).unwrap();
+        drop(session);
+        let (origin, concept) = ("daily/rss.md", "wiki/concepts/topic.md");
+        let selected = &capture.manifest.events[0];
+        let bindings = json!([{"schema":lk_core::rss_evidence::RSS_EVIDENCE_SCHEMA,
+            "concept":concept,"manifest":reference,
+            "events":[{"event_id":selected.event_id,"revision":selected.revision}]}]);
+        let raw = format!(
+            "---\ntype: daily\nsource: rss\ncreated: 2026-10-18\nsource_record: {{rss_original: {}}}\nconcept_evidence: {bindings}\n---\n## Related Concepts\n- [Topic](../wiki/concepts/topic.md)\n",
+            serde_json::to_string(&reference).unwrap()
+        );
+        write(&root, origin, &raw);
+        let citation = lk_vault::rss_concept_citations(&root, Path::new(origin), &raw).unwrap()
+            [concept][0]
+            .clone();
+        let digest = lk_core::concept::citation_digest(std::slice::from_ref(&citation));
+        write(
+            &root,
+            concept,
+            &format!(
+                "---\ntype: concept\ntitle: Topic\nsource_count: 1\nllm_inputs: {{synthesis: {digest}}}\n---\n## Synthesis\nAn earlier scoped statement.\n\n## Related Concepts\n"
+            ),
+        );
+        let request = lk_queue::QueueLlmClient::new(root.join(".lorekeeper/queue")).build_task(
+            &digest,
+            lk_queue::TaskKind::SynthesizeConcept,
+            lk_queue::ConceptSynthesisRequest {
+                citations: vec![citation],
+                locale: lk_core::i18n::Locale::En,
+                related_anchor: Some("## Related Concepts".into()),
+                target: lk_queue::TaskTarget {
+                    vault_path: concept.into(),
+                    kind: lk_queue::TargetKind::ConceptSynthesis,
+                    anchor: "## Synthesis".into(),
+                },
+            },
+        );
+        write(
+            &root,
+            ".lorekeeper/queue/tasks.jsonl",
+            &(serde_json::to_string(&request).unwrap() + "\n"),
+        );
+
+        let prepared = task(&root, &config, &request.task_id).unwrap();
+        let manifest = PathBuf::from(&reference.manifest_path);
+        assert_eq!(
+            prepared.pages.get(&manifest).map(|page| page.pin),
+            Some(lk_vault::Pin::Retained),
+            "the manifest that proved the binding is a retained read"
+        );
+        assert!(
+            prepared
+                .resources
+                .iter()
+                .all(|resource| resource.address != reference.manifest_path),
+            "a manifest is read for its proof, never presented as evidence"
+        );
+        let mut plan = lk_vault::MutationPlan::default();
+        prepared.guard_pages(&mut plan);
+        let stored = std::fs::read_to_string(root.join(&manifest)).unwrap();
+        std::fs::write(root.join(&manifest), format!("{stored}\n")).unwrap();
+        let session = lk_vault::MutationSession::acquire(&root).unwrap();
+        assert!(matches!(
+            session.apply(plan),
+            Err(lk_vault::VaultError::RetainedCaptureChanged(path)) if path == manifest
+        ));
     }
 
     #[test]

@@ -195,6 +195,28 @@ pub struct RssCitationInput {
     pub origin: Arc<String>,
     pub payload_path: PathBuf,
     pub payload: Arc<String>,
+    /// The origin's declared manifest and the manifest binding the event, which proved it.
+    manifests: BTreeMap<PathBuf, Arc<String>>,
+}
+
+impl RssCitationInput {
+    /// Every file the citation's proof read, each by what it pins: the origin page is
+    /// editable; its manifests and payload are retained captures.
+    pub fn pins(&self) -> Vec<(PathBuf, crate::Pinned)> {
+        let retained = |path: &PathBuf, raw: &Arc<String>| {
+            (
+                path.clone(),
+                crate::Pinned::new(raw.as_str().to_owned(), crate::Pin::Retained),
+            )
+        };
+        std::iter::once((
+            self.origin_owner.clone(),
+            crate::Pinned::new(self.origin.as_str().to_owned(), crate::Pin::Editable),
+        ))
+        .chain(self.manifests.iter().map(|(path, raw)| retained(path, raw)))
+        .chain(std::iter::once(retained(&self.payload_path, &self.payload)))
+        .collect()
+    }
 }
 
 /// Share complete declaration and immutable-original verification within one fresh
@@ -395,12 +417,13 @@ impl RssEvidenceCapture {
         )?;
         let current =
             declared_manifest(&origin.page)?.ok_or_else(|| err("missing current manifest"))?;
+        let mut manifests = BTreeMap::new();
         for reference in [&current, &binding.manifest] {
             self.originals.manifest(reference)?;
-            self.retained.insert(
-                PathBuf::from(&reference.manifest_path),
-                Arc::clone(&self.originals.manifests[&reference.revision].raw),
-            );
+            let path = PathBuf::from(&reference.manifest_path);
+            let raw = Arc::clone(&self.originals.manifests[&reference.revision].raw);
+            self.retained.insert(path.clone(), Arc::clone(&raw));
+            manifests.insert(path, raw);
         }
         let payload_path = PathBuf::from(format!(
             "{RSS_ORIGINAL_STORE}/events/{}.json",
@@ -417,6 +440,7 @@ impl RssEvidenceCapture {
             origin: Arc::clone(&origin.raw),
             payload_path,
             payload,
+            manifests,
         })
     }
 

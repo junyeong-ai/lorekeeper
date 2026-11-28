@@ -21,7 +21,9 @@ paths:
   retained input, RSS event payload or archive that reads differently from its pin is an
   integrity failure, never drift; the capture keeps it as `Pin::Retained` in `Prepared.pages`,
   so every guard built from the capture (queue publication, Work recording, rejection scopes)
-  fails a change that lands after it as `RetainedCaptureChanged`. A page is expected when the
+  fails a change that lands after it as `RetainedCaptureChanged`. An RSS citation keeps every
+  file its proof read there by `lk_vault::RssCitationInput::pins`, the manifests that proved
+  the binding included, though only its origin and payload are resources. A page is expected when the
   capture pins its revision or when earlier evidence placed it (a selected extraction
   owner, the target its audit candidate describes); an RSS citation whose origin page was
   removed, or edited to drop that event's binding, is the same drift
