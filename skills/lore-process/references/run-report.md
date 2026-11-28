@@ -27,7 +27,10 @@ run plans again. Such a halt pauses nothing unless it is the third scheduled run
 operation in a row that drift ended before any progress: that job reports `halt_kind:
 inputs-changed` together with `automation.stop: paused`, and `lore status` names the
 pause stage `repeated input drift`. A failed child stage's `detail` is the error that
-child reported, which decided its kind. A halted controller starts no further semantic or mutating
+child reported, which decided its kind. That report is a private file the job creates for
+the one child it names; like the vault and its lock files it is protected from other users,
+not from processes running as the same user, and a forged `inputs-changed` report still
+counts toward `repeated input drift`. A halted controller starts no further semantic or mutating
 stage; read-only final checks still report preserved state when configuration is
 current. An incomplete job can still publish independent work and verify selected
 audits; neither field implies full-corpus semantic coverage. A recorded observation or

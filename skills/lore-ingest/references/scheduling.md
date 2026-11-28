@@ -118,8 +118,11 @@ inputs-changed`) without pausing, so the next scheduled run plans from the curre
 progress pause it as `repeated input drift`, naming the last drift: recurring drift needs a
 look. Progress anywhere in a run resets that count, and so does a run that meets no drift;
 a run that only defers the changed work without ending early, a cancelled run and one that
-never takes the workflow lease leave it unchanged. An immutable capture that is missing or changed is an integrity failure and
-still pauses. Daily source
+never takes the workflow lease leave it unchanged. The count settles batch by batch: once a
+batch of a run makes progress, that reset stands even when a later batch of the same run is
+cancelled. An immutable capture that is missing or changed is an integrity failure and
+still pauses: a `queue apply` that finds one holds that result for repair, still publishes
+the independent valid results it reaches, and the operation pauses once that apply ends. Daily source
 collection still runs before this pause check; process and knowledge report a known
 pause before waiting for the workflow lease. Reviews needing reassessment keep
 completion nonzero without pausing automation; invalid reviews and failed reads remain

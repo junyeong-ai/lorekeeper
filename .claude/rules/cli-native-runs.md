@@ -216,7 +216,9 @@ paths:
   without a halt but deferred or superseded work whose inputs changed
   (`Runner::defer_for_drift`), a cancelled one and one that never held the lease leave it
   as it is. A drift halt ends the invocation and a batch that continues it has progressed,
-  so each batch's conclusion is its invocation's. Integrity faults
+  so each batch's conclusion is its invocation's. Each batch applies its conclusion when it
+  checkpoints: a productive batch's reset stands, and a later batch of the same invocation
+  that is cancelled records nothing, so it neither undoes that reset nor adds a strike. Integrity faults
   (an immutable capture missing or changed, corrupt state, an unreadable present page),
   host failures and configuration or root drift remain faults. Keep errors typed down to
   `Runner::failure` (`commands::typed_error`); a message is never classified. A child the
@@ -228,9 +230,19 @@ paths:
   every process Lore starts goes without the variable (`lk_core::process::command`), so
   only the one child the runner names can answer. A failed child halts the job as that
   kind, and as a fault when its report is missing, replaced or unreadable, never from its
-  exit code or text.
+  exit code or text. The descriptor proves which file the runner created, not who wrote it:
+  a process running as the same user can rewrite that file in place, as it can a vault page,
+  a journal or a lock file, so same-user processes are inside this trust boundary. The path
+  is random, created exclusively and absent from every host's environment, and a forged
+  `inputs-changed` report still counts toward `repeated input drift`, which bounds how long
+  it can hide a fault.
   `queue apply --json` carries the same `kind` in `fatal`, and its report halts as input
-  drift only when that fatal is its one blocker (`Report::failure_kind`).
+  drift only when that fatal is its one blocker (`Report::failure_kind`). An integrity
+  rejection (`RejectionCause::Integrity`) holds only its group: the apply that found it
+  still publishes the independent valid groups it reaches, and the report it returns
+  cannot continue, so the job pauses as a fault once that apply finishes; native
+  selected-result staging likewise stages the other replies of that host step before the
+  failure pauses the job.
   Explicit `--resume` clears the pause without clearing usage or semantic holds.
   Before workflow waiting, a read-only ledger preflight may refuse a proven operation
   pause under a validated physical-root pin. It neither reserves calls nor clears pauses;
