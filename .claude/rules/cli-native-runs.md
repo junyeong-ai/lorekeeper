@@ -117,8 +117,9 @@ paths:
   violation name their pages: they keep completion nonzero without halting or pausing.
   Failed reads, publication conflicts and checks that could not complete stay fatal.
   Navigation refresh stays a child process so cancellation can stop its capture; its
-  capture-changed exit (`wiki refresh`, 75) records the stage failed and continues
-  without halting or pausing, keeping the previous snapshot for a later run; any other
+  capture-changed exit (`wiki refresh`, 75: the vault changed during its capture, the search
+  index was held, or the entry guide was edited before its replacement) records the stage
+  failed and continues without halting or pausing for a later run to refresh; any other
   failure reports its kind and error through the child report like every child the run
   starts.
   Their stage records carry the counts and the first skipped pages; `lore graph lint`

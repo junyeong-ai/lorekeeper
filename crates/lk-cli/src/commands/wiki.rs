@@ -1280,10 +1280,11 @@ pub(super) fn refuse_navigation_inbox_overlap(
     Ok(())
 }
 
-/// Exit status of a refresh whose capture could not complete for a reason a later attempt
-/// outlasts (sysexits `EX_TEMPFAIL`): the vault changed while it read, or another connection
-/// held the search index. Nothing was published, the previous snapshot stays, and a later
-/// refresh repeats the capture. Native runs defer on it rather than halting.
+/// Exit status of a refresh that a later attempt outlasts (sysexits `EX_TEMPFAIL`): the vault
+/// changed while it read, another connection held the search index, or the entry guide was
+/// edited after it was planned. A capture that could not complete publishes nothing and the
+/// previous snapshot stays; an edited guide keeps the edit beside the new snapshot. A later
+/// refresh repeats the work. Native runs defer on it rather than halting.
 pub(crate) const REFRESH_CAPTURE_CHANGED_EXIT: i32 = 75;
 
 /// Refresh derived SQLite discovery and its small entry guide. A failed capture
@@ -1335,9 +1336,16 @@ pub async fn run_refresh_with_wait(
     eprintln!("Prepared navigation snapshot {}", snapshot.snapshot);
     pin.validate()?;
     super::workflow::validate_root(session.root())?;
-    session
-        .apply(plan)
-        .map_err(|error| miette::miette!("refresh navigation entry: {error}"))?;
+    match session.apply(plan) {
+        Ok(()) => {}
+        // The entry guide was edited after the plan read it: the edit stays, and a later
+        // refresh replaces the guide against its current bytes.
+        Err(error @ lk_vault::VaultError::MutationConflict(_)) => {
+            eprintln!("Error: refresh navigation entry: {error}");
+            std::process::exit(REFRESH_CAPTURE_CHANGED_EXIT);
+        }
+        Err(error) => return Err(miette::miette!("refresh navigation entry: {error}")),
+    }
     eprintln!("Updated SQLite navigation and entry guide");
     Ok(())
 }
