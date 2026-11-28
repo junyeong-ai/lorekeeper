@@ -28,7 +28,12 @@ paths:
   in its read-only sandbox. Role requests specify scope without prohibiting that read
   path. These readers never invoke Lore commands or publish their own results.
   Discovery replies cover every assigned subject with complete queries or an explicit
-  needs-action; audit screening returns complete decisions or needs-action. Prepare a
+  needs-action (`execution::preparation::discovery_outcomes`): a reply set its subject
+  references cannot attribute holds every assigned subject as an invalid response, while a
+  subject whose own reply breaks that contract is held alone and its peers record. A held
+  audit subject leaves the run's plans, as does one a writer changed or removed while its
+  discovery ran, so audit replanning goes on with the rest. Audit
+  screening returns complete decisions or needs-action. Prepare a
   fitting prefix from exact input bytes and minimum complete-reply bytes, retaining
   all remaining subjects. This wire feasibility bound supplies no lexical queries.
   Confirmed timeouts/numeric exits and invalid remote responses from read-only hosts

@@ -21,8 +21,27 @@ impl DiscoverySubject {
         serde_json::json!({"subject_ref":format!("s{index}"),"path":self.path,"file_revision":self.revision})
     }
 
+    /// The subject's bytes while it still reads as it was loaded; none once a writer changed
+    /// or removed it.
+    fn read_current(
+        &self,
+        root: &Path,
+        read: &lk_vault::ReadControl,
+    ) -> miette::Result<Option<String>> {
+        let absolute = lk_vault::page_path(root, Path::new(&self.path)).map_err(typed_error)?;
+        match read.read_to_string(&absolute) {
+            Ok(raw) => Ok((lk_core::concept::file_revision(&raw) == self.revision).then_some(raw)),
+            Err(lk_vault::VaultError::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(typed_error(error)),
+        }
+    }
+
     fn is_current(&self, root: &Path, read: &lk_vault::ReadControl) -> miette::Result<bool> {
-        Ok(Self::load(root, &self.path, read)?.revision == self.revision)
+        Ok(self.read_current(root, read)?.is_some())
     }
 }
 
@@ -200,16 +219,10 @@ impl Runner<'_> {
                 })
                 .transpose()?;
             let mut plan = binding.plan_record(session.root(), disposition.clone())?;
-            let absolute = lk_vault::page_path(session.root(), Path::new(&subject.path))
-                .map_err(typed_error)?;
-            let raw = self
-                .supervisor
-                .read_control()
-                .read_to_string(&absolute)
-                .map_err(typed_error)?;
-            if lk_core::concept::file_revision(&raw) != subject.revision {
+            let Some(raw) = subject.read_current(session.root(), self.supervisor.read_control())?
+            else {
                 return Ok(false);
-            }
+            };
             plan.require(Path::new(&subject.path), raw, lk_vault::Pin::Editable);
             if let Some(task) = task {
                 crate::commands::queue::guard_current_task(session.root(), task, &mut plan)?;
@@ -257,11 +270,26 @@ impl Runner<'_> {
                 true
             }
             Ok(false) => {
-                self.defer_for_drift("discovery input changed", &subject.path);
+                if task.is_some() {
+                    self.defer_for_drift("discovery input changed", &subject.path);
+                } else {
+                    self.defer_discovery_drift(&subject.path);
+                }
                 false
             }
             Err(error) => self.failure("discovery attempt recording", error),
         }
+    }
+
+    /// An audit subject a writer changed or removed while its discovery ran leaves this run's
+    /// plans like any late drift, so replanning goes on with its peers.
+    fn defer_discovery_drift(&mut self, path: &str) {
+        self.defer_audit_subject(
+            path,
+            "its input changed while it was discovered".into(),
+            None,
+        );
+        self.defer_for_drift("audit discovery changed", path);
     }
 
     pub(super) async fn discover_extraction(&mut self, task: &lk_queue::QueueTask) -> bool {
@@ -313,8 +341,13 @@ impl Runner<'_> {
                     execution::preparation::DiscoveryKind::Extraction,
                 ) {
                     Ok(mut outcomes) => match outcomes.remove(0) {
-                        Outcome::Complete(queries) => Ok(queries),
-                        Outcome::NeedsAction(reason) => Err(Disposition::NeedsAction { reason }),
+                        Ok(Outcome::Complete(queries)) => Ok(queries),
+                        Ok(Outcome::NeedsAction(reason)) => {
+                            Err(Disposition::NeedsAction { reason })
+                        }
+                        Err(breach) => {
+                            Err(self.invalid_preparation_response(&breach.reply, &metrics))
+                        }
                     },
                     Err(_) => Err(self.invalid_preparation_response(&response, &metrics)),
                 }
@@ -426,7 +459,8 @@ impl Runner<'_> {
         }
         let mut subjects = available;
         if subjects.is_empty() {
-            return false;
+            // Every subject was held and left this run's plans; replanning goes on with the rest.
+            return true;
         }
         let inputs = subjects
             .iter()
@@ -473,12 +507,16 @@ impl Runner<'_> {
                     subjects.len(),
                     execution::preparation::DiscoveryKind::Audit,
                 ) {
+                    // A subject whose own reply breaks the contract holds only that subject.
                     Ok(outcomes) => outcomes
                         .into_iter()
                         .map(|outcome| match outcome {
-                            Outcome::Complete(queries) => Ok(queries),
-                            Outcome::NeedsAction(reason) => {
+                            Ok(Outcome::Complete(queries)) => Ok(queries),
+                            Ok(Outcome::NeedsAction(reason)) => {
                                 Err(Disposition::NeedsAction { reason })
+                            }
+                            Err(breach) => {
+                                Err(self.invalid_preparation_response(&breach.reply, &metrics))
                             }
                         })
                         .collect::<Vec<_>>(),
@@ -505,6 +543,8 @@ impl Runner<'_> {
                 return false;
             }
         };
+        // Every subject of the request either records its recipe or leaves this run's plans
+        // (held, or changed while its host ran), so replanning goes on with the rest.
         let mut complete = Vec::new();
         for ((subject, binding), outcome) in subjects.into_iter().zip(bindings).zip(outcomes) {
             match outcome {
@@ -521,7 +561,7 @@ impl Runner<'_> {
         }
         if complete.is_empty() {
             self.record_work_step(metrics);
-            return false;
+            return true;
         }
         let started = Instant::now();
         let Some((session, _)) = self.mutation_session("audit discovery recording").await else {
@@ -539,13 +579,12 @@ impl Runner<'_> {
                 return self.failure("audit discovery recording", typed_error(error));
             }
         };
-        let mut usable = false;
         let mut recorded = 0;
         for (subject, queries) in complete {
             match subject.is_current(session.root(), self.supervisor.read_control()) {
                 Ok(true) => {}
                 Ok(false) => {
-                    self.defer_for_drift("audit discovery changed", &subject.path);
+                    self.defer_discovery_drift(&subject.path);
                     continue;
                 }
                 Err(error) => {
@@ -573,7 +612,6 @@ impl Runner<'_> {
                         .work_telemetry
                         .retained_progress
                         .discovery_recipes += usize::from(changed);
-                    usable = true;
                 }
                 Err(error) => {
                     self.record_work_step(metrics);
@@ -591,6 +629,6 @@ impl Runner<'_> {
                 + started.elapsed().as_millis() as u64,
         );
         self.record_work_step(metrics);
-        usable
+        true
     }
 }

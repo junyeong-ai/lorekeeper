@@ -1300,6 +1300,54 @@ fn a_subject_removed_during_another_subjects_discovery_leaves_the_batch() {
 }
 
 #[test]
+fn a_subject_removed_during_its_own_discovery_leaves_the_batch_and_its_peer_records() {
+    let remove = r#"    value={'subjects':rows}
+    remove=root/'remove-during-discovery'
+    if remove.exists():
+        (root/'vault'/remove.read_text()).unlink()
+        remove.unlink()
+"#;
+    let host = RECORD_AUDIT.replacen("    value={'subjects':rows}\n", remove, 1);
+    assert_ne!(host, RECORD_AUDIT);
+    let fixture = Fixture::new("codex", 30, &host);
+    let config = std::fs::read_to_string(&fixture.config).unwrap()
+        + "graph:\n  audit:\n    batch_size: 2\n    subjects: [concept, document]\n";
+    std::fs::write(&fixture.config, config).unwrap();
+    let concepts = fixture.root().join("vault/wiki/concepts");
+    std::fs::create_dir_all(&concepts).unwrap();
+    for name in ["removed", "undiscovered"] {
+        std::fs::write(
+            concepts.join(format!("{name}.md")),
+            include_str!("../behaviour/corpus/small/vault/wiki/concepts/unlinked-note.md")
+                .replace("Unlinked note", name)
+                .replace("unlinked-note", name),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        fixture.root().join("remove-during-discovery"),
+        "wiki/concepts/removed.md",
+    )
+    .unwrap();
+
+    let (_, report) = fixture.run("knowledge");
+    assert!(
+        !fixture.root().join("remove-during-discovery").exists(),
+        "the discovery ran: {report}"
+    );
+    assert_eq!(report["halted"], false, "{report}");
+    let assessed: Vec<String> =
+        serde_json::from_slice(&std::fs::read(fixture.root().join("maintain-command")).unwrap())
+            .unwrap();
+    assert_eq!(
+        assessed,
+        ["wiki/concepts/undiscovered.md"],
+        "the removed subject leaves the batch and its peer's recipe records: {report}"
+    );
+    assert_eq!(report["audit_deferred_count"], 1, "{report}");
+}
+
+#[test]
 fn a_subject_removed_during_its_whole_assessment_leaves_it_and_records_its_peer() {
     let remove = r#"if request.get('schema')=='native-audit-results-v1':
     remove=root/'remove-during-assessment'

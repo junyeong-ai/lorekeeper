@@ -5,6 +5,8 @@ use miette::IntoDiagnostic;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use super::Breach;
+
 #[derive(Clone, Copy)]
 pub(in crate::commands) enum DiscoveryKind {
     Extraction,
@@ -102,63 +104,38 @@ pub(in crate::commands) fn discovery_batch(
     )
 }
 
+/// Each assigned subject's outcome, in subject order. A reply set its references cannot
+/// attribute (a malformed envelope, a missing, unassigned or repeated `subject_ref`, a subject
+/// left uncovered) is an error; a subject whose own reply breaks the discovery contract is only
+/// that subject's [`Breach`].
 pub(in crate::commands) fn discovery_outcomes(
     response: Value,
     count: usize,
     kind: DiscoveryKind,
-) -> miette::Result<Vec<Outcome<Vec<lk_core::discovery::DiscoveryQuery>>>> {
+) -> miette::Result<Vec<Result<Outcome<Vec<lk_core::discovery::DiscoveryQuery>>, Breach>>> {
     require_fields(&response, &["subjects"])?;
-    if let Some(subjects) = response["subjects"].as_array() {
-        for subject in subjects {
-            require_fields(subject, &["subject_ref", "status", "queries", "reason"])?;
-        }
-    }
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Body {
-        subjects: Vec<Subject>,
-    }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Subject {
-        subject_ref: String,
-        status: Status,
-        queries: Option<Vec<lk_core::discovery::DiscoveryQuery>>,
-        reason: Option<String>,
+        subjects: Vec<Value>,
     }
     let body: Body = serde_json::from_value(response).into_diagnostic()?;
     let mut assigned = (0..count)
         .map(|index| (format!("s{index}"), None))
         .collect::<BTreeMap<_, _>>();
-    for subject in body.subjects {
+    for reply in body.subjects {
+        let reference = reply["subject_ref"]
+            .as_str()
+            .ok_or_else(|| miette::miette!("discovery reply has no subject_ref"))?
+            .to_owned();
         let slot = assigned
-            .get_mut(&subject.subject_ref)
+            .get_mut(&reference)
             .filter(|slot| slot.is_none())
             .ok_or_else(|| {
                 miette::miette!("discovery returned an unassigned or duplicate subject")
             })?;
-        *slot = Some(match (subject.status, subject.queries, subject.reason) {
-            (Status::Complete, Some(mut queries), None) => {
-                if queries.len() > 16 || matches!(kind, DiscoveryKind::Audit) && queries.is_empty()
-                {
-                    return Err(miette::miette!(
-                        "discovery query count is outside its subject policy"
-                    ));
-                }
-                for query in &queries {
-                    query.validate().into_diagnostic()?;
-                }
-                queries.sort();
-                queries.dedup();
-                Outcome::Complete(queries)
-            }
-            (Status::NeedsAction, None, reason) => Outcome::NeedsAction(action_reason(reason)?),
-            _ => {
-                return Err(miette::miette!(
-                    "discovery status contradicts its queries or reason"
-                ));
-            }
-        });
+        *slot =
+            Some(subject_outcome(reply.clone(), kind).map_err(|detail| Breach { reply, detail }));
     }
     (0..count)
         .map(|index| {
@@ -168,6 +145,44 @@ pub(in crate::commands) fn discovery_outcomes(
                 .ok_or_else(|| miette::miette!("discovery did not cover every assigned subject"))
         })
         .collect()
+}
+
+fn subject_outcome(
+    mut reply: Value,
+    kind: DiscoveryKind,
+) -> miette::Result<Outcome<Vec<lk_core::discovery::DiscoveryQuery>>> {
+    require_fields(&reply, &["status", "queries", "reason"])?;
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Subject {
+        status: Status,
+        queries: Option<Vec<lk_core::discovery::DiscoveryQuery>>,
+        reason: Option<String>,
+    }
+    reply
+        .as_object_mut()
+        .expect("an attributed reply is an object")
+        .remove("subject_ref");
+    let subject: Subject = serde_json::from_value(reply).into_diagnostic()?;
+    match (subject.status, subject.queries, subject.reason) {
+        (Status::Complete, Some(mut queries), None) => {
+            if queries.len() > 16 || matches!(kind, DiscoveryKind::Audit) && queries.is_empty() {
+                return Err(miette::miette!(
+                    "discovery query count is outside its subject policy"
+                ));
+            }
+            for query in &queries {
+                query.validate().into_diagnostic()?;
+            }
+            queries.sort();
+            queries.dedup();
+            Ok(Outcome::Complete(queries))
+        }
+        (Status::NeedsAction, None, reason) => Ok(Outcome::NeedsAction(action_reason(reason)?)),
+        _ => Err(miette::miette!(
+            "discovery status contradicts its queries or reason"
+        )),
+    }
 }
 
 pub(in crate::commands) fn screening_schema() -> Value {
@@ -325,7 +340,12 @@ mod tests {
         let minimum = json!({"subjects":subjects[..2].iter().map(|subject| json!({
             "subject_ref":subject["subject_ref"],"status":"complete","reason":null,
             "queries":[{"query":"x","phrase":true,"spacing":true}]})).collect::<Vec<_>>()});
-        discovery_outcomes(minimum.clone(), 2, DiscoveryKind::Audit).unwrap();
+        assert!(
+            discovery_outcomes(minimum.clone(), 2, DiscoveryKind::Audit)
+                .unwrap()
+                .iter()
+                .all(Result::is_ok)
+        );
         let result_bytes = serde_json::to_vec(&minimum).unwrap().len();
         assert_eq!(
             discovery_batch(&subjects, DiscoveryKind::Audit, 65536, result_bytes).0,
@@ -342,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_preserves_independent_actions_and_requires_complete_unique_subjects() {
+    fn discovery_attributes_each_subject_and_holds_only_a_breaking_reply() {
         let complete = json!({"subject_ref":"s0","status":"complete","queries":[{"query":"source term","phrase":true,"spacing":false}],"reason":null});
         let action = json!({"subject_ref":"s1","status":"needs-action","queries":null,"reason":"Required evidence is unavailable."});
         let mut outcomes = discovery_outcomes(
@@ -351,30 +371,47 @@ mod tests {
             DiscoveryKind::Audit,
         )
         .unwrap();
-        assert!(matches!(outcomes.remove(0), Outcome::Complete(_)));
-        assert!(matches!(outcomes.remove(0), Outcome::NeedsAction(_)));
+        assert!(matches!(outcomes.remove(0), Ok(Outcome::Complete(_))));
+        assert!(matches!(outcomes.remove(0), Ok(Outcome::NeedsAction(_))));
+        let mut unattributed = complete.clone();
+        unattributed.as_object_mut().unwrap().remove("subject_ref");
         for subjects in [
             json!([complete.clone()]),
             json!([complete.clone(), complete.clone()]),
-            {
-                let mut invalid = complete.clone();
-                invalid["queries"] = json!([]);
-                json!([invalid, action.clone()])
-            },
-            {
-                let mut invalid = complete.clone();
-                invalid.as_object_mut().unwrap().remove("reason");
-                json!([invalid, action.clone()])
-            },
-            {
-                let mut invalid = action.clone();
-                invalid["queries"] = json!([]);
-                json!([complete, invalid])
-            },
+            json!([unattributed, action.clone()]),
         ] {
             assert!(
                 discovery_outcomes(json!({"subjects":subjects}), 2, DiscoveryKind::Audit).is_err()
             );
         }
+        let mut missing_reason = complete.clone();
+        missing_reason.as_object_mut().unwrap().remove("reason");
+        let mut unknown_status = complete.clone();
+        unknown_status["status"] = json!("unknown");
+        let mut empty = complete.clone();
+        empty["queries"] = json!([]);
+        for breaking in [missing_reason, unknown_status, empty] {
+            let outcomes = discovery_outcomes(
+                json!({"subjects":[breaking.clone(), action.clone()]}),
+                2,
+                DiscoveryKind::Audit,
+            )
+            .unwrap();
+            let Err(breach) = &outcomes[0] else {
+                panic!("{breaking} is its subject's breach");
+            };
+            assert_eq!(breach.reply, breaking);
+            assert!(matches!(outcomes[1], Ok(Outcome::NeedsAction(_))));
+        }
+        let mut contradictory = action.clone();
+        contradictory["queries"] = json!([]);
+        let outcomes = discovery_outcomes(
+            json!({"subjects":[complete, contradictory]}),
+            2,
+            DiscoveryKind::Audit,
+        )
+        .unwrap();
+        assert!(matches!(outcomes[0], Ok(Outcome::Complete(_))));
+        assert!(outcomes[1].is_err());
     }
 }
