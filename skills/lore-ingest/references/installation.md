@@ -77,7 +77,13 @@ Updates use the queue settlement check. Pending work, unreadable or unparseable
 input, staged results and interrupted publication block replacement by default.
 `--force` permits inspectable unfinished work; it never bypasses configuration or
 storage inspection errors, nor active installation claims. An explicit `--version`
-can select an older release. Use `--verify-attestations` when attestation verification
+can select an older release. Going back converts no stored state: an older release can
+refuse a record a newer one wrote (a hold or rejection kind added later, or a stored reply
+it reads differently), and a scheduled run pauses on the first one it reads. The dependable
+way back is the backup taken before the upgrade ([back up and restore](#back-up-and-restore)).
+Without one, clear the holds the newer release recorded with the retry commands their
+reasons name and let pending tasks settle before going back, then clear a recorded pause
+with `--resume`; a record the older release still refuses needs that backup. Use `--verify-attestations` when attestation verification
 is required; a version string alone does not establish artifact provenance.
 
 Unix CLI commands hold shared claims on their selected binary, runtime and skills,
