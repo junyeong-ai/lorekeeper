@@ -58,7 +58,9 @@ canonical; SQLite navigation is derived.
   journal runs the same check with `validate` immediately before that write.
   Every guard names what it pins (`MutationPlan::require(path, bytes, Pin)`): `Pin::Editable`
   a file a writer may change (a page, a queue file, Lore state rewritten in place), whose
-  difference is a writer's `MutationConflict`; `Pin::Retained` a capture its store never
+  difference in preflight is a writer's `MutationConflict`, while journal replay meets the
+  same difference as an I/O fault that keeps the pending journal for reconciliation (a
+  native run pauses, never treating it as drift); `Pin::Retained` a capture its store never
   rewrites while the plan depends on it (an archive, an RSS manifest or payload, a retained
   input, a screening packet or sealed roster, an audit screening state or packet, a Work's
   manifest, observations, seal and publication receipts), whose difference or absence in

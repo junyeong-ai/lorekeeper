@@ -53,14 +53,17 @@ writer edited or removed a page the application read (a publication guard confli
 fatal without pausing when it is the report's only blocker.
 
 Native jobs record known scoped rejections under `.lorekeeper/queue/rejections/` and
-continue independent work. These records are not completion or semantic approval; do
+continue independent work, except after a `retained-work-invalid` rejection: retained Work
+or screening state cannot prove that result, so it stays held for repair, the apply still
+publishes the independent valid groups it reaches, and the job then pauses as a fault. These records are not completion or semantic approval; do
 not delete them to bypass a refusal. Preserve rejected answers separately before
 explicitly replacing an active proposal with a newly reviewed result; never relabel its
 guards. Unreadable payloads, an unparseable queue and a failed quarantine remain fatal.
 
 The native job stays incomplete/nonzero while work remains. Corrupt records,
-storage failures and unknown state (`fatal`) stop further work; orphaned and rejected
-groups do not. A standalone session reads the same report: on `fatal` it stops and
+storage failures and unknown state (`fatal`) stop further work, as does a
+`retained-work-invalid` rejection once its apply finishes; orphaned groups and other
+rejected groups do not. A standalone session reads the same report: on `fatal` it stops and
 reports; `orphaned` groups are already quarantined and need no retry, so it inspects
 them in `results/orphaned/` and continues with remaining tasks; a `superseded` group's
 request is drafted again from its current context; a `held` group is reported with its
