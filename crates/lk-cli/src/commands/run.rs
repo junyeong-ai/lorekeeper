@@ -1688,9 +1688,7 @@ mod native {
         ) {
             let paths = paths.into_iter().collect::<Vec<_>>();
             for path in &paths {
-                self.audit_deferrals
-                    .deferred
-                    .insert((*path).to_owned(), reason.to_owned());
+                self.defer_audit_subject(path, reason.to_owned(), None);
             }
             self.deferred(
                 "host unavailable",
@@ -7996,6 +7994,7 @@ mod native {
             let mut processing_deferred = Vec::new();
             let mut input_deferred_paths = std::collections::BTreeSet::new();
             let mut processing_deferred_paths = std::collections::BTreeSet::new();
+            let mut drifted = Vec::new();
             let carried = std::cell::RefCell::new(crate::commands::audit::CarriedError::default());
             let plan = lk_graph::audit::admit_available_partitioned_controlled(
                 &session,
@@ -8050,7 +8049,9 @@ mod native {
                                 .downcast_ref::<crate::commands::work::SourceChanged>()
                                 .is_some() =>
                         {
-                            Some(format!("its inputs changed during admission: {error}"))
+                            let reason = format!("its inputs changed during admission: {error}");
+                            drifted.push((candidate.path.clone(), reason.clone()));
+                            Some(reason)
                         }
                         Err(error) => return Err(carried.borrow_mut().carry(error)),
                     };
@@ -8099,6 +8100,12 @@ mod native {
             self.audit_deferred_paths = input_deferred_paths;
             self.audit_deferred_paths.extend(processing_deferred_paths);
             self.result.audit_deferred_count = self.audit_deferred_paths.len();
+            // A subject edited while admission checked it is drift: it stays out of the rest of
+            // the invocation, and without a halt it leaves the repeated-drift count as it is.
+            for (path, reason) in drifted {
+                self.defer_for_drift("audit inputs changed", format!("{path}: {reason}"));
+                self.defer_audit_subject(&path, reason, None);
+            }
             self.count_input_changed(&plan);
             Ok(plan)
         }
