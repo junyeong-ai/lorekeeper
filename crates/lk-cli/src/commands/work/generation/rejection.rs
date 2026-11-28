@@ -656,6 +656,29 @@ mod tests {
     }
 
     #[test]
+    fn a_reply_with_a_long_decimal_reads_back_under_the_digest_it_was_stored_with() {
+        let (_directory, task, destination, _) = fixture();
+        let reply: Value = serde_json::from_str(
+            r#"{"status":"complete","value":1.00000000000000070,"reason":null}"#,
+        )
+        .unwrap();
+        let receipt = Receipt {
+            schema: Schema::V2,
+            task_id: task.task_id.clone(),
+            cache_hash: task.cache_hash.clone(),
+            input_revision: "b".repeat(64),
+            input: Input::Selected,
+            request_revision: "c".repeat(64),
+            cause: Cause::proposal(
+                reply,
+                ProposalRejection::invalid_reply("value is no result"),
+            )
+            .unwrap(),
+        };
+        parse(&serde_json::to_string(&receipt).unwrap(), &destination).unwrap();
+    }
+
+    #[test]
     fn a_null_reply_reads_back_as_written_and_an_oversized_reply_is_never_retained() {
         let (directory, task, destination, _) = fixture();
         let root = directory.path();

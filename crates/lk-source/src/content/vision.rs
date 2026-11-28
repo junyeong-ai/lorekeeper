@@ -18,6 +18,11 @@ pub const MLX_REQUIREMENTS: &str = include_str!("mlx-requirements.txt");
 const COMMON: &str = include_str!("vision_common.py");
 const WORKER: &str = include_str!("paddle.py");
 const RECOGNIZER: &str = include_str!("mlx.py");
+/// How a cached visual unit encodes its blocks: each block's typed metadata equals the block
+/// its text line holds when this build parses both. It is part of the cache identity, so a
+/// change to how units are written or parsed renames it and never reuses an entry written the
+/// other way.
+const UNIT_ENCODING: &str = "visual-units-v2";
 
 #[derive(Clone, Copy)]
 enum WorkerRole {
@@ -392,6 +397,7 @@ pub(super) async fn project(
                     captured.revision(),
                     format,
                     lk_core::content::PROJECTION_POLICY,
+                    UNIT_ENCODING,
                     &runtime,
                 ))
                 .map_err(|_| ProcessingError::Protocol)?,
