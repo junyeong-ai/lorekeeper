@@ -362,14 +362,31 @@ impl Runner<'_> {
                                 pending.remove(index);
                             }
                         }
-                        // Carry a proven survivor's budget before a workflow checkpoint.
-                        let originals = slots[0]
+                        // Carry a proven survivor's budget before a workflow checkpoint; a subject
+                        // a writer removed leaves the batch.
+                        let remaining = slots[0]
+                            .iter()
+                            .copied()
+                            .filter(|index| pending.contains(index))
+                            .collect::<Vec<_>>();
+                        let originals = remaining
                             .iter()
                             .map(|index| batch[*index].clone())
                             .collect::<Vec<_>>();
-                        if let Err(error) = self.current_audit_subjects(&originals) {
-                            self.failure("audit fresh scope", error);
-                            return;
+                        if !remaining.is_empty() {
+                            match self.current_audit_subjects_kept(&originals) {
+                                Ok((kept, _)) => {
+                                    for (position, index) in remaining.iter().enumerate() {
+                                        if !kept.contains(&position) {
+                                            pending.remove(index);
+                                        }
+                                    }
+                                }
+                                Err(error) => {
+                                    self.failure("audit fresh scope", error);
+                                    return;
+                                }
+                            }
                         }
                     }
                     WorkStep::Deferred(reason) => {
