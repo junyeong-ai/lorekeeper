@@ -32,15 +32,23 @@ impl Runner<'_> {
         response: &serde_json::Value,
         metrics: &WorkStepMetrics,
     ) -> Disposition {
+        Disposition::invocation_failed(self.invalid_response(response, metrics))
+    }
+
+    /// The answered but unusable `response` the step `metrics` measures, as the failure its hold
+    /// records: no later answer of its host releases it, only an explicit retry.
+    pub(in crate::commands::run) fn invalid_response(
+        &self,
+        response: &serde_json::Value,
+        metrics: &WorkStepMetrics,
+    ) -> crate::commands::work::state::InvocationFailure {
         let bytes = serde_json::to_vec(response).expect("decoded response serializes");
-        Disposition::invocation_failed(
-            crate::commands::work::state::InvocationFailure::InvalidResponse {
-                engine: self.agent_profile(metrics).engine(),
-                revision: lk_core::rss_original::digest(&bytes),
-                bytes: bytes.len(),
-                host: metrics.host_end.clone(),
-            },
-        )
+        crate::commands::work::state::InvocationFailure::InvalidResponse {
+            engine: self.agent_profile(metrics).engine(),
+            revision: lk_core::rss_original::digest(&bytes),
+            bytes: bytes.len(),
+            host: metrics.host_end.clone(),
+        }
     }
 
     pub(super) async fn hold_audit_screening(

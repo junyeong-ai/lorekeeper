@@ -399,6 +399,47 @@ fn bounded_audit_requires_a_structured_assessment_after_host_success() {
     }
 }
 
+#[test]
+fn a_bounded_reply_breaking_its_contract_holds_its_subject_without_halting() {
+    for engine in ["codex", "claude-code"] {
+        let fixture = bounded_audit_fixture(engine, 64, RECORD_BOUNDED_AUDIT);
+        std::fs::write(fixture.root().join("audit-response-mode"), "blank-reason").unwrap();
+        let (output, report) = fixture.run("knowledge");
+        assert!(!output.status.success(), "{report}");
+        assert_eq!(report["halted"], false, "{report}");
+        assert!(
+            report["stages"].as_array().unwrap().iter().any(|stage| {
+                stage["name"] == "native finalization rejection"
+                    && stage["detail"]
+                        .as_str()
+                        .is_some_and(|detail| detail.contains("nonblank reason"))
+            }),
+            "{report}"
+        );
+        let attempts = fixture
+            .root()
+            .join("vault/.lorekeeper/audit-preparation-attempts");
+        let path = std::fs::read_dir(attempts)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(receipt["key"]["stage"], "audit-assessment", "{receipt}");
+        assert_eq!(
+            receipt["disposition"]["failure"]["kind"], "invalid-response",
+            "{receipt}"
+        );
+        let calls = bounded_calls(&fixture).len();
+        let (_, report) = fixture.run("knowledge");
+        assert_eq!(report["halted"], false, "{report}");
+        assert_eq!(report["semantic_calls"], 0, "{report}");
+        assert_eq!(bounded_calls(&fixture).len(), calls);
+    }
+}
+
 fn review_during_finalization(repeated: bool) -> String {
     RECORD_BOUNDED_AUDIT.replace(
         "    assessment={key:subject[key] for key in ['path','file_revision','input_revision']}",

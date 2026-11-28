@@ -276,8 +276,8 @@ paths:
   results keep publishing. Only when no configuration that answered in the run remains
   untripped does its campaign stop (`host-fault`) instead of starting another batch,
   without pausing the scheduled operation or counting semantic progress. Signal exits,
-  process cleanup failure, local I/O, unusable tool-enabled replies and unknown errors
-  remain fatal.
+  process cleanup failure, local I/O, tool-enabled replies the run cannot attribute to a
+  task or subject and unknown errors remain fatal.
   An unanswered failure cannot tell a host fault from a request the host cannot serve, so
   its hold (inspection attempt, generation receipt, screening operational hold or
   preparation attempt) records the host that served it, its execution profile, and when
@@ -432,7 +432,15 @@ paths:
   allows one replan per target per run and then defers the target. A publication guard
   that refuses a selected result whose captured input is still current holds that exact
   input in its generation receipt instead.
-- Whole-input audit judgments carry unique complete subject references. Rust supplies
+- Whole-input audit judgments carry unique complete subject references, which attribute
+  each reply (`execution::audit::decode_batch`): a reply set they cannot attribute (a wrong
+  count, a missing, unknown, repeated or omitted reference) is a fault, while a reply
+  attributed to its subject that breaks the assessment contract (a blank reason,
+  conflicting or unknown states) holds only that subject's exact input as an invalid
+  response in its assessment preparation attempt, and its peers record. A bounded
+  assessment's one reply answers its subject, so a broken one is held the same way
+  (`ResultFinish::UnusableAssessment`). No later answer releases that hold; `work
+  retry-preparation` or a changed input does. Rust supplies
   assessment metadata and records current inputs through the shared audit owner.
   Replan original slots through this workflow's guarded concept merges; documents
   retain exact addresses. A slot whose subject a writer removed outside the workflow

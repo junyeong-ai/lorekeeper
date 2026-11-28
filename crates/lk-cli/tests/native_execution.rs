@@ -1433,6 +1433,8 @@ def respond(value):
         raise SystemExit(7)
     if mode=='needs-action':
         value={'results':[{'subject_ref':'s0','status':'needs-action','disposition':None,'reason':'Required scoped evidence needs an explicit decision.'}]}
+    if mode=='blank-reason':
+        value={'results':[{'subject_ref':'s0','status':'complete','disposition':'reviewed','reason':' '}]}
     if '--output-last-message' in sys.argv:
         Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(value))
     if '--json-schema' in sys.argv:

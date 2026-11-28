@@ -3,6 +3,8 @@ use miette::IntoDiagnostic;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::Breach;
+
 pub(in crate::commands) enum Judgment {
     Complete {
         disposition: AuditDisposition,
@@ -59,23 +61,28 @@ pub(in crate::commands) fn decode(value: Value, subject_ref: &str) -> miette::Re
     }
 }
 
+/// Each subject's judgment, in subject order. A reply set its references cannot attribute (a
+/// wrong count, a missing, unknown, repeated or omitted `subject_ref`) is an error; a reply
+/// attributed to its subject that breaks the contract is only that subject's [`Breach`].
 pub(in crate::commands) fn decode_batch(
     value: Value,
     count: usize,
-) -> miette::Result<Vec<Judgment>> {
+) -> miette::Result<Vec<Result<Judgment, Breach>>> {
     let replies = crate::commands::work::generation::replies(value, count)?;
     let mut ordered = (0..count).map(|_| None).collect::<Vec<_>>();
     for reply in replies {
         let subject_ref = reply["subject_ref"]
             .as_str()
-            .ok_or_else(|| miette::miette!("audit response has no subject_ref"))?;
+            .ok_or_else(|| miette::miette!("audit response has no subject_ref"))?
+            .to_owned();
         let index = (0..count)
             .find(|index| subject_ref == format!("s{index}"))
             .ok_or_else(|| miette::miette!("audit response contains an unknown subject_ref"))?;
         if ordered[index].is_some() {
             return Err(miette::miette!("audit response repeats a subject_ref"));
         }
-        ordered[index] = Some(decode(reply.clone(), subject_ref)?);
+        ordered[index] =
+            Some(decode(reply.clone(), &subject_ref).map_err(|detail| Breach { reply, detail }));
     }
     ordered
         .into_iter()
@@ -211,14 +218,24 @@ mod tests {
         let response = |reference| json!({"subject_ref":reference,"status":"complete","disposition":"reviewed","reason":"Read the supplied scope."});
         let ordered = decode_batch(json!({"results":[response("s1"), response("s0")]}), 2).unwrap();
         assert_eq!(ordered.len(), 2);
+        assert!(ordered.iter().all(Result::is_ok));
         for values in [
             vec![response("s0"), response("s0")],
             vec![response("s0"), response("s2")],
             vec![response("s0")],
+            vec![response("s0"), json!({"status":"complete"})],
         ] {
             assert!(decode_batch(json!({"results":values}), 2).is_err());
         }
         assert!(decode(response("s1"), "s0").is_err());
+        let mut blank = response("s1");
+        blank["reason"] = json!(" ");
+        let ordered = decode_batch(json!({"results":[response("s0"), blank.clone()]}), 2).unwrap();
+        assert!(ordered[0].is_ok());
+        let Err(breach) = &ordered[1] else {
+            panic!("a blank reason is its subject's breach");
+        };
+        assert_eq!(breach.reply, blank);
     }
 
     #[test]

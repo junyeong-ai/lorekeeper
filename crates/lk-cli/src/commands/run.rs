@@ -4151,7 +4151,7 @@ mod native {
                 &self.config,
                 &self.config_revision,
                 id,
-                result,
+                &result,
                 reply,
                 self.finalization_replans.review_allowance(&targets),
                 self.supervisor.read_control(),
@@ -4166,6 +4166,47 @@ mod native {
                         Some(reason.clone()),
                     );
                     WorkStep::Deferred(reason)
+                }
+                Ok(crate::commands::work::ResultFinish::UnusableAssessment { reply, detail }) => {
+                    // Held in the session that judged the reply, so no writer lands between them.
+                    let held = crate::commands::work::hold_result(
+                        &session,
+                        &self.config,
+                        &self.config_revision,
+                        id,
+                        &result,
+                        self.invalid_response(&reply, metrics),
+                        self.supervisor.read_control(),
+                    );
+                    metrics.revalidation_record_duration_ms =
+                        Some(started.elapsed().as_millis() as u64);
+                    match held {
+                        Ok(Some(reason)) => {
+                            metrics.outcome = WorkOutcome::Rejected;
+                            self.record(
+                                "native finalization rejection",
+                                StageState::Skipped,
+                                Some(format!("{detail}; {reason}")),
+                            );
+                            self.replan_after_hold();
+                            WorkStep::Deferred(reason)
+                        }
+                        Ok(None) => {
+                            metrics.outcome = WorkOutcome::InputsChanged;
+                            self.record(
+                                "bounded audit inputs changed",
+                                StageState::Skipped,
+                                Some(format!(
+                                    "{detail}; its inputs changed before the reply was held, so fresh preparation replaces the request"
+                                )),
+                            );
+                            WorkStep::Replan
+                        }
+                        Err(error) => {
+                            self.failure("native finalization rejection", error);
+                            WorkStep::Failed
+                        }
+                    }
                 }
                 Ok(crate::commands::work::ResultFinish::NeedsAction(reason)) => {
                     metrics.outcome = WorkOutcome::NeedsAction;

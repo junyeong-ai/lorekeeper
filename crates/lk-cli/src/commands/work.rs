@@ -3872,6 +3872,12 @@ pub(super) enum ResultFinish {
     ReviewRecorded(String),
     ReviewDeferred(String),
     Rejected(String),
+    /// An audit subject's reply breaks the assessment contract. Nothing was recorded: the
+    /// caller, which knows the host that answered, holds the exact input with this reply.
+    UnusableAssessment {
+        reply: Value,
+        detail: String,
+    },
 }
 
 #[cfg(unix)]
@@ -3881,7 +3887,7 @@ pub(super) fn finish_result(
     config: &lk_core::config::Config,
     config_revision: &str,
     id: &str,
-    result: ResultFinalization,
+    result: &ResultFinalization,
     reply: Value,
     review: generation::ReviewAllowance,
     read: &lk_vault::ReadControl,
@@ -3912,9 +3918,10 @@ pub(super) fn finish_result(
     match outcome {
         generation::Outcome::Rejected(reason) => {
             let Subject::Queue { task_id, .. } = &prepared.subject else {
-                return Err(miette::miette!(
-                    "native owner rejection requires a queue subject"
-                ));
+                return Ok(ResultFinish::UnusableAssessment {
+                    reply,
+                    detail: reason.to_string(),
+                });
             };
             let task = super::queue::current_task(root, task_id)?;
             let capture = work.capture_native_completion(root, &prepared.resources, result.kind)?;

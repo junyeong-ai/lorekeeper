@@ -574,6 +574,7 @@ impl Runner<'_> {
             let mut actions = lk_vault::MutationPlan::default();
             let mut held = 0;
             let mut action_holds = Vec::new();
+            let mut reply_holds = Vec::new();
             let mut completed = Vec::new();
             // Whether a judgment answered inputs that changed while its host ran.
             let mut stale = false;
@@ -633,6 +634,28 @@ impl Runner<'_> {
                         return;
                     }
                 }
+                // A reply attributed to its subject that breaks the assessment contract holds only
+                // that subject's exact input, until an explicit retry; its peers record.
+                let judgment = match judgment {
+                    Ok(judgment) => judgment,
+                    Err(breach) => {
+                        let failure = self.invalid_response(&breach.reply, &metrics);
+                        match fresh.plan_failure_hold(&self.root, &request, failure, &mut actions) {
+                            Ok(binding) => {
+                                reply_holds.push((candidate.path.clone(), binding, breach.detail));
+                            }
+                            Err(error) => {
+                                self.record_work_step(metrics);
+                                self.failure("whole audit reply hold", error);
+                                return;
+                            }
+                        }
+                        for index in indices {
+                            pending.remove(index);
+                        }
+                        continue;
+                    }
+                };
                 let assessment = match judgment {
                     Judgment::Complete {
                         disposition,
@@ -687,10 +710,37 @@ impl Runner<'_> {
             for detail in action_holds {
                 self.deferred("whole audit action", detail);
             }
+            let rejected = !reply_holds.is_empty();
+            for (path, binding, detail) in reply_holds {
+                match binding.held(&self.root) {
+                    Ok(Some(reason)) => {
+                        self.deferred(
+                            "whole audit reply rejected",
+                            format!("{path}: {detail}; {reason}"),
+                        );
+                    }
+                    Ok(None) => {
+                        self.record_work_step(metrics);
+                        self.failure(
+                            "whole audit reply hold",
+                            miette::miette!("audit assessment hold changed after recording"),
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        self.record_work_step(metrics);
+                        self.failure("whole audit reply hold", error);
+                        return;
+                    }
+                }
+            }
             drop(queue_claim);
             self.result.work_telemetry.retained_progress.action_receipts += held;
             if stale {
                 metrics.outcome = WorkOutcome::InputsChanged;
+            }
+            if rejected {
+                metrics.outcome = WorkOutcome::Rejected;
             }
             if held > 0 {
                 metrics.outcome = WorkOutcome::NeedsAction;

@@ -33,10 +33,12 @@ paths:
   all remaining subjects. This wire feasibility bound supplies no lexical queries.
   Confirmed timeouts/numeric exits and invalid remote responses from read-only hosts
   retain input-bound operational attempts; local transport I/O/kind, signal/cleanup,
-  unknown errors and unusable tool-enabled replies stay fatal. Five closed preparation
-  owners are extraction discovery, audit discovery, audit screening, whole sections and
-  audit assessments; the last holds only a tool-enabled whole or bounded assessment's
-  confirmed timeout/numeric exit after completed process-group cleanup. Their
+  unknown errors and tool-enabled replies the run cannot attribute stay fatal. Five closed
+  preparation owners are extraction discovery, audit discovery, audit screening, whole
+  sections and audit assessments; the last holds a tool-enabled whole or bounded
+  assessment's confirmed timeout/numeric exit after completed process-group cleanup, and a
+  reply attributed to its subject that breaks the assessment contract as an invalid
+  response, which no later answer releases (cli-native-runs.md). Their
   latest per-parent attempts stay separate from semantic actions and paid decisions;
   unchanged input holds survive instruction-contract changes. Only semantic needs-action
   earns action progress; repeated invocation failures end the run as cli-native-runs.md

@@ -129,7 +129,16 @@ pub(super) fn assemble(
     prepared: &Prepared,
     reply: Value,
 ) -> miette::Result<super::generation::Outcome> {
-    match audit::decode(reply, "s0")? {
+    // The one reply answers this subject, so a reply that breaks the contract is its rejection.
+    let judgment = match audit::decode(reply, "s0") {
+        Ok(judgment) => judgment,
+        Err(detail) => {
+            return Ok(super::generation::Outcome::Rejected(
+                super::generation::rejection::ProposalRejection::invalid_reply(detail),
+            ));
+        }
+    };
+    match judgment {
         Judgment::NeedsAction(reason) => Ok(super::generation::Outcome::NeedsAction(reason)),
         Judgment::Complete {
             disposition,
