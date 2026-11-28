@@ -138,7 +138,8 @@ a completed Work. Each entry has exactly `status`, `value` and `reason`:
   any review while the only inputs changed since a synthesis of this concept published an
   open review are reviews such syntheses published, unedited since: reference those reviews
   instead. A refused proposal has its `synthesis` staged for guarded queue application and is dropped; it never holds the
-  task. A concept publishes at most one review per run.
+  task. A `synthesis` a complete reply could not publish (an invalid section body, for example)
+  makes the whole reply unusable. A concept publishes at most one review per run.
 - Synthesis value: `{synthesis, related, review_refs, gap_claims}`. `review_refs` lists, by
   path, each open review in `context.purpose.parameters.open_reviews` whose question the
   synthesis leaves open, `[]` when the citations now settle every one, and `null` without

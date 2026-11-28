@@ -118,7 +118,10 @@ paths:
   a refusal, including a curation the vault refuses, never holds the synthesis, while I/O
   stays a fault: every `needs-review` reply carries `synthesis`, the complete synthesis value
   the finalizer would publish without the review (referencing only existing reviews), and on
-  refusal Rust stages it for guarded queue application and drops only the proposal. No refusal is stored or
+  refusal Rust stages it for guarded queue application and drops only the proposal. That
+  synthesis answers to the complete-reply contract: one it refuses (an invalid section body,
+  an unknown owner reference) makes the whole reply that task's rejection or action, never a
+  fault of the run. No refusal is stored or
   reconsidered; records of the superseded reconsideration (`action::REVIEW_REFUSAL`,
   `.lorekeeper/queue/review-refusals/`) hold nothing and are pruned with their tasks. A
   proposal citing an origin both as a page and by its RSS events keeps the events. An

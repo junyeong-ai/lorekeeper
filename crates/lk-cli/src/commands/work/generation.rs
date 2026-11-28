@@ -126,7 +126,9 @@ pub(super) fn assemble(
         {
             let proposal: super::review::ReviewProposal =
                 serde_json::from_value(value).into_diagnostic()?;
-            let Outcome::Complete(synthesis) = assemble(
+            // The synthesis a proposal carries answers to the contract of a complete reply, so
+            // one that contract refuses refuses the whole reply the same way.
+            let synthesis = match assemble(
                 task,
                 subject,
                 binding,
@@ -134,11 +136,14 @@ pub(super) fn assemble(
                 owners,
                 json!({"status":"complete","value":proposal.synthesis,"reason":null}),
                 max_result_bytes,
-            )?
-            else {
-                return Err(miette::miette!(
-                    "a review proposal carries the complete synthesis published if it is refused"
-                ));
+            )? {
+                Outcome::Complete(synthesis) => synthesis,
+                refused @ (Outcome::Rejected(_) | Outcome::NeedsAction(_)) => return Ok(refused),
+                _ => {
+                    return Err(miette::miette!(
+                        "a complete synthesis assembles only to a result, a rejection or an action"
+                    ));
+                }
             };
             return Ok(Outcome::NeedsReview(proposal, reason, synthesis));
         }

@@ -125,7 +125,7 @@ if request.get('schema') in ['native-selected-results-v4','native-finalize-resul
                     return None
                 reviews=lookup(item, 'open_reviews') or lookup(request, 'open_reviews') or []
                 distinct=[{'review':review['path'],'difference':'This asks whether the deployment was rolled back, not whether it happened.'} for review in reviews if review['kind']==kind] if mode in ['needs-review-distinct','needs-review-alternating'] else []
-                synthesis={'synthesis':'The source reports a proposal; its deployment remains unknown.','related':None,
+                synthesis={'synthesis':'The source reports a proposal; its deployment remains unknown.'+('\n\n## Sibling\n\nA heading the section cannot hold.' if mode=='needs-review-invalid-body' else ''),'related':None,
                     'review_refs':[review['path'] for review in reviews] if reviews else None,
                     'gap_claims':['The protocol is deployed in production.'] if any(review['kind']=='evidence-gap' for review in reviews) else None}
                 results.append({'status':'needs-review','value':{'kind':kind,'title':'Deployment rollback question' if mode=='needs-review-distinct' else 'Deployment evidence gap' if alternate else 'Deployment status disagreement',
@@ -989,6 +989,28 @@ fn native_owns_extraction_and_synthesis_results_for_selected_and_bounded_work_on
                 }
             }
         }
+    }
+}
+
+/// A review proposal whose fallback synthesis breaks the section-body contract is that task's
+/// unusable reply: the task holds for its action and the run continues without halting.
+#[test]
+fn a_review_proposal_with_an_invalid_synthesis_holds_its_task_without_halting() {
+    for planned in [false, true] {
+        let fixture = Fixture::new("codex");
+        fixture.route_synthesis();
+        std::fs::write(fixture.root().join("mode"), "needs-review-invalid-body").unwrap();
+        let (task, _) = fixture.add("subject", lk_queue::TaskKind::SynthesizeConcept, planned);
+        let report = fixture.run();
+        assert!(!report["halted"].as_bool().unwrap(), "{planned}: {report}");
+        assert!(!fixture.done(&task), "{planned}: {report}");
+        let step = report["work_steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|step| step["role"] == "finalizer")
+            .unwrap();
+        assert_eq!(step["outcome"], "needs-action", "{planned}: {report}");
     }
 }
 
