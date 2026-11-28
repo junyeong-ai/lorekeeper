@@ -14,6 +14,8 @@ const MAX_USAGE_BYTES: usize = 16_384;
 /// for every operation always fits `MAX_USAGE_BYTES`.
 const MAX_HALT_DETAIL_BYTES: usize = 1024;
 
+const USAGE_SCHEMA: &str = "automation-usage-v2";
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 enum Schema {
     #[serde(rename = "automation-usage-v2")]
@@ -120,6 +122,13 @@ impl Usage {
         let value = lk_core::json::decode_object(&bytes).map_err(|_| {
             miette::miette!("automation usage requires a JSON object with unique fields")
         })?;
+        if let Some(schema) = value.get("schema").and_then(serde_json::Value::as_str)
+            && schema != USAGE_SCHEMA
+        {
+            return Err(miette::miette!(
+                "automation usage schema `{schema}` is not read (only `{USAGE_SCHEMA}`); restore the current ledger, or remove {USAGE_PATH} to start the UTC day's accounting without its reservations"
+            ));
+        }
         let mut usage = serde_json::from_value::<Self>(value)
             .map_err(|_| miette::miette!("invalid automation usage schema or fields"))?;
         if usage.utc_date > today {
@@ -576,6 +585,19 @@ mod tests {
             std::fs::write(path(root).unwrap(), bytes).unwrap();
             assert!(Usage::load(root, today()).is_err());
         }
+        std::fs::write(
+            path(root).unwrap(),
+            br#"{"schema":"automation-usage-v1","utc_date":"2026-11-07","reserved_calls":0,"paused":{}}"#,
+        )
+        .unwrap();
+        let Err(refused) = Usage::load(root, today()) else {
+            panic!("an earlier schema is refused");
+        };
+        let refused = refused.to_string();
+        assert!(
+            refused.contains("`automation-usage-v1` is not read") && refused.contains(USAGE_PATH),
+            "{refused}"
+        );
         std::fs::remove_file(path(root).unwrap()).unwrap();
         std::os::unix::fs::symlink(root.join("elsewhere"), path(root).unwrap()).unwrap();
         assert!(Usage::load(root, today()).is_err());

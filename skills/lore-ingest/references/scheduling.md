@@ -109,8 +109,10 @@ manual trigger too; add `--wait` when it should wait for the workflow lease.
 
 ## Pauses and holds
 
-Unknown or corrupt accounting refuses semantic execution. Fatal inference failures
-pause that operation's semantic phase across restarts and day rollover. A page, citation
+Unknown or corrupt accounting refuses semantic execution; a ledger in another schema, such as a
+restored backup of an earlier version, names its schema. Restore the current ledger, or remove
+`.lorekeeper/automation-usage.json` to start the UTC day's accounting without its reservations.
+Fatal inference failures pause that operation's semantic phase across restarts and day rollover. A page, citation
 or task that a writer edits or removes while a run reads it is not fatal: the run replans or
 defers only the subject or target that read it, and when it cannot confine the change it
 records the failed stage and ends its batch with unfinished work retained (`halt_kind:
