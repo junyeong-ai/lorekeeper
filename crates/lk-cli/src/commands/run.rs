@@ -7537,10 +7537,15 @@ mod native {
             candidate: &lk_graph::audit::AuditCandidate,
             error: &miette::Report,
         ) {
-            self.deferred(
-                "audit result capacity",
-                format!("{}: {error}", candidate.path),
-            );
+            let stage = if error
+                .downcast_ref::<crate::commands::work::generation::ResultCapacity>()
+                .is_some()
+            {
+                "audit result capacity"
+            } else {
+                "audit input capacity"
+            };
+            self.deferred(stage, format!("{}: {error}", candidate.path));
             self.defer_audit(DeferredAudit {
                 kind: candidate.kind,
                 path: candidate.path.clone(),

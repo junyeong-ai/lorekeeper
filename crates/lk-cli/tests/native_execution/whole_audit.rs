@@ -320,6 +320,14 @@ exit 1
         report["audit_deferred"][0]["path"], "wiki/concepts/grown.md",
         "{report}"
     );
+    assert!(
+        report["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|stage| stage["name"] == "audit input capacity"),
+        "{report}"
+    );
 }
 
 #[test]
