@@ -5147,6 +5147,12 @@ mod native {
                             self.record_work_step(metrics);
                             return WorkStep::Deferred(reason);
                         }
+                        if let Some(held) =
+                            error.downcast_ref::<crate::commands::queue::SynthesisHeld>()
+                        {
+                            self.record_work_step(metrics);
+                            return WorkStep::Deferred(held.to_string());
+                        }
                         if is_semantic_context_changed(&error) {
                             metrics.outcome = WorkOutcome::InputsChanged;
                             let audit = metrics.stages == [ExecutionStage::Audit];
@@ -5159,12 +5165,6 @@ mod native {
                                     error,
                                 )
                             };
-                        }
-                        if let Some(held) =
-                            error.downcast_ref::<crate::commands::queue::SynthesisHeld>()
-                        {
-                            self.record_work_step(metrics);
-                            return WorkStep::Deferred(held.to_string());
                         }
                         self.record_work_step(metrics);
                         self.failure("bounded work completion", error);
