@@ -504,12 +504,13 @@ impl Runner<'_> {
                                 runner.supervisor.read_control(),
                             ) {
                                 Ok(current) => current,
-                                // A changed or outgrown input holds nothing; the next capture
-                                // judges it afresh.
-                                Err(error)
-                                    if is_semantic_context_changed(&error)
-                                        || is_audit_capacity(&error) =>
-                                {
+                                // A changed input holds nothing; the next capture judges it
+                                // afresh.
+                                Err(error) if is_semantic_context_changed(&error) => continue,
+                                // An outgrown one holds nothing either, and leaves the run as
+                                // its capture would.
+                                Err(error) if is_audit_capacity(&error) => {
+                                    runner.defer_audit_capacity(&candidate, &error);
                                     continue;
                                 }
                                 Err(error) => return Err(error),

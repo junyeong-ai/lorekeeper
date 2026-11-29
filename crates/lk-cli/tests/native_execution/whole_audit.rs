@@ -284,6 +284,45 @@ fn a_subject_outgrowing_its_bounds_during_a_whole_assessment_leaves_its_peer_rec
 }
 
 #[test]
+fn a_subject_outgrowing_its_bounds_while_its_assessment_fails_is_counted_in_that_run() {
+    let host = r#"python3 - <<'GROW'
+import os
+from pathlib import Path
+root=Path(os.environ['TEST_EXECUTION_ROOT'])
+grow=root/'grow-during-assessment'
+if grow.exists():
+    page=root/'vault'/grow.read_text()
+    page.write_text(page.read_text().replace('\ntitle: ', '\ntitle: '+'Grown '*20000, 1))
+    grow.unlink()
+GROW
+exit 1
+"#;
+    let fixture = Fixture::new("codex", 30, host);
+    let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
+        "  default_profile: primary\n",
+        "  default_profile: primary\n  work: {max_input_bytes: 65536, max_result_bytes: 16384}\n",
+    ) + "graph:\n  audit:\n    batch_size: 1\n";
+    std::fs::write(&fixture.config, config).unwrap();
+    write_audit_concept(&fixture, "grown");
+    std::fs::write(
+        fixture.root().join("grow-during-assessment"),
+        "wiki/concepts/grown.md",
+    )
+    .unwrap();
+    let (_, report) = fixture.run("knowledge");
+    assert!(
+        !fixture.root().join("grow-during-assessment").exists(),
+        "the assessment ran: {report}"
+    );
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(report["audit_deferred_count"], 1, "{report}");
+    assert_eq!(
+        report["audit_deferred"][0]["path"], "wiki/concepts/grown.md",
+        "{report}"
+    );
+}
+
+#[test]
 fn explicit_unfinished_plans_never_bypass_whole_holds_and_corrupt_holds_refuse() {
     let fixture = fixture("codex");
     let (_, report) = fixture.run("knowledge");
