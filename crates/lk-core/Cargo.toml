@@ -11,7 +11,8 @@ workspace = true
 
 [features]
 # Skips the device flush of durable syncs in debug builds, for cross-crate tests. Dependents
-# enable it only as a dev-dependency, and a release build flushes whatever features it enables.
+# enable it only as a dev-dependency, and a build without debug assertions flushes whatever
+# features it enables.
 test-util = []
 
 [dependencies]
