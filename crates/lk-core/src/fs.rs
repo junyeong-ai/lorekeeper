@@ -16,20 +16,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod lock;
 pub use lock::{LockFileAccess, open_lock_file, open_regular_file};
 
-/// Replace `path` with complete, durable bytes. Exclusively create a same-directory
-/// temporary with the requested Unix mode before writing, then fsync, rename and
-/// sync the parent directory. Occupied temporary names are preserved; only this
-/// call's created temporary is cleaned up on failure.
-///
-/// The temporary keeps the destination extension before `.tmp`, preserving suffix
-/// sweeps such as `.jsonl.tmp`. Without an explicit mode, creation follows the
-/// platform default and process umask.
 /// Makes `file`'s written contents durable. On Apple platforms `sync_all` asks the drive to
-/// flush its cache (`F_FULLFSYNC`), several milliseconds a call; nothing a test observes
-/// depends on the device cache, so test builds (`test-util`) return before the flush.
+/// flush its cache (`F_FULLFSYNC`), several milliseconds a call. Nothing a test observes
+/// depends on the device cache, so a test build returns before the flush: this crate's own
+/// tests, and a debug build that enables `test-util`, which dependents do only as a
+/// dev-dependency. A release build flushes whatever features it enables.
 #[allow(clippy::disallowed_methods)]
 pub fn sync_file(file: &std::fs::File) -> io::Result<()> {
-    if cfg!(any(test, feature = "test-util")) {
+    if cfg!(any(test, all(feature = "test-util", debug_assertions))) {
         return Ok(());
     }
     file.sync_all()
@@ -42,6 +36,14 @@ pub fn sync_directory(directory: &Path) -> io::Result<()> {
     sync_file(&std::fs::File::open(directory)?)
 }
 
+/// Replace `path` with complete, durable bytes. Exclusively create a same-directory
+/// temporary with the requested Unix mode before writing, then fsync, rename and
+/// sync the parent directory. Occupied temporary names are preserved; only this
+/// call's created temporary is cleaned up on failure.
+///
+/// The temporary keeps the destination extension before `.tmp`, preserving suffix
+/// sweeps such as `.jsonl.tmp`. Without an explicit mode, creation follows the
+/// platform default and process umask.
 pub fn write_atomic(path: &Path, contents: &[u8], mode: Option<u32>) -> io::Result<()> {
     let (temporary, mut file) = create_temporary_file(|| atomic_name(path), mode.unwrap_or(0o666))?;
     #[cfg(unix)]

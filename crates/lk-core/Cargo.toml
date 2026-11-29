@@ -10,8 +10,8 @@ publish = false
 workspace = true
 
 [features]
-# Skips the device flush of durable syncs for cross-crate tests. Enabled by dependents only as
-# a dev-dependency, so every shipped binary makes its writes durable.
+# Skips the device flush of durable syncs in debug builds, for cross-crate tests. Dependents
+# enable it only as a dev-dependency, and a release build flushes whatever features it enables.
 test-util = []
 
 [dependencies]

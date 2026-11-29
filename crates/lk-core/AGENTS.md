@@ -144,8 +144,8 @@ config loading and the shared filesystem primitives intentionally perform I/O.
 
 - Every durable sync Rust makes goes through `sync_file`/`sync_directory` (clippy
   refuses `File::sync_all`/`sync_data` elsewhere). Test builds enable `test-util` as a
-  dev-dependency and skip the device flush there, which no test can observe and which
-  dominated their time; shipped binaries never enable it.
+  dev-dependency and skip the device flush in a debug build, which no test can observe and
+  which dominated their time; a release build flushes even with `--all-features`.
 
 - `write_atomic` replaces a destination: unique same-directory temp, fsync,
   optional permissions, rename, parent fsync, cleanup on error. Keep the extension
