@@ -112,6 +112,15 @@ fn a_reply_breaking_its_contract_holds_only_its_subject_until_an_explicit_retry(
         }),
         "{report}"
     );
+    assert_eq!(report["audit_deferred_count"], 1, "{report}");
+    assert!(
+        report["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|stage| stage["name"] == "audit completion" && stage["state"] == "failed"),
+        "the held subject is not reported complete: {report}"
+    );
     let attempts = fixture
         .root()
         .join("vault/.lorekeeper/audit-preparation-attempts");

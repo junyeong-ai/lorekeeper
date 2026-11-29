@@ -8670,6 +8670,9 @@ mod native {
                     match step {
                         WorkStep::Pending => continue,
                         WorkStep::Deferred(reason) => {
+                            for original in &originals[&selected] {
+                                self.defer_audit_subject(&original.path, reason.clone(), None);
+                            }
                             self.deferred("bounded audit action", reason);
                             deferred_subjects.insert(selected.clone());
                             jobs.remove(&selected);

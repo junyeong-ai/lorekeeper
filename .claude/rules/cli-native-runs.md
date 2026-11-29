@@ -106,7 +106,8 @@ paths:
   helper (`Runner::defer_audit_subject`: planning drift skips, measurement drift, admission
   drift, readiness holds in either route and in an exact plan, screening limits, a second
   screening reopening, a subject whose host tripped, a held discovery or screening input,
-  a discovery capacity refusal, a subject changed during its discovery), and an exact
+  a discovery capacity refusal, a subject changed during its discovery, a held or
+  action-bound assessment in either route), and an exact
   replan leaves a retained subject out of its selection before
   deriving it, so a further change to that subject cannot stop its peers' plan.
 - A newly retained semantic audit action or other verified progress can advance the

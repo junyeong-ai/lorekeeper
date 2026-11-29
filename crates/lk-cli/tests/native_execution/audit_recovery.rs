@@ -409,6 +409,7 @@ fn a_bounded_reply_breaking_its_contract_holds_its_subject_without_halting() {
         }),
         "{report}"
     );
+    assert_eq!(report["audit_deferred_count"], 1, "{report}");
     let attempts = fixture
         .root()
         .join("vault/.lorekeeper/audit-preparation-attempts");

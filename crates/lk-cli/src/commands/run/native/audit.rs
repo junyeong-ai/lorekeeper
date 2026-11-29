@@ -390,10 +390,11 @@ impl Runner<'_> {
                         }
                     }
                     WorkStep::Deferred(reason) => {
-                        self.deferred("bounded audit action", reason);
                         for index in &slots[0] {
+                            self.defer_audit_subject(&batch[*index].path, reason.clone(), None);
                             pending.remove(index);
                         }
+                        self.deferred("bounded audit action", reason);
                     }
                     WorkStep::Failed => return,
                     WorkStep::Pending => unreachable!("pending steps continue above"),
@@ -507,6 +508,7 @@ impl Runner<'_> {
                                 let reason = binding.held(session.root())?.ok_or_else(|| {
                                     miette::miette!("audit assessment hold changed after recording")
                                 })?;
+                                runner.defer_audit_subject(&path, reason.clone(), None);
                                 Ok(format!("{path}: {reason}"))
                             })
                             .collect()
@@ -708,7 +710,7 @@ impl Runner<'_> {
                             return;
                         }
                         held += 1;
-                        action_holds.push(format!("{}: {reason}", candidate.path));
+                        action_holds.push((candidate.path.clone(), reason));
                         for index in indices {
                             pending.remove(index);
                         }
@@ -723,9 +725,11 @@ impl Runner<'_> {
                 self.failure("whole audit action publication", error);
                 return;
             }
-            // A hold's stage is reported once its guarded plan published it.
-            for detail in action_holds {
-                self.deferred("whole audit action", detail);
+            // A hold's stage is reported, and its subject deferred, once its guarded plan
+            // published it.
+            for (path, reason) in action_holds {
+                self.deferred("whole audit action", format!("{path}: {reason}"));
+                self.defer_audit_subject(&path, reason, None);
             }
             let rejected = !reply_holds.is_empty();
             for (path, binding, detail) in reply_holds {
@@ -735,6 +739,7 @@ impl Runner<'_> {
                             "whole audit reply rejected",
                             format!("{path}: {detail}; {reason}"),
                         );
+                        self.defer_audit_subject(&path, reason, None);
                     }
                     Ok(None) => {
                         self.record_work_step(metrics);
