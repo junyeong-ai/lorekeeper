@@ -8125,6 +8125,7 @@ mod native {
             let mut processing_deferred = Vec::new();
             let mut input_deferred_paths = std::collections::BTreeSet::new();
             let mut processing_deferred_paths = std::collections::BTreeSet::new();
+            let mut capacity_deferred = Vec::new();
             let mut drifted = Vec::new();
             let carried = std::cell::RefCell::new(crate::commands::audit::CarriedError::default());
             let plan = lk_graph::audit::admit_available_partitioned_controlled(
@@ -8170,6 +8171,10 @@ mod native {
                         candidate,
                         self.supervisor.read_control(),
                     ) {
+                        Ok(Some(crate::commands::work::AuditProcessingHold::Capacity(reason))) => {
+                            capacity_deferred.push((candidate.path.clone(), reason.clone()));
+                            Some(reason)
+                        }
                         Ok(hold) => {
                             hold.map(crate::commands::work::AuditProcessingHold::into_reason)
                         }
@@ -8244,6 +8249,12 @@ mod native {
             self.audit_deferred_paths.extend(input_deferred_paths);
             self.audit_deferred_paths.extend(processing_deferred_paths);
             self.result.audit_deferred_count = self.audit_deferred_paths.len();
+            // A subject over its bounds stays over them for the rest of the invocation, as
+            // wherever else a capacity refusal is met; a held action is only counted, so a probe
+            // can still release it.
+            for (path, reason) in capacity_deferred {
+                self.defer_audit_subject(&path, reason, None);
+            }
             // A subject edited while admission checked it is drift: it stays out of the rest of
             // the invocation, and without a halt it leaves the repeated-drift count as it is.
             for (path, reason) in drifted {
