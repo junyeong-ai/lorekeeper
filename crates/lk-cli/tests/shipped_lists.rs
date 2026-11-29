@@ -42,11 +42,11 @@ fn agent_instructions_fit_the_on_demand_context_limit() {
     }
 }
 
-/// `scripts/check.sh` says a green run there is the same answer CI gives, and nothing compared
-/// the two — so five of ten jobs went unrun while the claim stood, and a release shipped after a
+/// `scripts/check.sh` says a green run there is the answer CI gives, and nothing compared the
+/// two — so five of ten jobs went unrun while the claim stood, and a release shipped after a
 /// green local run whose shellcheck, actionlint, MSRV and audit had never been asked.
 #[test]
-fn every_ci_gate_is_run_or_declared_unrunnable() {
+fn every_ci_gate_is_run_or_declared_ci_only() {
     let workflow = read(&repo_root().join(".github/workflows/ci.yml"));
     let jobs = workflow
         .lines()
@@ -65,12 +65,12 @@ fn every_ci_gate_is_run_or_declared_unrunnable() {
             .collect()
     };
     let run = answered("gate");
-    let declared = answered("unrunnable");
+    let declared = answered("ci_only");
 
     for job in jobs {
         assert!(
             run.contains(&job) || declared.contains(&job),
-            "ci.yml runs `{job}` and scripts/check.sh neither runs it nor declares why it cannot"
+            "ci.yml runs `{job}` and scripts/check.sh neither runs it nor declares why only CI does"
         );
     }
 }
