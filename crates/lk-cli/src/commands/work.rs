@@ -2233,7 +2233,9 @@ fn current_result_finalization(
     request: &Value,
     kind: state::CompletionKind,
 ) -> miette::Result<Option<state::CompletedWork>> {
-    let snapshot = work.capture_native_completion(root, &prepared.resources, kind)?;
+    let Some(snapshot) = work.find_native_completion(root, &prepared.resources, kind)? else {
+        return Ok(None);
+    };
     let completed = snapshot.result();
     let current = match &prepared.subject {
         Subject::Audit { .. } => audit::request(work, prepared, completed)?,

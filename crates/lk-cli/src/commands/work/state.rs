@@ -1713,7 +1713,13 @@ impl Work {
         root: &Path,
         resources: &[SemanticResource],
     ) -> miette::Result<CompletedWork> {
-        let evaluated = self.evaluate(root, resources)?;
+        self.capture_evaluated_completion(self.evaluate(root, resources)?)
+    }
+
+    fn capture_evaluated_completion(
+        &self,
+        evaluated: Evaluation<'_>,
+    ) -> miette::Result<CompletedWork> {
         let result = self.build_finalizer_result(&evaluated)?;
         let node = evaluated.nodes.last().expect("nonempty tree");
         let output = evaluated

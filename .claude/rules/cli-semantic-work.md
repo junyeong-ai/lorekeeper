@@ -196,7 +196,9 @@ paths:
   own step and outside evidence waves. A semantic action on that exact assessment request
   leaves the Work to reduce as planned, as for a queue frontier, since a reduction may settle
   what it needed; an operational hold on it (an unusable reply, a host failure) holds the
-  subject as a root finalizer's does.
+  subject as a root finalizer's does. A completion that is gone when a reply returns (a writer
+  recorded the root, or changed an observation the frontier held) is changed scope, never a
+  fault, for either kind.
   Distinguish discovery recovery: its current hold still defers the whole target.
   Carry the same captured expanded tree through frontier coverage, sealing, publication
   and historical retention, including every explicit refinement child.

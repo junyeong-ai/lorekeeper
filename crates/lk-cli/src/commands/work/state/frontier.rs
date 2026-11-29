@@ -327,19 +327,39 @@ impl Work {
         })))
     }
 
+    /// The completion of `kind` this Work holds now: its reduced root, or a complete current
+    /// frontier. `None` when it holds none, as after a writer recorded the root or changed an
+    /// observation a prepared request was built from.
+    pub(in crate::commands::work) fn find_native_completion(
+        &self,
+        root: &Path,
+        resources: &[SemanticResource],
+        kind: CompletionKind,
+    ) -> miette::Result<Option<CompletedWork>> {
+        match kind {
+            CompletionKind::Root => {
+                let evaluated = self.evaluate(root, resources)?;
+                if !evaluated.progress()?.complete {
+                    return Ok(None);
+                }
+                self.capture_evaluated_completion(evaluated).map(Some)
+            }
+            CompletionKind::Frontier => {
+                Ok(self.capture_frontier(root, resources)?.into_completion())
+            }
+        }
+    }
+
     pub(in crate::commands::work) fn capture_native_completion(
         &self,
         root: &Path,
         resources: &[SemanticResource],
         kind: CompletionKind,
     ) -> miette::Result<CompletedWork> {
-        match kind {
-            CompletionKind::Root => self.capture_completion(root, resources),
-            CompletionKind::Frontier => self
-                .capture_frontier(root, resources)?
-                .into_completion()
-                .ok_or_else(|| fail("current complete frontier is unavailable")),
-        }
+        self.find_native_completion(root, resources, kind)?
+            .ok_or_else(|| {
+                fail("the Work no longer holds the completion its request was built from")
+            })
     }
 
     pub(super) fn guard_frontier_completion(

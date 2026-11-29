@@ -6303,6 +6303,52 @@ fn parallel_native_audit_assesses_its_complete_frontier_without_reducing() {
 }
 
 #[test]
+fn a_frontier_whose_root_a_writer_reduces_during_its_assessment_is_assessed_again_as_the_root() {
+    let behavior = RECORD_BOUNDED_AUDIT.replace(
+        "    if not audit_final:\n        request=cli('work', 'result', work_id)\n",
+        r#"    if not audit_final:
+        request=cli('work', 'result', work_id)
+    flag=root/'reduce-during-assessment'
+    if audit_final and flag.exists():
+        flag.unlink()
+        for node in cli('work', 'status', work_id)['ready']:
+            node_request=cli('work', 'read', work_id, node)
+            path=root/'root-observation.json'
+            path.write_text(json.dumps({'work_id':work_id, 'node_id':node, 'input_revision':node_request['input_revision'],
+                'summary':'A writer reduced the root while its frontier was assessed.', 'findings':[], 'source_questions':[], 'unresolved':[], 'resolutions':[]}))
+            cli('work', 'record', '--file', str(path))
+"#,
+    );
+    assert_ne!(behavior, RECORD_BOUNDED_AUDIT);
+    let fixture = bounded_audit_fixture("codex", 64, &behavior);
+    std::fs::write(fixture.root().join("reduce-during-assessment"), "").unwrap();
+    let (output, report) = fixture.run("knowledge");
+    assert!(
+        !fixture.root().join("reduce-during-assessment").exists(),
+        "{report}"
+    );
+    assert!(output.status.success(), "{report}");
+    assert_eq!(report["halted"], false, "{report}");
+    let finishes = bounded_calls(&fixture)
+        .into_iter()
+        .filter(|call| call["action"] == "finish")
+        .collect::<Vec<_>>();
+    assert_eq!(finishes.len(), 2, "{report}");
+    assert_eq!(finishes[0]["work_kind"], "finalize-frontier");
+    assert_eq!(finishes[1]["work_kind"], "finalize");
+    let work = fixture
+        .root()
+        .join("vault/.lorekeeper/work")
+        .join(finishes[1]["work_id"].as_str().unwrap());
+    assert!(work.join("seal.json").exists());
+    assert!(!work.join("frontier-seal.json").exists());
+    assert_eq!(
+        report["audit"][0]["assessed_path"],
+        "wiki/concepts/large.md"
+    );
+}
+
+#[test]
 fn native_synthesis_queue_planning_captures_two_ready_subjects_once_per_checkpoint() {
     let fixture = Fixture::new("codex", 30, RECORD_BOUNDED_AUDIT);
     let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
