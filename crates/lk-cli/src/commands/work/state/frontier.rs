@@ -185,8 +185,8 @@ impl Work {
     fn supports_frontier(&self) -> miette::Result<bool> {
         let subject: super::super::resources::Subject =
             serde_json::from_value(self.context["subject"].clone()).map_err(fail)?;
-        if !matches!(subject, super::super::resources::Subject::Queue { .. }) {
-            return Ok(false);
+        if matches!(subject, super::super::resources::Subject::Audit { .. }) {
+            return Ok(true);
         }
         let kind: lk_queue::TaskKind =
             serde_json::from_value(self.context["purpose"]["task_kind"].clone()).map_err(fail)?;

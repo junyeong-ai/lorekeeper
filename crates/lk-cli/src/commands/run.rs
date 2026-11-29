@@ -3348,7 +3348,7 @@ mod native {
             let Some((session, _)) = self.mutation_session("bounded work progress").await else {
                 return Some(false);
             };
-            let captured = match crate::commands::work::prepare_inspections_batch(
+            let captured = match crate::commands::work::prepare_audit_inspections_batch(
                 &session,
                 &self.config,
                 &self.config_revision,
@@ -3363,7 +3363,11 @@ mod native {
             let mut preparation_duration_ms = Some(captured.duration_ms);
             for ((id, _), result) in demands.into_iter().zip(captured.turns) {
                 let (progress, requests) = match result {
-                    Ok(captured) => captured,
+                    Ok(crate::commands::work::AuditTurn::Evidence(progress, requests)) => {
+                        (progress, requests)
+                    }
+                    // Its own step assesses the frontier; the wave sends nothing for it.
+                    Ok(crate::commands::work::AuditTurn::Frontier) => continue,
                     Err(error) if crate::commands::work::state::is_input_capacity(&error) => {
                         return None;
                     }
@@ -3388,7 +3392,10 @@ mod native {
             let mut reserved_targets = Vec::new();
             for target in planned_targets {
                 let Some(id) = jobs.get(&target) else { break };
-                let work = prepared.get_mut(id).expect("captured work");
+                // A Work that assesses its frontier ends the wave as one whose requests ran out.
+                let Some(work) = prepared.get_mut(id) else {
+                    break;
+                };
                 let Some(request) = work.requests.pop_front() else {
                     break;
                 };

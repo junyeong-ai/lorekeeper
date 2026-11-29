@@ -2236,14 +2236,7 @@ fn current_result_finalization(
     let snapshot = work.capture_native_completion(root, &prepared.resources, kind)?;
     let completed = snapshot.result();
     let current = match &prepared.subject {
-        Subject::Audit { .. } if kind == state::CompletionKind::Root => {
-            audit::request(work, prepared, completed)?
-        }
-        Subject::Audit { .. } => {
-            return Err(miette::miette!(
-                "audit finalization requires root completion"
-            ));
-        }
+        Subject::Audit { .. } => audit::request(work, prepared, completed)?,
         Subject::Queue { task_id, .. } => {
             let task = super::queue::current_task(root, task_id)?;
             match kind {
@@ -2954,8 +2947,18 @@ pub(super) fn audit_processing_hold_controlled(
         }
         Err(error) => return Err(error),
     };
-    if hold.is_some() || !progress.complete {
+    if !progress.complete {
+        // A complete frontier is assessed in place of the root unless a semantic action rests on
+        // it, so then its hold decides, not the next node's.
+        let hold = match audit_frontier(root, config_revision, &work, &prepared)? {
+            Some((_, None)) => None,
+            Some((_, Some(FrontierHold::Attempt(reason)))) => Some(reason),
+            Some((_, Some(FrontierHold::Action))) | None => hold,
+        };
         return Ok(hold.map(AuditProcessingHold::Action));
+    }
+    if let Some(reason) = hold {
+        return Ok(Some(AuditProcessingHold::Action(reason)));
     }
     match prepare_finalization_from_capture(root, config, config_revision, &work, &prepared)? {
         FinalizationPreparation::Capacity {
@@ -3002,6 +3005,21 @@ pub(super) fn prepare_native_step(
     let preparation_duration_ms = started_at.elapsed().as_millis() as u64;
     read.check().into_diagnostic()?;
     if !progress.complete {
+        // A ready inspection means the frontier does not yet cover every part.
+        if matches!(prepared.subject, Subject::Audit { .. })
+            && request
+                .as_ref()
+                .is_none_or(|request| request["kind"] == "reduce")
+            && let Some(mut checkpoint) =
+                audit_frontier_step(root, config, config_revision, &work, &prepared)?
+        {
+            checkpoint.preparation_duration_ms += preparation_duration_ms;
+            read.check().into_diagnostic()?;
+            return Ok(NativeStep::Finalization {
+                root_node: progress.root_node,
+                checkpoint,
+            });
+        }
         return Ok(NativeStep::Inspection {
             progress,
             request,
@@ -3153,9 +3171,19 @@ fn fresh_validation_failure(error: &miette::Report) -> miette::Report {
 }
 
 #[cfg(unix)]
-pub(super) struct PreparedInspections {
-    pub turns: Vec<miette::Result<(state::WorkProgress, Vec<Value>)>>,
+pub(super) struct PreparedInspections<T> {
+    pub turns: Vec<miette::Result<T>>,
     pub duration_ms: u64,
+}
+
+/// What a bounded audit wave takes from one audit Work.
+#[cfg(unix)]
+pub(super) enum AuditTurn {
+    /// Its ready evidence requests, with its progress.
+    Evidence(state::WorkProgress, Vec<Value>),
+    /// Nothing: it assesses its complete current frontier, or the one it sealed, in place of
+    /// the reductions it planned (`audit_frontier_step`).
+    Frontier,
 }
 
 #[cfg(unix)]
@@ -3165,7 +3193,58 @@ pub(super) fn prepare_inspections_batch(
     config_revision: &str,
     demands: &[(String, usize)],
     read: &lk_vault::ReadControl,
-) -> miette::Result<PreparedInspections> {
+) -> miette::Result<PreparedInspections<(state::WorkProgress, Vec<Value>)>> {
+    let root = session.root();
+    prepare_batch(
+        session,
+        config,
+        config_revision,
+        demands,
+        read,
+        |work, prepared, limit| work.prepare_inspections(root, &prepared.resources, limit),
+    )
+}
+
+#[cfg(unix)]
+pub(super) fn prepare_audit_inspections_batch(
+    session: &lk_vault::MutationSession,
+    config: &lk_core::config::Config,
+    config_revision: &str,
+    demands: &[(String, usize)],
+    read: &lk_vault::ReadControl,
+) -> miette::Result<PreparedInspections<AuditTurn>> {
+    let root = session.root();
+    prepare_batch(
+        session,
+        config,
+        config_revision,
+        demands,
+        read,
+        |work, prepared, limit| {
+            let (progress, requests) =
+                work.prepare_inspections(root, &prepared.resources, limit)?;
+            // A ready inspection means the frontier does not yet cover every part.
+            if !progress.complete
+                && !requests.is_empty()
+                && requests.iter().all(|request| request["kind"] == "reduce")
+                && audit_frontier_step(root, config, config_revision, work, prepared)?.is_some()
+            {
+                return Ok(AuditTurn::Frontier);
+            }
+            Ok(AuditTurn::Evidence(progress, requests))
+        },
+    )
+}
+
+#[cfg(unix)]
+fn prepare_batch<T>(
+    session: &lk_vault::MutationSession,
+    config: &lk_core::config::Config,
+    config_revision: &str,
+    demands: &[(String, usize)],
+    read: &lk_vault::ReadControl,
+    turn: impl Fn(&Work, &Prepared, usize) -> miette::Result<T>,
+) -> miette::Result<PreparedInspections<T>> {
     let started = std::time::Instant::now();
     let mut ids = std::collections::BTreeSet::new();
     if demands
@@ -3189,7 +3268,7 @@ pub(super) fn prepare_inspections_batch(
         .map(|(id, limit)| {
             read.check().into_diagnostic()?;
             let (work, prepared) = loaded.works.remove(id).expect("selected work")?;
-            work.prepare_inspections(root, &prepared.resources, *limit)
+            turn(&work, &prepared, *limit)
         })
         .collect();
     Ok(PreparedInspections {
@@ -3619,19 +3698,12 @@ fn prepare_native_finalization_from_capture(
     frontier: bool,
 ) -> miette::Result<FinalizationCheckpoint> {
     let started_at = std::time::Instant::now();
-    let finished = match is_finished_prepared(root, config, config_revision, work, prepared) {
-        Ok(finished) => Ok(finished),
-        Err(error) => match super::audit::assessment_blocker(&error) {
-            Some(reason) => Err(reason),
-            None => return Err(error),
-        },
-    };
+    let sealed = sealed_finalization(root, config, config_revision, work, prepared)?;
     let verification_duration_ms = started_at.elapsed().as_millis() as u64;
     let started_at = std::time::Instant::now();
-    let state = match finished {
-        Err(reason) => NativeFinalization::Ready(FinalizationPreparation::NeedsAction(reason)),
-        Ok(true) => NativeFinalization::Finished,
-        Ok(false) => match with_current_roster(
+    let state = match sealed {
+        Some(state) => state,
+        None => match with_current_roster(
             root,
             config,
             config_revision,
@@ -3655,6 +3727,116 @@ fn prepare_native_finalization_from_capture(
         preparation_duration_ms: started_at.elapsed().as_millis() as u64,
         verification_duration_ms,
     })
+}
+
+/// The state of a Work whose completion is sealed and current: finished, or held by what blocks
+/// its sealed assessment. `None` when no current completion is sealed.
+#[cfg(unix)]
+fn sealed_finalization(
+    root: &Path,
+    config: &lk_core::config::Config,
+    config_revision: &str,
+    work: &Work,
+    prepared: &Prepared,
+) -> miette::Result<Option<NativeFinalization>> {
+    match is_finished_prepared(root, config, config_revision, work, prepared) {
+        Ok(true) => Ok(Some(NativeFinalization::Finished)),
+        Ok(false) => Ok(None),
+        Err(error) => match super::audit::assessment_blocker(&error) {
+            Some(reason) => Ok(Some(NativeFinalization::Ready(
+                FinalizationPreparation::NeedsAction(reason),
+            ))),
+            None => Err(error),
+        },
+    }
+}
+
+/// What rests on an audit frontier's exact assessment request.
+#[cfg(unix)]
+enum FrontierHold {
+    /// An operational hold (an unusable reply, a host failure), which holds the subject as it
+    /// would a root finalizer.
+    Attempt(String),
+    /// A semantic action, which leaves the Work to reduce as planned: a reduction may settle
+    /// what the assessment needed, as it does for a queue frontier.
+    Action,
+}
+
+/// The assessment of an audit Work's complete current frontier (every planned inspection
+/// covered by current observations, without a processing concern), when its complete request
+/// fits the input bound, with what rests on that exact request. `None` while no such frontier
+/// exists.
+#[cfg(unix)]
+fn audit_frontier(
+    root: &Path,
+    config_revision: &str,
+    work: &Work,
+    prepared: &Prepared,
+) -> miette::Result<Option<(ResultFinalization, Option<FrontierHold>)>> {
+    let state::FrontierCapture::Ready(snapshot) =
+        work.capture_frontier(root, &prepared.resources)?
+    else {
+        return Ok(None);
+    };
+    let completed = snapshot.result().clone();
+    let request = audit::request(work, prepared, &completed)?;
+    if serde_json::to_vec(&request).into_diagnostic()?.len() > work.max_input_bytes {
+        return Ok(None);
+    }
+    let hold =
+        match audit::assessment_binding(prepared, &prepared.revision(config_revision)?, &request)?
+            .held(root)?
+        {
+            Some(reason) => Some(FrontierHold::Attempt(reason)),
+            None => work
+                .load_finalization_action_for(root, &request, &completed["result_revision"])?
+                .map(|_| FrontierHold::Action),
+        };
+    Ok(Some((
+        ResultFinalization {
+            request,
+            completed,
+            kind: state::CompletionKind::Frontier,
+        },
+        hold,
+    )))
+}
+
+/// The finalization an audit Work takes in place of its root once a complete current frontier
+/// exists: the frontier it sealed, or that frontier's assessment, held like a root
+/// finalizer's while an operational hold rests on its exact request. Observations are small
+/// beside the input bound, so an assessment usually reads them all at once and the planned
+/// reductions are never paid for. `None` leaves the Work to reduce as planned while no
+/// frontier can be formed or a semantic action rests on its assessment.
+#[cfg(unix)]
+fn audit_frontier_step(
+    root: &Path,
+    config: &lk_core::config::Config,
+    config_revision: &str,
+    work: &Work,
+    prepared: &Prepared,
+) -> miette::Result<Option<FinalizationCheckpoint>> {
+    let started_at = std::time::Instant::now();
+    let sealed = sealed_finalization(root, config, config_revision, work, prepared)?;
+    let verification_duration_ms = started_at.elapsed().as_millis() as u64;
+    let started_at = std::time::Instant::now();
+    let state = match sealed {
+        Some(state) => state,
+        None => match audit_frontier(root, config_revision, work, prepared)? {
+            Some((result, None)) => {
+                NativeFinalization::Ready(FinalizationPreparation::Result(Box::new(result)))
+            }
+            Some((_, Some(FrontierHold::Attempt(reason)))) => {
+                NativeFinalization::Ready(FinalizationPreparation::NeedsAction(reason))
+            }
+            Some((_, Some(FrontierHold::Action))) | None => return Ok(None),
+        },
+    };
+    Ok(Some(FinalizationCheckpoint {
+        state,
+        preparation_duration_ms: started_at.elapsed().as_millis() as u64,
+        verification_duration_ms,
+    }))
 }
 
 #[cfg(unix)]
@@ -7645,8 +7827,15 @@ mod tests {
         {
             let (config, revision) =
                 lk_core::config::Config::load_with_revision(&root.join("config.yaml")).unwrap();
-            let NativeStep::Inspection {
-                progress, request, ..
+            // Its inspections are all current again, so their frontier is assessed in place of
+            // the stale root, never that root.
+            let NativeStep::Finalization {
+                checkpoint:
+                    FinalizationCheckpoint {
+                        state: NativeFinalization::Ready(FinalizationPreparation::Result(result)),
+                        ..
+                    },
+                ..
             } = prepare_native_step(
                 &session,
                 &config,
@@ -7656,15 +7845,10 @@ mod tests {
             )
             .unwrap()
             else {
-                panic!("corrected incomplete work must not enter finalization");
+                panic!("corrected incomplete work assesses its frontier");
             };
-            assert_eq!(progress.completed, status.completed);
-            assert_eq!(progress.ready, status.ready);
-            assert_eq!(
-                request.unwrap(),
-                work.input(&root, &status.ready[0], &prepared.resources)
-                    .unwrap()
-            );
+            assert!(result.kind == state::CompletionKind::Frontier);
+            assert_eq!(result.completed["kind"], "finalize-frontier");
         }
         let reported = progress_value(&work, &prepared, status, 1, 0);
         assert_eq!(reported, progress(&work, &root, &prepared, 1, 0).unwrap());

@@ -164,7 +164,20 @@ fn bounded_audit_actions_are_guarded_and_unchanged_holds_spend_no_calls() {
     let (output, report) = fixture.run("knowledge");
     assert!(!output.status.success(), "{report}");
     assert_eq!(report["halted"], false, "{report}");
+    let assessed = bounded_calls(&fixture);
+    assert_eq!(assessed.last().unwrap()["work_kind"], "finalize-frontier");
+    // A semantic action on the frontier leaves the Work to reduce as planned, and its root is
+    // assessed once.
+    let (output, report) = fixture.run("knowledge");
+    assert!(!output.status.success(), "{report}");
+    assert_eq!(report["halted"], false, "{report}");
     let calls = bounded_calls(&fixture);
+    assert!(
+        calls[assessed.len()..]
+            .iter()
+            .any(|call| call["kind"] == "reduce")
+    );
+    assert_eq!(calls.last().unwrap()["work_kind"], "finalize");
     let finalizer = calls
         .iter()
         .find(|call| call["action"] == "finish")

@@ -1467,6 +1467,10 @@ if action=='inspect':
     output={'work_id':work_id, 'node_id':node_id, 'input_revision':request['input_revision'],
             'summary':'Fixture observation of this exact request; structural coverage is not factual verification.',
             'findings':[], 'source_questions':[], 'unresolved':unresolved, 'resolutions':[]}
+    # Observations near their allowance, so their whole frontier no longer fits one assessment.
+    padding=root/'observation-padding'
+    if padding.exists():
+        output['summary']+=' '+'p'*int(padding.read_text())
     if native:
         for key in ['work_id','node_id','input_revision']:
             del output[key]
@@ -1489,7 +1493,7 @@ else:
     assessment={key:subject[key] for key in ['path','file_revision','input_revision']}
     assessment.update(disposition='reviewed', reason='Fixture completes guarded structural coverage; no semantic truth assertion.', reviews=[])
     respond({'results':[{'status':'complete','disposition':assessment['disposition'],'reason':assessment['reason']}]})
-    row={'action':action, 'work_id':work_id, 'pid':os.getpid()}
+    row={'action':action, 'work_id':work_id, 'pid':os.getpid(), 'work_kind':request['kind']}
 with (root/'bounded-calls.jsonl').open('a') as stream:
     stream.write(json.dumps(row)+'\n')
 BOUNDED
@@ -1509,6 +1513,29 @@ fn bounded_audit_fixture(engine: &str, max_calls: usize, behavior: &str) -> Fixt
     std::fs::write(path, body).unwrap();
     record_discovery(&fixture, "wiki/concepts/large.md");
     fixture
+}
+
+/// A bounded audit fixture whose Work reduces as planned: its subject has more parts than one
+/// assessment can read once their observations near their allowance.
+fn reducing_audit_fixture(engine: &str, max_calls: usize, behavior: &str) -> Fixture {
+    let fixture = bounded_audit_fixture(engine, max_calls, behavior);
+    let path = fixture.root().join("vault/wiki/concepts/large.md");
+    let body = std::fs::read_to_string(&path).unwrap()
+        + &"\nEvidence clause with Unicode 한🙂 remains source scoped.\n".repeat(360);
+    std::fs::write(path, body).unwrap();
+    record_discovery(&fixture, "wiki/concepts/large.md");
+    pad_observations(&fixture, 550);
+    fixture
+}
+
+/// Makes the host's observations near their `bytes` allowance, so their whole frontier exceeds
+/// one assessment's input bound and the Work reduces them as planned.
+fn pad_observations(fixture: &Fixture, bytes: usize) {
+    std::fs::write(
+        fixture.root().join("observation-padding"),
+        bytes.to_string(),
+    )
+    .unwrap();
 }
 
 fn bounded_calls(fixture: &Fixture) -> Vec<serde_json::Value> {
@@ -1825,6 +1852,7 @@ fn native_audit_reductions_resolve_only_active_questions() {
         + &"\nSource-specific evidence with Unicode 한🙂 and scoped verification.\n".repeat(180);
     std::fs::write(path, body).unwrap();
     record_discovery(&fixture, "wiki/concepts/large.md");
+    pad_observations(&fixture, 1200);
     let (output, result) = fixture.run("knowledge");
     assert!(
         output.status.success(),
@@ -1972,12 +2000,7 @@ fn inherited_context_capacity_defers_before_host_and_allows_independent_audit() 
 #[test]
 fn oversized_audit_completes_through_fresh_bounded_workers_on_both_hosts() {
     for engine in ["claude-code", "codex"] {
-        let fixture = bounded_audit_fixture(engine, 64, RECORD_BOUNDED_AUDIT);
-        let path = fixture.root().join("vault/wiki/concepts/large.md");
-        let body = std::fs::read_to_string(&path).unwrap()
-            + &"\nEvidence clause with Unicode 한🙂 remains source scoped.\n".repeat(360);
-        std::fs::write(path, body).unwrap();
-        record_discovery(&fixture, "wiki/concepts/large.md");
+        let fixture = reducing_audit_fixture(engine, 64, RECORD_BOUNDED_AUDIT);
         let before = explicit_large_audit(&fixture);
         assert_eq!(before["input"]["status"], "oversized");
         let (output, result) = fixture.run("knowledge");
@@ -2073,7 +2096,23 @@ fn oversized_audit_completes_through_fresh_bounded_workers_on_both_hosts() {
             .unwrap();
         assert!(status.status.success());
         let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-        assert_eq!(status["complete"], true);
+        // Once its reductions fit one assessment, their frontier is assessed in place of the root.
+        assert_eq!(status["complete"], false);
+        assert!(
+            fixture
+                .root()
+                .join("vault/.lorekeeper/work")
+                .join(work)
+                .join("frontier-seal.json")
+                .exists()
+        );
+        assert_eq!(
+            calls
+                .iter()
+                .find(|call| call["action"] == "finish")
+                .unwrap()["work_kind"],
+            "finalize-frontier"
+        );
         assert_eq!(
             status["completed"].as_u64().unwrap() as usize,
             inspected.len()
@@ -6187,7 +6226,7 @@ fn cancellation_stops_both_parallel_observers_without_recording_or_publishing() 
 }
 
 #[test]
-fn parallel_native_audit_completes_reduction_and_one_serial_finalizer() {
+fn parallel_native_audit_assesses_its_complete_frontier_without_reducing() {
     let behavior = RECORD_BOUNDED_AUDIT
         .replace(
             "/bin/cat > \"$TEST_EXECUTION_ROOT/native-request.txt\"",
@@ -6215,20 +6254,27 @@ fn parallel_native_audit_completes_reduction_and_one_serial_finalizer() {
         1
     );
     assert_eq!(calls.last().unwrap()["action"], "finish");
-    assert!(calls.iter().any(|call| call["kind"] == "inspect"));
-    assert!(calls.iter().any(|call| call["kind"] == "reduce"));
+    assert_eq!(calls.last().unwrap()["work_kind"], "finalize-frontier");
+    let inspected = calls.len() - 1;
+    assert!(inspected > 1, "{report}");
+    assert!(
+        calls[..inspected]
+            .iter()
+            .all(|call| call["kind"] == "inspect")
+    );
     assert_eq!(
         report["semantic_calls"].as_u64().unwrap() as usize,
         calls.len()
     );
     let work = calls[0]["work_id"].as_str().unwrap();
     assert!(calls.iter().all(|call| call["work_id"] == work));
+    // Its planned reductions are never paid for: the frontier seals the assessment.
     let status = execution_json(&fixture, &["work", "status", work]);
-    assert_eq!(status["complete"], true);
-    assert_eq!(
-        status["completed"].as_u64().unwrap() as usize,
-        calls.len() - 1
-    );
+    assert_eq!(status["complete"], false);
+    assert_eq!(status["completed"].as_u64().unwrap() as usize, inspected);
+    let directory = fixture.root().join("vault/.lorekeeper/work").join(work);
+    assert!(directory.join("frontier-seal.json").exists());
+    assert!(!directory.join("seal.json").exists());
     assert_eq!(
         report["audit"][0]["assessed_path"],
         "wiki/concepts/large.md"

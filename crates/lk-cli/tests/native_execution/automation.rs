@@ -531,7 +531,7 @@ fn a_scheduled_run_whose_host_account_directory_is_gone_defers_its_work_without_
 
 #[test]
 fn a_scheduled_run_defers_only_the_work_of_a_profile_that_cannot_start() {
-    let fixture = bounded_audit_fixture("codex", 64, RECORD_BOUNDED_AUDIT);
+    let fixture = reducing_audit_fixture("codex", 64, RECORD_BOUNDED_AUDIT);
     super::stage_profiles::route_profiles(
         &fixture,
         "codex",
@@ -735,7 +735,7 @@ fn a_scheduled_run_defers_a_profile_whose_host_cannot_start_at_its_first_call() 
         ),
         ("lost after its version", String::new()),
     ] {
-        let fixture = bounded_audit_fixture("codex", 64, RECORD_BOUNDED_AUDIT);
+        let fixture = reducing_audit_fixture("codex", 64, RECORD_BOUNDED_AUDIT);
         super::stage_profiles::route_profiles(
             &fixture,
             "codex",
@@ -1922,8 +1922,9 @@ fn a_waiting_workflow_gets_a_settled_parallel_wave_without_renewing_the_run_budg
             .iter()
             .any(|stage| stage["name"] == "queue completion")
     );
-    assert_eq!(calls(&report), 4, "{report}");
-    assert_eq!(usage(&fixture)["reserved_calls"], 4);
+    // The two inspections, then their frontier's one assessment.
+    assert_eq!(calls(&report), 3, "{report}");
+    assert_eq!(usage(&fixture)["reserved_calls"], 3);
     assert_eq!(report["stop_reason"], "settled", "{report}");
     assert_eq!(
         runs.last().unwrap()["audit_progress"]["after"]["reviewed_current"],

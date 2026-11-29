@@ -281,16 +281,16 @@ fn explicit_audit_refinement_resumes_native_workers_without_rewriting_paid_state
         assert_eq!(&std::fs::read(path).unwrap(), raw);
     }
     assert_eq!(std::fs::read_to_string(&fixture.config).unwrap(), config);
-    assert!(directory.join("seal.json").is_file());
+    // The expanded tree's frontier, refinement children included, is assessed in place of
+    // its root.
+    assert!(directory.join("frontier-seal.json").is_file());
     let calls = bounded_calls(&fixture);
-    assert!(calls.iter().any(|call| call["kind"] == "reduce"));
-    assert_eq!(
-        calls
-            .iter()
-            .filter(|call| call["action"] == "finish")
-            .count(),
-        1
-    );
+    let finishes = calls
+        .iter()
+        .filter(|call| call["action"] == "finish")
+        .collect::<Vec<_>>();
+    assert_eq!(finishes.len(), 1);
+    assert_eq!(finishes[0]["work_kind"], "finalize-frontier");
     assert!(
         std::fs::read_dir(directory.join("nodes"))
             .unwrap()
@@ -458,13 +458,8 @@ fn typed_native_audit_refinement_completes_within_its_call_budget() {
         .as_str()
         .unwrap();
     let status = execution_json(&fixture, &["work", "status", work_id]);
-    assert_eq!(status["complete"], true);
-    assert!(
-        fixture
-            .root()
-            .join("vault/.lorekeeper/work")
-            .join(work_id)
-            .join("inspection-actions.json")
-            .is_file()
-    );
+    assert_eq!(status["complete"], false);
+    let directory = fixture.root().join("vault/.lorekeeper/work").join(work_id);
+    assert!(directory.join("frontier-seal.json").is_file());
+    assert!(directory.join("inspection-actions.json").is_file());
 }

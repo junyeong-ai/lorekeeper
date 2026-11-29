@@ -77,7 +77,7 @@ pub(super) fn routed_calls(fixture: &Fixture) -> Vec<serde_json::Value> {
 #[test]
 fn bounded_stages_route_hosts_and_keep_the_origin_policy_on_both_engines() {
     for (base, reader) in [("codex", "claude-code"), ("claude-code", "codex")] {
-        let fixture = bounded_audit_fixture(base, 64, RECORD_BOUNDED_AUDIT);
+        let fixture = reducing_audit_fixture(base, 64, RECORD_BOUNDED_AUDIT);
         route_profiles(
             &fixture,
             base,
@@ -152,7 +152,7 @@ fn bounded_stages_route_hosts_and_keep_the_origin_policy_on_both_engines() {
 
 #[test]
 fn routed_stages_share_the_job_call_budget() {
-    let fixture = bounded_audit_fixture("codex", 64, RECORD_BOUNDED_AUDIT);
+    let fixture = reducing_audit_fixture("codex", 64, RECORD_BOUNDED_AUDIT);
     route_profiles(
         &fixture,
         "codex",

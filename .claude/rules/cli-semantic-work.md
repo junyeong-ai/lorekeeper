@@ -182,16 +182,21 @@ paths:
   request automatic refinement. Expansion input capacity retains the typed hold; unknown
   errors stay strict. A refined outcome is durable action progress, not a paid observation,
   and must preserve the same call/parallel budget, cancellation and fresh guard boundaries.
-- Native queue extraction/synthesis may finalize a disjoint current frontier covering
-  every planned inspection when all observations, evidence and rules fit the existing
-  input limit and no processing blocker remains. Its distinct frontier seal never marks
-  a missing root complete or rewrites paid nodes. Missing/stale/oversized/blocked
-  coverage retains normal reduction; source-only work, sections and audits are excluded.
+- Native queue extraction/synthesis and native audits may finalize a disjoint current
+  frontier covering every planned inspection when all observations, evidence and rules fit
+  the existing input limit and no processing blocker remains. Its distinct frontier seal
+  never marks a missing root complete or rewrites paid nodes. Missing/stale/oversized/blocked
+  coverage retains normal reduction; source-only work and sections are excluded.
   Root/frontier model views share one complete resource guard table and exact cited
   indices. Preserve every guard value and observation; the canonical completion and
   its input revision stay in Rust, separate from the projected host request.
-  An exact frontier-finalizer hold also retains normal Reduce admission; do not block
+  A queue frontier-finalizer hold also retains normal Reduce admission; do not block
   its whole Work by identity. Keep the next node's own exact hold and capacity checks.
+  An audit assesses its frontier in place of its root (`work::audit_frontier_step`), in its
+  own step and outside evidence waves. A semantic action on that exact assessment request
+  leaves the Work to reduce as planned, as for a queue frontier, since a reduction may settle
+  what it needed; an operational hold on it (an unusable reply, a host failure) holds the
+  subject as a root finalizer's does.
   Distinguish discovery recovery: its current hold still defers the whole target.
   Carry the same captured expanded tree through frontier coverage, sealing, publication
   and historical retention, including every explicit refinement child.
