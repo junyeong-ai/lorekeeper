@@ -5147,6 +5147,19 @@ mod native {
                             self.record_work_step(metrics);
                             return WorkStep::Deferred(reason);
                         }
+                        if is_semantic_context_changed(&error) {
+                            metrics.outcome = WorkOutcome::InputsChanged;
+                            let audit = metrics.stages == [ExecutionStage::Audit];
+                            self.record_work_step(metrics);
+                            return if audit {
+                                self.work_inputs_changed(ExecutionStage::Audit, error)
+                            } else {
+                                self.finalization_inputs_changed(
+                                    "bounded finalization inputs changed",
+                                    error,
+                                )
+                            };
+                        }
                         if let Some(held) =
                             error.downcast_ref::<crate::commands::queue::SynthesisHeld>()
                         {

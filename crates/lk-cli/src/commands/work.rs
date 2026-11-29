@@ -4707,7 +4707,16 @@ pub(super) fn restage_finished(
     let (final_raw, result) = state::load_result(root, &final_path)?
         .ok_or_else(|| miette::miette!("work final result is missing"))?;
     let mut mutation = lk_vault::MutationPlan::default();
-    work.guard_completion(&mut mutation, root, &prepared.resources, &result)?;
+    // Observations a writer recorded since the seal was verified leave it stale: a fresh
+    // finalization replaces it, as preparation would choose.
+    work.guard_completion(&mut mutation, root, &prepared.resources, &result)
+        .map_err(|error| match error.downcast_ref::<state::CompletionRefusal>() {
+            Some(state::CompletionRefusal::ChangedObservations) => publication_rejection(
+                RejectionKind::SemanticContextChanged,
+                "the sealed observations changed before restaging; a fresh finalization replaces them",
+            ),
+            _ => error,
+        })?;
     guard_section_context(
         root,
         config,
