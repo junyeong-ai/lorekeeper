@@ -261,100 +261,11 @@ paths:
   Before workflow waiting, a read-only ledger preflight may refuse a proven operation
   pause under a validated physical-root pin. It neither reserves calls nor clears pauses;
   absence is not admission. Resume and authoritative admission still require the lease.
-  Confirmed session timeouts, numeric nonzero exits and unusable remote responses from
-  tool-free Inspect/Reduce hold only that node's exact input across instruction-contract
-  changes. Attempts persist separately from observations and semantic actions through the
-  mutation journal; they are not retained semantic progress. Timeout counts written before
-  a timeout became an unanswered failure read as pending holds whose host and time were
-  not kept, so any recorded answer releases them once, a probe scan reaches them, and an
-  unanswered failure after that release exhausts them by the same any-host rule.
-  A confirmed timeout, numeric nonzero exit or answerless exit of a tool-enabled finalizer, after completed process-group cleanup, holds only
-  its exact request: each queue task's input in its
-  native generation receipt, each audit subject's context (and a bounded one's completion) as
-  an audit-assessment preparation attempt. Inputs the host changed before failing are not held; they are
-  prepared afresh. Preserve valid wave peers. Every invocation that ends without an
-  answer (a timeout, a failed exit, empty output, a missing terminal result or a successful
-  Claude envelope without structured output, `execution::observation::is_answerless`, as
-  distinct from a malformed or oversized answer), on any route and in serial or
-  parallel waves, counts against its
-  host configuration (role,
-  observation or tool-result host, and execution profile) when the run records its step,
-  and an answered call on that configuration, usable or not, clears its count. Below `HOST_FAILURE_LIMIT` (2) consecutive
-  failures of one configuration the run replans without the held requests and continues
-  its independent work; at the limit the run sends that configuration no further call,
-  because a repeat points at a shared fault of that host: work routed to it is deferred
-  for the rest of the run, unheld, while other configurations keep calling and returned
-  results keep publishing. Only when no configuration that answered in the run remains
-  untripped does its campaign stop (`host-fault`) instead of starting another batch,
-  without pausing the scheduled operation or counting semantic progress. Signal exits,
-  process cleanup failure, local I/O, tool-enabled replies the run cannot attribute to a
-  task or subject and unknown errors remain fatal.
-  An unanswered failure cannot tell a host fault from a request the host cannot serve, so
-  its hold (inspection attempt, generation receipt, screening operational hold or
-  preparation attempt) records the host that served it, its execution profile, and when
-  that host ended (`InvocationFailure.host`), and lasts only until that profile answers
-  again (`work/host.rs`); another profile of the same engine, even with another executable,
-  is another host. A step whose host returned a response, usable or not, stores its own
-  completion time as its profile's and engine's latest answer in
-  `.lorekeeper/queue/host-answers.json`, whichever operation ran it; a launch failure or an
-  answerless exit is no answer, and a parallel wave's settlement order never reorders them.
-  The ledger keys profiles by a fixed-length digest of their name and keeps the 256 most
-  recently answering, so no configuration sharing the vault erases another's evidence and
-  its size never depends on name length; a ledger beyond its read bound is refused before
-  it is written, never left for later reads to reject.
-  A hold recorded before its host was kept follows any answer of its engine. A pending hold
-  whose host answered after its failure no longer holds: the request is admitted once more,
-  the retry an operator makes after diagnosing the host. Failing again without an answer
-  after that release exhausts the hold until the explicit retry command clears it; a
-  changed input or request is a fresh judgment. Unusable answers and semantic holds are
-  never released this way. When planning finds nothing admissible, a queue drain (or a
-  knowledge audit, for its subjects) releases as a probe the oldest pending hold whose
-  request is still current, whose host has not answered since and which this run has not
-  invoked yet; if replanning still admits no call, that probe is withdrawn and the next
-  oldest is tried, within the same run, until one admits a call or none remains. Probes
-  also take turns beside ordinary work, so a recovered host is not starved by another
-  profile's stream of new work: when a run of a drain gives its first turn to ordinary
-  work while probe candidates wait, the ledger records that recovery is owed
-  (`recovery_due`), and the next run of that drain releases a probe first, plans its
-  target first and alone (never batched with another target) and sends it before other
-  work; any release pays the debt. A released probe that planning leaves out, because its
-  target is no longer current work, waits on an unfinished dependency or falls outside
-  the drain's admission scope, is withdrawn and the next oldest released in the same run.
-  A probe is sent exactly: when its hold is one of a Work's ready nodes, admission and
-  request preparation take that node alone, so held siblings neither block the Work nor are
-  sent beside it; they release by the ordinary answered-after-failure rule. Each side therefore waits at
-  most one run, even at one call per run. While the
-  probe's host has given no outcome in the run, waves send one call at a time; a probe an
-  earlier run released counts as this run's probe, since that run may have stopped before
-  sending it, while its hold still stands released: the same request, failed at the same
-  time (neither settled nor renewed since), whose host has not answered since. It becomes
-  its drain's released probe, so it goes first or is withdrawn like one released now;
-  otherwise the ledger's probe is retired when the run takes its lease. A request settles
-  when its result is recorded, whichever profile answered it: a settled node's retained
-  attempt is no longer a pending hold, nor is any attempt of a published or consumed Work,
-  which sends no further request (a frontier assessed in place of a held reduction), and a
-  drain retires a released probe whose hold is no longer pending. Publishing an audit discovery or assessment removes that stage's retained
-  attempt for the subject in the same mutation, whatever input or profile failed it and
-  whether `wiki audit-discover`/`wiki audit-record` or a native run publishes it (the shared
-  `commands::audit` recording owners retire it), and a drain choosing its next probe skips
-  candidates no longer pending. A probe that
-  fails without an answer renews its failure time and stays pending, so an outage costs at
-  most one unanswered call per host per run and exhausts nothing. The renewed failure counts
-  its consecutive failed probes (`HostEnd.probe_failures`), and the hold is a probe
-  candidate again only 5 minutes × 2^(n−1) after that failure, at most 24 hours
-  (`work::host::probe_backoff`), so a request that always fails after its host served it
-  stops spending a call every scheduled run; its hold reason names the next probe time. An
-  answer of its host, or an explicit retry, still releases it at once. The backoff has no
-  terminal cutoff by design: a run sends at most one probe and a hold at most one probe per
-  24 hours, and a multi-day outage must not exhaust holds that only await their host. Hold reasons
-  name the state: pending holds are retried automatically once the host answers; exhausted
-  and unusable ones need diagnosis and the named retry command. The scheduled pause for
-  fatal stages is unchanged; navigation refresh commits beside readers holding their
-  snapshot because the search index uses write-ahead logging, and a refresh that still finds
-  the index busy exits 75 like a changed capture, so the run defers instead of pausing.
-  `work retry` clears only a current operational hold;
-  `work hold` suspends an exact ready node without invoking a host or granting refinement.
-  Both use fresh Work/input guards; dry runs publish/recover nothing and invoke no host.
+  Invocation failures, host accounting, holds and probes follow cli-native-holds.md and
+  leave the scheduled pause for fatal stages unchanged. Navigation refresh commits beside
+  readers holding their snapshot because the search index uses write-ahead logging, and a
+  refresh that still finds the index busy exits 75 like a changed capture, so the run defers
+  instead of pausing.
 - Native writer waiting is cancellable, retries only typed contention and validates the
   same-read config pin before recovery. A pre-host cursor wait discards prepared
   requests and replans before invocation; post-host recording reloads fresh inputs.
@@ -469,13 +380,9 @@ paths:
   A candidate edited while a whole assessment ran reopens its subject's screening: the
   judgment is stale like any changed input (spending the subject's replan), is never held
   on a failed invocation, and the subject is screened again before its next capture; a
-  second reopening in the same assessment defers it.
-  Whole-input holds bind per-subject semantic context and assessment rules, excluding
-  batch peers/order. A bounded assessment's hold also binds the completion its request reads
-  (the reduced root's output or the frontier's proof), so observations recorded since, such as
-  a root a writer reduced after a held frontier, are a fresh judgment rather than held by it.
-  Unfinished plan creation never clears a hold. Keep one bounded
-  latest receipt per subject; canonical assessment removes it in the same journal.
+  second reopening in the same assessment defers it. Holds on whole and bounded assessments
+  follow cli-native-holds.md. Keep one bounded latest receipt per subject; canonical
+  assessment removes it in the same journal.
   Retention under a workflow lease removes only expired receipts for proven-absent
   subjects, with absence and captured-byte guards; existing subjects stay held.
   Check fixed assessment identity/review-path capacity before discovery or inspection,
