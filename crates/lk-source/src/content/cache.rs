@@ -253,7 +253,7 @@ fn prune_cache(
         }
         #[cfg(unix)]
         if changed {
-            File::open(&claim.directory)?.sync_all()?;
+            lk_core::fs::sync_directory(&claim.directory)?;
         }
         #[cfg(not(unix))]
         let _ = changed;
@@ -470,7 +470,7 @@ fn directory(path: &Path, create: bool) -> Result<bool, CacheError> {
                     if let Some(parent) = path.parent()
                         && !parent.as_os_str().is_empty()
                     {
-                        File::open(parent)?.sync_all()?;
+                        lk_core::fs::sync_directory(parent)?;
                     }
                     Ok(true)
                 }

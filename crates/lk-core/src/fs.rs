@@ -24,6 +24,24 @@ pub use lock::{LockFileAccess, open_lock_file, open_regular_file};
 /// The temporary keeps the destination extension before `.tmp`, preserving suffix
 /// sweeps such as `.jsonl.tmp`. Without an explicit mode, creation follows the
 /// platform default and process umask.
+/// Makes `file`'s written contents durable. On Apple platforms `sync_all` asks the drive to
+/// flush its cache (`F_FULLFSYNC`), several milliseconds a call; nothing a test observes
+/// depends on the device cache, so test builds (`test-util`) return before the flush.
+#[allow(clippy::disallowed_methods)]
+pub fn sync_file(file: &std::fs::File) -> io::Result<()> {
+    if cfg!(any(test, feature = "test-util")) {
+        return Ok(());
+    }
+    file.sync_all()
+}
+
+/// Makes `directory`'s entries durable, as [`sync_file`] makes a file's contents. Unix only:
+/// other platforms cannot open a directory as a file.
+#[cfg(unix)]
+pub fn sync_directory(directory: &Path) -> io::Result<()> {
+    sync_file(&std::fs::File::open(directory)?)
+}
+
 pub fn write_atomic(path: &Path, contents: &[u8], mode: Option<u32>) -> io::Result<()> {
     let (temporary, mut file) = create_temporary_file(|| atomic_name(path), mode.unwrap_or(0o666))?;
     #[cfg(unix)]
@@ -35,7 +53,7 @@ pub fn write_atomic(path: &Path, contents: &[u8], mode: Option<u32>) -> io::Resu
     let _ = mode;
     file.write_all(contents)?;
     file.flush()?;
-    file.sync_all()?;
+    sync_file(&file)?;
     drop(file);
     std::fs::rename(&temporary.0, path)?;
     sync_parent(path)
@@ -99,7 +117,7 @@ pub fn publish_exclusive_from(
     let _ = mode;
     io::copy(&mut contents, &mut file)?;
     file.flush()?;
-    file.sync_all()?;
+    sync_file(&file)?;
     drop(file);
 
     // A disappearing occupied entry may be retried, but an uncooperative external
@@ -232,7 +250,7 @@ fn compare_existing(path: &Path, contents: &Path) -> io::Result<Option<bool>> {
     if !same_publication_file(path, &pin.0)? {
         return Ok(Some(false));
     }
-    file.sync_all()?;
+    sync_file(&file)?;
     Ok(Some(true))
 }
 
@@ -256,7 +274,7 @@ fn sync_parent(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
-        std::fs::File::open(parent.unwrap_or_else(|| Path::new(".")))?.sync_all()?;
+        sync_directory(parent.unwrap_or_else(|| Path::new(".")))?;
     }
     #[cfg(not(unix))]
     let _ = path;

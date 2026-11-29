@@ -60,14 +60,13 @@ fn publish_member(
         }
         Err(error) => return Err(error.into()),
     }
-    lk_core::fs::open_regular_file(&destination)?.sync_all()?;
+    lk_core::fs::sync_file(&lk_core::fs::open_regular_file(&destination)?)?;
     #[cfg(unix)]
-    std::fs::File::open(
+    lk_core::fs::sync_directory(
         destination
             .parent()
             .ok_or_else(|| error("original parent"))?,
-    )?
-    .sync_all()?;
+    )?;
     Ok(())
 }
 

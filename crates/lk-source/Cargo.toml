@@ -40,6 +40,7 @@ emojis = "0.9"
 tempfile = { workspace = true }
 
 [dev-dependencies]
+lk-core = { workspace = true, features = ["test-util"] }
 flate2 = { workspace = true }
 # Named zones come from the SYSTEM tzdb on Unix (`jiff-tzdb-platform` activates only on
 # Windows/wasm), so tests that assert zone arithmetic fail on an image without `tzdata`.

@@ -1052,7 +1052,7 @@ fn publish_archive(root: &Path, revision: &str, raw: &str) -> Result<(), VaultEr
             Err(error) => return Err(VaultError::Io(error)),
         }
         #[cfg(unix)]
-        std::fs::File::open(directory)?.sync_all()?;
+        lk_core::fs::sync_directory(directory)?;
         Ok(())
     })();
     let cleanup = std::fs::remove_dir_all(staging);

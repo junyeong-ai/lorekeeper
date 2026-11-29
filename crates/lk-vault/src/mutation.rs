@@ -621,7 +621,7 @@ impl MutationSession {
                         }
                         let from = self.path(from)?;
                         let to = self.path(to)?;
-                        File::open(&from)?.sync_all()?;
+                        lk_core::fs::sync_file(&File::open(&from)?)?;
                         if let Some(parent) = to.parent() {
                             create_directories(parent, &self.root)?;
                         }
@@ -773,7 +773,7 @@ fn create_directories(path: &Path, root: &Path) -> io::Result<()> {
     fs::create_dir_all(path)?;
     #[cfg(unix)]
     for directory in path.ancestors().take_while(|p| p.starts_with(root)) {
-        File::open(directory)?.sync_all()?;
+        lk_core::fs::sync_directory(directory)?;
     }
     #[cfg(not(unix))]
     let _ = root;
@@ -783,7 +783,7 @@ fn create_directories(path: &Path, root: &Path) -> io::Result<()> {
 fn sync_parent(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
-        File::open(parent)?.sync_all()?;
+        lk_core::fs::sync_directory(parent)?;
     }
     #[cfg(not(unix))]
     let _ = path;

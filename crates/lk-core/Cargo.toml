@@ -9,6 +9,11 @@ publish = false
 [lints]
 workspace = true
 
+[features]
+# Skips the device flush of durable syncs for cross-crate tests. Enabled by dependents only as
+# a dev-dependency, so every shipped binary makes its writes durable.
+test-util = []
+
 [dependencies]
 serde = { workspace = true }
 serde_json = { workspace = true }

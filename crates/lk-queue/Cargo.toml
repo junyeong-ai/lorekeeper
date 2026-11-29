@@ -27,5 +27,6 @@ tracing = { workspace = true }
 test-util = []
 
 [dev-dependencies]
+lk-core = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["test-util", "macros"] }

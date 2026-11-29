@@ -1,6 +1,9 @@
 # Processes start through `lk_core::process::command`, which keeps variables addressed to one
-# process (a native run's child failure report) out of every process Lore starts.
+# process (a native run's child failure report) out of every process Lore starts. Durable syncs
+# go through `lk_core::fs::sync_file` and `sync_directory`, the one place test builds skip.
 disallowed-methods = [
   { path = "std::process::Command::new", reason = "start processes with lk_core::process::command" },
   { path = "tokio::process::Command::new", reason = "convert lk_core::process::command into a tokio command" },
+  { path = "std::fs::File::sync_all", reason = "make writes durable with lk_core::fs::sync_file or sync_directory" },
+  { path = "std::fs::File::sync_data", reason = "make writes durable with lk_core::fs::sync_file or sync_directory" },
 ]

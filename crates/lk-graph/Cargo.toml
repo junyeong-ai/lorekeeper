@@ -25,5 +25,6 @@ tracing = { workspace = true }
 pulldown-cmark = { workspace = true }
 
 [dev-dependencies]
+lk-core = { workspace = true, features = ["test-util"] }
 lk-vault = { workspace = true, features = ["test-util"] }
 tempfile = { workspace = true }

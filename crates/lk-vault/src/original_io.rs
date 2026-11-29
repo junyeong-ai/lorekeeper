@@ -37,8 +37,9 @@ pub(crate) fn store_path(
                 }
                 builder.create(&full)?;
                 #[cfg(unix)]
-                std::fs::File::open(full.parent().ok_or_else(|| error("original parent"))?)?
-                    .sync_all()?;
+                lk_core::fs::sync_directory(
+                    full.parent().ok_or_else(|| error("original parent"))?,
+                )?;
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && last => {}
             Err(e) => return Err(e.into()),

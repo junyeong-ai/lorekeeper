@@ -50,6 +50,7 @@ rustix = { workspace = true, features = ["net", "process"] }
 signal-hook = { workspace = true }
 
 [dev-dependencies]
+lk-core = { workspace = true, features = ["test-util"] }
 insta = { workspace = true }
 assert_cmd = { workspace = true }
 lk-vault = { workspace = true, features = ["test-util"] }
