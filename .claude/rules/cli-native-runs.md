@@ -475,5 +475,8 @@ paths:
   Retention under a workflow lease removes only expired receipts for proven-absent
   subjects, with absence and captured-byte guards; existing subjects stay held.
   Check fixed assessment identity/review-path capacity before discovery or inspection,
-  and again before persisting a scope expanded by discovery/repair. A typed capacity
-  refusal defers that subject without a paid call or a durable semantic action.
+  and again before persisting a scope expanded by discovery/repair. Admission also plans
+  an undiscovered subject's Work: discovery only adds selected owners to what it reads and
+  queries to its context, so a Work over its input bound before discovery stays over it
+  after. A typed capacity refusal defers that subject without a paid call or a durable
+  semantic action.

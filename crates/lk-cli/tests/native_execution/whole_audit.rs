@@ -459,3 +459,44 @@ DISCOVER
         }
     }
 }
+
+#[test]
+fn a_subject_whose_work_cannot_fit_its_input_bound_is_deferred_before_discovery() {
+    let fixture = Fixture::new(
+        "codex",
+        30,
+        "touch \"$TEST_EXECUTION_ROOT/host-called\"\nexit 1\n",
+    );
+    let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
+        "  default_profile: primary\n",
+        "  default_profile: primary\n  work: {max_input_bytes: 8192, max_result_bytes: 1024}\n",
+    ) + "graph:\n  audit:\n    batch_size: 1\n";
+    std::fs::write(&fixture.config, config).unwrap();
+    let subject = "wiki/concepts/long-title.md";
+    std::fs::create_dir_all(fixture.root().join("vault/wiki/concepts")).unwrap();
+    // The title is in every node input of its Work, and not in its discovery request.
+    std::fs::write(
+        fixture.root().join("vault").join(subject),
+        include_str!("../behaviour/corpus/small/vault/wiki/concepts/unlinked-note.md")
+            .replace(
+                "title: \"Unlinked note\"",
+                &format!("title: \"{}\"", "Long ".repeat(1800)),
+            )
+            .replace("unlinked-note", "long-title"),
+    )
+    .unwrap();
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(report["semantic_calls"], 0, "{report}");
+    assert!(!fixture.root().join("host-called").exists(), "{report}");
+    assert!(!fixture.root().join("vault/.lorekeeper/work").exists());
+    assert_eq!(report["audit_deferred_count"], 1, "{report}");
+    assert_eq!(report["audit_deferred"][0]["path"], subject, "{report}");
+    assert!(
+        report["audit_deferred"][0]["reasons"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("work planning requires at least"),
+        "{report}"
+    );
+}

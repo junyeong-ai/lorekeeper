@@ -2801,6 +2801,36 @@ impl AuditProcessingHold {
     }
 }
 
+/// The capacity hold of an undiscovered audit subject whose Work cannot fit its input bound.
+/// Discovery only adds to what that Work reads (selected owners beside the direct links) and to
+/// its context (queries where there were none), so it would stay over its bound and its
+/// discovery call is not spent. The Work is planned in memory under the partition a new Work
+/// takes, reading no stored Work: the one discovery leads to has another identity.
+#[cfg(unix)]
+fn undiscovered_audit_capacity(
+    root: &Path,
+    config: &lk_core::config::Config,
+    config_revision: &str,
+    candidate: &lk_graph::audit::AuditCandidate,
+    read: &lk_vault::ReadControl,
+) -> miette::Result<Option<AuditProcessingHold>> {
+    let prepared = resources::audit_candidate_controlled(root, config, candidate, read)?
+        .read_as(resources::ContextReading::Semantic)?;
+    match Work::build_partitioned(
+        &prepared.resources,
+        &prepared.revision(config_revision)?,
+        prepared.context.clone(),
+        limits(config)?,
+        state::Partition::Inspection,
+    ) {
+        Ok(_) => Ok(None),
+        Err(error) if state::is_input_capacity(&error) => {
+            Ok(Some(AuditProcessingHold::Capacity(error.to_string())))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(unix)]
 pub(super) fn audit_processing_hold_controlled(
     root: &Path,
@@ -2823,7 +2853,10 @@ pub(super) fn audit_processing_hold_controlled(
             &json!({}),
             &json!({}),
         )?;
-        return Ok(binding.held(root)?.map(AuditProcessingHold::Action));
+        if let Some(reason) = binding.held(root)? {
+            return Ok(Some(AuditProcessingHold::Action(reason)));
+        }
+        return undiscovered_audit_capacity(root, config, config_revision, candidate, read);
     }
     if let Some(progress) = candidate
         .discovery
