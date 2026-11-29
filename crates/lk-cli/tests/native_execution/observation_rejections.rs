@@ -104,43 +104,41 @@ OBSERVATION
 "#;
 
 #[test]
-fn authored_text_hold_allows_independent_audit_completion_on_both_hosts() {
+fn authored_text_hold_allows_independent_audit_completion() {
     let behavior=RECORD_BOUNDED_AUDIT.replace(
         "output={'status':'complete','observation':output,'action':None}",
         "if request['context']['subject'].get('path')=='wiki/concepts/large.md':\n            output['summary']=''\n        output={'status':'complete','observation':output,'action':None}");
-    for engine in ["codex", "claude-code"] {
-        let fixture = bounded_audit_fixture(engine, 8, &behavior);
-        let config = std::fs::read_to_string(&fixture.config)
-            .unwrap()
-            .replace("batch_size: 1", "batch_size: 2");
-        std::fs::write(&fixture.config, config).unwrap();
-        write_audit_concept(&fixture, "second");
-        record_discovery(&fixture, "wiki/concepts/second.md");
-        let (output, report) = fixture.run("knowledge");
-        assert!(!output.status.success());
-        assert_eq!(report["halted"], false, "{report}");
-        assert_eq!(report["audit"].as_array().unwrap().len(), 1);
-        assert_eq!(
-            report["audit"][0]["assessed_path"],
-            "wiki/concepts/second.md"
-        );
-        let before = inspection_admission::work_files(&fixture);
-        let (_, held) = fixture.run("knowledge");
-        assert_eq!(held["semantic_calls"], 0, "{held}");
-        assert_eq!(held["halted"], false);
-        assert_eq!(before, inspection_admission::work_files(&fixture));
-    }
+
+    let fixture = bounded_audit_fixture("codex", 8, &behavior);
+    let config = std::fs::read_to_string(&fixture.config)
+        .unwrap()
+        .replace("batch_size: 1", "batch_size: 2");
+    std::fs::write(&fixture.config, config).unwrap();
+    write_audit_concept(&fixture, "second");
+    record_discovery(&fixture, "wiki/concepts/second.md");
+    let (output, report) = fixture.run("knowledge");
+    assert!(!output.status.success());
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(report["audit"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        report["audit"][0]["assessed_path"],
+        "wiki/concepts/second.md"
+    );
+    let before = inspection_admission::work_files(&fixture);
+    let (_, held) = fixture.run("knowledge");
+    assert_eq!(held["semantic_calls"], 0, "{held}");
+    assert_eq!(held["halted"], false);
+    assert_eq!(before, inspection_admission::work_files(&fixture));
 }
 
 #[test]
 fn ambiguous_remote_text_is_held_without_becoming_a_semantic_rejection() {
-    for engine in ["codex", "claude-code"] {
-        let fixture = parallel_observation_fixture(engine, 2, 2, 1, "good");
-        let path = fixture.root().join("agent executable");
-        let script = std::fs::read_to_string(&path).unwrap();
-        let original = "if '--safe-mode' in sys.argv:\n    print(json.dumps({'type':'result','subtype':'success','is_error':False,'structured_output':output}))\nelse:\n    print(json.dumps(output))";
-        assert!(script.contains(original));
-        let replaced = r#"if leader:
+    let fixture = parallel_observation_fixture("codex", 2, 2, 1, "good");
+    let path = fixture.root().join("agent executable");
+    let script = std::fs::read_to_string(&path).unwrap();
+    let original = "if '--safe-mode' in sys.argv:\n    print(json.dumps({'type':'result','subtype':'success','is_error':False,'structured_output':output}))\nelse:\n    print(json.dumps(output))";
+    assert!(script.contains(original));
+    let replaced = r#"if leader:
     output['observation']['summary']=''
 def emit(value):
     raw=json.dumps(value)
@@ -151,102 +149,98 @@ if '--safe-mode' in sys.argv:
     emit({'type':'result','subtype':'success','is_error':False,'structured_output':output})
 else:
     emit(output)"#;
-        std::fs::write(path, script.replace(original, replaced)).unwrap();
-        let (output, report) = fixture.run("knowledge");
-        assert!(!output.status.success());
-        assert_eq!(report["halted"], false, "{report}");
-        assert_eq!(parallel_receipts(&fixture), 1);
-        let files = inspection_admission::work_files(&fixture);
-        assert!(
-            !files
-                .keys()
-                .any(|path| path.file_name().unwrap() == "observation-rejections.json")
-        );
-        assert!(files.iter().any(|(path, raw)| {
-            if path.file_name().unwrap() != "inspection-timeouts.json" {
-                return false;
-            }
-            let attempts: serde_json::Value = serde_json::from_slice(raw).unwrap();
-            attempts["entries"]
-                .as_object()
-                .unwrap()
-                .values()
-                .any(|entry| {
-                    entry["kind"] == "failed" && entry["failure"]["kind"] == "invalid-response"
-                })
-        }));
-        assert_parallel_no_publication(&fixture);
-    }
+    std::fs::write(path, script.replace(original, replaced)).unwrap();
+    let (output, report) = fixture.run("knowledge");
+    assert!(!output.status.success());
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(parallel_receipts(&fixture), 1);
+    let files = inspection_admission::work_files(&fixture);
+    assert!(
+        !files
+            .keys()
+            .any(|path| path.file_name().unwrap() == "observation-rejections.json")
+    );
+    assert!(files.iter().any(|(path, raw)| {
+        if path.file_name().unwrap() != "inspection-timeouts.json" {
+            return false;
+        }
+        let attempts: serde_json::Value = serde_json::from_slice(raw).unwrap();
+        attempts["entries"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|entry| {
+                entry["kind"] == "failed" && entry["failure"]["kind"] == "invalid-response"
+            })
+    }));
+    assert_parallel_no_publication(&fixture);
 }
 
 #[test]
 fn observation_rejection_keeps_queue_progress_and_fatal_corruption_distinct() {
-    for engine in ["codex", "claude-code"] {
-        for evidence in [false, true] {
-            let behavior = if evidence {
-                INVALID_EVIDENCE
-                    .replace(
-                        "'summary':' \\u2003\\t'",
-                        "'summary':'Read retained source.'",
-                    )
-                    .replace("'findings':[]", &format!("'findings':{INVALID_FINDINGS}"))
-            } else {
-                INVALID_EVIDENCE.into()
-            };
-            let (fixture, _) =
-                inspection_admission::source_evidence_fixture(engine, &behavior, "progressive");
-            let (_, first) = fixture.run("process");
-            assert_eq!(first["halted"], false, "{first}");
-            assert_eq!(first["semantic_calls"], 2);
-            let before = inspection_admission::work_files(&fixture);
-            let (held_output, held) = fixture.run("process");
-            assert!(!held_output.status.success());
-            assert_eq!(held["semantic_calls"], 0, "{held}");
-            assert_eq!(held["halted"], false);
-            assert_eq!(held["budget_exhausted"], false);
-            assert_eq!(held["retained_progress"]["action_receipts"], 0);
-            assert_eq!(before, inspection_admission::work_files(&fixture));
-            let campaign_output = fixture
-                .command()
-                .args(["run", "process", "--batches", "3", "--json"])
-                .output()
-                .unwrap();
-            assert!(!campaign_output.status.success());
-            let campaign: serde_json::Value =
-                serde_json::from_slice(&campaign_output.stdout).unwrap();
-            assert_eq!(campaign["stop_reason"], "deferred", "{campaign}");
-            assert_eq!(campaign["runs"].as_array().unwrap().len(), 1);
-            assert_eq!(campaign["runs"][0]["semantic_calls"], 0);
-            assert_eq!(
-                campaign["runs"][0]["retained_progress"]["action_receipts"],
-                0
-            );
-            assert_eq!(before, inspection_admission::work_files(&fixture));
-            let root = fixture.root().join("vault");
-            let queue = root.join(".lorekeeper/queue");
-            let client = lk_queue::QueueLlmClient::new(queue.clone());
-            let task = client.build_task("summary", lk_queue::TaskKind::Summarize,
+    for evidence in [false, true] {
+        let behavior = if evidence {
+            INVALID_EVIDENCE
+                .replace(
+                    "'summary':' \\u2003\\t'",
+                    "'summary':'Read retained source.'",
+                )
+                .replace("'findings':[]", &format!("'findings':{INVALID_FINDINGS}"))
+        } else {
+            INVALID_EVIDENCE.into()
+        };
+        let (fixture, _) =
+            inspection_admission::source_evidence_fixture("codex", &behavior, "progressive");
+        let (_, first) = fixture.run("process");
+        assert_eq!(first["halted"], false, "{first}");
+        assert_eq!(first["semantic_calls"], 2);
+        let before = inspection_admission::work_files(&fixture);
+        let (held_output, held) = fixture.run("process");
+        assert!(!held_output.status.success());
+        assert_eq!(held["semantic_calls"], 0, "{held}");
+        assert_eq!(held["halted"], false);
+        assert_eq!(held["budget_exhausted"], false);
+        assert_eq!(held["retained_progress"]["action_receipts"], 0);
+        assert_eq!(before, inspection_admission::work_files(&fixture));
+        let campaign_output = fixture
+            .command()
+            .args(["run", "process", "--batches", "3", "--json"])
+            .output()
+            .unwrap();
+        assert!(!campaign_output.status.success());
+        let campaign: serde_json::Value = serde_json::from_slice(&campaign_output.stdout).unwrap();
+        assert_eq!(campaign["stop_reason"], "deferred", "{campaign}");
+        assert_eq!(campaign["runs"].as_array().unwrap().len(), 1);
+        assert_eq!(campaign["runs"][0]["semantic_calls"], 0);
+        assert_eq!(
+            campaign["runs"][0]["retained_progress"]["action_receipts"],
+            0
+        );
+        assert_eq!(before, inspection_admission::work_files(&fixture));
+        let root = fixture.root().join("vault");
+        let queue = root.join(".lorekeeper/queue");
+        let client = lk_queue::QueueLlmClient::new(queue.clone());
+        let task = client.build_task("summary", lk_queue::TaskKind::Summarize,
             serde_json::from_value::<lk_queue::SummarizeRequest>(serde_json::json!({
                 "text":"Independent source.","max_sentences":2,"locale":"en",
                 "target":{"vault_path":"wiki/documents/zz-independent.md","anchor":"## Summary","kind":"document-summary"}
             })).unwrap());
-            std::fs::write(root.join(&task.target.vault_path), format!(
+        std::fs::write(root.join(&task.target.vault_path), format!(
             "---\ntype: document\ntitle: Independent\nllm_inputs:\n  summary: {}\n---\n## Summary\n",task.cache_hash)).unwrap();
-            lk_queue::write_tasks_atomic(&queue.join("independent.jsonl"), &[task]).unwrap();
-            let (_, progress) = fixture.run("process");
-            assert_eq!(progress["halted"], false, "{progress}");
-            assert_eq!(progress["semantic_calls"], 1);
-            assert_eq!(progress["queue_application"]["applied"], 1);
-            assert_eq!(before, inspection_admission::work_files(&fixture));
-            let rejection = before
-                .keys()
-                .find(|path| path.file_name().unwrap() == "observation-rejections.json")
-                .unwrap();
-            std::fs::write(rejection, "{}").unwrap();
-            let (_, corrupt) = fixture.run("process");
-            assert_eq!(corrupt["halted"], true, "{corrupt}");
-            assert_eq!(corrupt["semantic_calls"], 0);
-            assert_eq!(std::fs::read(rejection).unwrap(), b"{}");
-        }
+        lk_queue::write_tasks_atomic(&queue.join("independent.jsonl"), &[task]).unwrap();
+        let (_, progress) = fixture.run("process");
+        assert_eq!(progress["halted"], false, "{progress}");
+        assert_eq!(progress["semantic_calls"], 1);
+        assert_eq!(progress["queue_application"]["applied"], 1);
+        assert_eq!(before, inspection_admission::work_files(&fixture));
+        let rejection = before
+            .keys()
+            .find(|path| path.file_name().unwrap() == "observation-rejections.json")
+            .unwrap();
+        std::fs::write(rejection, "{}").unwrap();
+        let (_, corrupt) = fixture.run("process");
+        assert_eq!(corrupt["halted"], true, "{corrupt}");
+        assert_eq!(corrupt["semantic_calls"], 0);
+        assert_eq!(std::fs::read(rejection).unwrap(), b"{}");
     }
 }

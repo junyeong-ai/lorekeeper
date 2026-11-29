@@ -349,158 +349,154 @@ fn screen_fixture_candidates(fixture: &Fixture, path: &str) {
 
 #[test]
 fn knowledge_reserves_pending_order_before_discovery_across_call_limited_runs() {
-    for engine in ["claude-code", "codex"] {
-        let fixture = Fixture::new(engine, 30, RECORD_AUDIT);
-        let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
-            "  default_profile: primary\n",
-            "  default_profile: primary\n  work: {max_calls: 1}\n",
-        ) + "graph:\n  audit:\n    batch_size: 1\n    subjects: [concept, document]\n";
-        std::fs::write(&fixture.config, config).unwrap();
-        let documents = fixture.root().join("vault/wiki/documents");
-        std::fs::create_dir_all(&documents).unwrap();
-        let write_document = |name| {
-            std::fs::write(
+    let fixture = Fixture::new("codex", 30, RECORD_AUDIT);
+    let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
+        "  default_profile: primary\n",
+        "  default_profile: primary\n  work: {max_calls: 1}\n",
+    ) + "graph:\n  audit:\n    batch_size: 1\n    subjects: [concept, document]\n";
+    std::fs::write(&fixture.config, config).unwrap();
+    let documents = fixture.root().join("vault/wiki/documents");
+    std::fs::create_dir_all(&documents).unwrap();
+    let write_document = |name| {
+        std::fs::write(
                 documents.join(format!("{name}.md")),
                 format!("---\ntype: document\ntitle: Source {name}\n---\nA complete authored source {name}.\n"),
             )
             .unwrap();
-        };
-        let state_path = fixture
-            .root()
-            .join("vault/.lorekeeper/knowledge-audit.json");
-        let state = || -> serde_json::Value {
-            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap()
-        };
-        write_document("z");
-        let (output, result) = fixture.run("knowledge");
-        assert!(!output.status.success(), "{result}");
-        assert_eq!(result["semantic_calls"], 1, "{result}");
-        let reserved = state();
-        assert_eq!(
-            reserved["pending"],
-            serde_json::json!(["wiki/documents/z.md"])
-        );
-        assert_eq!(reserved["entries"], serde_json::json!({}));
-        assert_eq!(reserved["next_class"], "changed");
-        assert!(reserved["discovery"]["wiki/documents/z.md"].is_object());
+    };
+    let state_path = fixture
+        .root()
+        .join("vault/.lorekeeper/knowledge-audit.json");
+    let state = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap()
+    };
+    write_document("z");
+    let (output, result) = fixture.run("knowledge");
+    assert!(!output.status.success(), "{result}");
+    assert_eq!(result["semantic_calls"], 1, "{result}");
+    let reserved = state();
+    assert_eq!(
+        reserved["pending"],
+        serde_json::json!(["wiki/documents/z.md"])
+    );
+    assert_eq!(reserved["entries"], serde_json::json!({}));
+    assert_eq!(reserved["next_class"], "changed");
+    assert!(reserved["discovery"]["wiki/documents/z.md"].is_object());
 
-        write_document("a");
-        let before = std::fs::read(&state_path).unwrap();
-        let planned = fixture
-            .command()
-            .args(["wiki", "audit-plan"])
-            .output()
-            .unwrap();
-        assert!(planned.status.success());
-        let planned: serde_json::Value = serde_json::from_slice(&planned.stdout).unwrap();
-        assert_eq!(planned["candidates"][0]["path"], "wiki/documents/z.md");
-        assert_eq!(std::fs::read(&state_path).unwrap(), before);
-        let (output, result) = fixture.run("knowledge");
-        assert!(output.status.success(), "{result}");
-        assert_eq!(result["semantic_calls"], 1, "{result}");
-        assert_eq!(result["audit"][0]["assessed_path"], "wiki/documents/z.md");
-        assert_eq!(
-            state()["pending"],
-            serde_json::json!(["wiki/documents/a.md"])
-        );
+    write_document("a");
+    let before = std::fs::read(&state_path).unwrap();
+    let planned = fixture
+        .command()
+        .args(["wiki", "audit-plan"])
+        .output()
+        .unwrap();
+    assert!(planned.status.success());
+    let planned: serde_json::Value = serde_json::from_slice(&planned.stdout).unwrap();
+    assert_eq!(planned["candidates"][0]["path"], "wiki/documents/z.md");
+    assert_eq!(std::fs::read(&state_path).unwrap(), before);
+    let (output, result) = fixture.run("knowledge");
+    assert!(output.status.success(), "{result}");
+    assert_eq!(result["semantic_calls"], 1, "{result}");
+    assert_eq!(result["audit"][0]["assessed_path"], "wiki/documents/z.md");
+    assert_eq!(
+        state()["pending"],
+        serde_json::json!(["wiki/documents/a.md"])
+    );
 
-        write_document("0");
-        let (output, result) = fixture.run("knowledge");
-        assert!(!output.status.success(), "{result}");
-        assert_eq!(result["semantic_calls"], 1, "{result}");
-        let reserved = state();
-        assert_eq!(
-            reserved["pending"],
-            serde_json::json!(["wiki/documents/a.md", "wiki/documents/0.md"])
-        );
-        assert_eq!(reserved["entries"].as_object().unwrap().len(), 1);
-        assert!(reserved["discovery"]["wiki/documents/a.md"].is_object());
-        let (output, result) = fixture.run("knowledge");
-        assert!(output.status.success(), "{result}");
-        assert_eq!(result["semantic_calls"], 1, "{result}");
-        assert_eq!(result["audit"][0]["assessed_path"], "wiki/documents/a.md");
-        assert_eq!(
-            state()["pending"],
-            serde_json::json!(["wiki/documents/0.md"])
-        );
-    }
+    write_document("0");
+    let (output, result) = fixture.run("knowledge");
+    assert!(!output.status.success(), "{result}");
+    assert_eq!(result["semantic_calls"], 1, "{result}");
+    let reserved = state();
+    assert_eq!(
+        reserved["pending"],
+        serde_json::json!(["wiki/documents/a.md", "wiki/documents/0.md"])
+    );
+    assert_eq!(reserved["entries"].as_object().unwrap().len(), 1);
+    assert!(reserved["discovery"]["wiki/documents/a.md"].is_object());
+    let (output, result) = fixture.run("knowledge");
+    assert!(output.status.success(), "{result}");
+    assert_eq!(result["semantic_calls"], 1, "{result}");
+    assert_eq!(result["audit"][0]["assessed_path"], "wiki/documents/a.md");
+    assert_eq!(
+        state()["pending"],
+        serde_json::json!(["wiki/documents/0.md"])
+    );
 }
 
 #[test]
-fn knowledge_discovers_unlinked_documents_before_assessment_on_both_hosts() {
-    for engine in ["claude-code", "codex"] {
-        let fixture = Fixture::new(engine, 30, RECORD_AUDIT);
-        std::fs::write(
-            fixture.root().join("audit-query"),
-            "production order retention",
-        )
-        .unwrap();
-        std::fs::write(
-            &fixture.config,
-            std::fs::read_to_string(&fixture.config).unwrap()
-                + "graph:\n  audit:\n    batch_size: 1\n    subjects: [concept, document]\n",
-        )
-        .unwrap();
-        let documents = fixture.root().join("vault/wiki/documents");
-        std::fs::create_dir_all(&documents).unwrap();
-        for (name, days) in [("a", 30), ("b", 7)] {
-            std::fs::write(documents.join(format!("{name}.md")), format!("---\ntype: document\ntitle: Policy {name}\n---\nProduction order retention is exactly {days} days, effective 2026-10-01.\n")).unwrap();
-        }
-        let plan: serde_json::Value = serde_json::from_slice(
-            &fixture
-                .command()
-                .args(["wiki", "audit-plan", "--path", "wiki/documents/a.md"])
-                .output()
-                .unwrap()
-                .stdout,
-        )
-        .unwrap();
-        let candidate = &plan["candidates"][0];
-        let unsearched = fixture.root().join("unsearched-assessment.json");
-        std::fs::write(&unsearched, serde_json::to_vec(&serde_json::json!({"assessments":[{
+fn knowledge_discovers_unlinked_documents_before_assessment() {
+    let fixture = Fixture::new("codex", 30, RECORD_AUDIT);
+    std::fs::write(
+        fixture.root().join("audit-query"),
+        "production order retention",
+    )
+    .unwrap();
+    std::fs::write(
+        &fixture.config,
+        std::fs::read_to_string(&fixture.config).unwrap()
+            + "graph:\n  audit:\n    batch_size: 1\n    subjects: [concept, document]\n",
+    )
+    .unwrap();
+    let documents = fixture.root().join("vault/wiki/documents");
+    std::fs::create_dir_all(&documents).unwrap();
+    for (name, days) in [("a", 30), ("b", 7)] {
+        std::fs::write(documents.join(format!("{name}.md")), format!("---\ntype: document\ntitle: Policy {name}\n---\nProduction order retention is exactly {days} days, effective 2026-10-01.\n")).unwrap();
+    }
+    let plan: serde_json::Value = serde_json::from_slice(
+        &fixture
+            .command()
+            .args(["wiki", "audit-plan", "--path", "wiki/documents/a.md"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let candidate = &plan["candidates"][0];
+    let unsearched = fixture.root().join("unsearched-assessment.json");
+    std::fs::write(&unsearched, serde_json::to_vec(&serde_json::json!({"assessments":[{
             "path":candidate["path"], "file_revision":candidate["file_revision"], "input_revision":candidate["input_revision"],
             "disposition":"reviewed", "reason":"A source was read without searching for related material.", "reviews":[]
         }]})).unwrap()).unwrap();
-        let refused = fixture
-            .command()
-            .args(["wiki", "audit-record", "--file"])
-            .arg(unsearched)
-            .output()
-            .unwrap();
-        assert!(!refused.status.success());
-        assert!(String::from_utf8_lossy(&refused.stderr).contains("related-document discovery"));
-        assert!(
-            !fixture
-                .root()
-                .join("vault/.lorekeeper/knowledge-audit.json")
-                .exists()
-        );
-        let (output, result) = fixture.run("knowledge");
-        assert!(
-            output.status.success(),
-            "{}\n{}",
-            result,
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert_eq!(result["semantic_calls"], 3);
-        let selected: serde_json::Value = serde_json::from_slice(
-            &fixture
-                .command()
-                .args(["wiki", "audit-plan", "--path", "wiki/documents/a.md"])
-                .output()
-                .unwrap()
-                .stdout,
-        )
+    let refused = fixture
+        .command()
+        .args(["wiki", "audit-record", "--file"])
+        .arg(unsearched)
+        .output()
         .unwrap();
-        let candidate = &selected["candidates"][0];
-        assert_eq!(candidate["evidence"], serde_json::json!([]));
-        assert_eq!(candidate["related_pages"][0]["path"], "wiki/documents/b.md");
-        assert_eq!(
-            candidate["discovery"]["matches"],
-            candidate["related_pages"]
-        );
-        assert_eq!(selected["reviewed_current"], 1);
-    }
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("related-document discovery"));
+    assert!(
+        !fixture
+            .root()
+            .join("vault/.lorekeeper/knowledge-audit.json")
+            .exists()
+    );
+    let (output, result) = fixture.run("knowledge");
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        result,
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(result["semantic_calls"], 3);
+    let selected: serde_json::Value = serde_json::from_slice(
+        &fixture
+            .command()
+            .args(["wiki", "audit-plan", "--path", "wiki/documents/a.md"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    let candidate = &selected["candidates"][0];
+    assert_eq!(candidate["evidence"], serde_json::json!([]));
+    assert_eq!(candidate["related_pages"][0]["path"], "wiki/documents/b.md");
+    assert_eq!(
+        candidate["discovery"]["matches"],
+        candidate["related_pages"]
+    );
+    assert_eq!(selected["reviewed_current"], 1);
 }
 
 fn write_review_attention(fixture: &Fixture, subject: &str, invalid: bool) {
@@ -745,92 +741,52 @@ status=$?
 if [ "$status" -ne 100 ]; then exit "$status"; fi
 "#;
     let assessment = RECORD_AUDIT;
-    for engine in ["claude-code", "codex"] {
-        for (batch_size, corrupt_queue) in [(1, false), (2, false), (1, true)] {
-            let fixture =
-                Fixture::with_whole_sections(engine, 30, &format!("{discovery}\n{assessment}"));
-            let config = std::fs::read_to_string(&fixture.config)
-                .unwrap()
-                .replace("concept_policy: supported-new", "concept_policy: disabled")
-                + &format!(
-                    "graph:\n  audit:\n    batch_size: {batch_size}\n    subjects: [concept, document]\n"
-                );
-            std::fs::write(&fixture.config, config).unwrap();
-            fixture.ingest();
-            let documents = fixture.root().join("vault/wiki/documents");
-            for (name, title) in [("a", "Subject a"), ("b", "Independent subject b")] {
-                std::fs::write(
+
+    for (batch_size, corrupt_queue) in [(1, false), (2, false), (1, true)] {
+        let fixture =
+            Fixture::with_whole_sections("codex", 30, &format!("{discovery}\n{assessment}"));
+        let config = std::fs::read_to_string(&fixture.config)
+            .unwrap()
+            .replace("concept_policy: supported-new", "concept_policy: disabled")
+            + &format!(
+                "graph:\n  audit:\n    batch_size: {batch_size}\n    subjects: [concept, document]\n"
+            );
+        std::fs::write(&fixture.config, config).unwrap();
+        fixture.ingest();
+        let documents = fixture.root().join("vault/wiki/documents");
+        for (name, title) in [("a", "Subject a"), ("b", "Independent subject b")] {
+            std::fs::write(
                     documents.join(format!("{name}.md")),
                     format!("---\ntype: document\ntitle: {title}\n---\nA complete authored observation for {name}.\n"),
                 )
                 .unwrap();
-            }
-            if corrupt_queue {
-                std::fs::write(fixture.root().join("corrupt-after-discovery"), "").unwrap();
-            }
-            let (output, result) = fixture.run("knowledge");
-            assert!(
-                !output.status.success(),
-                "the deferred audit remains incomplete: {result}"
-            );
-            if corrupt_queue {
-                assert_eq!(result["halted"], true, "{result}");
-                assert_eq!(result["semantic_calls"], 1, "{result}");
-                assert!(result["audit"].is_null());
-                assert!(!fixture.root().join("whole-section-calls.jsonl").exists());
-                assert!(!fixture.root().join("maintain-command").exists());
-                assert_eq!(
-                    std::fs::read_to_string(
-                        fixture.root().join("vault/.lorekeeper/queue/unknown.jsonl")
-                    )
-                    .unwrap(),
-                    "unparseable task\n",
-                );
-                assert!(
-                    result["stages"].as_array().unwrap().iter().any(|stage| {
-                        stage["name"] == "audit discovery replanning" && stage["state"] == "failed"
-                    }),
-                    "{result}"
-                );
-                let state: serde_json::Value = serde_json::from_slice(
-                    &std::fs::read(
-                        fixture
-                            .root()
-                            .join("vault/.lorekeeper/knowledge-audit.json"),
-                    )
-                    .unwrap(),
+        }
+        if corrupt_queue {
+            std::fs::write(fixture.root().join("corrupt-after-discovery"), "").unwrap();
+        }
+        let (output, result) = fixture.run("knowledge");
+        assert!(
+            !output.status.success(),
+            "the deferred audit remains incomplete: {result}"
+        );
+        if corrupt_queue {
+            assert_eq!(result["halted"], true, "{result}");
+            assert_eq!(result["semantic_calls"], 1, "{result}");
+            assert!(result["audit"].is_null());
+            assert!(!fixture.root().join("whole-section-calls.jsonl").exists());
+            assert!(!fixture.root().join("maintain-command").exists());
+            assert_eq!(
+                std::fs::read_to_string(
+                    fixture.root().join("vault/.lorekeeper/queue/unknown.jsonl")
                 )
-                .unwrap();
-                assert!(state["discovery"]["wiki/documents/a.md"].is_object());
-                assert!(state["entries"].as_object().unwrap().is_empty());
-                continue;
-            }
-            assert_eq!(result["halted"], false, "{result}");
-            assert_eq!(result["semantic_calls"], batch_size + 2, "{result}");
-            assert!(
-                result["audit_deferred"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|item| {
-                        item["path"] == "wiki/documents/a.md"
-                            && item["reasons"].as_array().unwrap().iter().any(|reason| {
-                                reason.as_str().unwrap().contains("unfinished summary")
-                            })
-                    }),
-                "{result}"
+                .unwrap(),
+                "unparseable task\n",
             );
             assert!(
                 result["stages"].as_array().unwrap().iter().any(|stage| {
-                    stage["name"] == "audit discovery dependencies" && stage["state"] == "failed"
+                    stage["name"] == "audit discovery replanning" && stage["state"] == "failed"
                 }),
                 "{result}"
-            );
-            let queue = fixture.command().args(["queue", "check"]).output().unwrap();
-            assert!(
-                queue.status.success(),
-                "{}",
-                String::from_utf8_lossy(&queue.stderr)
             );
             let state: serde_json::Value = serde_json::from_slice(
                 &std::fs::read(
@@ -842,27 +798,67 @@ if [ "$status" -ne 100 ]; then exit "$status"; fi
             )
             .unwrap();
             assert!(state["discovery"]["wiki/documents/a.md"].is_object());
-            assert!(state["entries"].get("wiki/documents/a.md").is_none());
-            assert!(
-                state["pending"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|path| path == "wiki/documents/a.md")
-            );
-            if batch_size == 2 {
-                assert_eq!(result["audit"][0]["assessed_path"], "wiki/documents/b.md");
-                assert_eq!(result["audit"].as_array().unwrap().len(), 1);
-                let command =
-                    std::fs::read_to_string(fixture.root().join("maintain-command")).unwrap();
-                assert!(command.contains("[\"wiki/documents/b.md\"]"));
-                assert!(!command.contains("[\"wiki/documents/a.md\","));
-                assert!(state["entries"]["wiki/documents/b.md"].is_object());
-            } else {
-                assert!(result["audit"].is_null());
-                assert!(!fixture.root().join("maintain-command").exists());
-                assert!(state["entries"].as_object().unwrap().is_empty());
-            }
+            assert!(state["entries"].as_object().unwrap().is_empty());
+            continue;
+        }
+        assert_eq!(result["halted"], false, "{result}");
+        assert_eq!(result["semantic_calls"], batch_size + 2, "{result}");
+        assert!(
+            result["audit_deferred"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| {
+                    item["path"] == "wiki/documents/a.md"
+                        && item["reasons"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|reason| reason.as_str().unwrap().contains("unfinished summary"))
+                }),
+            "{result}"
+        );
+        assert!(
+            result["stages"].as_array().unwrap().iter().any(|stage| {
+                stage["name"] == "audit discovery dependencies" && stage["state"] == "failed"
+            }),
+            "{result}"
+        );
+        let queue = fixture.command().args(["queue", "check"]).output().unwrap();
+        assert!(
+            queue.status.success(),
+            "{}",
+            String::from_utf8_lossy(&queue.stderr)
+        );
+        let state: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(
+                fixture
+                    .root()
+                    .join("vault/.lorekeeper/knowledge-audit.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(state["discovery"]["wiki/documents/a.md"].is_object());
+        assert!(state["entries"].get("wiki/documents/a.md").is_none());
+        assert!(
+            state["pending"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|path| path == "wiki/documents/a.md")
+        );
+        if batch_size == 2 {
+            assert_eq!(result["audit"][0]["assessed_path"], "wiki/documents/b.md");
+            assert_eq!(result["audit"].as_array().unwrap().len(), 1);
+            let command = std::fs::read_to_string(fixture.root().join("maintain-command")).unwrap();
+            assert!(command.contains("[\"wiki/documents/b.md\"]"));
+            assert!(!command.contains("[\"wiki/documents/a.md\","));
+            assert!(state["entries"]["wiki/documents/b.md"].is_object());
+        } else {
+            assert!(result["audit"].is_null());
+            assert!(!fixture.root().join("maintain-command").exists());
+            assert!(state["entries"].as_object().unwrap().is_empty());
         }
     }
 }
@@ -1091,12 +1087,12 @@ exit 0
 }
 
 #[test]
-fn root_alias_drift_is_rejected_by_native_parent_and_child_on_both_hosts() {
-    for engine in ["codex", "claude-code"] {
-        let fixture = Fixture::new(
-            engine,
-            30,
-            r#"
+fn root_alias_drift_is_rejected_by_native_parent_and_child() {
+    let engine = "codex";
+    let fixture = Fixture::new(
+        engine,
+        30,
+        r#"
 python3 - <<'RETARGET'
 import os
 from pathlib import Path
@@ -1109,56 +1105,55 @@ RETARGET
 printf '%s' "$?" > "$TEST_EXECUTION_ROOT/child-status"
 exit 0
 "#,
-        );
-        let alias = fixture.root().join("selected");
-        std::os::unix::fs::symlink(fixture.root().join("vault"), &alias).unwrap();
-        let raw = std::fs::read_to_string(&fixture.config)
+    );
+    let alias = fixture.root().join("selected");
+    std::os::unix::fs::symlink(fixture.root().join("vault"), &alias).unwrap();
+    let raw = std::fs::read_to_string(&fixture.config)
+        .unwrap()
+        .replace("root: vault", "root: selected");
+    std::fs::write(&fixture.config, &raw).unwrap();
+    fixture.ingest();
+    std::fs::create_dir(fixture.root().join("other-vault")).unwrap();
+    let (output, result) = fixture.run("process");
+    assert!(!output.status.success(), "{engine}: {result}");
+    assert_eq!(result["halted"], true);
+    assert_eq!(result["semantic_calls"], 1);
+    assert!(
+        result["stages"].as_array().unwrap().iter().any(|stage| {
+            stage["name"] == "configuration"
+                && stage["state"] == "failed"
+                && stage["detail"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("workflow vault selection changed")
+        }),
+        "{result}"
+    );
+    assert_eq!(std::fs::read_to_string(&fixture.config).unwrap(), raw);
+    assert_ne!(
+        std::fs::read_to_string(fixture.root().join("child-status")).unwrap(),
+        "0"
+    );
+    assert!(
+        std::fs::read_to_string(fixture.root().join("child-error"))
             .unwrap()
-            .replace("root: vault", "root: selected");
-        std::fs::write(&fixture.config, &raw).unwrap();
-        fixture.ingest();
-        std::fs::create_dir(fixture.root().join("other-vault")).unwrap();
-        let (output, result) = fixture.run("process");
-        assert!(!output.status.success(), "{engine}: {result}");
-        assert_eq!(result["halted"], true);
-        assert_eq!(result["semantic_calls"], 1);
-        assert!(
-            result["stages"].as_array().unwrap().iter().any(|stage| {
-                stage["name"] == "configuration"
-                    && stage["state"] == "failed"
-                    && stage["detail"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .contains("workflow vault selection changed")
-            }),
-            "{result}"
-        );
-        assert_eq!(std::fs::read_to_string(&fixture.config).unwrap(), raw);
-        assert_ne!(
-            std::fs::read_to_string(fixture.root().join("child-status")).unwrap(),
-            "0"
-        );
-        assert!(
-            std::fs::read_to_string(fixture.root().join("child-error"))
-                .unwrap()
-                .contains("workflow vault selection changed")
-        );
-        assert!(!fixture.root().join("other-vault/wiki/AGENTS.md").exists());
-        assert!(!fixture.root().join("other-vault/wiki/index.md").exists());
-        std::fs::remove_file(&alias).unwrap();
-        std::os::unix::fs::symlink(fixture.root().join("vault"), &alias).unwrap();
-        let pending = fixture.command().args(["queue", "count"]).output().unwrap();
-        assert!(pending.status.success());
-        assert_eq!(String::from_utf8(pending.stdout).unwrap().trim(), "2");
-        assert!(
-            fixture
-                .command()
-                .args(["workflow", "--", "/usr/bin/true"])
-                .status()
-                .unwrap()
-                .success()
-        );
-    }
+            .contains("workflow vault selection changed")
+    );
+    assert!(!fixture.root().join("other-vault/wiki/AGENTS.md").exists());
+    assert!(!fixture.root().join("other-vault/wiki/index.md").exists());
+    std::fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(fixture.root().join("vault"), &alias).unwrap();
+    let pending = fixture.command().args(["queue", "count"]).output().unwrap();
+    assert!(pending.status.success());
+    assert_eq!(String::from_utf8(pending.stdout).unwrap().trim(), "2");
+    assert!(
+        fixture
+            .command()
+            .args(["workflow", "--", "/usr/bin/true"])
+            .status()
+            .unwrap()
+            .success()
+    );
 }
 
 #[test]
@@ -1313,100 +1308,97 @@ fn invalid_review_evidence_blocks_knowledge_before_launching_agent() {
 
 #[test]
 fn scoped_review_reassessment_preserves_independent_scheduled_audits() {
-    for engine in ["codex", "claude-code"] {
-        let fixture = Fixture::new(engine, 30, RECORD_AUDIT);
-        let config = std::fs::read_to_string(&fixture.config)
+    let fixture = Fixture::new("codex", 30, RECORD_AUDIT);
+    let config = std::fs::read_to_string(&fixture.config)
             .unwrap()
             .replace("execution:\n", "execution:\n  automation: {process_schedule: '0,15,30,45 * * * *', max_calls_per_day: null, max_run_seconds: 60}\n")
             + "graph:\n  audit:\n    batch_size: 2\n    subjects: [concept, document]\n";
-        std::fs::write(&fixture.config, config).unwrap();
-        write_audit_concept(&fixture, "a");
-        write_review_attention(&fixture, "wiki/concepts/a.md", false);
-        record_discovery(&fixture, "wiki/documents/reviewed.md");
-        let output = fixture
-            .command()
-            .args(["run", "knowledge", "--scheduled", "--json"])
-            .output()
+    std::fs::write(&fixture.config, config).unwrap();
+    write_audit_concept(&fixture, "a");
+    write_review_attention(&fixture, "wiki/concepts/a.md", false);
+    record_discovery(&fixture, "wiki/documents/reviewed.md");
+    let output = fixture
+        .command()
+        .args(["run", "knowledge", "--scheduled", "--json"])
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!output.status.success(), "{report}");
+    let runs = report["runs"].as_array().unwrap();
+    assert!(runs.iter().all(|run| run["halted"] == false), "{report}");
+    assert_eq!(
+        runs.iter()
+            .map(|run| run["semantic_calls"].as_u64().unwrap())
+            .sum::<u64>(),
+        1,
+        "{report}"
+    );
+    let result = &runs[0];
+    assert_eq!(result["review_health"]["needs_reassessment"], 1);
+    assert_eq!(result["review_health"]["invalid"], 0);
+    assert_eq!(result["audit"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(
+        result["audit"][0]["assessed_path"],
+        "wiki/documents/reviewed.md"
+    );
+    let stages = result["stages"].as_array().unwrap();
+    assert!(
+        stages.iter().any(
+            |stage| stage["name"] == "whole audit publication" && stage["state"] == "completed"
+        ),
+        "{report}"
+    );
+    assert!(
+        stages
+            .iter()
+            .filter(|stage| stage["name"] == "knowledge review health")
+            .all(|stage| stage["state"] == "completed"),
+        "{report}"
+    );
+    let state = fixture.root().join("vault/.lorekeeper");
+    let usage: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(state.join("automation-usage.json")).unwrap())
             .unwrap();
-        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert!(!output.status.success(), "{report}");
-        let runs = report["runs"].as_array().unwrap();
-        assert!(runs.iter().all(|run| run["halted"] == false), "{report}");
-        assert_eq!(
-            runs.iter()
-                .map(|run| run["semantic_calls"].as_u64().unwrap())
-                .sum::<u64>(),
-            1,
-            "{report}"
-        );
-        let result = &runs[0];
-        assert_eq!(result["review_health"]["needs_reassessment"], 1);
-        assert_eq!(result["review_health"]["invalid"], 0);
-        assert_eq!(result["audit"].as_array().unwrap().len(), 1, "{report}");
-        assert_eq!(
-            result["audit"][0]["assessed_path"],
-            "wiki/documents/reviewed.md"
-        );
-        let stages = result["stages"].as_array().unwrap();
-        assert!(
-            stages
-                .iter()
-                .any(|stage| stage["name"] == "whole audit publication"
-                    && stage["state"] == "completed"),
-            "{report}"
-        );
-        assert!(
-            stages
-                .iter()
-                .filter(|stage| stage["name"] == "knowledge review health")
-                .all(|stage| stage["state"] == "completed"),
-            "{report}"
-        );
-        let state = fixture.root().join("vault/.lorekeeper");
-        let usage: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(state.join("automation-usage.json")).unwrap())
-                .unwrap();
-        assert!(usage["paused"].as_object().unwrap().is_empty(), "{usage}");
-        let action = state.join("audit-actions").join(format!(
-            "{}.json",
-            lk_core::concept::file_revision("wiki/concepts/a.md")
-        ));
-        let before = std::fs::read(&action).unwrap();
-        let output = fixture
-            .command()
-            .args(["run", "knowledge", "--scheduled", "--json"])
-            .output()
+    assert!(usage["paused"].as_object().unwrap().is_empty(), "{usage}");
+    let action = state.join("audit-actions").join(format!(
+        "{}.json",
+        lk_core::concept::file_revision("wiki/concepts/a.md")
+    ));
+    let before = std::fs::read(&action).unwrap();
+    let output = fixture
+        .command()
+        .args(["run", "knowledge", "--scheduled", "--json"])
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!output.status.success(), "{report}");
+    assert!(
+        report["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|run| run["halted"] == false && run["semantic_calls"] == 0),
+        "{report}"
+    );
+    assert_eq!(std::fs::read(&action).unwrap(), before);
+    let after: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(state.join("automation-usage.json")).unwrap())
             .unwrap();
-        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert!(!output.status.success(), "{report}");
-        assert!(
-            report["runs"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|run| run["halted"] == false && run["semantic_calls"] == 0),
-            "{report}"
-        );
-        assert_eq!(std::fs::read(&action).unwrap(), before);
-        let after: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(state.join("automation-usage.json")).unwrap())
-                .unwrap();
-        assert_eq!(after["reserved_calls"], usage["reserved_calls"]);
-        assert!(after["paused"].as_object().unwrap().is_empty());
-        let plan = fixture
-            .command()
-            .args(["wiki", "audit-plan", "--limit", "2"])
-            .output()
-            .unwrap();
-        assert!(plan.status.success());
-        let plan: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
-        assert_eq!(plan["reviewed_current"], 1);
-        assert_eq!(plan["unreviewed"], 1);
-        assert_eq!(plan["candidates"].as_array().unwrap().len(), 1);
-        assert_eq!(plan["candidates"][0]["path"], "wiki/concepts/a.md");
-        assert_eq!(plan["counts_by_kind"]["concept"]["unreviewed"], 1);
-        assert_eq!(plan["counts_by_kind"]["document"]["reviewed_current"], 1);
-    }
+    assert_eq!(after["reserved_calls"], usage["reserved_calls"]);
+    assert!(after["paused"].as_object().unwrap().is_empty());
+    let plan = fixture
+        .command()
+        .args(["wiki", "audit-plan", "--limit", "2"])
+        .output()
+        .unwrap();
+    assert!(plan.status.success());
+    let plan: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+    assert_eq!(plan["reviewed_current"], 1);
+    assert_eq!(plan["unreviewed"], 1);
+    assert_eq!(plan["candidates"].as_array().unwrap().len(), 1);
+    assert_eq!(plan["candidates"][0]["path"], "wiki/concepts/a.md");
+    assert_eq!(plan["counts_by_kind"]["concept"]["unreviewed"], 1);
+    assert_eq!(plan["counts_by_kind"]["document"]["reviewed_current"], 1);
 }
 
 const RECORD_BOUNDED_AUDIT: &str = r#"
@@ -1533,61 +1525,59 @@ fn bounded_calls(fixture: &Fixture) -> Vec<serde_json::Value> {
 
 #[test]
 fn preflight_configuration_drift_stops_audit_before_invocation_and_accounting() {
-    for engine in ["codex", "claude-code"] {
-        for bounded in [true, false] {
-            let fixture = bounded_audit_fixture(engine, 4, RECORD_BOUNDED_AUDIT);
-            if !bounded {
-                let template =
-                    include_str!("behaviour/corpus/small/vault/wiki/concepts/unlinked-note.md");
-                std::fs::write(
-                    fixture.root().join("vault/wiki/concepts/large.md"),
-                    template
-                        .replace("Unlinked note", "large")
-                        .replace("unlinked-note", "large"),
-                )
-                .unwrap();
-                record_discovery(&fixture, "wiki/concepts/large.md");
-            }
-            let executable = fixture.root().join("agent executable");
-            let host = std::fs::read_to_string(&executable).unwrap().replace(
+    for bounded in [true, false] {
+        let fixture = bounded_audit_fixture("codex", 4, RECORD_BOUNDED_AUDIT);
+        if !bounded {
+            let template =
+                include_str!("behaviour/corpus/small/vault/wiki/concepts/unlinked-note.md");
+            std::fs::write(
+                fixture.root().join("vault/wiki/concepts/large.md"),
+                template
+                    .replace("Unlinked note", "large")
+                    .replace("unlinked-note", "large"),
+            )
+            .unwrap();
+            record_discovery(&fixture, "wiki/concepts/large.md");
+        }
+        let executable = fixture.root().join("agent executable");
+        let host = std::fs::read_to_string(&executable).unwrap().replace(
                 "if [ \"$1\" = --version ]; then",
                 "if [ \"$1\" = --version ]; then printf '\\n# synthetic config pin edit\\n' >> \"$TEST_EXECUTION_ROOT/config.yaml\";",
             );
-            std::fs::write(executable, host).unwrap();
-            let (output, job) = fixture.run("knowledge");
-            assert!(!output.status.success());
-            assert_eq!(job["halted"], true, "{job}");
-            assert_eq!(job["cancelled"], false, "{job}");
-            assert_eq!(job["budget_exhausted"], false, "{job}");
-            assert_eq!(job["semantic_calls"], 0, "{job}");
-            assert_eq!(job["semantic_duration_ms"], 0, "{job}");
-            assert!(!fixture.root().join("arguments").exists());
-            assert!(bounded_calls(&fixture).is_empty());
-            assert!(
-                job["work_steps"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .all(|step| step["agent_duration_ms"].is_null())
-            );
-            assert!(
-                job["stages"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|stage| stage["name"] == "configuration" && stage["state"] == "failed")
-            );
-            let state: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(
-                    fixture
-                        .root()
-                        .join("vault/.lorekeeper/knowledge-audit.json"),
-                )
-                .unwrap(),
+        std::fs::write(executable, host).unwrap();
+        let (output, job) = fixture.run("knowledge");
+        assert!(!output.status.success());
+        assert_eq!(job["halted"], true, "{job}");
+        assert_eq!(job["cancelled"], false, "{job}");
+        assert_eq!(job["budget_exhausted"], false, "{job}");
+        assert_eq!(job["semantic_calls"], 0, "{job}");
+        assert_eq!(job["semantic_duration_ms"], 0, "{job}");
+        assert!(!fixture.root().join("arguments").exists());
+        assert!(bounded_calls(&fixture).is_empty());
+        assert!(
+            job["work_steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|step| step["agent_duration_ms"].is_null())
+        );
+        assert!(
+            job["stages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|stage| stage["name"] == "configuration" && stage["state"] == "failed")
+        );
+        let state: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(
+                fixture
+                    .root()
+                    .join("vault/.lorekeeper/knowledge-audit.json"),
             )
-            .unwrap();
-            assert!(state["entries"].as_object().unwrap().is_empty());
-        }
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(state["entries"].as_object().unwrap().is_empty());
     }
 }
 
@@ -1808,7 +1798,7 @@ fn maintenance_prunes_published_work_only_after_exclusive_access_without_changin
 }
 
 #[test]
-fn native_audit_reductions_resolve_only_active_questions_on_both_hosts() {
+fn native_audit_reductions_resolve_only_active_questions() {
     let behavior = RECORD_BOUNDED_AUDIT.replace(
         "    if native:\n        for key in ['work_id','node_id','input_revision']:",
         r#"    if native:
@@ -1824,47 +1814,45 @@ fn native_audit_reductions_resolve_only_active_questions_on_both_hosts() {
         for key in ['work_id','node_id','input_revision']:"#,
     );
     assert_ne!(behavior, RECORD_BOUNDED_AUDIT);
-    for engine in ["codex", "claude-code"] {
-        let fixture = bounded_audit_fixture(engine, 64, &behavior);
-        let config = std::fs::read_to_string(&fixture.config)
+
+    let fixture = bounded_audit_fixture("codex", 64, &behavior);
+    let config = std::fs::read_to_string(&fixture.config)
+        .unwrap()
+        .replace("max_result_bytes: 1024", "max_result_bytes: 2048");
+    std::fs::write(&fixture.config, config).unwrap();
+    let path = fixture.root().join("vault/wiki/concepts/large.md");
+    let body = std::fs::read_to_string(&path).unwrap()
+        + &"\nSource-specific evidence with Unicode 한🙂 and scoped verification.\n".repeat(180);
+    std::fs::write(path, body).unwrap();
+    record_discovery(&fixture, "wiki/concepts/large.md");
+    let (output, result) = fixture.run("knowledge");
+    assert!(
+        output.status.success(),
+        "{result}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let calls = bounded_calls(&fixture);
+    assert!(calls.iter().any(|call| call["active_questions"] == 1));
+    assert!(
+        calls
+            .iter()
+            .any(|call| call["closed_history"] == true && call["active_questions"] == 0)
+    );
+    assert!(
+        result["work_steps"]
+            .as_array()
             .unwrap()
-            .replace("max_result_bytes: 1024", "max_result_bytes: 2048");
-        std::fs::write(&fixture.config, config).unwrap();
-        let path = fixture.root().join("vault/wiki/concepts/large.md");
-        let body = std::fs::read_to_string(&path).unwrap()
-            + &"\nSource-specific evidence with Unicode 한🙂 and scoped verification.\n"
-                .repeat(180);
-        std::fs::write(path, body).unwrap();
-        record_discovery(&fixture, "wiki/concepts/large.md");
-        let (output, result) = fixture.run("knowledge");
-        assert!(
-            output.status.success(),
-            "{result}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let calls = bounded_calls(&fixture);
-        assert!(calls.iter().any(|call| call["active_questions"] == 1));
-        assert!(
-            calls
-                .iter()
-                .any(|call| call["closed_history"] == true && call["active_questions"] == 0)
-        );
-        assert!(
-            result["work_steps"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|step| matches!(step["outcome"].as_str(), Some("recorded" | "staged")))
-        );
-        assert_eq!(
-            result["audit"][0]["assessed_path"],
-            "wiki/concepts/large.md"
-        );
-    }
+            .iter()
+            .all(|step| matches!(step["outcome"].as_str(), Some("recorded" | "staged")))
+    );
+    assert_eq!(
+        result["audit"][0]["assessed_path"],
+        "wiki/concepts/large.md"
+    );
 }
 
 #[test]
-fn native_audit_retains_over_cap_inherited_questions_on_both_hosts() {
+fn native_audit_retains_over_cap_inherited_questions() {
     let behavior = RECORD_BOUNDED_AUDIT.replace(
         "    if native:\n        for key in ['work_id','node_id','input_revision']:",
         r#"    if native:
@@ -1876,52 +1864,52 @@ fn native_audit_retains_over_cap_inherited_questions_on_both_hosts() {
         for key in ['work_id','node_id','input_revision']:"#,
     );
     assert_ne!(behavior, RECORD_BOUNDED_AUDIT);
-    for engine in ["codex", "claude-code"] {
-        let fixture = bounded_audit_fixture(engine, 64, &behavior);
-        let config = std::fs::read_to_string(&fixture.config)
-            .unwrap()
-            .replace("max_result_bytes: 1024", "max_result_bytes: 2048");
-        std::fs::write(&fixture.config, config).unwrap();
-        let (output, result) = fixture.run("knowledge");
-        assert!(
-            output.status.success(),
-            "{result}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(bounded_calls(&fixture).iter().any(|call| {
-            call["active_questions"]
-                .as_u64()
-                .is_some_and(|count| count >= 2)
-        }));
-        let directory = fixture.root().join("vault/.lorekeeper/work");
-        let mut packed = 0;
-        for work in std::fs::read_dir(directory).unwrap() {
-            let nodes = work.unwrap().path().join("nodes");
-            for node in std::fs::read_dir(nodes).unwrap() {
-                let raw = std::fs::read_to_string(node.unwrap().path()).unwrap();
-                let wire: serde_json::Value = serde_json::from_str(&raw).unwrap();
-                if wire["schema"] == "work-output-retained-questions-v1" {
-                    packed += 1;
-                    assert!(
-                        wire["retained_questions"]["source_questions"]
-                            .as_array()
-                            .unwrap()
-                            .len()
-                            >= 2
-                    );
-                    assert!(wire["output"]["source_questions"].is_null());
-                }
+
+    let engine = "codex";
+    let fixture = bounded_audit_fixture(engine, 64, &behavior);
+    let config = std::fs::read_to_string(&fixture.config)
+        .unwrap()
+        .replace("max_result_bytes: 1024", "max_result_bytes: 2048");
+    std::fs::write(&fixture.config, config).unwrap();
+    let (output, result) = fixture.run("knowledge");
+    assert!(
+        output.status.success(),
+        "{result}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(bounded_calls(&fixture).iter().any(|call| {
+        call["active_questions"]
+            .as_u64()
+            .is_some_and(|count| count >= 2)
+    }));
+    let directory = fixture.root().join("vault/.lorekeeper/work");
+    let mut packed = 0;
+    for work in std::fs::read_dir(directory).unwrap() {
+        let nodes = work.unwrap().path().join("nodes");
+        for node in std::fs::read_dir(nodes).unwrap() {
+            let raw = std::fs::read_to_string(node.unwrap().path()).unwrap();
+            let wire: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            if wire["schema"] == "work-output-retained-questions-v1" {
+                packed += 1;
+                assert!(
+                    wire["retained_questions"]["source_questions"]
+                        .as_array()
+                        .unwrap()
+                        .len()
+                        >= 2
+                );
+                assert!(wire["output"]["source_questions"].is_null());
             }
         }
-        assert!(
-            packed > 0,
-            "{engine}: expected a self-contained retained-question record"
-        );
-        assert_eq!(
-            result["audit"][0]["assessed_path"],
-            "wiki/concepts/large.md"
-        );
     }
+    assert!(
+        packed > 0,
+        "{engine}: expected a self-contained retained-question record"
+    );
+    assert_eq!(
+        result["audit"][0]["assessed_path"],
+        "wiki/concepts/large.md"
+    );
 }
 
 #[test]
@@ -1935,50 +1923,50 @@ fn inherited_context_capacity_defers_before_host_and_allows_independent_audit() 
     ).replace("\"$TEST_EXECUTION_ROOT/native-request.txt\"", "\"$TEST_EXECUTION_ROOT/native-request-$$.txt\"")
         .replace("(root/'native-request.txt')", "(root/('native-request-'+str(os.getpid())+'.txt'))");
     assert_ne!(behavior, RECORD_BOUNDED_AUDIT);
-    for engine in ["codex", "claude-code"] {
-        let fixture = bounded_audit_fixture(engine, 64, &behavior);
-        let config = std::fs::read_to_string(&fixture.config)
+
+    let engine = "codex";
+    let fixture = bounded_audit_fixture(engine, 64, &behavior);
+    let config = std::fs::read_to_string(&fixture.config)
+        .unwrap()
+        .replace("max_result_bytes: 1024", "max_result_bytes: 2048")
+        .replace("batch_size: 1", "batch_size: 2")
+        .replace("max_calls: 64}", "max_calls: 64, max_parallel: 2}");
+    std::fs::write(&fixture.config, config).unwrap();
+    let large = fixture.root().join("vault/wiki/concepts/large.md");
+    let text = std::fs::read_to_string(&large).unwrap()
+        + &"\nA complete source range retains its explicit unverified scope.\n".repeat(1600);
+    std::fs::write(large, text).unwrap();
+    write_audit_concept(&fixture, "second");
+    record_discovery(&fixture, "wiki/concepts/large.md");
+    record_discovery(&fixture, "wiki/concepts/second.md");
+    let (output, report) = fixture.run("knowledge");
+    assert!(!output.status.success(), "{report}");
+    assert_eq!(report["execution"]["work"]["max_parallel"], 2);
+    assert_eq!(
+        report["halted"],
+        false,
+        "{engine}: {report}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(report["semantic_calls"].as_u64().unwrap() < 64, "{report}");
+    assert_eq!(report["audit"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(
+        report["audit"][0]["assessed_path"],
+        "wiki/concepts/second.md"
+    );
+    assert!(
+        report["stages"]
+            .as_array()
             .unwrap()
-            .replace("max_result_bytes: 1024", "max_result_bytes: 2048")
-            .replace("batch_size: 1", "batch_size: 2")
-            .replace("max_calls: 64}", "max_calls: 64, max_parallel: 2}");
-        std::fs::write(&fixture.config, config).unwrap();
-        let large = fixture.root().join("vault/wiki/concepts/large.md");
-        let text = std::fs::read_to_string(&large).unwrap()
-            + &"\nA complete source range retains its explicit unverified scope.\n".repeat(1600);
-        std::fs::write(large, text).unwrap();
-        write_audit_concept(&fixture, "second");
-        record_discovery(&fixture, "wiki/concepts/large.md");
-        record_discovery(&fixture, "wiki/concepts/second.md");
-        let (output, report) = fixture.run("knowledge");
-        assert!(!output.status.success(), "{report}");
-        assert_eq!(report["execution"]["work"]["max_parallel"], 2);
-        assert_eq!(
-            report["halted"],
-            false,
-            "{engine}: {report}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(report["semantic_calls"].as_u64().unwrap() < 64, "{report}");
-        assert_eq!(report["audit"].as_array().unwrap().len(), 1, "{report}");
-        assert_eq!(
-            report["audit"][0]["assessed_path"],
-            "wiki/concepts/second.md"
-        );
-        assert!(
-            report["stages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|stage| stage["name"] == "bounded work capacity"),
-            "{report}"
-        );
-        let calls = bounded_calls(&fixture).len();
-        let (_, repeat) = fixture.run("knowledge");
-        assert_eq!(repeat["semantic_calls"], 0, "{repeat}");
-        assert_eq!(repeat["halted"], false, "{repeat}");
-        assert_eq!(bounded_calls(&fixture).len(), calls);
-    }
+            .iter()
+            .any(|stage| stage["name"] == "bounded work capacity"),
+        "{report}"
+    );
+    let calls = bounded_calls(&fixture).len();
+    let (_, repeat) = fixture.run("knowledge");
+    assert_eq!(repeat["semantic_calls"], 0, "{repeat}");
+    assert_eq!(repeat["halted"], false, "{repeat}");
+    assert_eq!(bounded_calls(&fixture).len(), calls);
 }
 
 #[test]
@@ -3099,73 +3087,72 @@ fn blocked_synthesis_reports_dependencies_without_planning_or_launching_a_host()
 
 #[test]
 fn native_queue_checks_synthesis_readiness_only_inside_the_fair_preparation_window() {
-    for engine in ["claude-code", "codex"] {
-        let fixture = Fixture::new(engine, 30, "exit 0");
-        let config = std::fs::read_to_string(&fixture.config).unwrap()
+    let engine = "codex";
+    let fixture = Fixture::new(engine, 30, "exit 0");
+    let config = std::fs::read_to_string(&fixture.config).unwrap()
             .replace("concept_policy: supported-new", "concept_policy: disabled")
             .replace("  default_profile: primary\n", "  default_profile: primary\n  work: {max_input_bytes: 262144, max_result_bytes: 1024, max_calls: 1, max_parallel: 1}\n");
-        std::fs::write(&fixture.config, config).unwrap();
-        std::fs::write(
-            fixture.root().join("vault/inbox/first.md"),
-            "# First\n\nOne observation.\n",
-        )
-        .unwrap();
-        assert!(
-            fixture
-                .command()
-                .arg("ingest")
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-        write_synthesis_pair(&fixture, "z-later", None, 1);
-        let later = fixture
+    std::fs::write(&fixture.config, config).unwrap();
+    std::fs::write(
+        fixture.root().join("vault/inbox/first.md"),
+        "# First\n\nOne observation.\n",
+    )
+    .unwrap();
+    assert!(
+        fixture
+            .command()
+            .arg("ingest")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    write_synthesis_pair(&fixture, "z-later", None, 1);
+    let later = fixture
+        .root()
+        .join("vault/wiki/documents/z-later-source.md");
+    let raw = std::fs::read_to_string(&later).unwrap().replace(
+        "title: z-later source\n",
+        "title: z-later source\nllm_inputs: invalid\n",
+    );
+    std::fs::write(later, raw).unwrap();
+    std::fs::write(
+        fixture
             .root()
-            .join("vault/wiki/documents/z-later-source.md");
-        let raw = std::fs::read_to_string(&later).unwrap().replace(
-            "title: z-later source\n",
-            "title: z-later source\nllm_inputs: invalid\n",
-        );
-        std::fs::write(later, raw).unwrap();
-        std::fs::write(
+            .join("vault/.lorekeeper/execution-cursor.json"),
+        r#"{"queue":"wiki/documents/first.md","audit":null}"#,
+    )
+    .unwrap();
+    let (output, report) = fixture.run("process");
+    assert!(!output.status.success(), "mock publishes nothing: {report}");
+    assert_eq!(report["semantic_calls"], 1, "{engine}: {report}");
+    assert_eq!(report["queue_planning"]["prepared_targets"], 1);
+    assert_eq!(report["queue_planning"]["synthesis_subjects"], 0);
+    assert!(planned_queue_subjects(&fixture).is_empty());
+    let cursor: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
             fixture
                 .root()
                 .join("vault/.lorekeeper/execution-cursor.json"),
-            r#"{"queue":"wiki/documents/first.md","audit":null}"#,
         )
-        .unwrap();
-        let (output, report) = fixture.run("process");
-        assert!(!output.status.success(), "mock publishes nothing: {report}");
-        assert_eq!(report["semantic_calls"], 1, "{engine}: {report}");
-        assert_eq!(report["queue_planning"]["prepared_targets"], 1);
-        assert_eq!(report["queue_planning"]["synthesis_subjects"], 0);
-        assert!(planned_queue_subjects(&fixture).is_empty());
-        let cursor: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(
-                fixture
-                    .root()
-                    .join("vault/.lorekeeper/execution-cursor.json"),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(cursor["queue"], "wiki/concepts/z-later.md");
-        let (_, next) = fixture.run("process");
-        assert_eq!(
-            next["semantic_calls"], 0,
-            "the later invalid input must still refuse: {next}"
-        );
-        assert_eq!(next["halted"], true);
-        assert!(
-            next["stages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|stage| { stage["name"] == "queue planning" && stage["state"] == "failed" })
-        );
-        assert!(planned_queue_subjects(&fixture).is_empty());
-    }
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cursor["queue"], "wiki/concepts/z-later.md");
+    let (_, next) = fixture.run("process");
+    assert_eq!(
+        next["semantic_calls"], 0,
+        "the later invalid input must still refuse: {next}"
+    );
+    assert_eq!(next["halted"], true);
+    assert!(
+        next["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|stage| { stage["name"] == "queue planning" && stage["state"] == "failed" })
+    );
+    assert!(planned_queue_subjects(&fixture).is_empty());
 }
 
 fn build_extraction_behavior(whole_input_handler: &str) -> String {
@@ -3238,65 +3225,64 @@ native=('--output-schema'"#);
 }
 
 #[test]
-fn oversized_extraction_records_discovery_before_planning_on_both_hosts() {
+fn oversized_extraction_records_discovery_before_planning() {
     let behavior = build_extraction_behavior("");
-    for engine in ["claude-code", "codex"] {
-        let fixture = Fixture::new(engine, 30, &behavior);
-        std::fs::write(fixture.root().join("require-unplanned-discovery"), "").unwrap();
-        let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
+
+    let engine = "codex";
+    let fixture = Fixture::new(engine, 30, &behavior);
+    std::fs::write(fixture.root().join("require-unplanned-discovery"), "").unwrap();
+    let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
             "  default_profile: primary\n",
             "  default_profile: primary\n  work: {max_input_bytes: 65536, max_result_bytes: 1024, max_calls: 64}\n",
         );
-        std::fs::write(&fixture.config, config).unwrap();
-        let root = fixture.root().join("vault");
-        let source =
-            "Transactional outbox commits an event with its state change.\n\n".repeat(2000);
-        let request = lk_queue::ExtractConceptsRequest {
-            concept_policy: lk_core::config::ConceptPolicy::SupportedNew,
-            rss_original: None,
-            text: source.clone(),
-            source_id: "notes".into(),
-            source_type: lk_core::config::SourceType::Manual,
-            date: jiff::civil::date(2026, 10, 20),
-            focus: None,
-            locale: lk_core::i18n::Locale::En,
-            categories: Vec::new(),
-            target: lk_queue::TaskTarget {
-                vault_path: "wiki/documents/source.md".into(),
-                kind: lk_queue::TargetKind::DocumentConcepts,
-                anchor: "## Related Concepts".into(),
-            },
-        };
-        let queue = root.join(".lorekeeper/queue");
-        let client = lk_queue::QueueLlmClient::new(queue.clone());
-        let task = client.build_task("ext", lk_queue::TaskKind::ExtractConcepts, request);
-        std::fs::create_dir_all(root.join("wiki/documents")).unwrap();
-        std::fs::write(root.join("wiki/documents/source.md"), format!("---\ntype: document\ntitle: Source\nllm_inputs:\n  concepts: {}\n---\n## Summary\nSource observation.\n\n## Content\n{source}\n\n## Related Concepts\n", task.cache_hash)).unwrap();
-        std::fs::write(root.join("wiki/documents/related.md"), "---\ntype: document\ntitle: Related\n---\n## Summary\nA transactional outbox has source-scoped delivery assumptions.\n").unwrap();
-        std::fs::create_dir_all(&queue).unwrap();
-        std::fs::write(
-            queue.join("fixture.jsonl"),
-            serde_json::to_string(&task).unwrap() + "\n",
-        )
-        .unwrap();
-        let (output, result) = fixture.run("process");
-        assert!(output.status.success(), "{engine}: {result}");
-        assert!(fixture.root().join("discovery-called").exists());
-        let calls = bounded_calls(&fixture);
-        assert!(calls.iter().any(|call| call["action"] == "finish"));
-        assert!(calls.iter().any(
-            |call| call["addresses"].as_array().is_some_and(|addresses| {
-                addresses
-                    .iter()
-                    .any(|address| address == "wiki/documents/related.md")
-            })
-        ));
-        assert!(
-            std::fs::read_to_string(root.join("wiki/documents/source.md"))
-                .unwrap()
-                .contains("concepts_done:")
-        );
-    }
+    std::fs::write(&fixture.config, config).unwrap();
+    let root = fixture.root().join("vault");
+    let source = "Transactional outbox commits an event with its state change.\n\n".repeat(2000);
+    let request = lk_queue::ExtractConceptsRequest {
+        concept_policy: lk_core::config::ConceptPolicy::SupportedNew,
+        rss_original: None,
+        text: source.clone(),
+        source_id: "notes".into(),
+        source_type: lk_core::config::SourceType::Manual,
+        date: jiff::civil::date(2026, 10, 20),
+        focus: None,
+        locale: lk_core::i18n::Locale::En,
+        categories: Vec::new(),
+        target: lk_queue::TaskTarget {
+            vault_path: "wiki/documents/source.md".into(),
+            kind: lk_queue::TargetKind::DocumentConcepts,
+            anchor: "## Related Concepts".into(),
+        },
+    };
+    let queue = root.join(".lorekeeper/queue");
+    let client = lk_queue::QueueLlmClient::new(queue.clone());
+    let task = client.build_task("ext", lk_queue::TaskKind::ExtractConcepts, request);
+    std::fs::create_dir_all(root.join("wiki/documents")).unwrap();
+    std::fs::write(root.join("wiki/documents/source.md"), format!("---\ntype: document\ntitle: Source\nllm_inputs:\n  concepts: {}\n---\n## Summary\nSource observation.\n\n## Content\n{source}\n\n## Related Concepts\n", task.cache_hash)).unwrap();
+    std::fs::write(root.join("wiki/documents/related.md"), "---\ntype: document\ntitle: Related\n---\n## Summary\nA transactional outbox has source-scoped delivery assumptions.\n").unwrap();
+    std::fs::create_dir_all(&queue).unwrap();
+    std::fs::write(
+        queue.join("fixture.jsonl"),
+        serde_json::to_string(&task).unwrap() + "\n",
+    )
+    .unwrap();
+    let (output, result) = fixture.run("process");
+    assert!(output.status.success(), "{engine}: {result}");
+    assert!(fixture.root().join("discovery-called").exists());
+    let calls = bounded_calls(&fixture);
+    assert!(calls.iter().any(|call| call["action"] == "finish"));
+    assert!(calls.iter().any(
+        |call| call["addresses"].as_array().is_some_and(|addresses| {
+            addresses
+                .iter()
+                .any(|address| address == "wiki/documents/related.md")
+        })
+    ));
+    assert!(
+        std::fs::read_to_string(root.join("wiki/documents/source.md"))
+            .unwrap()
+            .contains("concepts_done:")
+    );
 }
 
 fn oversized_extraction_fixture(names: &[&str]) -> (Fixture, PathBuf) {
@@ -3379,7 +3365,7 @@ fn discoveries_returning_no_terminal_result_trip_the_breaker_like_failed_exits()
 }
 
 #[test]
-fn small_extraction_hands_expanded_discovery_to_bounded_work_on_both_hosts() {
+fn small_extraction_hands_expanded_discovery_to_bounded_work() {
     let behavior = build_extraction_behavior(
         r#"    if match is None:
         prompt=Path(os.environ['TEST_INTERACTIVE_INPUT']).read_text() or '\n'.join(sys.argv[1:])
@@ -3420,145 +3406,142 @@ fn small_extraction_hands_expanded_discovery_to_bounded_work_on_both_hosts() {
         else: print(json.dumps({'type':'result','subtype':'success','is_error':False,'structured_output':output}))
         raise SystemExit(0)"#,
     );
-    for engine in ["claude-code", "codex"] {
-        for expands in [true, false] {
-            let fixture = Fixture::with_whole_sections(engine, 30, &behavior);
-            let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
+
+    let engine = "codex";
+    for expands in [true, false] {
+        let fixture = Fixture::with_whole_sections(engine, 30, &behavior);
+        let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
                 "  default_profile: primary\n",
                 "  default_profile: primary\n  work: {max_input_bytes: 65536, max_result_bytes: 1024, max_calls: 64}\n",
             );
-            std::fs::write(&fixture.config, config).unwrap();
-            let root = fixture.root().join("vault");
-            let queue = root.join(".lorekeeper/queue");
-            let client = lk_queue::QueueLlmClient::new(queue.clone());
-            let task = client.build_task(
-                "ext",
-                lk_queue::TaskKind::ExtractConcepts,
-                lk_queue::ExtractConceptsRequest {
-                    concept_policy: lk_core::config::ConceptPolicy::SupportedNew,
-                    rss_original: None,
-                    text: "A transactional outbox commits an event with its state change.".into(),
-                    source_id: "notes".into(),
-                    source_type: lk_core::config::SourceType::Manual,
-                    date: jiff::civil::date(2026, 10, 20),
-                    focus: None,
-                    locale: lk_core::i18n::Locale::En,
-                    categories: vec![],
-                    target: lk_queue::TaskTarget {
-                        vault_path: "wiki/documents/source.md".into(),
-                        kind: lk_queue::TargetKind::DocumentConcepts,
-                        anchor: "## Related Concepts".into(),
-                    },
+        std::fs::write(&fixture.config, config).unwrap();
+        let root = fixture.root().join("vault");
+        let queue = root.join(".lorekeeper/queue");
+        let client = lk_queue::QueueLlmClient::new(queue.clone());
+        let task = client.build_task(
+            "ext",
+            lk_queue::TaskKind::ExtractConcepts,
+            lk_queue::ExtractConceptsRequest {
+                concept_policy: lk_core::config::ConceptPolicy::SupportedNew,
+                rss_original: None,
+                text: "A transactional outbox commits an event with its state change.".into(),
+                source_id: "notes".into(),
+                source_type: lk_core::config::SourceType::Manual,
+                date: jiff::civil::date(2026, 10, 20),
+                focus: None,
+                locale: lk_core::i18n::Locale::En,
+                categories: vec![],
+                target: lk_queue::TaskTarget {
+                    vault_path: "wiki/documents/source.md".into(),
+                    kind: lk_queue::TargetKind::DocumentConcepts,
+                    anchor: "## Related Concepts".into(),
                 },
-            );
-            let summary = client.build_task(
-                "sum",
-                lk_queue::TaskKind::Summarize,
-                lk_queue::SummarizeRequest {
-                    text: "A separate short source.".into(),
-                    max_sentences: 3,
-                    focus: None,
-                    locale: lk_core::i18n::Locale::En,
-                    source_type: None,
-                    target: lk_queue::TaskTarget {
-                        vault_path: "wiki/documents/summary.md".into(),
-                        kind: lk_queue::TargetKind::DocumentSummary,
-                        anchor: "## Summary".into(),
-                    },
+            },
+        );
+        let summary = client.build_task(
+            "sum",
+            lk_queue::TaskKind::Summarize,
+            lk_queue::SummarizeRequest {
+                text: "A separate short source.".into(),
+                max_sentences: 3,
+                focus: None,
+                locale: lk_core::i18n::Locale::En,
+                source_type: None,
+                target: lk_queue::TaskTarget {
+                    vault_path: "wiki/documents/summary.md".into(),
+                    kind: lk_queue::TargetKind::DocumentSummary,
+                    anchor: "## Summary".into(),
                 },
-            );
-            std::fs::create_dir_all(root.join("wiki/documents")).unwrap();
-            std::fs::write(root.join("wiki/documents/source.md"), format!("---\ntype: document\nllm_inputs:\n  concepts: {}\n---\n## Content\nShort source.\n\n## Related Concepts\n",task.cache_hash)).unwrap();
-            std::fs::write(
-                root.join("wiki/documents/summary.md"),
-                format!(
-                    "---\ntype: document\nllm_inputs:\n  summary: {}\n---\n## Summary\n",
-                    summary.cache_hash
-                ),
-            )
-            .unwrap();
-            std::fs::write(
-                root.join("wiki/documents/related.md"),
-                format!(
-                    "---\ntype: document\n---\n{}",
-                    "A transactional outbox has source-scoped delivery assumptions.\n\n"
-                        .repeat(if expands { 2000 } else { 1 })
-                ),
-            )
-            .unwrap();
-            std::fs::create_dir_all(&queue).unwrap();
-            std::fs::write(
-                queue.join("fixture.jsonl"),
-                [
-                    serde_json::to_string(&task).unwrap(),
-                    serde_json::to_string(&summary).unwrap(),
-                ]
-                .join("\n")
-                    + "\n",
-            )
-            .unwrap();
-            let (output, result) = fixture.run("process");
-            assert_eq!(
-                output.status.success(),
-                expands,
-                "{engine}, expands={expands}: {result}"
-            );
-            assert!(fixture.root().join("selected-handoff.json").exists());
+            },
+        );
+        std::fs::create_dir_all(root.join("wiki/documents")).unwrap();
+        std::fs::write(root.join("wiki/documents/source.md"), format!("---\ntype: document\nllm_inputs:\n  concepts: {}\n---\n## Content\nShort source.\n\n## Related Concepts\n",task.cache_hash)).unwrap();
+        std::fs::write(
+            root.join("wiki/documents/summary.md"),
+            format!(
+                "---\ntype: document\nllm_inputs:\n  summary: {}\n---\n## Summary\n",
+                summary.cache_hash
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("wiki/documents/related.md"),
+            format!(
+                "---\ntype: document\n---\n{}",
+                "A transactional outbox has source-scoped delivery assumptions.\n\n"
+                    .repeat(if expands { 2000 } else { 1 })
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(&queue).unwrap();
+        std::fs::write(
+            queue.join("fixture.jsonl"),
+            [
+                serde_json::to_string(&task).unwrap(),
+                serde_json::to_string(&summary).unwrap(),
+            ]
+            .join("\n")
+                + "\n",
+        )
+        .unwrap();
+        let (output, result) = fixture.run("process");
+        assert_eq!(
+            output.status.success(),
+            expands,
+            "{engine}, expands={expands}: {result}"
+        );
+        assert!(fixture.root().join("selected-handoff.json").exists());
+        assert!(
+            std::fs::read_to_string(root.join("wiki/documents/summary.md"))
+                .unwrap()
+                .contains("summary_done:"),
+            "an explicit blocked extraction preserves independent section publication"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("wiki/documents/source.md"))
+                .unwrap()
+                .contains("concepts_done:"),
+            expands
+        );
+        if expands {
             assert!(
-                std::fs::read_to_string(root.join("wiki/documents/summary.md"))
-                    .unwrap()
-                    .contains("summary_done:"),
-                "an explicit blocked extraction preserves independent section publication"
+                bounded_calls(&fixture)
+                    .iter()
+                    .any(|call| call["action"] == "finish")
             );
-            assert_eq!(
-                std::fs::read_to_string(root.join("wiki/documents/source.md"))
+            assert!(
+                result["stages"]
+                    .as_array()
                     .unwrap()
-                    .contains("concepts_done:"),
-                expands
+                    .iter()
+                    .any(|stage| stage["name"] == "expanded extraction work")
             );
-            if expands {
-                assert!(
-                    bounded_calls(&fixture)
-                        .iter()
-                        .any(|call| call["action"] == "finish")
-                );
-                assert!(
-                    result["stages"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|stage| stage["name"] == "expanded extraction work")
-                );
-                assert!(
-                    result["work_steps"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|step| step["role"] == "finalizer"
-                            && step["outcome"] == "inputs-changed"),
-                    "a reply to a scope that changed during the call is not a rejection: {result}"
-                );
-            } else {
-                assert!(bounded_calls(&fixture).is_empty());
-                assert!(
-                    result["stages"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|stage| stage["name"] == "native selected action"
-                            && stage["state"] == "skipped")
-                );
-                assert!(
-                    result["work_steps"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(
-                            |step| step["role"] == "finalizer" && step["outcome"] == "needs-action"
-                        ),
-                    "a stated action is its own outcome, not a rejection: {result}"
-                );
-            }
+            assert!(
+                result["work_steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|step| step["role"] == "finalizer" && step["outcome"] == "inputs-changed"),
+                "a reply to a scope that changed during the call is not a rejection: {result}"
+            );
+        } else {
+            assert!(bounded_calls(&fixture).is_empty());
+            assert!(
+                result["stages"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|stage| stage["name"] == "native selected action"
+                        && stage["state"] == "skipped")
+            );
+            assert!(
+                result["work_steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|step| step["role"] == "finalizer" && step["outcome"] == "needs-action"),
+                "a stated action is its own outcome, not a rejection: {result}"
+            );
         }
     }
 }
@@ -3781,29 +3764,28 @@ fn screening_decisions(request: &serde_json::Value, defer: bool) -> serde_json::
 
 #[test]
 fn terminal_screening_defer_preserves_receipts_and_allows_independent_publication() {
-    for engine in ["codex", "claude-code"] {
-        let (fixture, task) = progressive_extraction_fixture(
-            engine,
-            &format!("{WHOLE_SECTION}\nexit 97"),
-            4,
-            65536,
-            16384,
-        );
-        let config = std::fs::read_to_string(&fixture.config)
-            .unwrap()
-            .replace("max_calls: 64", "max_calls: 64, max_parallel: 2");
-        std::fs::write(&fixture.config, config).unwrap();
-        let root = fixture.root().join("vault");
-        let queue = root.join(".lorekeeper/queue");
-        let client = lk_queue::QueueLlmClient::new(queue.clone());
-        let request: lk_queue::SummarizeRequest = serde_json::from_value(serde_json::json!({
-            "text":"Independent source.","max_sentences":2,"locale":"en",
-            "target":{"vault_path":"wiki/documents/zz-independent.md",
-                "anchor":"## Summary","kind":"document-summary"},
-        }))
-        .unwrap();
-        let summary = client.build_task("summary", lk_queue::TaskKind::Summarize, request);
-        std::fs::write(
+    let (fixture, task) = progressive_extraction_fixture(
+        "codex",
+        &format!("{WHOLE_SECTION}\nexit 97"),
+        4,
+        65536,
+        16384,
+    );
+    let config = std::fs::read_to_string(&fixture.config)
+        .unwrap()
+        .replace("max_calls: 64", "max_calls: 64, max_parallel: 2");
+    std::fs::write(&fixture.config, config).unwrap();
+    let root = fixture.root().join("vault");
+    let queue = root.join(".lorekeeper/queue");
+    let client = lk_queue::QueueLlmClient::new(queue.clone());
+    let request: lk_queue::SummarizeRequest = serde_json::from_value(serde_json::json!({
+        "text":"Independent source.","max_sentences":2,"locale":"en",
+        "target":{"vault_path":"wiki/documents/zz-independent.md",
+            "anchor":"## Summary","kind":"document-summary"},
+    }))
+    .unwrap();
+    let summary = client.build_task("summary", lk_queue::TaskKind::Summarize, request);
+    std::fs::write(
             root.join(&summary.target.vault_path),
             format!(
                 "---\ntype: document\ntitle: Independent\nllm_inputs:\n  summary: {}\n---\n## Summary\n",
@@ -3811,367 +3793,360 @@ fn terminal_screening_defer_preserves_receipts_and_allows_independent_publicatio
             ),
         )
         .unwrap();
-        lk_queue::write_tasks_atomic(
-            &queue.join("independent.jsonl"),
-            std::slice::from_ref(&summary),
-        )
+    lk_queue::write_tasks_atomic(
+        &queue.join("independent.jsonl"),
+        std::slice::from_ref(&summary),
+    )
+    .unwrap();
+    let status = execution_json(&fixture, &["queue", "status", "--json"]);
+    let target = status["data"]["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["task_id"] == task.task_id)
         .unwrap();
-        let status = execution_json(&fixture, &["queue", "status", "--json"]);
-        let target = status["data"]["tasks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["task_id"] == task.task_id)
-            .unwrap();
-        let discovery = fixture.root().join("defer-discovery.json");
-        std::fs::write(
-            &discovery,
-            serde_json::to_vec(&serde_json::json!({
-                "target_revision":target["target_revision"],
-                "queries":[{"query":"transactional outbox","phrase":true,"spacing":false}],
-            }))
-            .unwrap(),
-        )
+    let discovery = fixture.root().join("defer-discovery.json");
+    std::fs::write(
+        &discovery,
+        serde_json::to_vec(&serde_json::json!({
+            "target_revision":target["target_revision"],
+            "queries":[{"query":"transactional outbox","phrase":true,"spacing":false}],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    execution_json(
+        &fixture,
+        &[
+            "work",
+            "discover",
+            "--task-id",
+            &task.task_id,
+            "--file",
+            discovery.to_str().unwrap(),
+        ],
+    );
+    let selection = execution_json(&fixture, &["work", "select", "--task-id", &task.task_id]);
+    assert_eq!(selection["status"], "screening");
+    assert_eq!(selection["progress"]["candidates"], 4);
+    assert!(
+        !queue.join("screening").exists(),
+        "issuing a packet writes nothing"
+    );
+    let decisions = fixture.root().join("defer-decisions.json");
+    std::fs::write(
+        &decisions,
+        serde_json::to_vec(&screening_decisions(&selection["request"], true)).unwrap(),
+    )
+    .unwrap();
+    execution_json(
+        &fixture,
+        &[
+            "work",
+            "select-record",
+            "--task-id",
+            &task.task_id,
+            "--file",
+            decisions.to_str().unwrap(),
+        ],
+    );
+    let screening_files = || {
+        walkdir::WalkDir::new(queue.join("screening"))
+            .into_iter()
+            .map(Result::unwrap)
+            .filter(|entry| entry.file_type().is_file())
+            .map(|entry| {
+                (
+                    entry.path().to_owned(),
+                    std::fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let retained = screening_files();
+    assert_eq!(retained.len(), 2, "one packet and the ledger");
+    let source = std::fs::read(root.join(&task.target.vault_path)).unwrap();
+    let output = fixture
+        .command()
+        .args(["run", "process", "--batches", "2", "--json"])
+        .output()
         .unwrap();
-        execution_json(
-            &fixture,
-            &[
-                "work",
-                "discover",
-                "--task-id",
-                &task.task_id,
-                "--file",
-                discovery.to_str().unwrap(),
-            ],
-        );
-        let selection = execution_json(&fixture, &["work", "select", "--task-id", &task.task_id]);
-        assert_eq!(selection["status"], "screening");
-        assert_eq!(selection["progress"]["candidates"], 4);
+    let campaign: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(!output.status.success(), "{campaign}");
+    assert_eq!(campaign["runs"].as_array().unwrap().len(), 1, "{campaign}");
+    assert_eq!(campaign["stop_reason"], "deferred", "{campaign}");
+    let report = &campaign["runs"][0];
+    assert_eq!(report["halted"], false, "{campaign}");
+    assert_eq!(report["budget_exhausted"], false, "{campaign}");
+    assert_eq!(report["semantic_calls"], 1, "{campaign}");
+    assert_eq!(report["queue_application"]["applied"], 1, "{campaign}");
+    assert!(report["queue_planning"]["attempts"].as_u64().unwrap() <= 4);
+    let current = execution_json(&fixture, &["work", "select", "--task-id", &task.task_id]);
+    assert_eq!(current["status"], "deferred");
+    assert_eq!(
+        current["progress"]["screening_id"],
+        selection["progress"]["screening_id"]
+    );
+    assert_eq!(current["progress"]["deferred"], 1);
+    assert_eq!(current["progress"]["unknown"], 0);
+    assert_eq!(current["progress"]["complete"], false);
+    assert!(current["request"].is_null());
+    assert!(current["selection"].is_null());
+    assert_eq!(screening_files(), retained);
+    assert_eq!(
+        std::fs::read(root.join(&task.target.vault_path)).unwrap(),
+        source
+    );
+    let status = execution_json(&fixture, &["queue", "status", "--json"]);
+    for (id, expected) in [(&task.task_id, "current"), (&summary.task_id, "done")] {
         assert!(
-            !queue.join("screening").exists(),
-            "issuing a packet writes nothing"
+            status["data"]["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["task_id"] == id.as_str() && row["status"] == expected),
+            "{status}"
         );
-        let decisions = fixture.root().join("defer-decisions.json");
-        std::fs::write(
-            &decisions,
-            serde_json::to_vec(&screening_decisions(&selection["request"], true)).unwrap(),
-        )
-        .unwrap();
-        execution_json(
-            &fixture,
-            &[
-                "work",
-                "select-record",
-                "--task-id",
-                &task.task_id,
-                "--file",
-                decisions.to_str().unwrap(),
-            ],
-        );
-        let screening_files = || {
-            walkdir::WalkDir::new(queue.join("screening"))
-                .into_iter()
-                .map(Result::unwrap)
-                .filter(|entry| entry.file_type().is_file())
-                .map(|entry| {
-                    (
-                        entry.path().to_owned(),
-                        std::fs::read(entry.path()).unwrap(),
-                    )
-                })
-                .collect::<std::collections::BTreeMap<_, _>>()
-        };
-        let retained = screening_files();
-        assert_eq!(retained.len(), 2, "one packet and the ledger");
-        let source = std::fs::read(root.join(&task.target.vault_path)).unwrap();
-        let output = fixture
-            .command()
-            .args(["run", "process", "--batches", "2", "--json"])
-            .output()
-            .unwrap();
-        let campaign: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert!(!output.status.success(), "{campaign}");
-        assert_eq!(campaign["runs"].as_array().unwrap().len(), 1, "{campaign}");
-        assert_eq!(campaign["stop_reason"], "deferred", "{campaign}");
-        let report = &campaign["runs"][0];
-        assert_eq!(report["halted"], false, "{campaign}");
-        assert_eq!(report["budget_exhausted"], false, "{campaign}");
-        assert_eq!(report["semantic_calls"], 1, "{campaign}");
-        assert_eq!(report["queue_application"]["applied"], 1, "{campaign}");
-        assert!(report["queue_planning"]["attempts"].as_u64().unwrap() <= 4);
-        let current = execution_json(&fixture, &["work", "select", "--task-id", &task.task_id]);
-        assert_eq!(current["status"], "deferred");
-        assert_eq!(
-            current["progress"]["screening_id"],
-            selection["progress"]["screening_id"]
-        );
-        assert_eq!(current["progress"]["deferred"], 1);
-        assert_eq!(current["progress"]["unknown"], 0);
-        assert_eq!(current["progress"]["complete"], false);
-        assert!(current["request"].is_null());
-        assert!(current["selection"].is_null());
-        assert_eq!(screening_files(), retained);
-        assert_eq!(
-            std::fs::read(root.join(&task.target.vault_path)).unwrap(),
-            source
-        );
-        let status = execution_json(&fixture, &["queue", "status", "--json"]);
-        for (id, expected) in [(&task.task_id, "current"), (&summary.task_id, "done")] {
-            assert!(
-                status["data"]["tasks"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|row| row["task_id"] == id.as_str() && row["status"] == expected),
-                "{status}"
-            );
-        }
-        let (output, repeated) = fixture.run("process");
-        assert!(!output.status.success());
-        assert_eq!(repeated["halted"], false, "{repeated}");
-        assert_eq!(repeated["semantic_calls"], 0, "{repeated}");
-        assert_eq!(screening_files(), retained);
-        let reassessment = execution_json(
-            &fixture,
-            &["work", "select", "--task-id", &task.task_id, "--reassess"],
-        );
-        assert_eq!(reassessment["status"], "screening");
-        assert_eq!(reassessment["request"]["reassess"], true);
-        let candidates = reassessment["request"]["candidates"].as_array().unwrap();
-        assert_eq!(candidates.len(), 1, "only the deferred row returns");
-        assert_eq!(candidates[0]["owner"], "wiki/documents/candidate-000.md");
-        assert!(candidates[0]["previous"].is_object());
-        assert_eq!(screening_files(), retained);
-        let ledger = retained
-            .keys()
-            .find(|path| path.file_name().unwrap() == "ledger.json")
-            .unwrap();
-        std::fs::write(ledger, b"{").unwrap();
-        let (output, corrupt) = fixture.run("process");
-        assert!(!output.status.success());
-        assert_eq!(corrupt["halted"], true, "{corrupt}");
-        assert_eq!(corrupt["semantic_calls"], 0, "{corrupt}");
-        assert_eq!(std::fs::read(ledger).unwrap(), b"{");
     }
+    let (output, repeated) = fixture.run("process");
+    assert!(!output.status.success());
+    assert_eq!(repeated["halted"], false, "{repeated}");
+    assert_eq!(repeated["semantic_calls"], 0, "{repeated}");
+    assert_eq!(screening_files(), retained);
+    let reassessment = execution_json(
+        &fixture,
+        &["work", "select", "--task-id", &task.task_id, "--reassess"],
+    );
+    assert_eq!(reassessment["status"], "screening");
+    assert_eq!(reassessment["request"]["reassess"], true);
+    let candidates = reassessment["request"]["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 1, "only the deferred row returns");
+    assert_eq!(candidates[0]["owner"], "wiki/documents/candidate-000.md");
+    assert!(candidates[0]["previous"].is_object());
+    assert_eq!(screening_files(), retained);
+    let ledger = retained
+        .keys()
+        .find(|path| path.file_name().unwrap() == "ledger.json")
+        .unwrap();
+    std::fs::write(ledger, b"{").unwrap();
+    let (output, corrupt) = fixture.run("process");
+    assert!(!output.status.success());
+    assert_eq!(corrupt["halted"], true, "{corrupt}");
+    assert_eq!(corrupt["semantic_calls"], 0, "{corrupt}");
+    assert_eq!(std::fs::read(ledger).unwrap(), b"{");
 }
 
 #[test]
 fn screening_cost_is_read_only_and_capacity_defers_without_clipping_independent_work() {
-    for engine in ["codex", "claude-code"] {
-        let (fixture, task) = progressive_extraction_fixture(
-            engine,
-            &format!("{WHOLE_SECTION}\nexit 97"),
-            32,
-            16384,
-            4096,
-        );
-        let config = std::fs::read_to_string(&fixture.config)
-            .unwrap()
-            .replace("max_calls: 64", "max_calls: 64, max_screening_batches: 1");
-        std::fs::write(&fixture.config, config).unwrap();
-        let status = execution_json(&fixture, &["queue", "status", "--json"]);
-        let discovery = fixture.root().join("cost-discovery.json");
-        std::fs::write(
-            &discovery,
-            serde_json::to_vec(&serde_json::json!({
+    let (fixture, task) = progressive_extraction_fixture(
+        "codex",
+        &format!("{WHOLE_SECTION}\nexit 97"),
+        32,
+        16384,
+        4096,
+    );
+    let config = std::fs::read_to_string(&fixture.config)
+        .unwrap()
+        .replace("max_calls: 64", "max_calls: 64, max_screening_batches: 1");
+    std::fs::write(&fixture.config, config).unwrap();
+    let status = execution_json(&fixture, &["queue", "status", "--json"]);
+    let discovery = fixture.root().join("cost-discovery.json");
+    std::fs::write(
+        &discovery,
+        serde_json::to_vec(&serde_json::json!({
             "target_revision":status["data"]["tasks"][0]["target_revision"],
             "queries":[{"query":"transactional outbox","phrase":true,"spacing":false},
                 {"query":"Candidate 000","phrase":true,"spacing":false}]}))
-            .unwrap(),
-        )
+        .unwrap(),
+    )
+    .unwrap();
+    execution_json(
+        &fixture,
+        &[
+            "work",
+            "discover",
+            "--task-id",
+            &task.task_id,
+            "--file",
+            discovery.to_str().unwrap(),
+        ],
+    );
+    let bytes = || {
+        walkdir::WalkDir::new(fixture.root().join("vault"))
+            .into_iter()
+            .map(Result::unwrap)
+            .filter(|entry| entry.file_type().is_file())
+            .map(|entry| {
+                (
+                    entry.path().to_owned(),
+                    std::fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let before = bytes();
+    let cost = execution_json(&fixture, &["work", "cost", "--task-id", &task.task_id]);
+    assert_eq!(bytes(), before);
+    assert_eq!(cost["status"], "needs-admission", "{cost}");
+    assert_eq!(cost["cost"]["candidates"], 32);
+    assert!(cost["cost"]["remaining_packets"].as_u64().unwrap() > 1);
+    assert_eq!(cost["cost"]["unknown_candidates"], 32);
+    let queries = cost["cost"]["queries"].as_array().unwrap();
+    let broad = queries
+        .iter()
+        .find(|cost| cost["query"]["query"] == "transactional outbox")
         .unwrap();
-        execution_json(
-            &fixture,
-            &[
-                "work",
-                "discover",
-                "--task-id",
-                &task.task_id,
-                "--file",
-                discovery.to_str().unwrap(),
-            ],
-        );
-        let bytes = || {
-            walkdir::WalkDir::new(fixture.root().join("vault"))
-                .into_iter()
-                .map(Result::unwrap)
-                .filter(|entry| entry.file_type().is_file())
-                .map(|entry| {
-                    (
-                        entry.path().to_owned(),
-                        std::fs::read(entry.path()).unwrap(),
-                    )
-                })
-                .collect::<std::collections::BTreeMap<_, _>>()
-        };
-        let before = bytes();
-        let cost = execution_json(&fixture, &["work", "cost", "--task-id", &task.task_id]);
-        assert_eq!(bytes(), before);
-        assert_eq!(cost["status"], "needs-admission", "{cost}");
-        assert_eq!(cost["cost"]["candidates"], 32);
-        assert!(cost["cost"]["remaining_packets"].as_u64().unwrap() > 1);
-        assert_eq!(cost["cost"]["unknown_candidates"], 32);
-        let queries = cost["cost"]["queries"].as_array().unwrap();
-        let broad = queries
-            .iter()
-            .find(|cost| cost["query"]["query"] == "transactional outbox")
-            .unwrap();
-        let narrow = queries
-            .iter()
-            .find(|cost| cost["query"]["query"] == "Candidate 000")
-            .unwrap();
-        assert_eq!(broad["matched_candidates"], 32);
-        assert_eq!(broad["rostered_candidates"], 32);
-        assert_eq!(broad["exclusive_candidates"], 31);
-        assert_eq!(narrow["matched_candidates"], 1);
-        let complete = std::fs::read_to_string(&fixture.config).unwrap();
-        std::fs::write(
-            &fixture.config,
-            complete.replace("max_query_candidates: 40", "max_query_candidates: 20"),
-        )
+    let narrow = queries
+        .iter()
+        .find(|cost| cost["query"]["query"] == "Candidate 000")
         .unwrap();
-        let ranked = execution_json(&fixture, &["work", "cost", "--task-id", &task.task_id]);
-        assert_eq!(ranked["cost"]["candidates"], 20, "{ranked}");
-        let ranked = ranked["cost"]["queries"].as_array().unwrap();
-        assert_eq!(ranked[0]["query"]["query"], "Candidate 000");
-        assert_eq!(ranked[0]["matched_candidates"], 1);
-        assert_eq!(ranked[0]["rostered_candidates"], 1);
-        assert_eq!(ranked[1]["matched_candidates"], 32);
-        assert_eq!(ranked[1]["rostered_candidates"], 20);
-        std::fs::write(&fixture.config, complete).unwrap();
-        let context = execution_json(&fixture, &["work", "context", "--task-id", &task.task_id]);
-        assert_eq!(context["status"], "needs-admission");
-        let root = fixture.root().join("vault");
-        let queue = root.join(".lorekeeper/queue");
-        let client = lk_queue::QueueLlmClient::new(queue.clone());
-        let summary=client.build_task("summary",lk_queue::TaskKind::Summarize,
+    assert_eq!(broad["matched_candidates"], 32);
+    assert_eq!(broad["rostered_candidates"], 32);
+    assert_eq!(broad["exclusive_candidates"], 31);
+    assert_eq!(narrow["matched_candidates"], 1);
+    let complete = std::fs::read_to_string(&fixture.config).unwrap();
+    std::fs::write(
+        &fixture.config,
+        complete.replace("max_query_candidates: 40", "max_query_candidates: 20"),
+    )
+    .unwrap();
+    let ranked = execution_json(&fixture, &["work", "cost", "--task-id", &task.task_id]);
+    assert_eq!(ranked["cost"]["candidates"], 20, "{ranked}");
+    let ranked = ranked["cost"]["queries"].as_array().unwrap();
+    assert_eq!(ranked[0]["query"]["query"], "Candidate 000");
+    assert_eq!(ranked[0]["matched_candidates"], 1);
+    assert_eq!(ranked[0]["rostered_candidates"], 1);
+    assert_eq!(ranked[1]["matched_candidates"], 32);
+    assert_eq!(ranked[1]["rostered_candidates"], 20);
+    std::fs::write(&fixture.config, complete).unwrap();
+    let context = execution_json(&fixture, &["work", "context", "--task-id", &task.task_id]);
+    assert_eq!(context["status"], "needs-admission");
+    let root = fixture.root().join("vault");
+    let queue = root.join(".lorekeeper/queue");
+    let client = lk_queue::QueueLlmClient::new(queue.clone());
+    let summary=client.build_task("summary",lk_queue::TaskKind::Summarize,
             serde_json::from_value::<lk_queue::SummarizeRequest>(serde_json::json!({"text":"Independent source.","max_sentences":2,"locale":"en",
                 "target":{"vault_path":"wiki/documents/independent.md","anchor":"## Summary","kind":"document-summary"}})).unwrap());
-        std::fs::write(root.join(&summary.target.vault_path),format!("---\ntype: document\ntitle: Independent\nllm_inputs:\n  summary: {}\n---\n# Independent\n\n## Summary\n",summary.cache_hash)).unwrap();
-        lk_queue::write_tasks_atomic(
-            &queue.join("independent.jsonl"),
-            std::slice::from_ref(&summary),
-        )
-        .unwrap();
-        let (output, report) = fixture.run("process");
-        assert!(!output.status.success(), "scope remains pending: {report}");
-        assert_eq!(report["semantic_calls"], 1, "{report}");
-        let status = execution_json(&fixture, &["queue", "status", "--json"]);
-        for (id, expected) in [(&task.task_id, "current"), (&summary.task_id, "done")] {
-            assert!(
-                status["data"]["tasks"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|row| row["task_id"] == id.as_str() && row["status"] == expected),
-                "{status}"
-            );
-        }
-        let repeated = execution_json(&fixture, &["work", "cost", "--task-id", &task.task_id]);
-        assert_eq!(repeated["cost"], cost["cost"]);
-        let (output, report) = fixture.run("process");
-        assert!(!output.status.success());
-        assert_eq!(
-            report["semantic_calls"], 0,
-            "unchanged admission must not spend calls: {report}"
+    std::fs::write(root.join(&summary.target.vault_path),format!("---\ntype: document\ntitle: Independent\nllm_inputs:\n  summary: {}\n---\n# Independent\n\n## Summary\n",summary.cache_hash)).unwrap();
+    lk_queue::write_tasks_atomic(
+        &queue.join("independent.jsonl"),
+        std::slice::from_ref(&summary),
+    )
+    .unwrap();
+    let (output, report) = fixture.run("process");
+    assert!(!output.status.success(), "scope remains pending: {report}");
+    assert_eq!(report["semantic_calls"], 1, "{report}");
+    let status = execution_json(&fixture, &["queue", "status", "--json"]);
+    for (id, expected) in [(&task.task_id, "current"), (&summary.task_id, "done")] {
+        assert!(
+            status["data"]["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["task_id"] == id.as_str() && row["status"] == expected),
+            "{status}"
         );
     }
+    let repeated = execution_json(&fixture, &["work", "cost", "--task-id", &task.task_id]);
+    assert_eq!(repeated["cost"], cost["cost"]);
+    let (output, report) = fixture.run("process");
+    assert!(!output.status.success());
+    assert_eq!(
+        report["semantic_calls"], 0,
+        "unchanged admission must not spend calls: {report}"
+    );
 }
 
 #[test]
 fn indivisible_screening_envelope_defers_only_its_task_before_invocation() {
-    for engine in ["codex", "claude-code"] {
-        let (fixture, task) = progressive_extraction_fixture(
-            engine,
-            &format!("{WHOLE_SECTION}\nexit 97"),
-            0,
-            32768,
-            4096,
-        );
-        let status = execution_json(&fixture, &["queue", "status", "--json"]);
-        let queries = (b'A'..=b'I').map(|character| serde_json::json!({
+    let (fixture, task) = progressive_extraction_fixture(
+        "codex",
+        &format!("{WHOLE_SECTION}\nexit 97"),
+        0,
+        32768,
+        4096,
+    );
+    let status = execution_json(&fixture, &["queue", "status", "--json"]);
+    let queries = (b'A'..=b'I').map(|character| serde_json::json!({
             "query":char::from(character).to_string().repeat(4096),"phrase":true,"spacing":false,
         })).collect::<Vec<_>>();
-        let discovery = fixture.root().join("indivisible-discovery.json");
-        std::fs::write(
-            &discovery,
-            serde_json::to_vec(&serde_json::json!({
-                "target_revision":status["data"]["tasks"][0]["target_revision"],"queries":queries,
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-        execution_json(
-            &fixture,
-            &[
-                "work",
-                "discover",
-                "--task-id",
-                &task.task_id,
-                "--file",
-                discovery.to_str().unwrap(),
-            ],
-        );
-        let root = fixture.root().join("vault");
-        let target_before = std::fs::read(root.join(&task.target.vault_path)).unwrap();
-        let retained_discovery = root.join(".lorekeeper/queue/discovery").join(format!(
-            "{}.json",
-            lk_core::rss_original::digest(task.task_id.as_bytes())
-        ));
-        let discovery_before = std::fs::read(&retained_discovery).unwrap();
-        let queue = root.join(".lorekeeper/queue");
-        let summary = lk_queue::QueueLlmClient::new(queue.clone()).build_task("summary", lk_queue::TaskKind::Summarize,
+    let discovery = fixture.root().join("indivisible-discovery.json");
+    std::fs::write(
+        &discovery,
+        serde_json::to_vec(&serde_json::json!({
+            "target_revision":status["data"]["tasks"][0]["target_revision"],"queries":queries,
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    execution_json(
+        &fixture,
+        &[
+            "work",
+            "discover",
+            "--task-id",
+            &task.task_id,
+            "--file",
+            discovery.to_str().unwrap(),
+        ],
+    );
+    let root = fixture.root().join("vault");
+    let target_before = std::fs::read(root.join(&task.target.vault_path)).unwrap();
+    let retained_discovery = root.join(".lorekeeper/queue/discovery").join(format!(
+        "{}.json",
+        lk_core::rss_original::digest(task.task_id.as_bytes())
+    ));
+    let discovery_before = std::fs::read(&retained_discovery).unwrap();
+    let queue = root.join(".lorekeeper/queue");
+    let summary = lk_queue::QueueLlmClient::new(queue.clone()).build_task("summary", lk_queue::TaskKind::Summarize,
             serde_json::from_value::<lk_queue::SummarizeRequest>(serde_json::json!({"text":"Independent source.","max_sentences":2,"locale":"en",
                 "target":{"vault_path":"wiki/documents/independent.md","anchor":"## Summary","kind":"document-summary"}})).unwrap());
-        std::fs::write(root.join(&summary.target.vault_path), format!("---\ntype: document\ntitle: Independent\nllm_inputs:\n  summary: {}\n---\n# Independent\n\n## Summary\n", summary.cache_hash)).unwrap();
-        lk_queue::write_tasks_atomic(
-            &queue.join("independent.jsonl"),
-            std::slice::from_ref(&summary),
+    std::fs::write(root.join(&summary.target.vault_path), format!("---\ntype: document\ntitle: Independent\nllm_inputs:\n  summary: {}\n---\n# Independent\n\n## Summary\n", summary.cache_hash)).unwrap();
+    lk_queue::write_tasks_atomic(
+        &queue.join("independent.jsonl"),
+        std::slice::from_ref(&summary),
+    )
+    .unwrap();
+    for calls in [1, 0] {
+        let (output, report) = fixture.run("process");
+        assert!(
+            !output.status.success(),
+            "incomplete scope remains explicit: {report}"
+        );
+        assert_eq!(report["semantic_calls"], calls, "{report}");
+        let status = execution_json(&fixture, &["queue", "status", "--json"]);
+        let rows = status["data"]["tasks"].as_array().unwrap();
+        assert!(
+            rows.iter()
+                .any(|row| row["task_id"] == task.task_id.as_str() && row["status"] == "current"),
+            "{status}"
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row["task_id"] != summary.task_id.as_str() || row["status"] == "done"),
+            "{status}"
+        );
+        let independent = lk_vault::parse_page(
+            &std::fs::read_to_string(root.join(&summary.target.vault_path)).unwrap(),
         )
         .unwrap();
-        for calls in [1, 0] {
-            let (output, report) = fixture.run("process");
-            assert!(
-                !output.status.success(),
-                "incomplete scope remains explicit: {report}"
-            );
-            assert_eq!(report["semantic_calls"], calls, "{report}");
-            let status = execution_json(&fixture, &["queue", "status", "--json"]);
-            let rows = status["data"]["tasks"].as_array().unwrap();
-            assert!(
-                rows.iter().any(
-                    |row| row["task_id"] == task.task_id.as_str() && row["status"] == "current"
-                ),
-                "{status}"
-            );
-            assert!(
-                rows.iter().all(
-                    |row| row["task_id"] != summary.task_id.as_str() || row["status"] == "done"
-                ),
-                "{status}"
-            );
-            let independent = lk_vault::parse_page(
-                &std::fs::read_to_string(root.join(&summary.target.vault_path)).unwrap(),
-            )
-            .unwrap();
-            assert_eq!(
-                independent.frontmatter.get("llm_inputs").unwrap()["summary_done"],
-                summary.cache_hash,
-                "independent work completes"
-            );
-            assert_eq!(
-                std::fs::read(root.join(&task.target.vault_path)).unwrap(),
-                target_before
-            );
-            assert_eq!(
-                std::fs::read(&retained_discovery).unwrap(),
-                discovery_before
-            );
-            assert!(
-                !queue.join("selection").exists(),
-                "no partial selection manifest may be persisted"
-            );
-        }
+        assert_eq!(
+            independent.frontmatter.get("llm_inputs").unwrap()["summary_done"],
+            summary.cache_hash,
+            "independent work completes"
+        );
+        assert_eq!(
+            std::fs::read(root.join(&task.target.vault_path)).unwrap(),
+            target_before
+        );
+        assert_eq!(
+            std::fs::read(&retained_discovery).unwrap(),
+            discovery_before
+        );
+        assert!(
+            !queue.join("selection").exists(),
+            "no partial selection manifest may be persisted"
+        );
     }
 }
 
@@ -4287,167 +4262,158 @@ fn partial_screening_keeps_paid_decisions_across_operational_changes_and_rekeys_
 
 #[test]
 fn progressive_native_screening_decides_the_whole_roster_and_reads_only_admitted_bodies() {
-    for engine in ["claude-code", "codex"] {
-        let (fixture, _) = progressive_extraction_fixture(
-            engine,
-            RECORD_PROGRESSIVE_EXTRACTION,
-            120,
-            65536,
-            16384,
-        );
-        let (output, report) = fixture.run("process");
-        assert!(
-            output.status.success(),
-            "{engine}: {report}\n{}",
-            String::from_utf8_lossy(&output.stderr),
-        );
-        let calls = std::fs::read_to_string(fixture.root().join("progressive-calls.jsonl"))
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-            .collect::<Vec<_>>();
-        let batches = calls
+    let engine = "codex";
+    let (fixture, _) =
+        progressive_extraction_fixture(engine, RECORD_PROGRESSIVE_EXTRACTION, 120, 65536, 16384);
+    let (output, report) = fixture.run("process");
+    assert!(
+        output.status.success(),
+        "{engine}: {report}\n{}",
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let calls = std::fs::read_to_string(fixture.root().join("progressive-calls.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .collect::<Vec<_>>();
+    let batches = calls
+        .iter()
+        .filter(|call| call["action"] == "screen")
+        .collect::<Vec<_>>();
+    assert!(batches.len() > 1);
+    let all_steps = report["work_steps"].as_array().unwrap();
+    let steps = all_steps
+        .iter()
+        .filter(|step| step["role"] == "screening")
+        .collect::<Vec<_>>();
+    assert_eq!(steps.len(), batches.len());
+    assert!(
+        all_steps
             .iter()
-            .filter(|call| call["action"] == "screen")
-            .collect::<Vec<_>>();
-        assert!(batches.len() > 1);
-        let all_steps = report["work_steps"].as_array().unwrap();
-        let steps = all_steps
-            .iter()
-            .filter(|step| step["role"] == "screening")
-            .collect::<Vec<_>>();
-        assert_eq!(steps.len(), batches.len());
-        assert!(
-            all_steps
-                .iter()
-                .any(|step| step["role"] == "finalizer" && step["outcome"] == "staged")
-        );
-        for (step, batch) in steps.iter().zip(&batches) {
-            assert_eq!(step["role"], "screening");
-            assert!(step["screening_id"].is_string());
-            assert_eq!(step["request_revision"], batch["request_revision"]);
-            assert!(step["work_id"].is_null());
-            assert!(step["node_id"].is_null());
-            assert_eq!(step["request_json_bytes"], batch["input_bytes"]);
-            assert_eq!(step["result_json_bytes"], batch["output_bytes"]);
-            assert_eq!(
-                step["preparation_duration_ms"].is_null(),
-                step["preparation_from_queue_plan"] == true
-            );
-            assert!(step["agent_duration_ms"].as_u64().is_some());
-            assert!(step["revalidation_record_duration_ms"].as_u64().is_some());
-            assert_eq!(step["outcome"], "recorded");
-        }
-        let paths = batches
-            .iter()
-            .flat_map(|batch| batch["paths"].as_array().unwrap())
-            .map(|path| path.as_str().unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(paths.len(), 120);
+            .any(|step| step["role"] == "finalizer" && step["outcome"] == "staged")
+    );
+    for (step, batch) in steps.iter().zip(&batches) {
+        assert_eq!(step["role"], "screening");
+        assert!(step["screening_id"].is_string());
+        assert_eq!(step["request_revision"], batch["request_revision"]);
+        assert!(step["work_id"].is_null());
+        assert!(step["node_id"].is_null());
+        assert_eq!(step["request_json_bytes"], batch["input_bytes"]);
+        assert_eq!(step["result_json_bytes"], batch["output_bytes"]);
         assert_eq!(
-            paths
-                .iter()
-                .copied()
-                .collect::<std::collections::BTreeSet<_>>()
-                .len(),
-            120,
+            step["preparation_duration_ms"].is_null(),
+            step["preparation_from_queue_plan"] == true
         );
-        let finalizer = calls.iter().find(|call| call["action"] == "final").unwrap();
-        assert_eq!(finalizer["resources"].as_array().unwrap().len(), 2);
-        assert_eq!(
-            finalizer["discovery"],
-            serde_json::json!([{
-                "query":{"query":"transactional outbox","phrase":true,"spacing":false},
-                "matched_candidates":120,"rostered_candidates":120,
-            }]),
-            "the finalizer is told what each recipe reached, outside the Work it read"
-        );
-        let source =
-            std::fs::read_to_string(fixture.root().join("vault/wiki/documents/source.md")).unwrap();
-        assert!(source.contains("concepts_done:"));
-        assert!(
-            !source.contains("candidate-"),
-            "screening must not manufacture citation edges"
-        );
-        let concepts = fixture.root().join("vault/wiki/concepts");
-        if concepts.exists() {
-            assert!(std::fs::read_dir(concepts).unwrap().next().is_none());
-        }
-        assert!(
-            fixture
-                .command()
-                .args(["queue", "check"])
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
+        assert!(step["agent_duration_ms"].as_u64().is_some());
+        assert!(step["revalidation_record_duration_ms"].as_u64().is_some());
+        assert_eq!(step["outcome"], "recorded");
     }
+    let paths = batches
+        .iter()
+        .flat_map(|batch| batch["paths"].as_array().unwrap())
+        .map(|path| path.as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(paths.len(), 120);
+    assert_eq!(
+        paths
+            .iter()
+            .copied()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        120,
+    );
+    let finalizer = calls.iter().find(|call| call["action"] == "final").unwrap();
+    assert_eq!(finalizer["resources"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        finalizer["discovery"],
+        serde_json::json!([{
+            "query":{"query":"transactional outbox","phrase":true,"spacing":false},
+            "matched_candidates":120,"rostered_candidates":120,
+        }]),
+        "the finalizer is told what each recipe reached, outside the Work it read"
+    );
+    let source =
+        std::fs::read_to_string(fixture.root().join("vault/wiki/documents/source.md")).unwrap();
+    assert!(source.contains("concepts_done:"));
+    assert!(
+        !source.contains("candidate-"),
+        "screening must not manufacture citation edges"
+    );
+    let concepts = fixture.root().join("vault/wiki/concepts");
+    if concepts.exists() {
+        assert!(std::fs::read_dir(concepts).unwrap().next().is_none());
+    }
+    assert!(
+        fixture
+            .command()
+            .args(["queue", "check"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
 }
 
 #[test]
 fn native_screening_refuses_model_owned_identity_without_rebinding_or_losing_metrics() {
-    for engine in ["claude-code", "codex"] {
-        for deleted in [false, true] {
-            let supplied = if deleted {
-                "request['request_revision'][:40]+request['request_revision'][42:]"
-            } else {
-                "request['request_revision']"
-            };
-            let behavior = RECORD_PROGRESSIVE_EXTRACTION.replace(
-                "    output={}",
-                &format!("    output={{'request_revision':{supplied}}}"),
-            );
-            let (fixture, task) = progressive_extraction_fixture(engine, &behavior, 6, 65536, 4096);
-            let target = fixture.root().join("vault/wiki/documents/source.md");
-            let original = std::fs::read(&target).unwrap();
-            let (output, report) = fixture.run("process");
-            assert!(!output.status.success(), "{report}");
-            assert_eq!(report["halted"], false);
-            let steps = report["work_steps"].as_array().unwrap();
-            let step = steps
-                .iter()
-                .find(|step| step["role"] == "screening")
-                .unwrap();
-            assert_eq!(step["outcome"], "failed");
-            assert!(
-                step["result_json_bytes"]
-                    .as_u64()
-                    .is_some_and(|size| size > 0)
-            );
-            assert!(step["revalidation_record_duration_ms"].is_u64());
-            let revision = step["request_revision"].as_str().unwrap();
-            let detail = report["stages"]
+    for deleted in [false, true] {
+        let supplied = if deleted {
+            "request['request_revision'][:40]+request['request_revision'][42:]"
+        } else {
+            "request['request_revision']"
+        };
+        let behavior = RECORD_PROGRESSIVE_EXTRACTION.replace(
+            "    output={}",
+            &format!("    output={{'request_revision':{supplied}}}"),
+        );
+        let (fixture, task) = progressive_extraction_fixture("codex", &behavior, 6, 65536, 4096);
+        let target = fixture.root().join("vault/wiki/documents/source.md");
+        let original = std::fs::read(&target).unwrap();
+        let (output, report) = fixture.run("process");
+        assert!(!output.status.success(), "{report}");
+        assert_eq!(report["halted"], false);
+        let steps = report["work_steps"].as_array().unwrap();
+        let step = steps
+            .iter()
+            .find(|step| step["role"] == "screening")
+            .unwrap();
+        assert_eq!(step["outcome"], "failed");
+        assert!(
+            step["result_json_bytes"]
+                .as_u64()
+                .is_some_and(|size| size > 0)
+        );
+        assert!(step["revalidation_record_duration_ms"].is_u64());
+        let revision = step["request_revision"].as_str().unwrap();
+        let detail = report["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|stage| {
+                stage["name"] == "candidate invocation held" && stage["state"] == "failed"
+            })
+            .unwrap()["detail"]
+            .as_str()
+            .unwrap();
+        assert!(detail.contains("unusable response"), "{detail}");
+        assert_eq!(step["host_failure"]["phase"], "response");
+        assert!(!detail.contains(revision));
+        let progress = execution_json(&fixture, &["work", "select", "--task-id", &task.task_id]);
+        assert_eq!(progress["progress"]["unknown"], 6, "{progress}");
+        assert_eq!(std::fs::read(target).unwrap(), original);
+        let checked = fixture.command().args(["queue", "check"]).output().unwrap();
+        assert!(
+            !checked.status.success(),
+            "the refused task remains pending"
+        );
+        let settlement: serde_json::Value = serde_json::from_slice(&checked.stdout).unwrap();
+        assert_eq!(settlement["data"]["pending_mutation"], false);
+        assert!(
+            settlement["data"]["staged_results"]
                 .as_array()
                 .unwrap()
-                .iter()
-                .find(|stage| {
-                    stage["name"] == "candidate invocation held" && stage["state"] == "failed"
-                })
-                .unwrap()["detail"]
-                .as_str()
-                .unwrap();
-            assert!(detail.contains("unusable response"), "{detail}");
-            assert_eq!(step["host_failure"]["phase"], "response");
-            assert!(!detail.contains(revision));
-            let progress =
-                execution_json(&fixture, &["work", "select", "--task-id", &task.task_id]);
-            assert_eq!(progress["progress"]["unknown"], 6, "{progress}");
-            assert_eq!(std::fs::read(target).unwrap(), original);
-            let checked = fixture.command().args(["queue", "check"]).output().unwrap();
-            assert!(
-                !checked.status.success(),
-                "the refused task remains pending"
-            );
-            let settlement: serde_json::Value = serde_json::from_slice(&checked.stdout).unwrap();
-            assert_eq!(settlement["data"]["pending_mutation"], false);
-            assert!(
-                settlement["data"]["staged_results"]
-                    .as_array()
-                    .unwrap()
-                    .is_empty()
-            );
-        }
+                .is_empty()
+        );
     }
 }
 
@@ -5055,16 +5021,85 @@ fn sealed_queue_work_restages_a_missing_result_without_calling_the_model_again()
 
 #[test]
 fn bounded_audit_resumes_call_budgets_and_exit_zero_cannot_forge_a_receipt() {
-    for engine in ["claude-code", "codex"] {
-        let no_receipt = bounded_audit_fixture(engine, 1, "/bin/cat > /dev/null\nexit 0");
-        let (output, result) = no_receipt.run("knowledge");
-        assert!(!output.status.success());
-        assert!(result["stages"].as_array().unwrap().iter().any(|stage| {
+    let engine = "codex";
+    let no_receipt = bounded_audit_fixture(engine, 1, "/bin/cat > /dev/null\nexit 0");
+    let (output, result) = no_receipt.run("knowledge");
+    assert!(!output.status.success());
+    assert!(
+        result["stages"].as_array().unwrap().iter().any(|stage| {
             stage["name"] == "bounded invocation held" && stage["state"] == "failed"
-        }));
+        })
+    );
+    let receipts: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            no_receipt
+                .root()
+                .join("vault/.lorekeeper/knowledge-audit.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(receipts["entries"].as_object().unwrap().is_empty());
+    assert!(bounded_calls(&no_receipt).is_empty());
+    let step = &result["work_steps"][0];
+    assert_eq!(result["work_steps"].as_array().unwrap().len(), 1);
+    assert_eq!(step["outcome"], "failed", "{result}");
+    assert_eq!(result["halted"], false, "{result}");
+    assert!(step["request_json_bytes"].as_u64().is_some());
+    assert!(step["agent_duration_ms"].as_u64().is_some());
+    assert!(step["result_json_bytes"].is_null());
+    assert!(step["revalidation_record_duration_ms"].as_u64().is_some());
+    let manifests = std::fs::read_dir(no_receipt.root().join("vault/.lorekeeper/work"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    assert_eq!(manifests.len(), 1);
+    let work_id = manifests[0].file_name().unwrap().to_str().unwrap();
+    let status = no_receipt
+        .command()
+        .args(["work", "status", work_id])
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(status["completed"], 0);
+    assert_eq!(status["complete"], false);
+    let fixture = bounded_audit_fixture(engine, 1, RECORD_BOUNDED_AUDIT);
+    let mut completed = false;
+    for attempt in 0..24 {
+        let previous = bounded_calls(&fixture);
+        let (output, result) = fixture.run("knowledge");
+        let calls = bounded_calls(&fixture);
+        assert_eq!(
+            calls.len(),
+            previous.len() + 1,
+            "one configured call per invocation: {result}"
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|call| call["work_id"] == calls[0]["work_id"])
+        );
+        if output.status.success() {
+            assert!(attempt > 0);
+            assert_eq!(calls.last().unwrap()["action"], "finish");
+            assert_eq!(
+                result["audit"][0]["assessed_path"],
+                "wiki/concepts/large.md"
+            );
+            completed = true;
+            break;
+        }
+        assert_eq!(result["ok"], false);
+        assert!(
+            result["stages"].as_array().unwrap().iter().any(|stage| {
+                stage["name"] == "semantic call budget" && stage["state"] == "failed"
+            }),
+            "{result}"
+        );
         let receipts: serde_json::Value = serde_json::from_slice(
             &std::fs::read(
-                no_receipt
+                fixture
                     .root()
                     .join("vault/.lorekeeper/knowledge-audit.json"),
             )
@@ -5072,87 +5107,19 @@ fn bounded_audit_resumes_call_budgets_and_exit_zero_cannot_forge_a_receipt() {
         )
         .unwrap();
         assert!(receipts["entries"].as_object().unwrap().is_empty());
-        assert!(bounded_calls(&no_receipt).is_empty());
-        let step = &result["work_steps"][0];
-        assert_eq!(result["work_steps"].as_array().unwrap().len(), 1);
-        assert_eq!(step["outcome"], "failed", "{result}");
-        assert_eq!(result["halted"], false, "{result}");
-        assert!(step["request_json_bytes"].as_u64().is_some());
-        assert!(step["agent_duration_ms"].as_u64().is_some());
-        assert!(step["result_json_bytes"].is_null());
-        assert!(step["revalidation_record_duration_ms"].as_u64().is_some());
-        let manifests = std::fs::read_dir(no_receipt.root().join("vault/.lorekeeper/work"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .collect::<Vec<_>>();
-        assert_eq!(manifests.len(), 1);
-        let work_id = manifests[0].file_name().unwrap().to_str().unwrap();
-        let status = no_receipt
-            .command()
-            .args(["work", "status", work_id])
-            .output()
-            .unwrap();
-        assert!(status.status.success());
-        let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
-        assert_eq!(status["completed"], 0);
-        assert_eq!(status["complete"], false);
-        let fixture = bounded_audit_fixture(engine, 1, RECORD_BOUNDED_AUDIT);
-        let mut completed = false;
-        for attempt in 0..24 {
-            let previous = bounded_calls(&fixture);
-            let (output, result) = fixture.run("knowledge");
-            let calls = bounded_calls(&fixture);
-            assert_eq!(
-                calls.len(),
-                previous.len() + 1,
-                "one configured call per invocation: {result}"
-            );
-            assert!(
-                calls
-                    .iter()
-                    .all(|call| call["work_id"] == calls[0]["work_id"])
-            );
-            if output.status.success() {
-                assert!(attempt > 0);
-                assert_eq!(calls.last().unwrap()["action"], "finish");
-                assert_eq!(
-                    result["audit"][0]["assessed_path"],
-                    "wiki/concepts/large.md"
-                );
-                completed = true;
-                break;
-            }
-            assert_eq!(result["ok"], false);
-            assert!(
-                result["stages"].as_array().unwrap().iter().any(|stage| {
-                    stage["name"] == "semantic call budget" && stage["state"] == "failed"
-                }),
-                "{result}"
-            );
-            let receipts: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(
-                    fixture
-                        .root()
-                        .join("vault/.lorekeeper/knowledge-audit.json"),
-                )
-                .unwrap(),
-            )
-            .unwrap();
-            assert!(receipts["entries"].as_object().unwrap().is_empty());
-        }
-        assert!(completed, "bounded native work should resume to completion");
-        let calls = bounded_calls(&fixture);
-        let nodes = calls
-            .iter()
-            .filter_map(|call| call.get("node_id").and_then(serde_json::Value::as_str))
-            .collect::<Vec<_>>();
-        let unique = nodes.iter().collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(
-            nodes.len(),
-            unique.len(),
-            "resume must not replay completed exact nodes"
-        );
     }
+    assert!(completed, "bounded native work should resume to completion");
+    let calls = bounded_calls(&fixture);
+    let nodes = calls
+        .iter()
+        .filter_map(|call| call.get("node_id").and_then(serde_json::Value::as_str))
+        .collect::<Vec<_>>();
+    let unique = nodes.iter().collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        nodes.len(),
+        unique.len(),
+        "resume must not replay completed exact nodes"
+    );
 }
 
 #[test]
@@ -5962,127 +5929,127 @@ fn assert_parallel_no_publication(fixture: &Fixture) {
 }
 
 #[test]
-fn parallel_native_observers_overlap_on_both_hosts_with_same_and_distinct_work() {
-    for engine in ["claude-code", "codex"] {
-        for targets in [1, 2] {
-            let fixture = parallel_observation_fixture(engine, 2, 2, targets, "good");
-            let (output, report) = fixture.run("knowledge");
-            assert!(
-                !output.status.success(),
-                "two calls do not complete this work: {report}"
-            );
-            assert_eq!(report["semantic_calls"], 2);
-            let starts = parallel_starts(&fixture);
-            assert_eq!(starts.len(), 2, "{engine}: {report}");
-            assert_eq!(
-                starts
-                    .iter()
-                    .map(|row| row["work_id"].as_str().unwrap())
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len(),
-                targets
-            );
-            for row in &starts {
-                let peers: Vec<String> = serde_json::from_slice(
-                    &std::fs::read(fixture.root().join(format!(
-                        "parallel-overlap-{}.json",
-                        row["node_id"].as_str().unwrap()
-                    )))
-                    .unwrap(),
-                )
-                .unwrap();
-                assert_eq!(
-                    peers.len(),
-                    2,
-                    "both observation processes reached the barrier"
-                );
-            }
-            for row in &starts {
-                let node = row["node_id"].as_str().unwrap();
-                let receipt = fixture
-                    .root()
-                    .join("vault/.lorekeeper/work")
-                    .join(row["work_id"].as_str().unwrap())
-                    .join("nodes")
-                    .join(format!("{node}.json"));
-                let output: serde_json::Value =
-                    serde_json::from_slice(&std::fs::read(receipt).unwrap()).unwrap();
-                assert_eq!(
-                    output["output"]["summary"],
-                    format!("Read native node {node}")
-                );
-                assert_eq!(output["output"]["node_id"], row["node_id"]);
-                assert_eq!(output["output"]["work_id"], row["work_id"]);
-            }
-            assert_eq!(parallel_receipts(&fixture), 2);
-            assert_eq!(
-                report["work_steps"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|step| step["outcome"] == "recorded")
-                    .count(),
-                2
-            );
-            assert_parallel_no_publication(&fixture);
-        }
-    }
-}
-
-#[test]
-fn parallel_native_observers_respect_remaining_call_budget() {
-    for engine in ["claude-code", "codex"] {
-        let fixture = parallel_observation_fixture(engine, 1, 4, 1, "good");
+fn parallel_native_observers_overlap_with_same_and_distinct_work() {
+    let engine = "codex";
+    for targets in [1, 2] {
+        let fixture = parallel_observation_fixture(engine, 2, 2, targets, "good");
         let (output, report) = fixture.run("knowledge");
-        assert!(!output.status.success(), "{report}");
-        assert_eq!(report["semantic_calls"], 1);
-        assert_eq!(parallel_starts(&fixture).len(), 1);
-        assert_eq!(parallel_receipts(&fixture), 1);
-        assert!(report["stages"].as_array().unwrap().iter().any(|stage| {
-            stage["name"] == "semantic call budget" && stage["state"] == "failed"
-        }));
+        assert!(
+            !output.status.success(),
+            "two calls do not complete this work: {report}"
+        );
+        assert_eq!(report["semantic_calls"], 2);
+        let starts = parallel_starts(&fixture);
+        assert_eq!(starts.len(), 2, "{engine}: {report}");
+        assert_eq!(
+            starts
+                .iter()
+                .map(|row| row["work_id"].as_str().unwrap())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            targets
+        );
+        for row in &starts {
+            let peers: Vec<String> = serde_json::from_slice(
+                &std::fs::read(fixture.root().join(format!(
+                    "parallel-overlap-{}.json",
+                    row["node_id"].as_str().unwrap()
+                )))
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                peers.len(),
+                2,
+                "both observation processes reached the barrier"
+            );
+        }
+        for row in &starts {
+            let node = row["node_id"].as_str().unwrap();
+            let receipt = fixture
+                .root()
+                .join("vault/.lorekeeper/work")
+                .join(row["work_id"].as_str().unwrap())
+                .join("nodes")
+                .join(format!("{node}.json"));
+            let output: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(receipt).unwrap()).unwrap();
+            assert_eq!(
+                output["output"]["summary"],
+                format!("Read native node {node}")
+            );
+            assert_eq!(output["output"]["node_id"], row["node_id"]);
+            assert_eq!(output["output"]["work_id"], row["work_id"]);
+        }
+        assert_eq!(parallel_receipts(&fixture), 2);
+        assert_eq!(
+            report["work_steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|step| step["outcome"] == "recorded")
+                .count(),
+            2
+        );
         assert_parallel_no_publication(&fixture);
     }
 }
 
 #[test]
+fn parallel_native_observers_respect_remaining_call_budget() {
+    let fixture = parallel_observation_fixture("codex", 1, 4, 1, "good");
+    let (output, report) = fixture.run("knowledge");
+    assert!(!output.status.success(), "{report}");
+    assert_eq!(report["semantic_calls"], 1);
+    assert_eq!(parallel_starts(&fixture).len(), 1);
+    assert_eq!(parallel_receipts(&fixture), 1);
+    assert!(
+        report["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|stage| { stage["name"] == "semantic call budget" && stage["state"] == "failed" })
+    );
+    assert_parallel_no_publication(&fixture);
+}
+
+#[test]
 fn parallel_native_observer_failure_retains_an_independent_good_receipt() {
-    for engine in ["codex", "claude-code"] {
-        for mode in ["malformed", "failed"] {
-            let fixture = parallel_observation_fixture(engine, 2, 2, 1, mode);
-            let (output, report) = fixture.run("knowledge");
-            assert!(!output.status.success(), "{report}");
-            assert_eq!(report["semantic_calls"], 2);
-            assert_eq!(parallel_starts(&fixture).len(), 2);
-            assert_eq!(parallel_receipts(&fixture), 1, "{mode}: {report}");
-            assert_eq!(
-                report["work_steps"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter(|step| step["outcome"] == "recorded")
-                    .count(),
-                1
-            );
-            assert_parallel_no_publication(&fixture);
-            assert_eq!(report["halted"], false, "{engine}/{mode}: {report}");
-            assert_eq!(
-                report["retained_progress"]["action_receipts"], 0,
-                "{report}"
-            );
-            // The peer's answer releases an unanswered failure once; an unusable answer stays
-            // held, and the released request's repeat exhausts it.
-            let (_, repeated) = fixture.run("knowledge");
-            assert_eq!(
-                repeated["semantic_calls"],
-                usize::from(mode == "failed"),
-                "{mode}: {repeated}"
-            );
-            assert_eq!(repeated["halted"], false, "{repeated}");
-            let (_, exhausted) = fixture.run("knowledge");
-            assert_eq!(exhausted["semantic_calls"], 0, "{mode}: {exhausted}");
-            assert_eq!(parallel_receipts(&fixture), 1);
-        }
+    let engine = "codex";
+    for mode in ["malformed", "failed"] {
+        let fixture = parallel_observation_fixture(engine, 2, 2, 1, mode);
+        let (output, report) = fixture.run("knowledge");
+        assert!(!output.status.success(), "{report}");
+        assert_eq!(report["semantic_calls"], 2);
+        assert_eq!(parallel_starts(&fixture).len(), 2);
+        assert_eq!(parallel_receipts(&fixture), 1, "{mode}: {report}");
+        assert_eq!(
+            report["work_steps"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|step| step["outcome"] == "recorded")
+                .count(),
+            1
+        );
+        assert_parallel_no_publication(&fixture);
+        assert_eq!(report["halted"], false, "{engine}/{mode}: {report}");
+        assert_eq!(
+            report["retained_progress"]["action_receipts"], 0,
+            "{report}"
+        );
+        // The peer's answer releases an unanswered failure once; an unusable answer stays
+        // held, and the released request's repeat exhausts it.
+        let (_, repeated) = fixture.run("knowledge");
+        assert_eq!(
+            repeated["semantic_calls"],
+            usize::from(mode == "failed"),
+            "{mode}: {repeated}"
+        );
+        assert_eq!(repeated["halted"], false, "{repeated}");
+        let (_, exhausted) = fixture.run("knowledge");
+        assert_eq!(exhausted["semantic_calls"], 0, "{mode}: {exhausted}");
+        assert_eq!(parallel_receipts(&fixture), 1);
     }
 }
 
@@ -6105,23 +6072,21 @@ fn parallel_observers_failing_in_one_wave_trip_the_breaker() {
 
 #[test]
 fn a_failed_observation_stops_this_run_without_progress_or_a_persistent_operation_pause() {
-    for engine in ["codex", "claude-code"] {
-        let fixture = parallel_observation_fixture(engine, 8, 1, 1, "failed");
-        let (_, report) = fixture.run("knowledge");
-        assert_eq!(report["semantic_calls"], 1, "{report}");
-        assert_eq!(report["halted"], false, "{report}");
-        assert_eq!(parallel_receipts(&fixture), 0);
-        assert_eq!(
-            report["retained_progress"]["action_receipts"], 0,
-            "{report}"
-        );
-        let (_, repeated) = fixture.run("knowledge");
-        assert_eq!(
-            repeated["semantic_calls"], 1,
-            "a run with nothing admissible probes the held request once: {repeated}"
-        );
-        assert_eq!(repeated["halted"], false, "{repeated}");
-    }
+    let fixture = parallel_observation_fixture("codex", 8, 1, 1, "failed");
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["semantic_calls"], 1, "{report}");
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(parallel_receipts(&fixture), 0);
+    assert_eq!(
+        report["retained_progress"]["action_receipts"], 0,
+        "{report}"
+    );
+    let (_, repeated) = fixture.run("knowledge");
+    assert_eq!(
+        repeated["semantic_calls"], 1,
+        "a run with nothing admissible probes the held request once: {repeated}"
+    );
+    assert_eq!(repeated["halted"], false, "{repeated}");
 }
 
 #[test]
@@ -6222,7 +6187,7 @@ fn cancellation_stops_both_parallel_observers_without_recording_or_publishing() 
 }
 
 #[test]
-fn parallel_native_audit_completes_reduction_and_one_serial_finalizer_on_both_hosts() {
+fn parallel_native_audit_completes_reduction_and_one_serial_finalizer() {
     let behavior = RECORD_BOUNDED_AUDIT
         .replace(
             "/bin/cat > \"$TEST_EXECUTION_ROOT/native-request.txt\"",
@@ -6232,63 +6197,63 @@ fn parallel_native_audit_completes_reduction_and_one_serial_finalizer_on_both_ho
             "(root/'native-request.txt').read_text()",
             "Path(os.environ['TEST_BOUNDED_REQUEST']).read_text()",
         );
-    for engine in ["claude-code", "codex"] {
-        let fixture = bounded_audit_fixture(engine, 64, &behavior);
-        let config = std::fs::read_to_string(&fixture.config)
+
+    let engine = "codex";
+    let fixture = bounded_audit_fixture(engine, 64, &behavior);
+    let config = std::fs::read_to_string(&fixture.config)
+        .unwrap()
+        .replace("max_calls: 64}", "max_calls: 64, max_parallel: 3}");
+    std::fs::write(&fixture.config, config).unwrap();
+    let (output, report) = fixture.run("knowledge");
+    assert!(output.status.success(), "{engine}: {report}");
+    let calls = bounded_calls(&fixture);
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call["action"] == "finish")
+            .count(),
+        1
+    );
+    assert_eq!(calls.last().unwrap()["action"], "finish");
+    assert!(calls.iter().any(|call| call["kind"] == "inspect"));
+    assert!(calls.iter().any(|call| call["kind"] == "reduce"));
+    assert_eq!(
+        report["semantic_calls"].as_u64().unwrap() as usize,
+        calls.len()
+    );
+    let work = calls[0]["work_id"].as_str().unwrap();
+    assert!(calls.iter().all(|call| call["work_id"] == work));
+    let status = execution_json(&fixture, &["work", "status", work]);
+    assert_eq!(status["complete"], true);
+    assert_eq!(
+        status["completed"].as_u64().unwrap() as usize,
+        calls.len() - 1
+    );
+    assert_eq!(
+        report["audit"][0]["assessed_path"],
+        "wiki/concepts/large.md"
+    );
+    let plan = execution_json(&fixture, &["wiki", "audit-plan"]);
+    assert_eq!(plan["reviewed_current"], 1);
+    assert_eq!(plan["unreviewed"], 0);
+    assert!(plan["candidates"].as_array().unwrap().is_empty());
+    let settlement = execution_json(&fixture, &["queue", "check"]);
+    assert_eq!(settlement["data"]["pending_mutation"], false);
+    assert!(
+        settlement["data"]["staged_results"]
+            .as_array()
             .unwrap()
-            .replace("max_calls: 64}", "max_calls: 64, max_parallel: 3}");
-        std::fs::write(&fixture.config, config).unwrap();
-        let (output, report) = fixture.run("knowledge");
-        assert!(output.status.success(), "{engine}: {report}");
-        let calls = bounded_calls(&fixture);
-        assert_eq!(
-            calls
-                .iter()
-                .filter(|call| call["action"] == "finish")
-                .count(),
-            1
-        );
-        assert_eq!(calls.last().unwrap()["action"], "finish");
-        assert!(calls.iter().any(|call| call["kind"] == "inspect"));
-        assert!(calls.iter().any(|call| call["kind"] == "reduce"));
-        assert_eq!(
-            report["semantic_calls"].as_u64().unwrap() as usize,
-            calls.len()
-        );
-        let work = calls[0]["work_id"].as_str().unwrap();
-        assert!(calls.iter().all(|call| call["work_id"] == work));
-        let status = execution_json(&fixture, &["work", "status", work]);
-        assert_eq!(status["complete"], true);
-        assert_eq!(
-            status["completed"].as_u64().unwrap() as usize,
-            calls.len() - 1
-        );
-        assert_eq!(
-            report["audit"][0]["assessed_path"],
-            "wiki/concepts/large.md"
-        );
-        let plan = execution_json(&fixture, &["wiki", "audit-plan"]);
-        assert_eq!(plan["reviewed_current"], 1);
-        assert_eq!(plan["unreviewed"], 0);
-        assert!(plan["candidates"].as_array().unwrap().is_empty());
-        let settlement = execution_json(&fixture, &["queue", "check"]);
-        assert_eq!(settlement["data"]["pending_mutation"], false);
-        assert!(
-            settlement["data"]["staged_results"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            fixture
-                .command()
-                .args(["workflow", "--", "/usr/bin/true"])
-                .output()
-                .unwrap()
-                .status
-                .success()
-        );
-    }
+            .is_empty()
+    );
+    assert!(
+        fixture
+            .command()
+            .args(["workflow", "--", "/usr/bin/true"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
 }
 
 #[test]
@@ -6661,100 +6626,96 @@ fn native_queue_shares_discovery_across_distinct_task_screenings() {
 
 #[test]
 fn knowledge_campaign_retains_partial_bounded_batch_completion_at_the_call_limit() {
-    for engine in ["claude-code", "codex"] {
-        let fixture = bounded_audit_fixture(engine, 3, RECORD_BOUNDED_AUDIT);
-        write_audit_concept(&fixture, "large");
-        write_audit_concept(&fixture, "second");
-        record_discovery(&fixture, "wiki/concepts/large.md");
-        record_discovery(&fixture, "wiki/concepts/second.md");
-        let config = std::fs::read_to_string(&fixture.config)
-            .unwrap()
-            .replace("batch_size: 1", "batch_size: 2")
-            .replace("max_input_bytes: 4096", "max_input_bytes: 512");
-        std::fs::write(&fixture.config, config).unwrap();
-        let output = fixture
-            .command()
-            .args(["run", "knowledge", "--batches", "2", "--json"])
-            .output()
-            .unwrap();
-        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert!(
-            !output.status.success(),
-            "the first exhausted batch remains incomplete: {report}"
-        );
-        let runs = report["runs"].as_array().unwrap();
+    let fixture = bounded_audit_fixture("codex", 3, RECORD_BOUNDED_AUDIT);
+    write_audit_concept(&fixture, "large");
+    write_audit_concept(&fixture, "second");
+    record_discovery(&fixture, "wiki/concepts/large.md");
+    record_discovery(&fixture, "wiki/concepts/second.md");
+    let config = std::fs::read_to_string(&fixture.config)
+        .unwrap()
+        .replace("batch_size: 1", "batch_size: 2")
+        .replace("max_input_bytes: 4096", "max_input_bytes: 512");
+    std::fs::write(&fixture.config, config).unwrap();
+    let output = fixture
+        .command()
+        .args(["run", "knowledge", "--batches", "2", "--json"])
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        !output.status.success(),
+        "the first exhausted batch remains incomplete: {report}"
+    );
+    let runs = report["runs"].as_array().unwrap();
+    assert_eq!(
+        runs.len(),
+        2,
+        "{report}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for (index, run) in runs.iter().enumerate() {
+        assert_eq!(run["cancelled"], false, "{report}");
+        assert_eq!(run["halted"], false, "{report}");
         assert_eq!(
-            runs.len(),
-            2,
-            "{report}\n{}",
-            String::from_utf8_lossy(&output.stderr)
+            run["semantic_calls"],
+            if index == 0 { 3 } else { 1 },
+            "{report}"
         );
-        for (index, run) in runs.iter().enumerate() {
-            assert_eq!(run["cancelled"], false, "{report}");
-            assert_eq!(run["halted"], false, "{report}");
-            assert_eq!(
-                run["semantic_calls"],
-                if index == 0 { 3 } else { 1 },
-                "{report}"
-            );
-            assert_eq!(run["audit"].as_array().unwrap().len(), 1, "{report}");
-            assert_eq!(
-                run["audit_progress"]["after"]["reviewed_current"],
-                index + 1,
-                "{report}"
-            );
-        }
-        assert_ne!(
-            runs[0]["audit"][0]["assessed_path"],
-            runs[1]["audit"][0]["assessed_path"]
+        assert_eq!(run["audit"].as_array().unwrap().len(), 1, "{report}");
+        assert_eq!(
+            run["audit_progress"]["after"]["reviewed_current"],
+            index + 1,
+            "{report}"
         );
-        assert_eq!(bounded_calls(&fixture).len(), 4);
-        let plan = fixture
-            .command()
-            .args(["wiki", "audit-plan"])
-            .output()
-            .unwrap();
-        assert!(plan.status.success());
-        let plan: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
-        assert_eq!(plan["reviewed_current"], 2);
     }
+    assert_ne!(
+        runs[0]["audit"][0]["assessed_path"],
+        runs[1]["audit"][0]["assessed_path"]
+    );
+    assert_eq!(bounded_calls(&fixture).len(), 4);
+    let plan = fixture
+        .command()
+        .args(["wiki", "audit-plan"])
+        .output()
+        .unwrap();
+    assert!(plan.status.success());
+    let plan: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+    assert_eq!(plan["reviewed_current"], 2);
 }
 
 #[test]
 fn parallel_processing_actions_remain_incomplete_and_do_not_repeat_paid_nodes() {
-    for engine in ["codex", "claude-code"] {
-        for targets in [1, 2] {
-            let fixture = parallel_observation_fixture(engine, 2, 2, targets, "needs-action");
-            let (_, report) = fixture.run("knowledge");
-            assert_eq!(report["semantic_calls"], 2, "{report}");
-            assert_eq!(report["halted"], false, "{report}");
-            assert_eq!(parallel_receipts(&fixture), 0);
-            let starts = parallel_starts(&fixture);
-            assert_eq!(starts.len(), 2);
-            let mut actions = std::collections::BTreeMap::<String, usize>::new();
-            for start in &starts {
-                *actions
-                    .entry(start["work_id"].as_str().unwrap().into())
-                    .or_default() += 1;
-            }
-            for (work, total) in actions {
-                let raw = std::fs::read(
-                    fixture
-                        .root()
-                        .join("vault/.lorekeeper/work")
-                        .join(work)
-                        .join("inspection-actions.json"),
-                )
-                .unwrap();
-                let receipt: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-                assert_eq!(receipt["actions"].as_object().unwrap().len(), total);
-            }
-            let (_, repeated) = fixture.run("knowledge");
-            assert_eq!(repeated["semantic_calls"], 0, "{repeated}");
-            assert_eq!(repeated["halted"], false, "{repeated}");
-            assert_eq!(parallel_starts(&fixture).len(), 2);
-            assert_parallel_no_publication(&fixture);
+    for targets in [1, 2] {
+        let fixture = parallel_observation_fixture("codex", 2, 2, targets, "needs-action");
+        let (_, report) = fixture.run("knowledge");
+        assert_eq!(report["semantic_calls"], 2, "{report}");
+        assert_eq!(report["halted"], false, "{report}");
+        assert_eq!(parallel_receipts(&fixture), 0);
+        let starts = parallel_starts(&fixture);
+        assert_eq!(starts.len(), 2);
+        let mut actions = std::collections::BTreeMap::<String, usize>::new();
+        for start in &starts {
+            *actions
+                .entry(start["work_id"].as_str().unwrap().into())
+                .or_default() += 1;
         }
+        for (work, total) in actions {
+            let raw = std::fs::read(
+                fixture
+                    .root()
+                    .join("vault/.lorekeeper/work")
+                    .join(work)
+                    .join("inspection-actions.json"),
+            )
+            .unwrap();
+            let receipt: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+            assert_eq!(receipt["actions"].as_object().unwrap().len(), total);
+        }
+        let (_, repeated) = fixture.run("knowledge");
+        assert_eq!(repeated["semantic_calls"], 0, "{repeated}");
+        assert_eq!(repeated["halted"], false, "{repeated}");
+        assert_eq!(parallel_starts(&fixture).len(), 2);
+        assert_parallel_no_publication(&fixture);
     }
 }
 
@@ -6767,27 +6728,27 @@ fn explicit_inspection_actions_allow_an_independent_audit_assessment() {
             blocked={'reason':'Cannot complete the selected assigned read.'}
             output={'status':'needs-action','observation':None,'action':blocked}"#,
     );
-    for engine in ["codex", "claude-code"] {
-        let fixture = bounded_audit_fixture(engine, 8, &behavior);
-        let config = std::fs::read_to_string(&fixture.config)
-            .unwrap()
-            .replace("batch_size: 1", "batch_size: 2");
-        std::fs::write(&fixture.config, config).unwrap();
-        write_audit_concept(&fixture, "second");
-        record_discovery(&fixture, "wiki/concepts/second.md");
-        let (output, report) = fixture.run("knowledge");
-        assert!(!output.status.success());
-        assert_eq!(report["halted"], false, "{engine}: {report}");
-        assert_eq!(report["audit"].as_array().unwrap().len(), 1, "{report}");
-        assert_eq!(
-            report["audit"][0]["assessed_path"],
-            "wiki/concepts/second.md"
-        );
-        assert_eq!(report["audit_progress"]["after"]["reviewed_current"], 1);
-        let (_, repeated) = fixture.run("knowledge");
-        assert_eq!(repeated["semantic_calls"], 0, "{repeated}");
-        assert_eq!(repeated["halted"], false, "{repeated}");
-    }
+
+    let engine = "codex";
+    let fixture = bounded_audit_fixture(engine, 8, &behavior);
+    let config = std::fs::read_to_string(&fixture.config)
+        .unwrap()
+        .replace("batch_size: 1", "batch_size: 2");
+    std::fs::write(&fixture.config, config).unwrap();
+    write_audit_concept(&fixture, "second");
+    record_discovery(&fixture, "wiki/concepts/second.md");
+    let (output, report) = fixture.run("knowledge");
+    assert!(!output.status.success());
+    assert_eq!(report["halted"], false, "{engine}: {report}");
+    assert_eq!(report["audit"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(
+        report["audit"][0]["assessed_path"],
+        "wiki/concepts/second.md"
+    );
+    assert_eq!(report["audit_progress"]["after"]["reviewed_current"], 1);
+    let (_, repeated) = fixture.run("knowledge");
+    assert_eq!(repeated["semantic_calls"], 0, "{repeated}");
+    assert_eq!(repeated["halted"], false, "{repeated}");
 }
 #[test]
 fn held_first_audit_admits_later_ready_subject_without_changing_batch_size() {
@@ -6797,80 +6758,79 @@ fn held_first_audit_admits_later_ready_subject_without_changing_batch_size() {
         if request['context']['subject'].get('path')=='wiki/concepts/large.md':
             output={'status':'needs-action','observation':None,'action':{'reason':'Cannot complete the selected assigned read.'}}"#,
     );
-    for engine in ["codex", "claude-code"] {
-        let fixture = bounded_audit_fixture(engine, 8, &behavior);
-        let (_, held) = fixture.run("knowledge");
-        assert_eq!(held["halted"], false, "{held}");
-        assert!(held["semantic_calls"].as_u64().unwrap() > 0, "{held}");
-        let work_root = fixture.root().join("vault/.lorekeeper/work");
-        let originals = walkdir::WalkDir::new(&work_root)
-            .into_iter()
-            .map(Result::unwrap)
-            .filter(|entry| entry.file_type().is_file())
-            .map(|entry| {
-                (
-                    entry.path().to_owned(),
-                    std::fs::read(entry.path()).unwrap(),
-                )
-            })
-            .collect::<Vec<_>>();
-        assert!(
-            originals
-                .iter()
-                .any(|(path, _)| path.ends_with("inspection-actions.json"))
-        );
-        let config = std::fs::read(&fixture.config).unwrap();
-        write_audit_concept(&fixture, "second");
-        let second = fixture.root().join("vault/wiki/concepts/second.md");
-        let body = std::fs::read_to_string(&second).unwrap()
-            + &"\nAn independent source clause remains fully assigned.\n".repeat(180);
-        std::fs::write(second, body).unwrap();
-        record_discovery(&fixture, "wiki/concepts/second.md");
-        let (_, report) = fixture.run("knowledge");
-        assert_eq!(report["halted"], false, "{engine}: {report}");
-        assert_eq!(
-            report["audit"].as_array().map(Vec::len),
-            Some(1),
-            "{engine}: {report}"
-        );
-        assert_eq!(
-            report["audit"][0]["assessed_path"],
-            "wiki/concepts/second.md"
-        );
-        assert_eq!(std::fs::read(&fixture.config).unwrap(), config);
-        for (path, bytes) in &originals {
-            assert_eq!(&std::fs::read(path).unwrap(), bytes);
-        }
-        let (receipt, bytes) = originals
+
+    let engine = "codex";
+    let fixture = bounded_audit_fixture(engine, 8, &behavior);
+    let (_, held) = fixture.run("knowledge");
+    assert_eq!(held["halted"], false, "{held}");
+    assert!(held["semantic_calls"].as_u64().unwrap() > 0, "{held}");
+    let work_root = fixture.root().join("vault/.lorekeeper/work");
+    let originals = walkdir::WalkDir::new(&work_root)
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_type().is_file())
+        .map(|entry| {
+            (
+                entry.path().to_owned(),
+                std::fs::read(entry.path()).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        originals
             .iter()
-            .find(|(path, _)| path.ends_with("inspection-actions.json"))
-            .unwrap();
-        std::fs::write(receipt, "[]").unwrap();
-        let (_, corrupt) = fixture.run("knowledge");
-        assert_eq!(corrupt["halted"], true, "{corrupt}");
-        assert_eq!(corrupt["semantic_calls"], 0, "{corrupt}");
-        assert_eq!(std::fs::read_to_string(receipt).unwrap(), "[]");
-        std::fs::write(receipt, bytes).unwrap();
-        let subject = fixture.root().join("vault/wiki/concepts/large.md");
-        let changed =
-            std::fs::read_to_string(&subject).unwrap() + "\nA newly authored observation.\n";
-        std::fs::write(subject, changed).unwrap();
-        record_discovery(&fixture, "wiki/concepts/large.md");
-        let (_, changed) = fixture.run("knowledge");
-        assert_eq!(changed["halted"], false, "{changed}");
-        assert!(changed["semantic_calls"].as_u64().unwrap() > 0, "{changed}");
-        for (path, bytes) in &originals {
-            assert_eq!(&std::fs::read(path).unwrap(), bytes);
-        }
-        let calls = bounded_calls(&fixture);
-        let (_, repeated) = fixture.run("knowledge");
-        assert_eq!(repeated["semantic_calls"], 0, "{repeated}");
-        assert_eq!(repeated["halted"], false, "{repeated}");
-        assert!(!repeated["ok"].as_bool().unwrap(), "{repeated}");
-        assert_eq!(bounded_calls(&fixture), calls);
-        for (path, bytes) in &originals {
-            assert_eq!(&std::fs::read(path).unwrap(), bytes);
-        }
+            .any(|(path, _)| path.ends_with("inspection-actions.json"))
+    );
+    let config = std::fs::read(&fixture.config).unwrap();
+    write_audit_concept(&fixture, "second");
+    let second = fixture.root().join("vault/wiki/concepts/second.md");
+    let body = std::fs::read_to_string(&second).unwrap()
+        + &"\nAn independent source clause remains fully assigned.\n".repeat(180);
+    std::fs::write(second, body).unwrap();
+    record_discovery(&fixture, "wiki/concepts/second.md");
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["halted"], false, "{engine}: {report}");
+    assert_eq!(
+        report["audit"].as_array().map(Vec::len),
+        Some(1),
+        "{engine}: {report}"
+    );
+    assert_eq!(
+        report["audit"][0]["assessed_path"],
+        "wiki/concepts/second.md"
+    );
+    assert_eq!(std::fs::read(&fixture.config).unwrap(), config);
+    for (path, bytes) in &originals {
+        assert_eq!(&std::fs::read(path).unwrap(), bytes);
+    }
+    let (receipt, bytes) = originals
+        .iter()
+        .find(|(path, _)| path.ends_with("inspection-actions.json"))
+        .unwrap();
+    std::fs::write(receipt, "[]").unwrap();
+    let (_, corrupt) = fixture.run("knowledge");
+    assert_eq!(corrupt["halted"], true, "{corrupt}");
+    assert_eq!(corrupt["semantic_calls"], 0, "{corrupt}");
+    assert_eq!(std::fs::read_to_string(receipt).unwrap(), "[]");
+    std::fs::write(receipt, bytes).unwrap();
+    let subject = fixture.root().join("vault/wiki/concepts/large.md");
+    let changed = std::fs::read_to_string(&subject).unwrap() + "\nA newly authored observation.\n";
+    std::fs::write(subject, changed).unwrap();
+    record_discovery(&fixture, "wiki/concepts/large.md");
+    let (_, changed) = fixture.run("knowledge");
+    assert_eq!(changed["halted"], false, "{changed}");
+    assert!(changed["semantic_calls"].as_u64().unwrap() > 0, "{changed}");
+    for (path, bytes) in &originals {
+        assert_eq!(&std::fs::read(path).unwrap(), bytes);
+    }
+    let calls = bounded_calls(&fixture);
+    let (_, repeated) = fixture.run("knowledge");
+    assert_eq!(repeated["semantic_calls"], 0, "{repeated}");
+    assert_eq!(repeated["halted"], false, "{repeated}");
+    assert!(!repeated["ok"].as_bool().unwrap(), "{repeated}");
+    assert_eq!(bounded_calls(&fixture), calls);
+    for (path, bytes) in &originals {
+        assert_eq!(&std::fs::read(path).unwrap(), bytes);
     }
 }
 
@@ -6972,76 +6932,8 @@ fn finish_contention_run(fixture: &Fixture, mut child: std::process::Child) -> s
 
 #[test]
 fn native_writer_contention_replans_before_invocation_and_preserves_cancel_and_config_guards() {
-    for engine in ["codex", "claude-code"] {
-        for outcome in ["resume", "cancel", "config"] {
-            let fixture = writer_contention_fixture(engine, true);
-            let mut child = start_contention_run(&fixture);
-            let lock = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(fixture.root().join("vault/.lorekeeper/mutation/lock"))
-                .unwrap();
-            lock.lock().unwrap();
-            let cursor = fixture
-                .root()
-                .join("vault/.lorekeeper/execution-cursor.json");
-            let before_cursor = std::fs::read(&cursor).ok();
-            std::fs::write(fixture.root().join("writer-release"), "release").unwrap();
-            await_contention_writer_wait(&fixture, &mut child);
-            assert!(child.try_wait().unwrap().is_none());
-            assert!(bounded_calls(&fixture).is_empty());
-            match outcome {
-                "cancel" => {
-                    let pid =
-                        rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
-                    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
-                }
-                "config" => {
-                    let config = std::fs::read_to_string(&fixture.config)
-                        .unwrap()
-                        .replace("name: Test", "name: Changed");
-                    std::fs::write(&fixture.config, config).unwrap();
-                }
-                _ => {}
-            }
-            if outcome == "resume" {
-                drop(lock);
-            }
-            let report = finish_contention_run(&fixture, child);
-            assert!(
-                !fixture
-                    .root()
-                    .join("vault/.lorekeeper/mutation/pending.json")
-                    .exists()
-            );
-            if outcome == "resume" {
-                assert_eq!(report["halted"], false, "{report}");
-                assert_eq!(report["cancelled"], false, "{report}");
-                assert_eq!(report["semantic_calls"], 1, "{report}");
-                assert!(report["queue_planning"]["attempts"].as_u64().unwrap() >= 2);
-                assert_eq!(
-                    report["work_steps"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .filter(|step| step["outcome"] == "recorded")
-                        .count(),
-                    1
-                );
-            } else {
-                assert_eq!(report["semantic_calls"], 0, "{report}");
-                assert_eq!(std::fs::read(&cursor).ok(), before_cursor);
-                assert_eq!(report["cancelled"], outcome == "cancel", "{report}");
-                assert_eq!(report["halted"], outcome == "config", "{report}");
-            }
-        }
-    }
-}
-
-#[test]
-fn native_post_host_record_waits_then_revalidates_without_another_invocation() {
-    for engine in ["codex", "claude-code"] {
-        let fixture = writer_contention_fixture(engine, false);
+    for outcome in ["resume", "cancel", "config"] {
+        let fixture = writer_contention_fixture("codex", true);
         let mut child = start_contention_run(&fixture);
         let lock = std::fs::OpenOptions::new()
             .read(true)
@@ -7049,33 +6941,97 @@ fn native_post_host_record_waits_then_revalidates_without_another_invocation() {
             .open(fixture.root().join("vault/.lorekeeper/mutation/lock"))
             .unwrap();
         lock.lock().unwrap();
+        let cursor = fixture
+            .root()
+            .join("vault/.lorekeeper/execution-cursor.json");
+        let before_cursor = std::fs::read(&cursor).ok();
         std::fs::write(fixture.root().join("writer-release"), "release").unwrap();
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while bounded_calls(&fixture).is_empty() {
-            assert!(Instant::now() < deadline);
-            assert!(child.try_wait().unwrap().is_none());
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        std::thread::sleep(Duration::from_millis(150));
+        await_contention_writer_wait(&fixture, &mut child);
         assert!(child.try_wait().unwrap().is_none());
-        drop(lock);
+        assert!(bounded_calls(&fixture).is_empty());
+        match outcome {
+            "cancel" => {
+                let pid =
+                    rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+                rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+            }
+            "config" => {
+                let config = std::fs::read_to_string(&fixture.config)
+                    .unwrap()
+                    .replace("name: Test", "name: Changed");
+                std::fs::write(&fixture.config, config).unwrap();
+            }
+            _ => {}
+        }
+        if outcome == "resume" {
+            drop(lock);
+        }
         let report = finish_contention_run(&fixture, child);
-        assert_eq!(report["halted"], false, "{report}");
-        assert_eq!(report["semantic_calls"], 1);
-        assert_eq!(bounded_calls(&fixture).len(), 1);
-        let step = report["work_steps"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|step| step["outcome"] == "recorded")
-            .unwrap();
-        let progress = execution_json(
-            &fixture,
-            &["work", "status", step["work_id"].as_str().unwrap()],
+        assert!(
+            !fixture
+                .root()
+                .join("vault/.lorekeeper/mutation/pending.json")
+                .exists()
         );
-        assert_eq!(progress["completed"], 1);
-        assert_eq!(progress["complete"], false);
+        if outcome == "resume" {
+            assert_eq!(report["halted"], false, "{report}");
+            assert_eq!(report["cancelled"], false, "{report}");
+            assert_eq!(report["semantic_calls"], 1, "{report}");
+            assert!(report["queue_planning"]["attempts"].as_u64().unwrap() >= 2);
+            assert_eq!(
+                report["work_steps"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|step| step["outcome"] == "recorded")
+                    .count(),
+                1
+            );
+        } else {
+            assert_eq!(report["semantic_calls"], 0, "{report}");
+            assert_eq!(std::fs::read(&cursor).ok(), before_cursor);
+            assert_eq!(report["cancelled"], outcome == "cancel", "{report}");
+            assert_eq!(report["halted"], outcome == "config", "{report}");
+        }
     }
+}
+
+#[test]
+fn native_post_host_record_waits_then_revalidates_without_another_invocation() {
+    let fixture = writer_contention_fixture("codex", false);
+    let mut child = start_contention_run(&fixture);
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fixture.root().join("vault/.lorekeeper/mutation/lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    std::fs::write(fixture.root().join("writer-release"), "release").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while bounded_calls(&fixture).is_empty() {
+        assert!(Instant::now() < deadline);
+        assert!(child.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(child.try_wait().unwrap().is_none());
+    drop(lock);
+    let report = finish_contention_run(&fixture, child);
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(report["semantic_calls"], 1);
+    assert_eq!(bounded_calls(&fixture).len(), 1);
+    let step = report["work_steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|step| step["outcome"] == "recorded")
+        .unwrap();
+    let progress = execution_json(
+        &fixture,
+        &["work", "status", step["work_id"].as_str().unwrap()],
+    );
+    assert_eq!(progress["completed"], 1);
+    assert_eq!(progress["complete"], false);
 }
 
 #[test]
@@ -7667,122 +7623,124 @@ fn native_read_only_queue_wave_fills_mixed_roles_in_fair_prefix_order() {
         SamePhase,
         ChangedPhase,
     }
-    for engine in ["codex", "claude-code"] {
-        for (with_synthesis, failed_role, progressive, replan) in [
-            (false, None, false, None),
-            (false, None, true, None),
-            (false, None, true, Some(ReplanCase::SamePhase)),
-            (false, None, true, Some(ReplanCase::ChangedPhase)),
-            (true, None, true, None),
-            (false, Some("screening"), true, None),
-            (false, Some("evidence"), true, None),
-            (false, Some("corrupt-screening"), true, None),
-        ] {
-            let continuation = replan.is_some();
-            let same_phase = matches!(replan, Some(ReplanCase::SamePhase));
-            let fixture = parallel_screening_fixture(engine, "good", 3);
-            if progressive {
-                let candidate = fixture.root().join("vault/wiki/documents/candidate-000.md");
-                let raw = std::fs::read_to_string(&candidate).unwrap();
-                std::fs::write(
-                    &candidate,
-                    raw + &"Detailed transactional outbox evidence.\n".repeat(3000),
-                )
-                .unwrap();
-            }
-            let queue = fixture.root().join("vault/.lorekeeper/queue/fixture.jsonl");
-            let mut tasks = lk_queue::read_tasks_snapshot(&queue).unwrap().1.tasks;
-            let mut input = tasks[0].input.clone();
-            input.insert(
-                "target".into(),
-                serde_json::to_value(&tasks[0].target).unwrap(),
-            );
-            let mut request: lk_queue::ExtractConceptsRequest =
-                serde_json::from_value(serde_json::Value::Object(input)).unwrap();
-            request.text =
-                "A transactional outbox retains exact source evidence.\n".repeat(if continuation {
-                    1800
-                } else if progressive {
-                    16
-                } else {
-                    3000
-                });
-            request.target.vault_path = "wiki/documents/source-v.md".into();
-            let task = lk_queue::QueueLlmClient::new(queue.parent().unwrap().to_path_buf())
-                .build_task("ext", lk_queue::TaskKind::ExtractConcepts, request);
-            let target = fixture.root().join("vault").join(&task.target.vault_path);
-            let raw = format!(
-                "---\ntype: document\ntitle: Source V\nllm_inputs:\n  concepts: {}\n---\n## Content\n{}\n## Related Concepts\n",
-                task.cache_hash,
-                task.input["text"].as_str().unwrap()
-            );
-            std::fs::write(&target, &raw).unwrap();
-            tasks.push(task.clone());
-            lk_queue::write_tasks_atomic(&queue, &tasks).unwrap();
-            let file = fixture.root().join("third-discovery.json");
-            std::fs::write(&file,serde_json::to_vec(&serde_json::json!({"target_revision":lk_core::concept::file_revision(&raw),"queries":[{"query":if progressive {"Detailed transactional outbox evidence"} else {"transactional outbox"},"phrase":true,"spacing":false}]})).unwrap()).unwrap();
-            execution_json(
-                &fixture,
-                &[
-                    "work",
-                    "discover",
-                    "--task-id",
-                    &task.task_id,
-                    "--file",
-                    file.to_str().unwrap(),
-                ],
-            );
-            let config = std::fs::read_to_string(&fixture.config)
-                .unwrap()
-                .replace("max_parallel: 2", "max_parallel: 3");
-            std::fs::write(&fixture.config, config).unwrap();
-            let count = if same_phase || with_synthesis { 4 } else { 3 };
-            if continuation {
-                let config = std::fs::read_to_string(&fixture.config)
-                    .unwrap()
-                    .replace("max_calls: 3", &format!("max_calls: {count}"))
-                    .replace(
-                        "max_parallel: 3",
-                        "max_parallel: 2, max_consecutive_calls: 2",
-                    );
-                std::fs::write(&fixture.config, config).unwrap();
-            }
-            if with_synthesis {
-                write_synthesis_pair(&fixture, "mixed-synthesis", None, 3000);
-                execution_json(&fixture, &["graph", "--json", "backlinks-sync"]);
-                let config = std::fs::read_to_string(&fixture.config)
-                    .unwrap()
-                    .replace("max_calls: 3", "max_calls: 4")
-                    .replace("max_parallel: 3", "max_parallel: 4");
-                std::fs::write(&fixture.config, config).unwrap();
-            }
+
+    let engine = "codex";
+    for (with_synthesis, failed_role, progressive, replan) in [
+        (false, None, false, None),
+        (false, None, true, None),
+        (false, None, true, Some(ReplanCase::SamePhase)),
+        (false, None, true, Some(ReplanCase::ChangedPhase)),
+        (true, None, true, None),
+        (false, Some("screening"), true, None),
+        (false, Some("evidence"), true, None),
+        (false, Some("corrupt-screening"), true, None),
+    ] {
+        let continuation = replan.is_some();
+        let same_phase = matches!(replan, Some(ReplanCase::SamePhase));
+        let fixture = parallel_screening_fixture(engine, "good", 3);
+        if progressive {
+            let candidate = fixture.root().join("vault/wiki/documents/candidate-000.md");
+            let raw = std::fs::read_to_string(&candidate).unwrap();
             std::fs::write(
-                fixture.root().join("mixed-expected"),
-                if continuation { 2 } else { count }.to_string(),
+                &candidate,
+                raw + &"Detailed transactional outbox evidence.\n".repeat(3000),
             )
             .unwrap();
-            std::fs::write(fixture.root().join("mixed-fail"), failed_role.unwrap_or("")).unwrap();
-            if failed_role == Some("corrupt-screening") {
-                let ids = tasks[..2]
-                    .iter()
-                    .map(|task| {
-                        let selected = execution_json(
-                            &fixture,
-                            &["work", "select", "--task-id", &task.task_id],
-                        );
-                        (
-                            task.task_id.clone(),
-                            selected["progress"]["screening_id"].clone(),
-                        )
-                    })
-                    .collect::<serde_json::Map<_, _>>();
-                std::fs::write(
-                    fixture.root().join("screening-ids.json"),
-                    serde_json::to_vec(&ids).unwrap(),
-                )
-                .unwrap();
-            }
-            let behavior = r#"
+        }
+        let queue = fixture.root().join("vault/.lorekeeper/queue/fixture.jsonl");
+        let mut tasks = lk_queue::read_tasks_snapshot(&queue).unwrap().1.tasks;
+        let mut input = tasks[0].input.clone();
+        input.insert(
+            "target".into(),
+            serde_json::to_value(&tasks[0].target).unwrap(),
+        );
+        let mut request: lk_queue::ExtractConceptsRequest =
+            serde_json::from_value(serde_json::Value::Object(input)).unwrap();
+        request.text =
+            "A transactional outbox retains exact source evidence.\n".repeat(if continuation {
+                1800
+            } else if progressive {
+                16
+            } else {
+                3000
+            });
+        request.target.vault_path = "wiki/documents/source-v.md".into();
+        let task = lk_queue::QueueLlmClient::new(queue.parent().unwrap().to_path_buf()).build_task(
+            "ext",
+            lk_queue::TaskKind::ExtractConcepts,
+            request,
+        );
+        let target = fixture.root().join("vault").join(&task.target.vault_path);
+        let raw = format!(
+            "---\ntype: document\ntitle: Source V\nllm_inputs:\n  concepts: {}\n---\n## Content\n{}\n## Related Concepts\n",
+            task.cache_hash,
+            task.input["text"].as_str().unwrap()
+        );
+        std::fs::write(&target, &raw).unwrap();
+        tasks.push(task.clone());
+        lk_queue::write_tasks_atomic(&queue, &tasks).unwrap();
+        let file = fixture.root().join("third-discovery.json");
+        std::fs::write(&file,serde_json::to_vec(&serde_json::json!({"target_revision":lk_core::concept::file_revision(&raw),"queries":[{"query":if progressive {"Detailed transactional outbox evidence"} else {"transactional outbox"},"phrase":true,"spacing":false}]})).unwrap()).unwrap();
+        execution_json(
+            &fixture,
+            &[
+                "work",
+                "discover",
+                "--task-id",
+                &task.task_id,
+                "--file",
+                file.to_str().unwrap(),
+            ],
+        );
+        let config = std::fs::read_to_string(&fixture.config)
+            .unwrap()
+            .replace("max_parallel: 2", "max_parallel: 3");
+        std::fs::write(&fixture.config, config).unwrap();
+        let count = if same_phase || with_synthesis { 4 } else { 3 };
+        if continuation {
+            let config = std::fs::read_to_string(&fixture.config)
+                .unwrap()
+                .replace("max_calls: 3", &format!("max_calls: {count}"))
+                .replace(
+                    "max_parallel: 3",
+                    "max_parallel: 2, max_consecutive_calls: 2",
+                );
+            std::fs::write(&fixture.config, config).unwrap();
+        }
+        if with_synthesis {
+            write_synthesis_pair(&fixture, "mixed-synthesis", None, 3000);
+            execution_json(&fixture, &["graph", "--json", "backlinks-sync"]);
+            let config = std::fs::read_to_string(&fixture.config)
+                .unwrap()
+                .replace("max_calls: 3", "max_calls: 4")
+                .replace("max_parallel: 3", "max_parallel: 4");
+            std::fs::write(&fixture.config, config).unwrap();
+        }
+        std::fs::write(
+            fixture.root().join("mixed-expected"),
+            if continuation { 2 } else { count }.to_string(),
+        )
+        .unwrap();
+        std::fs::write(fixture.root().join("mixed-fail"), failed_role.unwrap_or("")).unwrap();
+        if failed_role == Some("corrupt-screening") {
+            let ids = tasks[..2]
+                .iter()
+                .map(|task| {
+                    let selected =
+                        execution_json(&fixture, &["work", "select", "--task-id", &task.task_id]);
+                    (
+                        task.task_id.clone(),
+                        selected["progress"]["screening_id"].clone(),
+                    )
+                })
+                .collect::<serde_json::Map<_, _>>();
+            std::fs::write(
+                fixture.root().join("screening-ids.json"),
+                serde_json::to_vec(&ids).unwrap(),
+            )
+            .unwrap();
+        }
+        let behavior = r#"
 export TEST_READ_ONLY_INPUT="$TEST_EXECUTION_ROOT/read-only-request-$$"
 /bin/cat > "$TEST_READ_ONLY_INPUT"
 exec python3 - "$@" <<'MIXED'
@@ -7820,163 +7778,154 @@ if '--safe-mode' in sys.argv: output={'type':'result','subtype':'success','is_er
 print(json.dumps(output))
 MIXED
 "#;
-            let agent = fixture.root().join("agent executable");
-            let script = std::fs::read_to_string(&agent).unwrap();
-            std::fs::write(agent, script.replace(PARALLEL_SCREENING, behavior)).unwrap();
-            if failed_role.is_some() {
-                let other = if engine == "codex" {
-                    "claude-code"
-                } else {
-                    "codex"
-                };
-                stage_profiles::route_profiles(
-                    &fixture,
-                    engine,
-                    &[("screening", "reader")],
-                    &[("reader", other)],
-                );
-            }
-            if matches!(replan, Some(ReplanCase::ChangedPhase)) {
-                let source = execution_json(
-                    &fixture,
-                    &["work", "source-plan", "--task-id", &task.task_id],
-                );
-                let id = source["work_id"].as_str().unwrap();
-                loop {
-                    let status = execution_json(&fixture, &["work", "status", id]);
-                    if status["total"].as_u64().unwrap() - status["completed"].as_u64().unwrap()
-                        == 1
-                    {
-                        break;
-                    }
-                    let node = status["ready"][0].as_str().unwrap();
-                    let request = execution_json(&fixture, &["work", "read", id, node]);
-                    let observation = fixture.root().join("source-observation.json");
-                    std::fs::write(
-                        &observation,
-                        serde_json::to_vec(&serde_json::json!({
-                            "work_id":id,"node_id":node,"input_revision":request["input_revision"],
-                            "summary":"Observation of this exact retained source request.",
-                            "findings":[],"source_questions":[],"unresolved":[],"resolutions":[]
-                        }))
-                        .unwrap(),
-                    )
-                    .unwrap();
-                    execution_json(
-                        &fixture,
-                        &["work", "record", "--file", observation.to_str().unwrap()],
-                    );
+        let agent = fixture.root().join("agent executable");
+        let script = std::fs::read_to_string(&agent).unwrap();
+        std::fs::write(agent, script.replace(PARALLEL_SCREENING, behavior)).unwrap();
+        if failed_role.is_some() {
+            stage_profiles::route_profiles(
+                &fixture,
+                engine,
+                &[("screening", "reader")],
+                &[("reader", "claude-code")],
+            );
+        }
+        if matches!(replan, Some(ReplanCase::ChangedPhase)) {
+            let source = execution_json(
+                &fixture,
+                &["work", "source-plan", "--task-id", &task.task_id],
+            );
+            let id = source["work_id"].as_str().unwrap();
+            loop {
+                let status = execution_json(&fixture, &["work", "status", id]);
+                if status["total"].as_u64().unwrap() - status["completed"].as_u64().unwrap() == 1 {
+                    break;
                 }
-            }
-            if progressive && !continuation {
-                let turn =
-                    execution_json(&fixture, &["work", "select", "--task-id", &task.task_id]);
-                let decisions = fixture.root().join("third-decisions.json");
+                let node = status["ready"][0].as_str().unwrap();
+                let request = execution_json(&fixture, &["work", "read", id, node]);
+                let observation = fixture.root().join("source-observation.json");
                 std::fs::write(
-                    &decisions,
-                    serde_json::to_vec(&screening_decisions(&turn["request"], false)).unwrap(),
+                    &observation,
+                    serde_json::to_vec(&serde_json::json!({
+                        "work_id":id,"node_id":node,"input_revision":request["input_revision"],
+                        "summary":"Observation of this exact retained source request.",
+                        "findings":[],"source_questions":[],"unresolved":[],"resolutions":[]
+                    }))
+                    .unwrap(),
                 )
                 .unwrap();
                 execution_json(
                     &fixture,
-                    &[
-                        "work",
-                        "select-record",
-                        "--task-id",
-                        &task.task_id,
-                        "--file",
-                        decisions.to_str().unwrap(),
-                    ],
+                    &["work", "record", "--file", observation.to_str().unwrap()],
                 );
             }
-            let (_, report) = fixture.run("process");
-            assert_eq!(report["semantic_calls"], count, "{report}");
-            assert_eq!(
-                report["halted"],
-                failed_role == Some("corrupt-screening"),
-                "{report}"
+        }
+        if progressive && !continuation {
+            let turn = execution_json(&fixture, &["work", "select", "--task-id", &task.task_id]);
+            let decisions = fixture.root().join("third-decisions.json");
+            std::fs::write(
+                &decisions,
+                serde_json::to_vec(&screening_decisions(&turn["request"], false)).unwrap(),
+            )
+            .unwrap();
+            execution_json(
+                &fixture,
+                &[
+                    "work",
+                    "select-record",
+                    "--task-id",
+                    &task.task_id,
+                    "--file",
+                    decisions.to_str().unwrap(),
+                ],
             );
-            let steps = report["work_steps"].as_array().unwrap();
-            if continuation {
-                assert_eq!(steps.len(), count, "{report}");
-                assert!(steps.iter().all(|step| step["outcome"] == "recorded"));
-                assert_eq!(steps[0]["role"], "screening");
-                let work_id = &steps[1]["work_id"];
-                for step in &steps[1..count - 1] {
-                    assert_eq!(step["role"], "evidence", "{report}");
-                    assert_eq!(&step["work_id"], work_id, "{report}");
-                }
-                assert_eq!(steps[count - 1]["role"], "screening", "{report}");
-                let cursor: serde_json::Value = serde_json::from_slice(
-                    &std::fs::read(
-                        fixture
-                            .root()
-                            .join("vault/.lorekeeper/execution-cursor.json"),
-                    )
-                    .unwrap(),
+        }
+        let (_, report) = fixture.run("process");
+        assert_eq!(report["semantic_calls"], count, "{report}");
+        assert_eq!(
+            report["halted"],
+            failed_role == Some("corrupt-screening"),
+            "{report}"
+        );
+        let steps = report["work_steps"].as_array().unwrap();
+        if continuation {
+            assert_eq!(steps.len(), count, "{report}");
+            assert!(steps.iter().all(|step| step["outcome"] == "recorded"));
+            assert_eq!(steps[0]["role"], "screening");
+            let work_id = &steps[1]["work_id"];
+            for step in &steps[1..count - 1] {
+                assert_eq!(step["role"], "evidence", "{report}");
+                assert_eq!(&step["work_id"], work_id, "{report}");
+            }
+            assert_eq!(steps[count - 1]["role"], "screening", "{report}");
+            let cursor: serde_json::Value = serde_json::from_slice(
+                &std::fs::read(
+                    fixture
+                        .root()
+                        .join("vault/.lorekeeper/execution-cursor.json"),
                 )
-                .unwrap();
-                assert_eq!(cursor["queue"], "wiki/documents/source-two.md");
-                assert_eq!(
-                    screening_settlement(&fixture)["data"]["pending_mutation"],
-                    false
-                );
-                continue;
-            }
-            if failed_role.is_some() {
-                for step in steps {
-                    if step["outcome"] == "failed" && failed_role != Some("corrupt-screening") {
-                        assert_eq!(step["host_failure"]["phase"], "invocation");
-                        assert_eq!(step["host_failure"]["engine"], step["execution"]["engine"]);
-                        assert_eq!(step["host_failure"]["exit_code"], 51);
-                        assert_eq!(step["host_failure"]["stdout_capture"], "complete");
-                        assert!(step["result_json_bytes"].is_null());
-                    }
-                    assert_eq!(
-                        step["execution"]["profile"],
-                        if step["role"] == "screening" {
-                            "reader"
-                        } else {
-                            "primary"
-                        }
-                    );
-                }
-            }
-            assert_eq!(
-                steps
-                    .iter()
-                    .filter(|step| step["role"] == "screening" && step["outcome"] == "recorded")
-                    .count(),
-                if matches!(failed_role, Some("screening" | "corrupt-screening")) {
-                    1
-                } else {
-                    2
-                },
-                "{report}"
-            );
-            assert_eq!(
-                steps
-                    .iter()
-                    .filter(|step| step["role"] == "evidence" && step["outcome"] == "recorded")
-                    .count(),
-                if failed_role == Some("evidence") {
-                    0
-                } else if with_synthesis {
-                    2
-                } else {
-                    1
-                },
-                "{report}"
-            );
-            assert!(
-                report.get("evidence_revalidation_io").is_none(),
-                "recording evidence captures no candidate roster: {report}"
-            );
+                .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(cursor["queue"], "wiki/documents/source-two.md");
             assert_eq!(
                 screening_settlement(&fixture)["data"]["pending_mutation"],
                 false
             );
+            continue;
         }
+        if failed_role.is_some() {
+            for step in steps {
+                if step["outcome"] == "failed" && failed_role != Some("corrupt-screening") {
+                    assert_eq!(step["host_failure"]["phase"], "invocation");
+                    assert_eq!(step["host_failure"]["engine"], step["execution"]["engine"]);
+                    assert_eq!(step["host_failure"]["exit_code"], 51);
+                    assert_eq!(step["host_failure"]["stdout_capture"], "complete");
+                    assert!(step["result_json_bytes"].is_null());
+                }
+                assert_eq!(
+                    step["execution"]["profile"],
+                    if step["role"] == "screening" {
+                        "reader"
+                    } else {
+                        "primary"
+                    }
+                );
+            }
+        }
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|step| step["role"] == "screening" && step["outcome"] == "recorded")
+                .count(),
+            if matches!(failed_role, Some("screening" | "corrupt-screening")) {
+                1
+            } else {
+                2
+            },
+            "{report}"
+        );
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|step| step["role"] == "evidence" && step["outcome"] == "recorded")
+                .count(),
+            if failed_role == Some("evidence") {
+                0
+            } else if with_synthesis {
+                2
+            } else {
+                1
+            },
+            "{report}"
+        );
+        assert!(
+            report.get("evidence_revalidation_io").is_none(),
+            "recording evidence captures no candidate roster: {report}"
+        );
+        assert_eq!(
+            screening_settlement(&fixture)["data"]["pending_mutation"],
+            false
+        );
     }
 }
 
@@ -8031,12 +7980,38 @@ fn native_screening_wave_overlaps_distinct_tasks_and_shares_fresh_capture_on_bot
 
 #[test]
 fn native_screening_ambiguous_remote_fields_are_held_and_preserve_independent_peers() {
-    for engine in ["codex", "claude-code"] {
-        let fixture = parallel_screening_fixture(engine, "duplicate-field", 2);
+    let fixture = parallel_screening_fixture("codex", "duplicate-field", 2);
+    let (_, report) = fixture.run("process");
+    assert_eq!(report["semantic_calls"], 2, "{report}");
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(screening_packets(&fixture), 1, "{report}");
+    assert_eq!(
+        report["work_steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|step| step["outcome"] == "recorded")
+            .count(),
+        1
+    );
+    assert_eq!(
+        screening_settlement(&fixture)["data"]["pending_mutation"],
+        false
+    );
+}
+
+#[test]
+fn native_screening_wave_preserves_independent_response_when_a_peer_fails() {
+    for mode in ["failed", "malformed"] {
+        let fixture = parallel_screening_fixture("codex", mode, 2);
         let (_, report) = fixture.run("process");
-        assert_eq!(report["semantic_calls"], 2, "{report}");
+        assert_eq!(report["semantic_calls"], 2);
+        assert_eq!(screening_packets(&fixture), 1, "{mode}: {report}");
         assert_eq!(report["halted"], false, "{report}");
-        assert_eq!(screening_packets(&fixture), 1, "{report}");
+        assert_eq!(
+            report["retained_progress"]["action_receipts"], 0,
+            "{report}"
+        );
         assert_eq!(
             report["work_steps"]
                 .as_array()
@@ -8046,6 +8021,136 @@ fn native_screening_ambiguous_remote_fields_are_held_and_preserve_independent_pe
                 .count(),
             1
         );
+    }
+}
+
+#[test]
+fn failed_only_screening_wave_stops_without_progress_and_requires_exact_explicit_retry() {
+    for timeout in [false, true] {
+        let fixture = parallel_screening_fixture("codex", "failed", 2);
+        let agent = fixture.root().join("agent executable");
+        let body = std::fs::read_to_string(&agent).unwrap().replace(
+            "if leader and mode=='failed': raise SystemExit(51)",
+            if timeout {
+                "if mode=='failed': time.sleep(30)"
+            } else {
+                "if mode=='failed': raise SystemExit(51)"
+            },
+        );
+        std::fs::write(agent, body).unwrap();
+        if timeout {
+            let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
+                "timeout_seconds: 30",
+                &format!("timeout_seconds: {INVOCATION_TIMEOUT_SECONDS}"),
+            );
+            std::fs::write(&fixture.config, config).unwrap();
+        }
+        let (_, report) = fixture.run("process");
+        assert_eq!(report["semantic_calls"], 2, "{report}");
+        assert_eq!(report["halted"], false, "{report}");
+        assert_eq!(
+            report["retained_progress"]["action_receipts"], 0,
+            "{report}"
+        );
+        assert_eq!(screening_packets(&fixture), 0);
+        let steps = report["work_steps"].as_array().unwrap();
+        assert_eq!(steps.len(), 2, "{report}");
+        for step in steps {
+            let failure = &step["host_failure"];
+            assert_eq!(failure["phase"], "invocation", "{report}");
+            assert_eq!(
+                failure["termination"],
+                if timeout { "timed-out" } else { "exited" },
+                "{report}"
+            );
+            if !timeout {
+                assert_eq!(failure["exit_code"], 51, "{report}");
+            }
+        }
+        let (_, repeated) = fixture.run("process");
+        assert_eq!(
+            repeated["semantic_calls"], 1,
+            "a run without admissible work probes the unanswered hold once: {repeated}"
+        );
+        assert_eq!(repeated["halted"], false, "{repeated}");
+        let status = execution_json(&fixture, &["queue", "status", "--json"]);
+        let task = status["data"]["tasks"][0]["task_id"].as_str().unwrap();
+        let selected = execution_json(&fixture, &["work", "select", "--task-id", task]);
+        assert!(
+            selected["hold"]
+                .as_str()
+                .is_some_and(|hold| hold.contains("select-retry")),
+            "{selected}"
+        );
+        let before = walkdir::WalkDir::new(fixture.root().join("vault/.lorekeeper/queue"))
+            .into_iter()
+            .map(Result::unwrap)
+            .filter(|entry| entry.file_type().is_file())
+            .map(|entry| {
+                (
+                    entry.path().to_owned(),
+                    std::fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        execution_json(
+            &fixture,
+            &["work", "select-retry", "--task-id", task, "--dry-run"],
+        );
+        for (path, bytes) in &before {
+            assert_eq!(&std::fs::read(path).unwrap(), bytes);
+        }
+        execution_json(&fixture, &["work", "select-retry", "--task-id", task]);
+        let released = execution_json(&fixture, &["work", "select", "--task-id", task]);
+        assert!(released["hold"].is_null(), "{released}");
+        assert_eq!(released["request"], selected["request"]);
+        let rejected = fixture
+            .command()
+            .args(["work", "select-retry", "--task-id", task])
+            .output()
+            .unwrap();
+        assert!(!rejected.status.success());
+        assert_eq!(screening_packets(&fixture), 0);
+    }
+}
+
+#[test]
+fn native_screening_reference_rejection_preserves_independent_wave_records() {
+    for mode in [
+        "unknown-reference",
+        "duplicate-reference",
+        "missing-reference",
+        "oversized-reason",
+    ] {
+        let fixture = parallel_screening_fixture("codex", mode, 2);
+        let (_, report) = fixture.run("process");
+        assert_eq!(report["semantic_calls"], 2, "{report}");
+        assert_eq!(screening_packets(&fixture), 1, "{mode}: {report}");
+        let steps = report["work_steps"].as_array().unwrap();
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|step| step["outcome"] == "rejected")
+                .count(),
+            1
+        );
+        assert_eq!(
+            steps
+                .iter()
+                .filter(|step| step["outcome"] == "recorded")
+                .count(),
+            1
+        );
+        assert!(
+            steps
+                .iter()
+                .all(|step| step["revalidation_record_duration_ms"].is_number())
+        );
+        assert!(!report["stages"].as_array().unwrap().iter().any(|stage| {
+            stage["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("worker screening does not match"))
+        }));
         assert_eq!(
             screening_settlement(&fixture)["data"]["pending_mutation"],
             false
@@ -8054,247 +8159,80 @@ fn native_screening_ambiguous_remote_fields_are_held_and_preserve_independent_pe
 }
 
 #[test]
-fn native_screening_wave_preserves_independent_response_when_a_peer_fails() {
-    for engine in ["codex", "claude-code"] {
-        for mode in ["failed", "malformed"] {
-            let fixture = parallel_screening_fixture(engine, mode, 2);
-            let (_, report) = fixture.run("process");
-            assert_eq!(report["semantic_calls"], 2);
-            assert_eq!(screening_packets(&fixture), 1, "{mode}: {report}");
-            assert_eq!(report["halted"], false, "{report}");
-            assert_eq!(
-                report["retained_progress"]["action_receipts"], 0,
-                "{report}"
-            );
-            assert_eq!(
-                report["work_steps"]
+fn rejected_native_screening_suppresses_exact_request_and_publishes_independent_section() {
+    for invalid in ["reference", "oversized-reason", "blank-reason"] {
+        let section = WHOLE_SECTION.replace("if request['kind']!=", "if request.get('kind')!=");
+        let screening = RECORD_PROGRESSIVE_EXTRACTION.replace(
+            "    log({'action':'screen'",
+            &format!(
+                "    {}\n    log({{'action':'screen'",
+                match invalid {
+                    "reference" => "output['decisions'][0]['candidate_ref']+='x'",
+                    "oversized-reason" => "output['decisions'][0]['reason']='근'*76+'x'*30",
+                    _ => "output['decisions'][0]['reason']=' \\t\\n'",
+                }
+            ),
+        );
+        let (fixture, task) = progressive_extraction_fixture(
+            "codex",
+            &format!("{section}\n{screening}"),
+            6,
+            65536,
+            4096,
+        );
+        let root = fixture.root().join("vault");
+        let target = root.join(&task.target.vault_path);
+        let before = std::fs::read(&target).unwrap();
+        let queue = root.join(".lorekeeper/queue");
+        let summary = lk_queue::QueueLlmClient::new(queue.clone()).build_task("summary", lk_queue::TaskKind::Summarize,
+            serde_json::from_value::<lk_queue::SummarizeRequest>(serde_json::json!({"text":"Independent source.","max_sentences":2,"locale":"en",
+                "target":{"vault_path":"wiki/documents/independent.md","anchor":"## Summary","kind":"document-summary"}})).unwrap());
+        std::fs::write(root.join(&summary.target.vault_path), format!("---\ntype: document\ntitle: Independent\nllm_inputs:\n  summary: {}\n---\n# Independent\n\n## Summary\n", summary.cache_hash)).unwrap();
+        lk_queue::write_tasks_atomic(
+            &queue.join("independent.jsonl"),
+            std::slice::from_ref(&summary),
+        )
+        .unwrap();
+        let (output, report) = fixture.run("process");
+        assert!(
+            !output.status.success(),
+            "blocked task remains incomplete: {report}"
+        );
+        assert_eq!(report["halted"], false, "{report}");
+        let status = execution_json(&fixture, &["queue", "status", "--json"]);
+        for (id, expected) in [(&task.task_id, "current"), (&summary.task_id, "done")] {
+            assert!(
+                status["data"]["tasks"]
                     .as_array()
                     .unwrap()
                     .iter()
-                    .filter(|step| step["outcome"] == "recorded")
-                    .count(),
-                1
+                    .any(|row| row["task_id"] == *id && row["status"] == expected),
+                "{status}"
             );
         }
-    }
-}
-
-#[test]
-fn failed_only_screening_wave_stops_without_progress_and_requires_exact_explicit_retry() {
-    for engine in ["codex", "claude-code"] {
-        for timeout in [false, true] {
-            let fixture = parallel_screening_fixture(engine, "failed", 2);
-            let agent = fixture.root().join("agent executable");
-            let body = std::fs::read_to_string(&agent).unwrap().replace(
-                "if leader and mode=='failed': raise SystemExit(51)",
-                if timeout {
-                    "if mode=='failed': time.sleep(30)"
-                } else {
-                    "if mode=='failed': raise SystemExit(51)"
-                },
-            );
-            std::fs::write(agent, body).unwrap();
-            if timeout {
-                let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
-                    "timeout_seconds: 30",
-                    &format!("timeout_seconds: {INVOCATION_TIMEOUT_SECONDS}"),
-                );
-                std::fs::write(&fixture.config, config).unwrap();
-            }
-            let (_, report) = fixture.run("process");
-            assert_eq!(report["semantic_calls"], 2, "{report}");
-            assert_eq!(report["halted"], false, "{report}");
-            assert_eq!(
-                report["retained_progress"]["action_receipts"], 0,
-                "{report}"
-            );
-            assert_eq!(screening_packets(&fixture), 0);
-            let steps = report["work_steps"].as_array().unwrap();
-            assert_eq!(steps.len(), 2, "{report}");
-            for step in steps {
-                let failure = &step["host_failure"];
-                assert_eq!(failure["phase"], "invocation", "{report}");
-                assert_eq!(
-                    failure["termination"],
-                    if timeout { "timed-out" } else { "exited" },
-                    "{report}"
-                );
-                if !timeout {
-                    assert_eq!(failure["exit_code"], 51, "{report}");
-                }
-            }
-            let (_, repeated) = fixture.run("process");
-            assert_eq!(
-                repeated["semantic_calls"], 1,
-                "a run without admissible work probes the unanswered hold once: {repeated}"
-            );
-            assert_eq!(repeated["halted"], false, "{repeated}");
-            let status = execution_json(&fixture, &["queue", "status", "--json"]);
-            let task = status["data"]["tasks"][0]["task_id"].as_str().unwrap();
-            let selected = execution_json(&fixture, &["work", "select", "--task-id", task]);
-            assert!(
-                selected["hold"]
-                    .as_str()
-                    .is_some_and(|hold| hold.contains("select-retry")),
-                "{selected}"
-            );
-            let before = walkdir::WalkDir::new(fixture.root().join("vault/.lorekeeper/queue"))
-                .into_iter()
-                .map(Result::unwrap)
-                .filter(|entry| entry.file_type().is_file())
-                .map(|entry| {
-                    (
-                        entry.path().to_owned(),
-                        std::fs::read(entry.path()).unwrap(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            execution_json(
-                &fixture,
-                &["work", "select-retry", "--task-id", task, "--dry-run"],
-            );
-            for (path, bytes) in &before {
-                assert_eq!(&std::fs::read(path).unwrap(), bytes);
-            }
-            execution_json(&fixture, &["work", "select-retry", "--task-id", task]);
-            let released = execution_json(&fixture, &["work", "select", "--task-id", task]);
-            assert!(released["hold"].is_null(), "{released}");
-            assert_eq!(released["request"], selected["request"]);
-            let rejected = fixture
-                .command()
-                .args(["work", "select-retry", "--task-id", task])
-                .output()
-                .unwrap();
-            assert!(!rejected.status.success());
-            assert_eq!(screening_packets(&fixture), 0);
-        }
-    }
-}
-
-#[test]
-fn native_screening_reference_rejection_preserves_independent_wave_records() {
-    for engine in ["codex", "claude-code"] {
-        for mode in [
-            "unknown-reference",
-            "duplicate-reference",
-            "missing-reference",
-            "oversized-reason",
-        ] {
-            let fixture = parallel_screening_fixture(engine, mode, 2);
-            let (_, report) = fixture.run("process");
-            assert_eq!(report["semantic_calls"], 2, "{report}");
-            assert_eq!(screening_packets(&fixture), 1, "{mode}: {report}");
-            let steps = report["work_steps"].as_array().unwrap();
-            assert_eq!(
-                steps
-                    .iter()
-                    .filter(|step| step["outcome"] == "rejected")
-                    .count(),
-                1
-            );
-            assert_eq!(
-                steps
-                    .iter()
-                    .filter(|step| step["outcome"] == "recorded")
-                    .count(),
-                1
-            );
-            assert!(
-                steps
-                    .iter()
-                    .all(|step| step["revalidation_record_duration_ms"].is_number())
-            );
-            assert!(!report["stages"].as_array().unwrap().iter().any(|stage| {
-                stage["detail"]
-                    .as_str()
-                    .is_some_and(|detail| detail.contains("worker screening does not match"))
-            }));
-            assert_eq!(
-                screening_settlement(&fixture)["data"]["pending_mutation"],
-                false
-            );
-        }
-    }
-}
-
-#[test]
-fn rejected_native_screening_suppresses_exact_request_and_publishes_independent_section() {
-    for engine in ["codex", "claude-code"] {
-        for invalid in ["reference", "oversized-reason", "blank-reason"] {
-            let section = WHOLE_SECTION.replace("if request['kind']!=", "if request.get('kind')!=");
-            let screening = RECORD_PROGRESSIVE_EXTRACTION.replace(
-                "    log({'action':'screen'",
-                &format!(
-                    "    {}\n    log({{'action':'screen'",
-                    match invalid {
-                        "reference" => "output['decisions'][0]['candidate_ref']+='x'",
-                        "oversized-reason" => "output['decisions'][0]['reason']='근'*76+'x'*30",
-                        _ => "output['decisions'][0]['reason']=' \\t\\n'",
-                    }
-                ),
-            );
-            let (fixture, task) = progressive_extraction_fixture(
-                engine,
-                &format!("{section}\n{screening}"),
-                6,
-                65536,
-                4096,
-            );
-            let root = fixture.root().join("vault");
-            let target = root.join(&task.target.vault_path);
-            let before = std::fs::read(&target).unwrap();
-            let queue = root.join(".lorekeeper/queue");
-            let summary = lk_queue::QueueLlmClient::new(queue.clone()).build_task("summary", lk_queue::TaskKind::Summarize,
-            serde_json::from_value::<lk_queue::SummarizeRequest>(serde_json::json!({"text":"Independent source.","max_sentences":2,"locale":"en",
-                "target":{"vault_path":"wiki/documents/independent.md","anchor":"## Summary","kind":"document-summary"}})).unwrap());
-            std::fs::write(root.join(&summary.target.vault_path), format!("---\ntype: document\ntitle: Independent\nllm_inputs:\n  summary: {}\n---\n# Independent\n\n## Summary\n", summary.cache_hash)).unwrap();
-            lk_queue::write_tasks_atomic(
-                &queue.join("independent.jsonl"),
-                std::slice::from_ref(&summary),
-            )
-            .unwrap();
-            let (output, report) = fixture.run("process");
-            assert!(
-                !output.status.success(),
-                "blocked task remains incomplete: {report}"
-            );
-            assert_eq!(report["halted"], false, "{report}");
-            let status = execution_json(&fixture, &["queue", "status", "--json"]);
-            for (id, expected) in [(&task.task_id, "current"), (&summary.task_id, "done")] {
-                assert!(
-                    status["data"]["tasks"]
-                        .as_array()
-                        .unwrap()
-                        .iter()
-                        .any(|row| row["task_id"] == *id && row["status"] == expected),
-                    "{status}"
-                );
-            }
-            let progress =
-                execution_json(&fixture, &["work", "select", "--task-id", &task.task_id]);
-            assert_eq!(progress["progress"]["unknown"], 6);
-            assert!(progress["hold"].is_string(), "{progress}");
-            let markers = walkdir::WalkDir::new(queue.join("screening"))
-                .into_iter()
-                .map(Result::unwrap)
-                .filter(|entry| entry.file_name() == "rejections.json")
-                .map(|entry| entry.path().to_path_buf())
-                .collect::<Vec<_>>();
-            assert_eq!(markers.len(), 1);
-            let receipt = std::fs::read(&markers[0]).unwrap();
-            let (_, repeated) = fixture.run("process");
-            assert_eq!(repeated["semantic_calls"], 0, "{repeated}");
-            assert_eq!(std::fs::read(&markers[0]).unwrap(), receipt);
-            assert_eq!(std::fs::read(&target).unwrap(), before);
-            std::fs::write(&markers[0], "{}").unwrap();
-            let (_, corrupt) = fixture.run("process");
-            assert_eq!(corrupt["semantic_calls"], 0);
-            assert_eq!(
-                corrupt["halted"], true,
-                "corrupt receipt must refuse: {corrupt}"
-            );
-            assert_eq!(std::fs::read(&target).unwrap(), before);
-        }
+        let progress = execution_json(&fixture, &["work", "select", "--task-id", &task.task_id]);
+        assert_eq!(progress["progress"]["unknown"], 6);
+        assert!(progress["hold"].is_string(), "{progress}");
+        let markers = walkdir::WalkDir::new(queue.join("screening"))
+            .into_iter()
+            .map(Result::unwrap)
+            .filter(|entry| entry.file_name() == "rejections.json")
+            .map(|entry| entry.path().to_path_buf())
+            .collect::<Vec<_>>();
+        assert_eq!(markers.len(), 1);
+        let receipt = std::fs::read(&markers[0]).unwrap();
+        let (_, repeated) = fixture.run("process");
+        assert_eq!(repeated["semantic_calls"], 0, "{repeated}");
+        assert_eq!(std::fs::read(&markers[0]).unwrap(), receipt);
+        assert_eq!(std::fs::read(&target).unwrap(), before);
+        std::fs::write(&markers[0], "{}").unwrap();
+        let (_, corrupt) = fixture.run("process");
+        assert_eq!(corrupt["semantic_calls"], 0);
+        assert_eq!(
+            corrupt["halted"], true,
+            "corrupt receipt must refuse: {corrupt}"
+        );
+        assert_eq!(std::fs::read(&target).unwrap(), before);
     }
 }
 

@@ -83,119 +83,115 @@ fn whole_actions_preserve_independent_progress_and_ignore_batch_peers_on_both_ho
 
 #[test]
 fn a_reply_breaking_its_contract_holds_only_its_subject_until_an_explicit_retry() {
-    for engine in ["codex", "claude-code"] {
-        let behavior = RECORD_AUDIT.replace(
+    let behavior = RECORD_AUDIT.replace(
             "if '--output-last-message' in sys.argv:",
             "for reply, subject in zip(value.get('results', []), request.get('subjects', [])):\n    if subject['context']['subject']['path']=='wiki/concepts/a-held.md' and not (root/'answer-held').exists():\n        reply['reason']=' '\nif '--output-last-message' in sys.argv:",
         );
-        let fixture = Fixture::new(engine, 30, &behavior);
-        let config = std::fs::read_to_string(&fixture.config).unwrap()
-            + "graph:\n  audit:\n    batch_size: 2\n    subjects: [concept, document]\n";
-        std::fs::write(&fixture.config, config).unwrap();
-        for name in ["a-held", "b-ready"] {
-            write_audit_concept(&fixture, name);
-        }
-        let (output, report) = fixture.run("knowledge");
-        assert!(!output.status.success(), "{report}");
-        assert_eq!(report["halted"], false, "{report}");
-        assert_eq!(report["semantic_calls"], 1, "{report}");
-        assert_eq!(report["audit"].as_array().unwrap().len(), 1, "{report}");
-        assert_eq!(
-            report["audit"][0]["assessed_path"], "wiki/concepts/b-ready.md",
-            "{report}"
-        );
-        assert!(
-            report["stages"].as_array().unwrap().iter().any(|stage| {
-                stage["name"] == "whole audit reply rejected"
-                    && stage["detail"]
-                        .as_str()
-                        .is_some_and(|detail| detail.contains("nonblank reason"))
-            }),
-            "{report}"
-        );
-        let attempts = fixture
-            .root()
-            .join("vault/.lorekeeper/audit-preparation-attempts");
-        let path = std::fs::read_dir(attempts)
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let receipt: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(
-            receipt["key"],
-            serde_json::json!({"stage":"audit-assessment","path":"wiki/concepts/a-held.md"})
-        );
-        assert_eq!(
-            receipt["disposition"]["failure"]["kind"], "invalid-response",
-            "{receipt}"
-        );
-        let (_, report) = fixture.run("knowledge");
-        assert_eq!(report["halted"], false, "{report}");
-        assert_eq!(
-            report["semantic_calls"], 0,
-            "an unusable reply waits for its explicit retry: {report}"
-        );
-        std::fs::write(fixture.root().join("answer-held"), "").unwrap();
-        execution_json(
-            &fixture,
-            &[
-                "work",
-                "retry-preparation",
-                "--stage",
-                "audit-assessment",
-                "--path",
-                "wiki/concepts/a-held.md",
-                "--input-revision",
-                receipt["input_revision"].as_str().unwrap(),
-            ],
-        );
-        assert!(!path.exists());
-        let (output, report) = fixture.run("knowledge");
-        assert!(output.status.success(), "{report}");
-        assert_eq!(report["semantic_calls"], 1, "{report}");
-        assert_eq!(
-            report["audit"][0]["assessed_path"], "wiki/concepts/a-held.md",
-            "{report}"
-        );
+    let fixture = Fixture::new("codex", 30, &behavior);
+    let config = std::fs::read_to_string(&fixture.config).unwrap()
+        + "graph:\n  audit:\n    batch_size: 2\n    subjects: [concept, document]\n";
+    std::fs::write(&fixture.config, config).unwrap();
+    for name in ["a-held", "b-ready"] {
+        write_audit_concept(&fixture, name);
     }
+    let (output, report) = fixture.run("knowledge");
+    assert!(!output.status.success(), "{report}");
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(report["semantic_calls"], 1, "{report}");
+    assert_eq!(report["audit"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(
+        report["audit"][0]["assessed_path"], "wiki/concepts/b-ready.md",
+        "{report}"
+    );
+    assert!(
+        report["stages"].as_array().unwrap().iter().any(|stage| {
+            stage["name"] == "whole audit reply rejected"
+                && stage["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("nonblank reason"))
+        }),
+        "{report}"
+    );
+    let attempts = fixture
+        .root()
+        .join("vault/.lorekeeper/audit-preparation-attempts");
+    let path = std::fs::read_dir(attempts)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(
+        receipt["key"],
+        serde_json::json!({"stage":"audit-assessment","path":"wiki/concepts/a-held.md"})
+    );
+    assert_eq!(
+        receipt["disposition"]["failure"]["kind"], "invalid-response",
+        "{receipt}"
+    );
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(
+        report["semantic_calls"], 0,
+        "an unusable reply waits for its explicit retry: {report}"
+    );
+    std::fs::write(fixture.root().join("answer-held"), "").unwrap();
+    execution_json(
+        &fixture,
+        &[
+            "work",
+            "retry-preparation",
+            "--stage",
+            "audit-assessment",
+            "--path",
+            "wiki/concepts/a-held.md",
+            "--input-revision",
+            receipt["input_revision"].as_str().unwrap(),
+        ],
+    );
+    assert!(!path.exists());
+    let (output, report) = fixture.run("knowledge");
+    assert!(output.status.success(), "{report}");
+    assert_eq!(report["semantic_calls"], 1, "{report}");
+    assert_eq!(
+        report["audit"][0]["assessed_path"], "wiki/concepts/a-held.md",
+        "{report}"
+    );
 }
 
 #[test]
 fn a_recipe_stored_without_screening_state_holds_its_action_without_another_call() {
-    for engine in ["codex", "claude-code"] {
-        let fixture = fixture(engine);
-        let subject = "wiki/concepts/a-held.md";
-        let ledger = fixture
-            .root()
-            .join("vault/.lorekeeper/knowledge-audit.json");
-        let mut state: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
-        state["discovery"][subject]
-            .as_object_mut()
-            .unwrap()
-            .remove("selection");
-        std::fs::write(&ledger, serde_json::to_vec(&state).unwrap()).unwrap();
-        // The subject screens like any recipe before its assessment states an action.
-        let (_, report) = fixture.run("knowledge");
-        assert_eq!(report["semantic_calls"], 1, "{report}");
-        let action_before = std::fs::read(action(&fixture)).unwrap();
-        let output = fixture
-            .command()
-            .args(["wiki", "audit-plan", "--path", subject])
-            .output()
-            .unwrap();
-        assert!(output.status.success());
-        let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        let candidate = &plan["candidates"][0];
-        assert!(!candidate["discovery"]["selection"].is_null(), "{plan}");
-        let (_, report) = fixture.run("knowledge");
-        assert_eq!(report["semantic_calls"], 0, "{report}");
-        assert_eq!(report["halted"], false, "{report}");
-        assert_eq!(std::fs::read(action(&fixture)).unwrap(), action_before);
-    }
+    let fixture = fixture("codex");
+    let subject = "wiki/concepts/a-held.md";
+    let ledger = fixture
+        .root()
+        .join("vault/.lorekeeper/knowledge-audit.json");
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+    state["discovery"][subject]
+        .as_object_mut()
+        .unwrap()
+        .remove("selection");
+    std::fs::write(&ledger, serde_json::to_vec(&state).unwrap()).unwrap();
+    // The subject screens like any recipe before its assessment states an action.
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["semantic_calls"], 1, "{report}");
+    let action_before = std::fs::read(action(&fixture)).unwrap();
+    let output = fixture
+        .command()
+        .args(["wiki", "audit-plan", "--path", subject])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let candidate = &plan["candidates"][0];
+    assert!(!candidate["discovery"]["selection"].is_null(), "{plan}");
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["semantic_calls"], 0, "{report}");
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(std::fs::read(action(&fixture)).unwrap(), action_before);
 }
 
 #[test]

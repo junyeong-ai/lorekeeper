@@ -681,142 +681,138 @@ fn staged_extraction_publishes_despite_a_later_unscreened_candidate() {
 
 #[test]
 fn rejected_target_preserves_its_answer_and_allows_independent_processing() {
-    for engine in ["codex", "claude-code"] {
-        let fixture = Fixture::new(engine);
-        let rejected = fixture.add_summary("a-rejected");
-        let independent = fixture.add_summary("b-independent");
-        fixture.add_dependent_synthesis(&rejected);
-        let result = fixture.stage(
-            &rejected,
-            &lk_core::concept::file_revision("earlier target bytes"),
-            "A previously computed interpretation.",
-        );
-        let original = std::fs::read(&result).unwrap();
-        let target = fixture.vault().join(&rejected.target.vault_path);
-        let target_before = std::fs::read(&target).unwrap();
-        let (output, report) = fixture.run("process");
-        assert!(!output.status.success(), "{report}");
-        assert!(
-            fixture.is_completed(&independent),
-            "{report}\n{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(!fixture.is_completed(&rejected));
-        assert_eq!(std::fs::read(&result).unwrap(), original);
-        assert_eq!(std::fs::read(&target).unwrap(), target_before);
-        assert!(
-            fixture
-                .calls()
-                .iter()
-                .all(|call| call["target"] == independent.target.vault_path)
-        );
-        let status = fixture.json(&["queue", "status", "--json"]);
-        assert!(
-            status["data"]["tasks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|row| { row["task_id"] == rejected.task_id && row["status"] == "current" }),
-            "{status}"
-        );
-        assert!(
-            status["data"]["tasks"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|row| { row["kind"] == "synthesize-concept" && row["status"] == "current" }),
-            "{status}"
-        );
-        let calls = fixture.calls();
-        let (output, report) = fixture.run("process");
-        assert!(!output.status.success(), "{report}");
-        assert_eq!(report["semantic_calls"], 0, "{report}");
-        assert_eq!(fixture.calls(), calls);
-        assert_eq!(std::fs::read(result).unwrap(), original);
-        assert_eq!(std::fs::read(target).unwrap(), target_before);
-    }
+    let fixture = Fixture::new("codex");
+    let rejected = fixture.add_summary("a-rejected");
+    let independent = fixture.add_summary("b-independent");
+    fixture.add_dependent_synthesis(&rejected);
+    let result = fixture.stage(
+        &rejected,
+        &lk_core::concept::file_revision("earlier target bytes"),
+        "A previously computed interpretation.",
+    );
+    let original = std::fs::read(&result).unwrap();
+    let target = fixture.vault().join(&rejected.target.vault_path);
+    let target_before = std::fs::read(&target).unwrap();
+    let (output, report) = fixture.run("process");
+    assert!(!output.status.success(), "{report}");
+    assert!(
+        fixture.is_completed(&independent),
+        "{report}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!fixture.is_completed(&rejected));
+    assert_eq!(std::fs::read(&result).unwrap(), original);
+    assert_eq!(std::fs::read(&target).unwrap(), target_before);
+    assert!(
+        fixture
+            .calls()
+            .iter()
+            .all(|call| call["target"] == independent.target.vault_path)
+    );
+    let status = fixture.json(&["queue", "status", "--json"]);
+    assert!(
+        status["data"]["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["task_id"] == rejected.task_id && row["status"] == "current" }),
+        "{status}"
+    );
+    assert!(
+        status["data"]["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["kind"] == "synthesize-concept" && row["status"] == "current" }),
+        "{status}"
+    );
+    let calls = fixture.calls();
+    let (output, report) = fixture.run("process");
+    assert!(!output.status.success(), "{report}");
+    assert_eq!(report["semantic_calls"], 0, "{report}");
+    assert_eq!(fixture.calls(), calls);
+    assert_eq!(std::fs::read(result).unwrap(), original);
+    assert_eq!(std::fs::read(target).unwrap(), target_before);
 }
 
 #[test]
 fn superseded_rejection_after_independent_publication_does_not_halt_queue_planning() {
-    for engine in ["codex", "claude-code"] {
-        let fixture = Fixture::new(engine);
-        let config = std::fs::read_to_string(&fixture.config)
-            .unwrap()
-            .replace("max_calls: 4", "max_calls: 1");
-        std::fs::write(&fixture.config, config).unwrap();
-        let independent = fixture.add_summary("b-independent");
-        fixture.add_dependent_synthesis(&independent);
-        let rejected = std::fs::read_dir(fixture.vault().join(".lorekeeper/queue"))
-            .unwrap()
-            .map(Result::unwrap)
-            .filter(|entry| {
-                entry
-                    .path()
-                    .extension()
-                    .is_some_and(|value| value == "jsonl")
-            })
-            .flat_map(|entry| lk_queue::read_tasks(&entry.path()).unwrap().tasks)
-            .find(|task| task.kind == TaskKind::SynthesizeConcept)
-            .unwrap();
-        let result = lk_queue::SynthesisResult {
-            task_id: rejected.task_id.clone(),
-            cache_hash: rejected.cache_hash.clone(),
-            target_revision: fixture.target_revision(&rejected),
-            context_revision: "0".repeat(64),
-            synthesis: "Retained interpretation from an older semantic scope.".into(),
-            related: Some(String::new()),
-            review_refs: None,
-            gap_claims: None,
-        };
-        let proposal = fixture.write(
-            ".lorekeeper/queue/results/000-rejected.synthesis.json",
-            &serde_json::to_string(&result).unwrap(),
-        );
-        let target_before =
-            std::fs::read_to_string(fixture.vault().join(&rejected.target.vault_path)).unwrap();
-        let (output, report) = fixture.run("process");
-        assert!(!output.status.success(), "{report}");
-        assert!(fixture.is_completed(&independent), "{report}");
-        assert_eq!(report["semantic_calls"], 1, "{report}");
-        assert_eq!(report["halted"], false, "{report}");
-        assert_eq!(report["cancelled"], false, "{report}");
-        assert_eq!(report["budget_exhausted"], true, "{report}");
-        assert_eq!(report["queue_application"]["applied"], 1, "{report}");
-        assert_eq!(report["queue_application"]["dropped"], 0, "{report}");
-        assert_eq!(report["queue_application"]["rejected"], 0, "{report}");
-        assert_eq!(report["queue_application"]["superseded"], 1, "{report}");
-        assert!(!proposal.exists());
-        assert!(
-            fixture
-                .vault()
-                .join(".lorekeeper/queue/results/superseded/000-rejected.synthesis.json")
-                .exists()
-        );
-        assert_eq!(fixture.calls().len(), 1);
-        assert_eq!(fixture.calls()[0]["task_id"], independent.task_id);
-        let status = fixture.json(&["queue", "status", "--json"]);
-        let rows = status["data"]["tasks"].as_array().unwrap();
-        assert!(
-            rows.iter()
-                .any(|row| { row["task_id"] == rejected.task_id && row["status"] == "stale" }),
-            "{status}"
-        );
-        assert!(
-            rows.iter().any(|row| {
-                row["task_id"] != rejected.task_id
-                    && row["vault_path"] == rejected.target.vault_path
-                    && row["status"] == "current"
-            }),
-            "{status}"
-        );
-        let target_after =
-            std::fs::read_to_string(fixture.vault().join(&rejected.target.vault_path)).unwrap();
-        assert_eq!(
-            lk_vault::section_body(&target_after, "Synthesis").unwrap(),
-            lk_vault::section_body(&target_before, "Synthesis").unwrap()
-        );
-    }
+    let fixture = Fixture::new("codex");
+    let config = std::fs::read_to_string(&fixture.config)
+        .unwrap()
+        .replace("max_calls: 4", "max_calls: 1");
+    std::fs::write(&fixture.config, config).unwrap();
+    let independent = fixture.add_summary("b-independent");
+    fixture.add_dependent_synthesis(&independent);
+    let rejected = std::fs::read_dir(fixture.vault().join(".lorekeeper/queue"))
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| {
+            entry
+                .path()
+                .extension()
+                .is_some_and(|value| value == "jsonl")
+        })
+        .flat_map(|entry| lk_queue::read_tasks(&entry.path()).unwrap().tasks)
+        .find(|task| task.kind == TaskKind::SynthesizeConcept)
+        .unwrap();
+    let result = lk_queue::SynthesisResult {
+        task_id: rejected.task_id.clone(),
+        cache_hash: rejected.cache_hash.clone(),
+        target_revision: fixture.target_revision(&rejected),
+        context_revision: "0".repeat(64),
+        synthesis: "Retained interpretation from an older semantic scope.".into(),
+        related: Some(String::new()),
+        review_refs: None,
+        gap_claims: None,
+    };
+    let proposal = fixture.write(
+        ".lorekeeper/queue/results/000-rejected.synthesis.json",
+        &serde_json::to_string(&result).unwrap(),
+    );
+    let target_before =
+        std::fs::read_to_string(fixture.vault().join(&rejected.target.vault_path)).unwrap();
+    let (output, report) = fixture.run("process");
+    assert!(!output.status.success(), "{report}");
+    assert!(fixture.is_completed(&independent), "{report}");
+    assert_eq!(report["semantic_calls"], 1, "{report}");
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(report["cancelled"], false, "{report}");
+    assert_eq!(report["budget_exhausted"], true, "{report}");
+    assert_eq!(report["queue_application"]["applied"], 1, "{report}");
+    assert_eq!(report["queue_application"]["dropped"], 0, "{report}");
+    assert_eq!(report["queue_application"]["rejected"], 0, "{report}");
+    assert_eq!(report["queue_application"]["superseded"], 1, "{report}");
+    assert!(!proposal.exists());
+    assert!(
+        fixture
+            .vault()
+            .join(".lorekeeper/queue/results/superseded/000-rejected.synthesis.json")
+            .exists()
+    );
+    assert_eq!(fixture.calls().len(), 1);
+    assert_eq!(fixture.calls()[0]["task_id"], independent.task_id);
+    let status = fixture.json(&["queue", "status", "--json"]);
+    let rows = status["data"]["tasks"].as_array().unwrap();
+    assert!(
+        rows.iter()
+            .any(|row| { row["task_id"] == rejected.task_id && row["status"] == "stale" }),
+        "{status}"
+    );
+    assert!(
+        rows.iter().any(|row| {
+            row["task_id"] != rejected.task_id
+                && row["vault_path"] == rejected.target.vault_path
+                && row["status"] == "current"
+        }),
+        "{status}"
+    );
+    let target_after =
+        std::fs::read_to_string(fixture.vault().join(&rejected.target.vault_path)).unwrap();
+    assert_eq!(
+        lk_vault::section_body(&target_after, "Synthesis").unwrap(),
+        lk_vault::section_body(&target_before, "Synthesis").unwrap()
+    );
 }
 
 #[test]

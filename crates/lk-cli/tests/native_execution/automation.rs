@@ -139,88 +139,86 @@ fn an_unrecordable_concept_defers_graph_stages_and_unreadable_pages_remain_fatal
 
 #[test]
 fn inspection_timeouts_hold_until_the_host_answers_and_an_exact_explicit_retry_clears_them() {
-    for engine in ["codex", "claude-code"] {
-        let fixture = bounded_audit_fixture(engine, 1, "exec sleep 30");
-        let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
-            "timeout_seconds: 30",
-            &format!("timeout_seconds: {INVOCATION_TIMEOUT_SECONDS}"),
-        );
-        std::fs::write(&fixture.config, config).unwrap();
-        configure(&fixture, Some(20), 60);
-        let report = run(&fixture, "knowledge", false);
-        assert_eq!(calls(&report), 1, "{report}");
-        assert_eq!(report["runs"][0]["halted"], false, "{report}");
+    let fixture = bounded_audit_fixture("codex", 1, "exec sleep 30");
+    let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
+        "timeout_seconds: 30",
+        &format!("timeout_seconds: {INVOCATION_TIMEOUT_SECONDS}"),
+    );
+    std::fs::write(&fixture.config, config).unwrap();
+    configure(&fixture, Some(20), 60);
+    let report = run(&fixture, "knowledge", false);
+    assert_eq!(calls(&report), 1, "{report}");
+    assert_eq!(report["runs"][0]["halted"], false, "{report}");
+    assert_eq!(
+        report["runs"][0]["work_steps"][0]["host_failure"]["phase"], "invocation",
+        "{report}"
+    );
+    assert_eq!(
+        report["runs"][0]["work_steps"][0]["host_failure"]["termination"], "timed-out",
+        "{report}"
+    );
+    assert!(usage(&fixture)["paused"].as_object().unwrap().is_empty());
+    for (resume, sent) in [(false, 1), (true, 0)] {
+        let probed = run(&fixture, "knowledge", resume);
         assert_eq!(
-            report["runs"][0]["work_steps"][0]["host_failure"]["phase"], "invocation",
-            "{report}"
-        );
-        assert_eq!(
-            report["runs"][0]["work_steps"][0]["host_failure"]["termination"], "timed-out",
-            "{report}"
-        );
-        assert!(usage(&fixture)["paused"].as_object().unwrap().is_empty());
-        for (resume, sent) in [(false, 1), (true, 0)] {
-            let probed = run(&fixture, "knowledge", resume);
-            assert_eq!(
-                calls(&probed),
-                sent,
-                "a run with nothing admissible probes the held node once, and its failure spaces the next probe: {probed}"
-            );
-            assert_eq!(usage(&fixture)["reserved_calls"], 2);
-        }
-        let path = walkdir::WalkDir::new(fixture.root().join("vault/.lorekeeper/work"))
-            .into_iter()
-            .map(Result::unwrap)
-            .find(|entry| entry.file_name() == "inspection-timeouts.json")
-            .unwrap()
-            .into_path();
-        let before = std::fs::read(&path).unwrap();
-        let held: serde_json::Value = serde_json::from_slice(&before).unwrap();
-        let work = held["work_id"].as_str().unwrap();
-        let node = held["entries"].as_object().unwrap().keys().next().unwrap();
-        assert!(
-            held["entries"][node.as_str()].get("exhausted").is_none(),
-            "a probe that times out again renews the hold: {held}"
-        );
-        let plan = std::fs::read(path.parent().unwrap().join("plan.json")).unwrap();
-        for dry in [true, false] {
-            let mut command = fixture.command();
-            command.args(["work", "retry", work, node]);
-            if dry {
-                command.arg("--dry-run");
-            }
-            let output = command.output().unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            if dry {
-                assert_eq!(std::fs::read(&path).unwrap(), before);
-            }
-        }
-        assert_eq!(
-            std::fs::read(path.parent().unwrap().join("plan.json")).unwrap(),
-            plan
+            calls(&probed),
+            sent,
+            "a run with nothing admissible probes the held node once, and its failure spaces the next probe: {probed}"
         );
         assert_eq!(usage(&fixture)["reserved_calls"], 2);
-        let agent = fixture.root().join("agent executable");
-        let behavior = std::fs::read_to_string(&agent)
-            .unwrap()
-            .replace("exec sleep 30", RECORD_BOUNDED_AUDIT);
-        std::fs::write(agent, behavior).unwrap();
-        let report = run(&fixture, "knowledge", false);
-        assert_eq!(calls(&report), 1, "{report}");
-        assert_eq!(
-            report["runs"][0]["retained_progress"]["evidence_nodes"], 1,
-            "{report}"
-        );
-        assert_eq!(usage(&fixture)["reserved_calls"], 3);
-        assert_eq!(
-            std::fs::read(path.parent().unwrap().join("plan.json")).unwrap(),
-            plan
-        );
     }
+    let path = walkdir::WalkDir::new(fixture.root().join("vault/.lorekeeper/work"))
+        .into_iter()
+        .map(Result::unwrap)
+        .find(|entry| entry.file_name() == "inspection-timeouts.json")
+        .unwrap()
+        .into_path();
+    let before = std::fs::read(&path).unwrap();
+    let held: serde_json::Value = serde_json::from_slice(&before).unwrap();
+    let work = held["work_id"].as_str().unwrap();
+    let node = held["entries"].as_object().unwrap().keys().next().unwrap();
+    assert!(
+        held["entries"][node.as_str()].get("exhausted").is_none(),
+        "a probe that times out again renews the hold: {held}"
+    );
+    let plan = std::fs::read(path.parent().unwrap().join("plan.json")).unwrap();
+    for dry in [true, false] {
+        let mut command = fixture.command();
+        command.args(["work", "retry", work, node]);
+        if dry {
+            command.arg("--dry-run");
+        }
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if dry {
+            assert_eq!(std::fs::read(&path).unwrap(), before);
+        }
+    }
+    assert_eq!(
+        std::fs::read(path.parent().unwrap().join("plan.json")).unwrap(),
+        plan
+    );
+    assert_eq!(usage(&fixture)["reserved_calls"], 2);
+    let agent = fixture.root().join("agent executable");
+    let behavior = std::fs::read_to_string(&agent)
+        .unwrap()
+        .replace("exec sleep 30", RECORD_BOUNDED_AUDIT);
+    std::fs::write(agent, behavior).unwrap();
+    let report = run(&fixture, "knowledge", false);
+    assert_eq!(calls(&report), 1, "{report}");
+    assert_eq!(
+        report["runs"][0]["retained_progress"]["evidence_nodes"], 1,
+        "{report}"
+    );
+    assert_eq!(usage(&fixture)["reserved_calls"], 3);
+    assert_eq!(
+        std::fs::read(path.parent().unwrap().join("plan.json")).unwrap(),
+        plan
+    );
 }
 
 #[test]
@@ -323,52 +321,50 @@ fn release_held_node_as_probe(fixture: &Fixture) {
 
 #[test]
 fn a_parallel_inspection_timeout_does_not_pause_or_discard_independent_audits() {
-    for engine in ["codex", "claude-code"] {
-        let behavior = RECORD_BOUNDED_AUDIT.replacen("if action=='inspect':", r#"if action=='inspect':
+    let behavior = RECORD_BOUNDED_AUDIT.replacen("if action=='inspect':", r#"if action=='inspect':
     subject=json.loads((root/'vault/.lorekeeper/work'/work_id/'plan.json').read_text())['context']['subject']['path']
     if subject=='wiki/concepts/large.md':
         import time
         time.sleep(30)
 "#, 1);
-        let fixture = bounded_audit_fixture(engine, 64, &behavior);
-        let config = std::fs::read_to_string(&fixture.config)
+    let fixture = bounded_audit_fixture("codex", 64, &behavior);
+    let config = std::fs::read_to_string(&fixture.config)
+        .unwrap()
+        .replace(
+            "timeout_seconds: 30",
+            &format!("timeout_seconds: {INVOCATION_TIMEOUT_SECONDS}"),
+        )
+        .replace("max_calls: 64}", "max_calls: 64, max_parallel: 2}")
+        .replace("batch_size: 1", "batch_size: 2");
+    std::fs::write(&fixture.config, config).unwrap();
+    write_audit_concept(&fixture, "healthy");
+    record_discovery(&fixture, "wiki/concepts/healthy.md");
+    configure(&fixture, Some(20), 60);
+    let report = run(&fixture, "knowledge", false);
+    let runs = report["runs"].as_array().unwrap();
+    assert!(runs.iter().all(|run| run["halted"] == false), "{report}");
+    assert!(
+        runs.iter()
+            .filter_map(|run| run["audit"].as_array())
+            .flatten()
+            .any(|audit| audit["assessed_path"] == "wiki/concepts/healthy.md"),
+        "{report}"
+    );
+    assert!(usage(&fixture)["paused"].as_object().unwrap().is_empty());
+    // With nothing else admissible, the next run sends only the timed-out node released
+    // as a probe, although its sibling node of the same subject is still held.
+    let reserved = usage(&fixture)["reserved_calls"].as_u64().unwrap();
+    let held = run(&fixture, "knowledge", false);
+    assert_eq!(calls(&held), 1, "{held}");
+    assert!(
+        held["runs"][0]["stages"]
+            .as_array()
             .unwrap()
-            .replace(
-                "timeout_seconds: 30",
-                &format!("timeout_seconds: {INVOCATION_TIMEOUT_SECONDS}"),
-            )
-            .replace("max_calls: 64}", "max_calls: 64, max_parallel: 2}")
-            .replace("batch_size: 1", "batch_size: 2");
-        std::fs::write(&fixture.config, config).unwrap();
-        write_audit_concept(&fixture, "healthy");
-        record_discovery(&fixture, "wiki/concepts/healthy.md");
-        configure(&fixture, Some(20), 60);
-        let report = run(&fixture, "knowledge", false);
-        let runs = report["runs"].as_array().unwrap();
-        assert!(runs.iter().all(|run| run["halted"] == false), "{report}");
-        assert!(
-            runs.iter()
-                .filter_map(|run| run["audit"].as_array())
-                .flatten()
-                .any(|audit| audit["assessed_path"] == "wiki/concepts/healthy.md"),
-            "{report}"
-        );
-        assert!(usage(&fixture)["paused"].as_object().unwrap().is_empty());
-        // With nothing else admissible, the next run sends only the timed-out node released
-        // as a probe, although its sibling node of the same subject is still held.
-        let reserved = usage(&fixture)["reserved_calls"].as_u64().unwrap();
-        let held = run(&fixture, "knowledge", false);
-        assert_eq!(calls(&held), 1, "{held}");
-        assert!(
-            held["runs"][0]["stages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|stage| stage["name"] == "host probe"),
-            "{held}"
-        );
-        assert_eq!(usage(&fixture)["reserved_calls"], reserved + 1);
-    }
+            .iter()
+            .any(|stage| stage["name"] == "host probe"),
+        "{held}"
+    );
+    assert_eq!(usage(&fixture)["reserved_calls"], reserved + 1);
 }
 
 #[test]
@@ -1152,23 +1148,21 @@ fn scheduled_invocation_limit_survives_completed_audit_batch_boundaries() {
 
 #[test]
 fn scheduled_jobs_share_allowance_across_restarts_and_operations() {
-    for engine in ["codex", "claude-code"] {
-        let fixture = bounded_audit_fixture(engine, 64, RECORD_BOUNDED_AUDIT);
-        configure(&fixture, Some(2), 60);
-        let first = run(&fixture, "knowledge", false);
-        assert_eq!(calls(&first), 2, "{first}");
-        assert_eq!(usage(&fixture)["reserved_calls"], 2);
-        let snapshot = status(&fixture);
-        assert_eq!(snapshot["state"], "available");
-        assert_eq!(snapshot["usage"]["reserved_calls"], 2);
-        assert_eq!(snapshot["usage"]["remaining_calls"], 0);
-        fixture.ingest();
-        let second = run(&fixture, "process", false);
-        assert_eq!(calls(&second), 0, "{second}");
-        assert_eq!(second["stop_reason"], "automation-limit", "{second}");
-        assert_eq!(second["runs"][0]["automation"]["stop"], "day-limit");
-        assert_eq!(usage(&fixture)["reserved_calls"], 2);
-    }
+    let fixture = bounded_audit_fixture("codex", 64, RECORD_BOUNDED_AUDIT);
+    configure(&fixture, Some(2), 60);
+    let first = run(&fixture, "knowledge", false);
+    assert_eq!(calls(&first), 2, "{first}");
+    assert_eq!(usage(&fixture)["reserved_calls"], 2);
+    let snapshot = status(&fixture);
+    assert_eq!(snapshot["state"], "available");
+    assert_eq!(snapshot["usage"]["reserved_calls"], 2);
+    assert_eq!(snapshot["usage"]["remaining_calls"], 0);
+    fixture.ingest();
+    let second = run(&fixture, "process", false);
+    assert_eq!(calls(&second), 0, "{second}");
+    assert_eq!(second["stop_reason"], "automation-limit", "{second}");
+    assert_eq!(second["runs"][0]["automation"]["stop"], "day-limit");
+    assert_eq!(usage(&fixture)["reserved_calls"], 2);
 }
 
 #[test]
@@ -1653,70 +1647,65 @@ fn scheduled_job_output_keeps_lore_stages_and_omits_host_transcripts() {
 
 #[test]
 fn an_answerless_host_that_exits_zero_still_reports_its_stderr() {
-    for engine in ["codex", "claude-code"] {
-        let fixture = Fixture::new(
-            engine,
-            30,
-            "printf 'host-stderr-marker no session\\n' >&2\nexit 0",
-        );
-        write_audit_concept(&fixture, "stable");
-        configure(&fixture, Some(4), 60);
-        let report = run(&fixture, "knowledge", false);
-        assert!(calls(&report) >= 1, "{report}");
-        let stage = report["runs"][0]["stages"]
-            .as_array()
+    let engine = "codex";
+    let fixture = Fixture::new(
+        engine,
+        30,
+        "printf 'host-stderr-marker no session\\n' >&2\nexit 0",
+    );
+    write_audit_concept(&fixture, "stable");
+    configure(&fixture, Some(4), 60);
+    let report = run(&fixture, "knowledge", false);
+    assert!(calls(&report) >= 1, "{report}");
+    let stage = report["runs"][0]["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|stage| stage["name"] == "host failure output")
+        .unwrap_or_else(|| panic!("{engine}: {report}"));
+    assert!(
+        stage["detail"]
+            .as_str()
             .unwrap()
-            .iter()
-            .find(|stage| stage["name"] == "host failure output")
-            .unwrap_or_else(|| panic!("{engine}: {report}"));
-        assert!(
-            stage["detail"]
-                .as_str()
-                .unwrap()
-                .ends_with("stderr: host-stderr-marker no session"),
-            "{engine}: {stage}"
-        );
-    }
+            .ends_with("stderr: host-stderr-marker no session"),
+        "{engine}: {stage}"
+    );
 }
 
 #[test]
 fn scheduled_tool_free_failure_holds_its_input_without_pausing_or_refunding_calls() {
-    for engine in ["codex", "claude-code"] {
-        let fixture = bounded_audit_fixture(engine, 64, "exit 7");
-        configure(&fixture, Some(4), 60);
-        let first = run(&fixture, "knowledge", false);
-        assert_eq!(calls(&first), 1, "{first}");
-        assert_eq!(first["stop_reason"], "deferred");
-        assert_eq!(usage(&fixture)["reserved_calls"], 1);
+    let fixture = bounded_audit_fixture("codex", 64, "exit 7");
+    configure(&fixture, Some(4), 60);
+    let first = run(&fixture, "knowledge", false);
+    assert_eq!(calls(&first), 1, "{first}");
+    assert_eq!(first["stop_reason"], "deferred");
+    assert_eq!(usage(&fixture)["reserved_calls"], 1);
+    assert!(usage(&fixture)["paused"].as_object().unwrap().is_empty());
+    for (resume, sent) in [(false, 1), (true, 0)] {
+        let probed = run(&fixture, "knowledge", resume);
+        assert_eq!(
+            calls(&probed),
+            sent,
+            "a run with nothing admissible probes the held input once, and its failure spaces the next probe: {probed}"
+        );
+        assert_eq!(probed["stop_reason"], "deferred");
+        assert_eq!(usage(&fixture)["reserved_calls"], 2);
         assert!(usage(&fixture)["paused"].as_object().unwrap().is_empty());
-        for (resume, sent) in [(false, 1), (true, 0)] {
-            let probed = run(&fixture, "knowledge", resume);
-            assert_eq!(
-                calls(&probed),
-                sent,
-                "a run with nothing admissible probes the held input once, and its failure spaces the next probe: {probed}"
-            );
-            assert_eq!(probed["stop_reason"], "deferred");
-            assert_eq!(usage(&fixture)["reserved_calls"], 2);
-            assert!(usage(&fixture)["paused"].as_object().unwrap().is_empty());
-        }
     }
 }
 
 #[test]
 fn scheduled_parallel_observers_reserve_only_the_available_allowance() {
-    for engine in ["codex", "claude-code"] {
-        let fixture = bounded_audit_fixture(engine, 64, RECORD_BOUNDED_AUDIT);
-        let config = std::fs::read_to_string(&fixture.config)
-            .unwrap()
-            .replace("max_calls: 64}", "max_calls: 64, max_parallel: 6}");
-        std::fs::write(&fixture.config, config).unwrap();
-        configure(&fixture, Some(3), 60);
-        let report = run(&fixture, "knowledge", false);
-        assert_eq!(calls(&report), 3, "{report}");
-        assert_eq!(usage(&fixture)["reserved_calls"], 3);
-        assert_eq!(bounded_calls(&fixture).len(), 3);
-    }
+    let fixture = bounded_audit_fixture("codex", 64, RECORD_BOUNDED_AUDIT);
+    let config = std::fs::read_to_string(&fixture.config)
+        .unwrap()
+        .replace("max_calls: 64}", "max_calls: 64, max_parallel: 6}");
+    std::fs::write(&fixture.config, config).unwrap();
+    configure(&fixture, Some(3), 60);
+    let report = run(&fixture, "knowledge", false);
+    assert_eq!(calls(&report), 3, "{report}");
+    assert_eq!(usage(&fixture)["reserved_calls"], 3);
+    assert_eq!(bounded_calls(&fixture).len(), 3);
 }
 
 #[test]

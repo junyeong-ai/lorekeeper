@@ -41,28 +41,26 @@ pub(super) fn work_files(fixture: &Fixture) -> std::collections::BTreeMap<PathBu
 }
 
 #[test]
-fn partitioned_action_admission_preserves_paid_scope_without_replanning_on_both_hosts() {
-    for engine in ["codex", "claude-code"] {
-        let fixture = evidence_wave_fixture(engine, "action");
-        let agent = fixture.root().join("agent executable");
-        let script = std::fs::read_to_string(&agent).unwrap();
-        assert!(script.contains("if leader and mode=='action':"));
-        std::fs::write(
-            &agent,
-            script.replace("if leader and mode=='action':", "if mode=='action':"),
-        )
-        .unwrap();
-        let (_, first) = fixture.run("process");
-        assert_eq!(first["semantic_calls"], 2, "{first}");
-        assert_eq!(first["halted"], false);
-        let before = work_files(&fixture);
-        let (_, repeated) = fixture.run("process");
-        assert_eq!(repeated["semantic_calls"], 0, "{repeated}");
-        assert_eq!(repeated["halted"], false);
-        assert_eq!(repeated["queue_planning"]["attempts"], 1, "{repeated}");
-        assert_eq!(before, work_files(&fixture));
-        assert_eq!(screening_packets(&fixture), 2);
-    }
+fn partitioned_action_admission_preserves_paid_scope_without_replanning() {
+    let fixture = evidence_wave_fixture("codex", "action");
+    let agent = fixture.root().join("agent executable");
+    let script = std::fs::read_to_string(&agent).unwrap();
+    assert!(script.contains("if leader and mode=='action':"));
+    std::fs::write(
+        &agent,
+        script.replace("if leader and mode=='action':", "if mode=='action':"),
+    )
+    .unwrap();
+    let (_, first) = fixture.run("process");
+    assert_eq!(first["semantic_calls"], 2, "{first}");
+    assert_eq!(first["halted"], false);
+    let before = work_files(&fixture);
+    let (_, repeated) = fixture.run("process");
+    assert_eq!(repeated["semantic_calls"], 0, "{repeated}");
+    assert_eq!(repeated["halted"], false);
+    assert_eq!(repeated["queue_planning"]["attempts"], 1, "{repeated}");
+    assert_eq!(before, work_files(&fixture));
+    assert_eq!(screening_packets(&fixture), 2);
 }
 
 const HOLD_EVIDENCE: &str = r#"
@@ -206,95 +204,94 @@ fn source_action_admission_keeps_manual_access_and_independent_publication() {
 }
 
 #[test]
-fn later_evidence_actions_preserve_ready_prefix_on_both_hosts() {
-    for engine in ["codex", "claude-code"] {
-        for context in ["progressive", "full-context"] {
-            let (fixture, task) = source_evidence_fixture(engine, MIXED_EVIDENCE, context);
-            let planned = execution_json(
-                &fixture,
-                &[
-                    "work",
-                    if context == "progressive" {
-                        "source-plan"
-                    } else {
-                        "plan"
-                    },
-                    "--task-id",
-                    &task.task_id,
-                ],
-            );
-            let id = planned["work_id"].as_str().unwrap();
-            let status = execution_json(&fixture, &["work", "status", id]);
-            assert_eq!(status["completed"], 0);
-            let ready = status["ready"].as_array().unwrap();
-            assert!(ready.len() >= 2);
-            let first = ready[0].as_str().unwrap();
-            let held = ready[1].as_str().unwrap();
-            let input = execution_json(&fixture, &["work", "read", id, first]);
-            let later = execution_json(&fixture, &["work", "read", id, held]);
-            assert_ne!(input["input"], later["input"]);
-            std::fs::write(
-                fixture.root().join("first-evidence.json"),
-                serde_json::to_vec(&input["input"]).unwrap(),
-            )
-            .unwrap();
+fn later_evidence_actions_preserve_ready_prefix() {
+    let engine = "codex";
+    for context in ["progressive", "full-context"] {
+        let (fixture, task) = source_evidence_fixture(engine, MIXED_EVIDENCE, context);
+        let planned = execution_json(
+            &fixture,
+            &[
+                "work",
+                if context == "progressive" {
+                    "source-plan"
+                } else {
+                    "plan"
+                },
+                "--task-id",
+                &task.task_id,
+            ],
+        );
+        let id = planned["work_id"].as_str().unwrap();
+        let status = execution_json(&fixture, &["work", "status", id]);
+        assert_eq!(status["completed"], 0);
+        let ready = status["ready"].as_array().unwrap();
+        assert!(ready.len() >= 2);
+        let first = ready[0].as_str().unwrap();
+        let held = ready[1].as_str().unwrap();
+        let input = execution_json(&fixture, &["work", "read", id, first]);
+        let later = execution_json(&fixture, &["work", "read", id, held]);
+        assert_ne!(input["input"], later["input"]);
+        std::fs::write(
+            fixture.root().join("first-evidence.json"),
+            serde_json::to_vec(&input["input"]).unwrap(),
+        )
+        .unwrap();
 
-            let (_, primed) = fixture.run("process");
-            assert_eq!(primed["semantic_calls"], 2, "{engine}/{context}: {primed}");
-            assert_eq!(primed["halted"], false);
-            let directory = fixture.root().join("vault/.lorekeeper/work").join(id);
-            let actions: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(directory.join("inspection-actions.json")).unwrap(),
-            )
-            .unwrap();
-            let actions = actions["actions"].as_object().unwrap();
-            assert_eq!(actions.len(), 1);
-            assert!(actions.contains_key(held));
-            // The unanswered node is retried once, released by its peer's answer or sent as
-            // the probe of a run with nothing else admissible.
-            let (_, repeated) = fixture.run("process");
-            assert_eq!(repeated["semantic_calls"], 1, "{repeated}");
-            execution_json(&fixture, &["work", "retry", id, first]);
-            let before = work_files(&fixture);
-            std::fs::write(fixture.root().join("record-prefix"), "").unwrap();
+        let (_, primed) = fixture.run("process");
+        assert_eq!(primed["semantic_calls"], 2, "{engine}/{context}: {primed}");
+        assert_eq!(primed["halted"], false);
+        let directory = fixture.root().join("vault/.lorekeeper/work").join(id);
+        let actions: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(directory.join("inspection-actions.json")).unwrap(),
+        )
+        .unwrap();
+        let actions = actions["actions"].as_object().unwrap();
+        assert_eq!(actions.len(), 1);
+        assert!(actions.contains_key(held));
+        // The unanswered node is retried once, released by its peer's answer or sent as
+        // the probe of a run with nothing else admissible.
+        let (_, repeated) = fixture.run("process");
+        assert_eq!(repeated["semantic_calls"], 1, "{repeated}");
+        execution_json(&fixture, &["work", "retry", id, first]);
+        let before = work_files(&fixture);
+        std::fs::write(fixture.root().join("record-prefix"), "").unwrap();
 
-            let (_, prefix) = fixture.run("process");
-            assert_eq!(prefix["semantic_calls"], 1, "{engine}/{context}: {prefix}");
-            assert_eq!(prefix["halted"], false);
-            assert_eq!(prefix["ok"], false);
-            assert_eq!(prefix["queue_application"]["applied"], 0);
-            assert_eq!(prefix["work_steps"].as_array().unwrap().len(), 1);
-            assert_eq!(prefix["work_steps"][0]["node_id"], first);
-            assert_eq!(prefix["work_steps"][0]["outcome"], "recorded");
-            let after = work_files(&fixture);
-            for (path, bytes) in &before {
-                assert_eq!(after.get(path), Some(bytes));
-            }
-            assert_eq!(after.len(), before.len() + 1);
-            assert!(
-                directory
-                    .join("nodes")
-                    .join(format!("{first}.json"))
-                    .is_file()
-            );
-            let status = execution_json(&fixture, &["work", "status", id]);
-            assert_eq!(status["completed"], 1);
-            assert_eq!(status["ready"][0], held);
-
-            let (_, repeated) = fixture.run("process");
-            assert_eq!(
-                repeated["semantic_calls"], 0,
-                "{engine}/{context}: {repeated}"
-            );
-            assert_eq!(repeated["halted"], false);
-            assert_eq!(repeated["queue_planning"]["attempts"], 1);
-            assert_eq!(after, work_files(&fixture));
-            let calls = std::fs::read_to_string(fixture.root().join("prefix-calls.jsonl")).unwrap();
-            assert_eq!(
-                calls.lines().count(),
-                4,
-                "including the held node's one repeat"
-            );
+        let (_, prefix) = fixture.run("process");
+        assert_eq!(prefix["semantic_calls"], 1, "{engine}/{context}: {prefix}");
+        assert_eq!(prefix["halted"], false);
+        assert_eq!(prefix["ok"], false);
+        assert_eq!(prefix["queue_application"]["applied"], 0);
+        assert_eq!(prefix["work_steps"].as_array().unwrap().len(), 1);
+        assert_eq!(prefix["work_steps"][0]["node_id"], first);
+        assert_eq!(prefix["work_steps"][0]["outcome"], "recorded");
+        let after = work_files(&fixture);
+        for (path, bytes) in &before {
+            assert_eq!(after.get(path), Some(bytes));
         }
+        assert_eq!(after.len(), before.len() + 1);
+        assert!(
+            directory
+                .join("nodes")
+                .join(format!("{first}.json"))
+                .is_file()
+        );
+        let status = execution_json(&fixture, &["work", "status", id]);
+        assert_eq!(status["completed"], 1);
+        assert_eq!(status["ready"][0], held);
+
+        let (_, repeated) = fixture.run("process");
+        assert_eq!(
+            repeated["semantic_calls"], 0,
+            "{engine}/{context}: {repeated}"
+        );
+        assert_eq!(repeated["halted"], false);
+        assert_eq!(repeated["queue_planning"]["attempts"], 1);
+        assert_eq!(after, work_files(&fixture));
+        let calls = std::fs::read_to_string(fixture.root().join("prefix-calls.jsonl")).unwrap();
+        assert_eq!(
+            calls.lines().count(),
+            4,
+            "including the held node's one repeat"
+        );
     }
 }

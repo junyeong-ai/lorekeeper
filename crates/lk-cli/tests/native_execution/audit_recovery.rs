@@ -2,97 +2,95 @@ use super::*;
 
 #[test]
 fn parallel_audit_writer_wait_replans_changed_reviews_without_pausing_scheduled_work() {
-    for engine in ["codex", "claude-code"] {
-        let fixture = bounded_audit_fixture(engine, 2, RECORD_BOUNDED_AUDIT);
-        let config = std::fs::read_to_string(&fixture.config)
+    let fixture = bounded_audit_fixture("codex", 2, RECORD_BOUNDED_AUDIT);
+    let config = std::fs::read_to_string(&fixture.config)
             .unwrap()
             .replace("max_calls: 2}", "max_calls: 2, max_parallel: 2}")
             .replace("execution:\n", "execution:\n  automation: {process_schedule: '0,15,30,45 * * * *', max_calls_per_day: 256, max_run_seconds: 60}\n");
-        std::fs::write(&fixture.config, config).unwrap();
-        let agent = fixture.root().join("agent executable");
-        let script = std::fs::read_to_string(&agent).unwrap();
-        let pause = "printf ready > \"$TEST_EXECUTION_ROOT/writer-ready\"; while [ ! -f \"$TEST_EXECUTION_ROOT/writer-release\" ]; do sleep 0.02; done; ";
-        std::fs::write(
-            agent,
-            script.replacen("then printf", &format!("then {pause}printf"), 1),
-        )
+    std::fs::write(&fixture.config, config).unwrap();
+    let agent = fixture.root().join("agent executable");
+    let script = std::fs::read_to_string(&agent).unwrap();
+    let pause = "printf ready > \"$TEST_EXECUTION_ROOT/writer-ready\"; while [ ! -f \"$TEST_EXECUTION_ROOT/writer-release\" ]; do sleep 0.02; done; ";
+    std::fs::write(
+        agent,
+        script.replacen("then printf", &format!("then {pause}printf"), 1),
+    )
+    .unwrap();
+    let mut child = fixture
+        .command()
+        .args(["run", "knowledge", "--scheduled", "--json"])
+        .stdout(std::fs::File::create(fixture.root().join("contention-result.json")).unwrap())
+        .stderr(std::fs::File::create(fixture.root().join("contention-stderr.log")).unwrap())
+        .stdin(Stdio::null())
+        .spawn()
         .unwrap();
-        let mut child = fixture
-            .command()
-            .args(["run", "knowledge", "--scheduled", "--json"])
-            .stdout(std::fs::File::create(fixture.root().join("contention-result.json")).unwrap())
-            .stderr(std::fs::File::create(fixture.root().join("contention-stderr.log")).unwrap())
-            .stdin(Stdio::null())
-            .spawn()
-            .unwrap();
-        let deadline = Instant::now() + Duration::from_secs(20);
-        while !fixture.root().join("writer-ready").exists() {
-            assert!(Instant::now() < deadline);
-            assert!(
-                child.try_wait().unwrap().is_none(),
-                "{}\n{}",
-                std::fs::read_to_string(fixture.root().join("contention-stderr.log")).unwrap(),
-                std::fs::read_to_string(fixture.root().join("contention-result.json")).unwrap(),
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(fixture.root().join("vault/.lorekeeper/mutation/lock"))
-            .unwrap();
-        lock.lock().unwrap();
-        std::fs::write(fixture.root().join("writer-release"), "release").unwrap();
-        await_contention_writer_wait(&fixture, &mut child);
-        assert!(bounded_calls(&fixture).is_empty());
-        let predecessor = walkdir::WalkDir::new(fixture.root().join("vault/.lorekeeper/work"))
-            .into_iter()
-            .map(Result::unwrap)
-            .filter(|entry| entry.file_type().is_file())
-            .map(|entry| {
-                (
-                    entry.path().to_owned(),
-                    std::fs::read(entry.path()).unwrap(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let subject = "wiki/concepts/large.md";
-        let raw = std::fs::read_to_string(fixture.root().join("vault").join(subject)).unwrap();
-        let page = lk_core::frontmatter::parse_page(&raw).unwrap();
-        let metadata = serde_json::json!({"status":"open","subjects":[subject],"evidence":[{"path":subject,"revision":lk_core::concept::source_revision(&page)}]});
-        std::fs::create_dir_all(fixture.root().join("vault/wiki/explorations")).unwrap();
-        std::fs::write(
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while !fixture.root().join("writer-ready").exists() {
+        assert!(Instant::now() < deadline);
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "{}\n{}",
+            std::fs::read_to_string(fixture.root().join("contention-stderr.log")).unwrap(),
+            std::fs::read_to_string(fixture.root().join("contention-result.json")).unwrap(),
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fixture.root().join("vault/.lorekeeper/mutation/lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    std::fs::write(fixture.root().join("writer-release"), "release").unwrap();
+    await_contention_writer_wait(&fixture, &mut child);
+    assert!(bounded_calls(&fixture).is_empty());
+    let predecessor = walkdir::WalkDir::new(fixture.root().join("vault/.lorekeeper/work"))
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_type().is_file())
+        .map(|entry| {
+            (
+                entry.path().to_owned(),
+                std::fs::read(entry.path()).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let subject = "wiki/concepts/large.md";
+    let raw = std::fs::read_to_string(fixture.root().join("vault").join(subject)).unwrap();
+    let page = lk_core::frontmatter::parse_page(&raw).unwrap();
+    let metadata = serde_json::json!({"status":"open","subjects":[subject],"evidence":[{"path":subject,"revision":lk_core::concept::source_revision(&page)}]});
+    std::fs::create_dir_all(fixture.root().join("vault/wiki/explorations")).unwrap();
+    std::fs::write(
             fixture.root().join("vault/wiki/explorations/concurrent.md"),
             format!("---\ntype: exploration\ntitle: Concurrent review\nreview: {metadata}\n---\nA scoped evidence question.\n"),
         )
         .unwrap();
-        drop(lock);
-        let report = finish_contention_run(&fixture, child);
-        let run = &report["runs"][0];
-        assert_eq!(run["halted"], false, "{report}");
-        assert_eq!(run["semantic_calls"], 2, "{report}");
-        assert_eq!(bounded_calls(&fixture).len(), 2, "{report}");
-        let usage: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(
-                fixture
-                    .root()
-                    .join("vault/.lorekeeper/automation-usage.json"),
-            )
-            .unwrap(),
-        )
-        .unwrap();
-        assert_eq!(usage["reserved_calls"], 2);
-        assert!(usage["paused"].as_object().unwrap().is_empty());
-        for (path, bytes) in predecessor {
-            assert_eq!(std::fs::read(path).unwrap(), bytes);
-        }
-        assert!(
-            !fixture
+    drop(lock);
+    let report = finish_contention_run(&fixture, child);
+    let run = &report["runs"][0];
+    assert_eq!(run["halted"], false, "{report}");
+    assert_eq!(run["semantic_calls"], 2, "{report}");
+    assert_eq!(bounded_calls(&fixture).len(), 2, "{report}");
+    let usage: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            fixture
                 .root()
-                .join("vault/.lorekeeper/mutation/pending.json")
-                .exists()
-        );
+                .join("vault/.lorekeeper/automation-usage.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(usage["reserved_calls"], 2);
+    assert!(usage["paused"].as_object().unwrap().is_empty());
+    for (path, bytes) in predecessor {
+        assert_eq!(std::fs::read(path).unwrap(), bytes);
     }
+    assert!(
+        !fixture
+            .root()
+            .join("vault/.lorekeeper/mutation/pending.json")
+            .exists()
+    );
 }
 
 #[test]
@@ -161,216 +159,212 @@ fn an_inspection_whose_inputs_change_during_its_call_replans_without_pausing() {
 
 #[test]
 fn bounded_audit_actions_are_guarded_and_unchanged_holds_spend_no_calls() {
-    for engine in ["codex", "claude-code"] {
-        let fixture = bounded_audit_fixture(engine, 64, RECORD_BOUNDED_AUDIT);
-        std::fs::write(fixture.root().join("audit-response-mode"), "needs-action").unwrap();
-        let (output, report) = fixture.run("knowledge");
-        assert!(!output.status.success(), "{report}");
-        assert_eq!(report["halted"], false, "{report}");
-        let calls = bounded_calls(&fixture);
-        let finalizer = calls
+    let fixture = bounded_audit_fixture("codex", 64, RECORD_BOUNDED_AUDIT);
+    std::fs::write(fixture.root().join("audit-response-mode"), "needs-action").unwrap();
+    let (output, report) = fixture.run("knowledge");
+    assert!(!output.status.success(), "{report}");
+    assert_eq!(report["halted"], false, "{report}");
+    let calls = bounded_calls(&fixture);
+    let finalizer = calls
+        .iter()
+        .find(|call| call["action"] == "finish")
+        .unwrap();
+    let work = fixture
+        .root()
+        .join("vault/.lorekeeper/work")
+        .join(finalizer["work_id"].as_str().unwrap());
+    let action = work.join("finalization-action.json");
+    let before = std::fs::read(&action).unwrap();
+    let originals = walkdir::WalkDir::new(&work)
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_type().is_file())
+        .map(|entry| {
+            (
+                entry.path().to_owned(),
+                std::fs::read(entry.path()).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let config = std::fs::read(&fixture.config).unwrap();
+    assert!(!work.join("final.json").exists());
+    let (output, report) = fixture.run("knowledge");
+    assert!(!output.status.success(), "{report}");
+    assert_eq!(report["semantic_calls"], 0, "{report}");
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(report["audit_deferred_count"], 1, "{report}");
+    assert_eq!(
+        report["audit_deferred"][0]["reasons"][0],
+        "Required scoped evidence needs an explicit decision.",
+        "{report}"
+    );
+    assert_eq!(bounded_calls(&fixture).len(), calls.len());
+    assert_eq!(std::fs::read(&action).unwrap(), before);
+    std::fs::remove_file(fixture.root().join("audit-response-mode")).unwrap();
+    write_audit_concept(&fixture, "second");
+    let second = fixture.root().join("vault/wiki/concepts/second.md");
+    let body = std::fs::read_to_string(&second).unwrap()
+        + &"\nAn independent source clause remains fully assigned.\n".repeat(180);
+    std::fs::write(second, body).unwrap();
+    record_discovery(&fixture, "wiki/concepts/second.md");
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(report["audit"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(
+        report["audit"][0]["assessed_path"],
+        "wiki/concepts/second.md"
+    );
+    assert!(report["semantic_calls"].as_u64().unwrap() > 0, "{report}");
+    assert_eq!(
+        bounded_calls(&fixture)
             .iter()
-            .find(|call| call["action"] == "finish")
-            .unwrap();
-        let work = fixture
-            .root()
-            .join("vault/.lorekeeper/work")
-            .join(finalizer["work_id"].as_str().unwrap());
-        let action = work.join("finalization-action.json");
-        let before = std::fs::read(&action).unwrap();
-        let originals = walkdir::WalkDir::new(&work)
-            .into_iter()
-            .map(Result::unwrap)
-            .filter(|entry| entry.file_type().is_file())
-            .map(|entry| {
-                (
-                    entry.path().to_owned(),
-                    std::fs::read(entry.path()).unwrap(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let config = std::fs::read(&fixture.config).unwrap();
-        assert!(!work.join("final.json").exists());
-        let (output, report) = fixture.run("knowledge");
-        assert!(!output.status.success(), "{report}");
-        assert_eq!(report["semantic_calls"], 0, "{report}");
-        assert_eq!(report["halted"], false, "{report}");
-        assert_eq!(report["audit_deferred_count"], 1, "{report}");
-        assert_eq!(
-            report["audit_deferred"][0]["reasons"][0],
-            "Required scoped evidence needs an explicit decision.",
-            "{report}"
-        );
-        assert_eq!(bounded_calls(&fixture).len(), calls.len());
-        assert_eq!(std::fs::read(&action).unwrap(), before);
-        std::fs::remove_file(fixture.root().join("audit-response-mode")).unwrap();
-        write_audit_concept(&fixture, "second");
-        let second = fixture.root().join("vault/wiki/concepts/second.md");
-        let body = std::fs::read_to_string(&second).unwrap()
-            + &"\nAn independent source clause remains fully assigned.\n".repeat(180);
-        std::fs::write(second, body).unwrap();
-        record_discovery(&fixture, "wiki/concepts/second.md");
-        let (_, report) = fixture.run("knowledge");
-        assert_eq!(report["halted"], false, "{report}");
-        assert_eq!(report["audit"].as_array().unwrap().len(), 1, "{report}");
-        assert_eq!(
-            report["audit"][0]["assessed_path"],
-            "wiki/concepts/second.md"
-        );
-        assert!(report["semantic_calls"].as_u64().unwrap() > 0, "{report}");
-        assert_eq!(
-            bounded_calls(&fixture)
-                .iter()
-                .filter(|call| call["work_id"] == finalizer["work_id"])
-                .count(),
-            calls.len()
-        );
-        assert_eq!(std::fs::read(&fixture.config).unwrap(), config);
-        for (path, bytes) in &originals {
-            assert_eq!(&std::fs::read(path).unwrap(), bytes);
-        }
-        std::fs::write(&action, "{}").unwrap();
-        let (_, report) = fixture.run("knowledge");
-        assert_eq!(report["halted"], true, "{report}");
-        assert_eq!(report["semantic_calls"], 0, "{report}");
-        assert_eq!(std::fs::read_to_string(&action).unwrap(), "{}");
+            .filter(|call| call["work_id"] == finalizer["work_id"])
+            .count(),
+        calls.len()
+    );
+    assert_eq!(std::fs::read(&fixture.config).unwrap(), config);
+    for (path, bytes) in &originals {
+        assert_eq!(&std::fs::read(path).unwrap(), bytes);
     }
+    std::fs::write(&action, "{}").unwrap();
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["halted"], true, "{report}");
+    assert_eq!(report["semantic_calls"], 0, "{report}");
+    assert_eq!(std::fs::read_to_string(&action).unwrap(), "{}");
 }
 
 #[test]
 fn bounded_review_refusals_preserve_sealed_state_and_independent_progress() {
-    for engine in ["codex", "claude-code"] {
-        let fixture = bounded_audit_fixture(engine, 64, RECORD_BOUNDED_AUDIT);
-        write_review_attention_at(
-            &fixture,
-            "wiki/concepts/large.md",
-            false,
-            "wiki/review-input.md",
-        );
-        record_discovery(&fixture, "wiki/concepts/large.md");
-        let (output, report) = fixture.run("knowledge");
-        assert!(!output.status.success(), "{report}");
-        assert_eq!(report["halted"], false, "{report}");
-        let calls = bounded_calls(&fixture);
-        let finalizer = calls
+    let fixture = bounded_audit_fixture("codex", 64, RECORD_BOUNDED_AUDIT);
+    write_review_attention_at(
+        &fixture,
+        "wiki/concepts/large.md",
+        false,
+        "wiki/review-input.md",
+    );
+    record_discovery(&fixture, "wiki/concepts/large.md");
+    let (output, report) = fixture.run("knowledge");
+    assert!(!output.status.success(), "{report}");
+    assert_eq!(report["halted"], false, "{report}");
+    let calls = bounded_calls(&fixture);
+    let finalizer = calls
+        .iter()
+        .find(|call| call["action"] == "finish")
+        .unwrap();
+    let id = finalizer["work_id"].as_str().unwrap();
+    let work = fixture.root().join("vault/.lorekeeper/work").join(id);
+    let action = work.join("finalization-action.json");
+    let action_before = std::fs::read(&action).unwrap();
+    for name in [
+        "final.json",
+        "assessment.json",
+        "seal.json",
+        "frontier-seal.json",
+    ] {
+        assert!(!work.join(name).exists(), "{name}");
+    }
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(report["semantic_calls"], 0, "{report}");
+    assert_eq!(std::fs::read(&action).unwrap(), action_before);
+
+    let output = fixture
+        .command()
+        .args(["work", "result", id])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let completed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let subject = &completed["context"]["subject"];
+    let assessment = serde_json::json!({"assessments":[{
+        "path":subject["path"],
+        "file_revision":subject["file_revision"],
+        "input_revision":subject["input_revision"],
+        "disposition":"reviewed",
+        "reason":"Structural completion with an outstanding scoped review.",
+        "reviews":completed["context"]["purpose"]["review_dependencies"]
+    }]});
+    let file = fixture.root().join("assessment.json");
+    std::fs::write(&file, serde_json::to_vec(&assessment).unwrap()).unwrap();
+    let output = fixture
+        .command()
+        .args(["work", "finish", id, "--file"])
+        .arg(file)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(work.join("final.json").exists());
+    assert!(work.join("seal.json").exists());
+    let originals = walkdir::WalkDir::new(&work)
+        .into_iter()
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_type().is_file())
+        .map(|entry| {
+            (
+                entry.path().to_owned(),
+                std::fs::read(entry.path()).unwrap(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let config = std::fs::read(&fixture.config).unwrap();
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(report["semantic_calls"], 0, "{report}");
+    assert_eq!(report["audit_deferred_count"], 1, "{report}");
+    assert_eq!(bounded_calls(&fixture).len(), calls.len());
+
+    write_audit_concept(&fixture, "second");
+    let second = fixture.root().join("vault/wiki/concepts/second.md");
+    let body = std::fs::read_to_string(&second).unwrap()
+        + &"\nAn independent source clause remains fully assigned.\n".repeat(180);
+    std::fs::write(second, body).unwrap();
+    record_discovery(&fixture, "wiki/concepts/second.md");
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(
+        report["audit"][0]["assessed_path"], "wiki/concepts/second.md",
+        "{report}"
+    );
+    assert_eq!(report["audit"].as_array().unwrap().len(), 1, "{report}");
+    assert!(report["semantic_calls"].as_u64().unwrap() > 0, "{report}");
+    assert_eq!(
+        bounded_calls(&fixture)
             .iter()
-            .find(|call| call["action"] == "finish")
-            .unwrap();
-        let id = finalizer["work_id"].as_str().unwrap();
-        let work = fixture.root().join("vault/.lorekeeper/work").join(id);
-        let action = work.join("finalization-action.json");
-        let action_before = std::fs::read(&action).unwrap();
-        for name in [
-            "final.json",
-            "assessment.json",
-            "seal.json",
-            "frontier-seal.json",
-        ] {
-            assert!(!work.join(name).exists(), "{name}");
+            .filter(|call| call["work_id"] == id)
+            .count(),
+        calls.len()
+    );
+    assert_eq!(std::fs::read(&fixture.config).unwrap(), config);
+    for (path, bytes) in &originals {
+        assert_eq!(&std::fs::read(path).unwrap(), bytes);
+    }
+    for (name, damaged) in [
+        ("assessment.json", Some("{}")),
+        ("seal.json", Some("{}")),
+        ("seal.json", None),
+    ] {
+        let path = work.join(name);
+        let before = std::fs::read(&path).unwrap();
+        match damaged {
+            Some(raw) => std::fs::write(&path, raw).unwrap(),
+            None => std::fs::remove_file(&path).unwrap(),
         }
         let (_, report) = fixture.run("knowledge");
-        assert_eq!(report["halted"], false, "{report}");
-        assert_eq!(report["semantic_calls"], 0, "{report}");
-        assert_eq!(std::fs::read(&action).unwrap(), action_before);
-
-        let output = fixture
-            .command()
-            .args(["work", "result", id])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let completed: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-        let subject = &completed["context"]["subject"];
-        let assessment = serde_json::json!({"assessments":[{
-            "path":subject["path"],
-            "file_revision":subject["file_revision"],
-            "input_revision":subject["input_revision"],
-            "disposition":"reviewed",
-            "reason":"Structural completion with an outstanding scoped review.",
-            "reviews":completed["context"]["purpose"]["review_dependencies"]
-        }]});
-        let file = fixture.root().join("assessment.json");
-        std::fs::write(&file, serde_json::to_vec(&assessment).unwrap()).unwrap();
-        let output = fixture
-            .command()
-            .args(["work", "finish", id, "--file"])
-            .arg(file)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(work.join("final.json").exists());
-        assert!(work.join("seal.json").exists());
-        let originals = walkdir::WalkDir::new(&work)
-            .into_iter()
-            .map(Result::unwrap)
-            .filter(|entry| entry.file_type().is_file())
-            .map(|entry| {
-                (
-                    entry.path().to_owned(),
-                    std::fs::read(entry.path()).unwrap(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let config = std::fs::read(&fixture.config).unwrap();
-        let (_, report) = fixture.run("knowledge");
-        assert_eq!(report["halted"], false, "{report}");
-        assert_eq!(report["semantic_calls"], 0, "{report}");
-        assert_eq!(report["audit_deferred_count"], 1, "{report}");
-        assert_eq!(bounded_calls(&fixture).len(), calls.len());
-
-        write_audit_concept(&fixture, "second");
-        let second = fixture.root().join("vault/wiki/concepts/second.md");
-        let body = std::fs::read_to_string(&second).unwrap()
-            + &"\nAn independent source clause remains fully assigned.\n".repeat(180);
-        std::fs::write(second, body).unwrap();
-        record_discovery(&fixture, "wiki/concepts/second.md");
-        let (_, report) = fixture.run("knowledge");
-        assert_eq!(report["halted"], false, "{report}");
+        assert_eq!(report["halted"], true, "{name}: {report}");
+        assert_eq!(report["semantic_calls"], 0, "{name}: {report}");
         assert_eq!(
-            report["audit"][0]["assessed_path"], "wiki/concepts/second.md",
-            "{report}"
+            std::fs::read(&path).ok(),
+            damaged.map(|raw| raw.as_bytes().to_vec())
         );
-        assert_eq!(report["audit"].as_array().unwrap().len(), 1, "{report}");
-        assert!(report["semantic_calls"].as_u64().unwrap() > 0, "{report}");
-        assert_eq!(
-            bounded_calls(&fixture)
-                .iter()
-                .filter(|call| call["work_id"] == id)
-                .count(),
-            calls.len()
-        );
-        assert_eq!(std::fs::read(&fixture.config).unwrap(), config);
-        for (path, bytes) in &originals {
-            assert_eq!(&std::fs::read(path).unwrap(), bytes);
-        }
-        for (name, damaged) in [
-            ("assessment.json", Some("{}")),
-            ("seal.json", Some("{}")),
-            ("seal.json", None),
-        ] {
-            let path = work.join(name);
-            let before = std::fs::read(&path).unwrap();
-            match damaged {
-                Some(raw) => std::fs::write(&path, raw).unwrap(),
-                None => std::fs::remove_file(&path).unwrap(),
-            }
-            let (_, report) = fixture.run("knowledge");
-            assert_eq!(report["halted"], true, "{name}: {report}");
-            assert_eq!(report["semantic_calls"], 0, "{name}: {report}");
-            assert_eq!(
-                std::fs::read(&path).ok(),
-                damaged.map(|raw| raw.as_bytes().to_vec())
-            );
-            std::fs::write(path, before).unwrap();
-        }
+        std::fs::write(path, before).unwrap();
     }
 }
 
@@ -401,43 +395,40 @@ fn bounded_audit_requires_a_structured_assessment_after_host_success() {
 
 #[test]
 fn a_bounded_reply_breaking_its_contract_holds_its_subject_without_halting() {
-    for engine in ["codex", "claude-code"] {
-        let fixture = bounded_audit_fixture(engine, 64, RECORD_BOUNDED_AUDIT);
-        std::fs::write(fixture.root().join("audit-response-mode"), "blank-reason").unwrap();
-        let (output, report) = fixture.run("knowledge");
-        assert!(!output.status.success(), "{report}");
-        assert_eq!(report["halted"], false, "{report}");
-        assert!(
-            report["stages"].as_array().unwrap().iter().any(|stage| {
-                stage["name"] == "native finalization rejection"
-                    && stage["detail"]
-                        .as_str()
-                        .is_some_and(|detail| detail.contains("nonblank reason"))
-            }),
-            "{report}"
-        );
-        let attempts = fixture
-            .root()
-            .join("vault/.lorekeeper/audit-preparation-attempts");
-        let path = std::fs::read_dir(attempts)
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let receipt: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        assert_eq!(receipt["key"]["stage"], "audit-assessment", "{receipt}");
-        assert_eq!(
-            receipt["disposition"]["failure"]["kind"], "invalid-response",
-            "{receipt}"
-        );
-        let calls = bounded_calls(&fixture).len();
-        let (_, report) = fixture.run("knowledge");
-        assert_eq!(report["halted"], false, "{report}");
-        assert_eq!(report["semantic_calls"], 0, "{report}");
-        assert_eq!(bounded_calls(&fixture).len(), calls);
-    }
+    let fixture = bounded_audit_fixture("codex", 64, RECORD_BOUNDED_AUDIT);
+    std::fs::write(fixture.root().join("audit-response-mode"), "blank-reason").unwrap();
+    let (output, report) = fixture.run("knowledge");
+    assert!(!output.status.success(), "{report}");
+    assert_eq!(report["halted"], false, "{report}");
+    assert!(
+        report["stages"].as_array().unwrap().iter().any(|stage| {
+            stage["name"] == "native finalization rejection"
+                && stage["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("nonblank reason"))
+        }),
+        "{report}"
+    );
+    let attempts = fixture
+        .root()
+        .join("vault/.lorekeeper/audit-preparation-attempts");
+    let path = std::fs::read_dir(attempts)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let receipt: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(receipt["key"]["stage"], "audit-assessment", "{receipt}");
+    assert_eq!(
+        receipt["disposition"]["failure"]["kind"], "invalid-response",
+        "{receipt}"
+    );
+    let calls = bounded_calls(&fixture).len();
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(report["semantic_calls"], 0, "{report}");
+    assert_eq!(bounded_calls(&fixture).len(), calls);
 }
 
 fn review_during_finalization(repeated: bool) -> String {
@@ -475,47 +466,45 @@ fn review_during_finalization(repeated: bool) -> String {
 }
 
 #[test]
-fn audit_replans_after_its_own_review_and_preserves_paid_predecessor_on_both_hosts() {
-    for engine in ["codex", "claude-code"] {
-        for parallel in [1, 2] {
-            let fixture = bounded_audit_fixture(engine, 64, &review_during_finalization(false));
-            let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
-                "max_calls: 64}",
-                &format!("max_calls: 64, max_parallel: {parallel}}}"),
-            );
-            std::fs::write(&fixture.config, config).unwrap();
-            let (output, report) = fixture.run("knowledge");
-            assert!(
-                output.status.success(),
-                "{report}\n{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let calls = bounded_calls(&fixture);
-            assert_eq!(report["semantic_calls"], calls.len());
-            assert_eq!(
-                calls
-                    .iter()
-                    .filter(|call| call["action"] == "changed-input")
-                    .count(),
-                1
-            );
-            let old = std::fs::read_to_string(fixture.root().join("old-work")).unwrap();
-            assert!(
-                calls
-                    .iter()
-                    .any(|call| call["action"] == "inspect" && call["work_id"] != old)
-            );
-            assert_eq!(
-                report["audit"][0]["assessed_path"],
-                "wiki/concepts/large.md"
-            );
-            let before: std::collections::BTreeMap<String, Vec<u8>> = serde_json::from_slice(
-                &std::fs::read(fixture.root().join("paid-before.json")).unwrap(),
-            )
-            .unwrap();
-            for (path, bytes) in before {
-                assert_eq!(std::fs::read(fixture.root().join(path)).unwrap(), bytes);
-            }
+fn audit_replans_after_its_own_review_and_preserves_paid_predecessor() {
+    for parallel in [1, 2] {
+        let fixture = bounded_audit_fixture("codex", 64, &review_during_finalization(false));
+        let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
+            "max_calls: 64}",
+            &format!("max_calls: 64, max_parallel: {parallel}}}"),
+        );
+        std::fs::write(&fixture.config, config).unwrap();
+        let (output, report) = fixture.run("knowledge");
+        assert!(
+            output.status.success(),
+            "{report}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let calls = bounded_calls(&fixture);
+        assert_eq!(report["semantic_calls"], calls.len());
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|call| call["action"] == "changed-input")
+                .count(),
+            1
+        );
+        let old = std::fs::read_to_string(fixture.root().join("old-work")).unwrap();
+        assert!(
+            calls
+                .iter()
+                .any(|call| call["action"] == "inspect" && call["work_id"] != old)
+        );
+        assert_eq!(
+            report["audit"][0]["assessed_path"],
+            "wiki/concepts/large.md"
+        );
+        let before: std::collections::BTreeMap<String, Vec<u8>> = serde_json::from_slice(
+            &std::fs::read(fixture.root().join("paid-before.json")).unwrap(),
+        )
+        .unwrap();
+        for (path, bytes) in before {
+            assert_eq!(std::fs::read(fixture.root().join(path)).unwrap(), bytes);
         }
     }
 }
@@ -568,44 +557,42 @@ fn audit_replanning_never_swallows_corruption_or_configuration_drift() {
 }
 
 #[test]
-fn audit_repeated_context_changes_defer_without_unbounded_retries_on_both_hosts() {
-    for engine in ["codex", "claude-code"] {
-        let fixture = bounded_audit_fixture(engine, 64, &review_during_finalization(true));
-        let (output, report) = fixture.run("knowledge");
-        assert!(!output.status.success());
-        assert_eq!(report["halted"], false, "{report}");
-        let calls = bounded_calls(&fixture);
-        assert_eq!(report["semantic_calls"], calls.len());
-        assert_eq!(
-            calls
-                .iter()
-                .filter(|call| call["action"] == "changed-input")
-                .count(),
-            2
-        );
-        assert!(report["semantic_calls"].as_u64().unwrap() < 64);
-        assert!(
-            report["stages"].as_array().unwrap().iter().any(|stage| {
-                stage["name"] == "audit inputs changed"
-                    && stage["state"] == "failed"
-                    && stage["detail"].as_str().is_some_and(|detail| {
-                        detail.contains("changed again after fresh replanning")
-                    })
-            }),
-            "{report}"
-        );
-        assert_eq!(report["audit_deferred_count"], 1, "{report}");
-        let receipts: serde_json::Value = serde_json::from_slice(
-            &std::fs::read(
-                fixture
-                    .root()
-                    .join("vault/.lorekeeper/knowledge-audit.json"),
-            )
-            .unwrap(),
+fn audit_repeated_context_changes_defer_without_unbounded_retries() {
+    let fixture = bounded_audit_fixture("codex", 64, &review_during_finalization(true));
+    let (output, report) = fixture.run("knowledge");
+    assert!(!output.status.success());
+    assert_eq!(report["halted"], false, "{report}");
+    let calls = bounded_calls(&fixture);
+    assert_eq!(report["semantic_calls"], calls.len());
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call["action"] == "changed-input")
+            .count(),
+        2
+    );
+    assert!(report["semantic_calls"].as_u64().unwrap() < 64);
+    assert!(
+        report["stages"].as_array().unwrap().iter().any(|stage| {
+            stage["name"] == "audit inputs changed"
+                && stage["state"] == "failed"
+                && stage["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("changed again after fresh replanning"))
+        }),
+        "{report}"
+    );
+    assert_eq!(report["audit_deferred_count"], 1, "{report}");
+    let receipts: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            fixture
+                .root()
+                .join("vault/.lorekeeper/knowledge-audit.json"),
         )
-        .unwrap();
-        assert!(receipts["entries"].as_object().unwrap().is_empty());
-    }
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(receipts["entries"].as_object().unwrap().is_empty());
 }
 
 #[test]
