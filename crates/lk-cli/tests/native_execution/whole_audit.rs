@@ -240,6 +240,50 @@ fn a_plan_holding_no_observations_leaves_its_subject_to_the_whole_route() {
 }
 
 #[test]
+fn a_subject_outgrowing_its_bounds_during_a_whole_assessment_leaves_its_peer_recorded() {
+    let grow = r#"    grow=root/'grow-during-assessment'
+    if grow.exists():
+        page=root/'vault'/grow.read_text()
+        page.write_text(page.read_text().replace('\ntitle: ', '\ntitle: '+'Grown '*20000, 1))
+        grow.unlink()
+"#;
+    let host = RECORD_AUDIT.replacen(
+        "    (root/'maintain-command').write_text(",
+        &format!("{grow}    (root/'maintain-command').write_text("),
+        1,
+    );
+    assert_ne!(host, RECORD_AUDIT);
+    let fixture = Fixture::new("codex", 30, &host);
+    let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
+        "  default_profile: primary\n",
+        "  default_profile: primary\n  work: {max_input_bytes: 65536, max_result_bytes: 16384}\n",
+    ) + "graph:\n  audit:\n    batch_size: 2\n    subjects: [concept, document]\n";
+    std::fs::write(&fixture.config, config).unwrap();
+    for name in ["grown", "steady"] {
+        write_audit_concept(&fixture, name);
+    }
+    std::fs::write(
+        fixture.root().join("grow-during-assessment"),
+        "wiki/concepts/grown.md",
+    )
+    .unwrap();
+    let (_, report) = fixture.run("knowledge");
+    assert!(
+        !fixture.root().join("grow-during-assessment").exists(),
+        "the assessment ran: {report}"
+    );
+    assert_eq!(report["halted"], false, "{report}");
+    let assessed = report["audit"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|assessment| assessment["assessed_path"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(assessed, ["wiki/concepts/steady.md"], "{report}");
+    assert_eq!(report["audit_deferred_count"], 1, "{report}");
+}
+
+#[test]
 fn explicit_unfinished_plans_never_bypass_whole_holds_and_corrupt_holds_refuse() {
     let fixture = fixture("codex");
     let (_, report) = fixture.run("knowledge");

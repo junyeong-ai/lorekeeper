@@ -176,6 +176,12 @@ impl Runner<'_> {
                         pending.remove(&index);
                         continue;
                     }
+                    // A subject that outgrew its bounds since it was planned leaves the batch.
+                    Err(error) if is_audit_capacity(&error) => {
+                        self.defer_audit_capacity(&candidate, &error);
+                        pending.remove(&index);
+                        continue;
+                    }
                     Err(error) => {
                         self.failure("audit input capture", error);
                         return;
@@ -498,7 +504,14 @@ impl Runner<'_> {
                                 runner.supervisor.read_control(),
                             ) {
                                 Ok(current) => current,
-                                Err(error) if is_semantic_context_changed(&error) => continue,
+                                // A changed or outgrown input holds nothing; the next capture
+                                // judges it afresh.
+                                Err(error)
+                                    if is_semantic_context_changed(&error)
+                                        || is_audit_capacity(&error) =>
+                                {
+                                    continue;
+                                }
                                 Err(error) => return Err(error),
                             };
                             if subject.same_input(&current) {
@@ -626,6 +639,15 @@ impl Runner<'_> {
                         Ok(fresh) => Some(fresh),
                         // A page its inputs read changed after resolution: the judgment is stale.
                         Err(error) if is_semantic_context_changed(&error) => None,
+                        // Inputs that outgrew their bounds while the host ran: the judgment is
+                        // discarded and the subject leaves the batch; its peers record.
+                        Err(error) if is_audit_capacity(&error) => {
+                            self.defer_audit_capacity(&candidate, &error);
+                            for index in indices {
+                                pending.remove(index);
+                            }
+                            continue;
+                        }
                         Err(error) => {
                             self.record_work_step(metrics);
                             self.failure("audit input revalidation", error);
