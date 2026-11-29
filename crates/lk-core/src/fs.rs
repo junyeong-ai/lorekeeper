@@ -20,8 +20,8 @@ pub use lock::{LockFileAccess, open_lock_file, open_regular_file};
 /// flush its cache (`F_FULLFSYNC`), several milliseconds a call. Nothing a test observes
 /// depends on the device cache, so a test build returns before the flush: this crate's own
 /// tests, and a debug build that enables `test-util`, which dependents do only as a
-/// dev-dependency. A build without debug assertions, as every release profile here is,
-/// flushes whatever features it enables.
+/// dev-dependency. Any other build without debug assertions, as every release profile here
+/// is, flushes whatever features it enables.
 #[allow(clippy::disallowed_methods)]
 pub fn sync_file(file: &std::fs::File) -> io::Result<()> {
     if cfg!(any(test, all(feature = "test-util", debug_assertions))) {
