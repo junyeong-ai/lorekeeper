@@ -2135,6 +2135,10 @@ pub(super) enum TaskWork {
     },
     Partitioned {
         id: String,
+        /// Planning found its frontier unavailable for incomplete coverage, so its evidence
+        /// turn ends once its observations form a frontier and planning weighs that frontier's
+        /// finalization against the planned reductions.
+        awaits_frontier: bool,
     },
     #[cfg(unix)]
     Finalization {
@@ -2582,6 +2586,7 @@ fn prepare_task_in_session(
     persist_prepared(session, config, config_revision, &mut prepared)?;
     let mut preparation = TaskPreparation::from(TaskWork::Partitioned {
         id: work.plan.id.clone(),
+        awaits_frontier: false,
     });
     #[cfg(unix)]
     {
@@ -2667,6 +2672,10 @@ fn prepare_task_in_session(
         }
         match frontier_result(root, config, task, &work, &prepared)? {
             FrontierFinalization::Unavailable(admission) => {
+                preparation.work = TaskWork::Partitioned {
+                    id: work.plan.id.clone(),
+                    awaits_frontier: admission.awaits_coverage(),
+                };
                 preparation.admissions.push(admission);
             }
             FrontierFinalization::Ready { result, admission } => {
@@ -3180,24 +3189,28 @@ pub(super) struct PreparedInspections<T> {
     pub duration_ms: u64,
 }
 
-/// What a bounded audit wave takes from one audit Work.
+/// What a bounded evidence wave takes from one Work.
 #[cfg(unix)]
-pub(super) enum AuditTurn {
+pub(super) enum EvidenceTurn {
     /// Its ready evidence requests, with its progress.
     Evidence(state::WorkProgress, Vec<Value>),
-    /// Nothing: it assesses its complete current frontier, or the one it sealed, in place of
-    /// the reductions it planned (`audit_frontier_step`).
+    /// Nothing: its complete current frontier decides its next step in place of the
+    /// reductions it planned. An audit assesses it (`audit_frontier_step`); a queue Work
+    /// returns to planning, which weighs its frontier finalization against those reductions.
     Frontier,
 }
 
+/// The ready evidence of queue Works. One in `awaiting_frontier` (`TaskWork::Partitioned`)
+/// leaves its reductions to planning once its current observations form a frontier.
 #[cfg(unix)]
 pub(super) fn prepare_inspections_batch(
     session: &lk_vault::MutationSession,
     config: &lk_core::config::Config,
     config_revision: &str,
     demands: &[(String, usize)],
+    awaiting_frontier: &std::collections::BTreeSet<String>,
     read: &lk_vault::ReadControl,
-) -> miette::Result<PreparedInspections<(state::WorkProgress, Vec<Value>)>> {
+) -> miette::Result<PreparedInspections<EvidenceTurn>> {
     let root = session.root();
     prepare_batch(
         session,
@@ -3205,7 +3218,22 @@ pub(super) fn prepare_inspections_batch(
         config_revision,
         demands,
         read,
-        |work, prepared, limit| work.prepare_inspections(root, &prepared.resources, limit),
+        |work, prepared, limit| {
+            let (progress, requests) =
+                work.prepare_inspections(root, &prepared.resources, limit)?;
+            if awaiting_frontier.contains(&work.plan.id)
+                && !progress.complete
+                && !requests.is_empty()
+                && requests.iter().all(|request| request["kind"] == "reduce")
+                && matches!(
+                    work.capture_frontier(root, &prepared.resources)?,
+                    state::FrontierCapture::Ready(_)
+                )
+            {
+                return Ok(EvidenceTurn::Frontier);
+            }
+            Ok(EvidenceTurn::Evidence(progress, requests))
+        },
     )
 }
 
@@ -3216,7 +3244,7 @@ pub(super) fn prepare_audit_inspections_batch(
     config_revision: &str,
     demands: &[(String, usize)],
     read: &lk_vault::ReadControl,
-) -> miette::Result<PreparedInspections<AuditTurn>> {
+) -> miette::Result<PreparedInspections<EvidenceTurn>> {
     let root = session.root();
     prepare_batch(
         session,
@@ -3233,9 +3261,9 @@ pub(super) fn prepare_audit_inspections_batch(
                 && requests.iter().all(|request| request["kind"] == "reduce")
                 && audit_frontier_step(root, config, config_revision, work, prepared)?.is_some()
             {
-                return Ok(AuditTurn::Frontier);
+                return Ok(EvidenceTurn::Frontier);
             }
-            Ok(AuditTurn::Evidence(progress, requests))
+            Ok(EvidenceTurn::Evidence(progress, requests))
         },
     )
 }
@@ -7827,6 +7855,7 @@ mod tests {
                 &config,
                 &revision,
                 &[(work.plan.id.clone(), 2)],
+                &Default::default(),
                 &read
             )
             .is_err()
@@ -8682,7 +8711,7 @@ mod tests {
                     .unwrap()
                     .work
             };
-            let TaskWork::Partitioned { id } = prepared else {
+            let TaskWork::Partitioned { id, .. } = prepared else {
                 panic!("fixture must require bounded work");
             };
             let (work, prepared) = load_controlled(

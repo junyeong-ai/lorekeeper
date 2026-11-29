@@ -171,6 +171,16 @@ impl FinalizationAdmission {
         self.outcome = outcome;
         self
     }
+
+    /// Whether its frontier was unavailable for incomplete coverage.
+    pub(super) fn awaits_coverage(&self) -> bool {
+        matches!(
+            self.outcome,
+            FinalizationAdmissionState::FrontierUnavailable {
+                reason: super::state::FrontierUnavailable::IncompleteCoverage
+            }
+        )
+    }
 }
 
 struct Captured<'a> {

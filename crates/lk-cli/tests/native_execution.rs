@@ -3368,6 +3368,37 @@ fn oversized_extraction_fixture(names: &[&str]) -> (Fixture, PathBuf) {
 }
 
 #[test]
+fn a_queue_work_inspected_in_its_turn_finalizes_its_frontier_without_reducing() {
+    let (fixture, root) = oversized_extraction_fixture(&["source"]);
+    let (output, report) = fixture.run("process");
+    assert!(output.status.success(), "{report}");
+    let calls = bounded_calls(&fixture);
+    let inspections = calls
+        .iter()
+        .filter(|call| call["action"] == "inspect")
+        .collect::<Vec<_>>();
+    assert!(inspections.len() > 1, "{report}");
+    assert!(
+        inspections.iter().all(|call| call["kind"] == "inspect"),
+        "planning weighs the frontier before any planned reduction: {report}"
+    );
+    let finish = calls
+        .iter()
+        .find(|call| call["action"] == "finish")
+        .unwrap();
+    let work = root
+        .join(".lorekeeper/work")
+        .join(finish["work_id"].as_str().unwrap());
+    assert!(work.join("frontier-seal.json").is_file());
+    assert!(!work.join("seal.json").exists());
+    assert!(
+        std::fs::read_to_string(root.join("wiki/documents/source.md"))
+            .unwrap()
+            .contains("concepts_done:")
+    );
+}
+
+#[test]
 fn a_held_extraction_discovery_leaves_independent_extraction_running() {
     let (fixture, root) = oversized_extraction_fixture(&["failing", "steady"]);
     std::fs::write(

@@ -591,6 +591,8 @@ mod native {
         Partitioned {
             id: String,
             task: lk_queue::QueueTask,
+            /// `TaskWork::Partitioned::awaits_frontier`.
+            awaits_frontier: bool,
         },
         Finalization {
             id: String,
@@ -3363,11 +3365,11 @@ mod native {
             let mut preparation_duration_ms = Some(captured.duration_ms);
             for ((id, _), result) in demands.into_iter().zip(captured.turns) {
                 let (progress, requests) = match result {
-                    Ok(crate::commands::work::AuditTurn::Evidence(progress, requests)) => {
+                    Ok(crate::commands::work::EvidenceTurn::Evidence(progress, requests)) => {
                         (progress, requests)
                     }
                     // Its own step assesses the frontier; the wave sends nothing for it.
-                    Ok(crate::commands::work::AuditTurn::Frontier) => continue,
+                    Ok(crate::commands::work::EvidenceTurn::Frontier) => continue,
                     Err(error) if crate::commands::work::state::is_input_capacity(&error) => {
                         return None;
                     }
@@ -5447,6 +5449,17 @@ mod native {
                 .zip(screenings)
                 .collect::<std::collections::BTreeMap<_, _>>();
             let demands = demands.into_iter().collect::<Vec<_>>();
+            let awaiting_frontier = jobs
+                .values()
+                .filter_map(|job| match job {
+                    QueueDispatch::Partitioned {
+                        id,
+                        awaits_frontier: true,
+                        ..
+                    } => Some(id.clone()),
+                    _ => None,
+                })
+                .collect::<std::collections::BTreeSet<_>>();
             let mut prepared = std::collections::BTreeMap::new();
             let mut preparation_duration_ms = None;
             if !demands.is_empty() {
@@ -5455,6 +5468,7 @@ mod native {
                     &self.config,
                     &self.config_revision,
                     &demands,
+                    &awaiting_frontier,
                     self.supervisor.read_control(),
                 ) {
                     Ok(captured) => captured,
@@ -5464,7 +5478,15 @@ mod native {
                 preparation_duration_ms = Some(captured.duration_ms);
                 for ((id, _), result) in demands.into_iter().zip(captured.turns) {
                     let (progress, requests) = match result {
-                        Ok(captured) => captured,
+                        Ok(crate::commands::work::EvidenceTurn::Evidence(progress, requests)) => {
+                            (progress, requests)
+                        }
+                        // Its observations now form a frontier, so planning weighs that
+                        // finalization against the reductions before any is sent.
+                        Ok(crate::commands::work::EvidenceTurn::Frontier) => {
+                            self.queue_replan.refresh();
+                            return true;
+                        }
                         Err(error) if crate::commands::work::state::is_input_capacity(&error) => {
                             self.deferred("bounded work capacity", error);
                             self.queue_replan = QueueReplan::Invalidate;
@@ -5509,11 +5531,9 @@ mod native {
                         let completed = jobs
                             .iter()
                             .filter_map(|(target, job)| match job {
-                                QueueDispatch::Partitioned { id: current, task }
-                                    if current == &id =>
-                                {
-                                    Some((target.clone(), task.clone()))
-                                }
+                                QueueDispatch::Partitioned {
+                                    id: current, task, ..
+                                } if current == &id => Some((target.clone(), task.clone())),
                                 _ => None,
                             })
                             .collect::<Vec<_>>();
@@ -6605,7 +6625,10 @@ mod native {
                                 QueueDispatch::RootFinalization { id, task },
                             );
                         }
-                        crate::commands::work::TaskWork::Partitioned { id } => {
+                        crate::commands::work::TaskWork::Partitioned {
+                            id,
+                            awaits_frontier,
+                        } => {
                             flush(&mut batch, &mut jobs);
                             if let Some(reason) = self.inspection_deferred.get(&id) {
                                 keys.remove(target);
@@ -6613,7 +6636,11 @@ mod native {
                             } else {
                                 jobs.insert(
                                     target.clone(),
-                                    QueueDispatch::Partitioned { id, task },
+                                    QueueDispatch::Partitioned {
+                                        id,
+                                        task,
+                                        awaits_frontier,
+                                    },
                                 );
                             }
                         }
