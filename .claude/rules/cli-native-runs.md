@@ -331,8 +331,9 @@ paths:
   its drain's released probe, so it goes first or is withdrawn like one released now;
   otherwise the ledger's probe is retired when the run takes its lease. A request settles
   when its result is recorded, whichever profile answered it: a settled node's retained
-  attempt is no longer a pending hold, and a drain retires a released probe whose hold is no
-  longer pending. Publishing an audit discovery or assessment removes that stage's retained
+  attempt is no longer a pending hold, nor is any attempt of a published or consumed Work,
+  which sends no further request (a frontier assessed in place of a held reduction), and a
+  drain retires a released probe whose hold is no longer pending. Publishing an audit discovery or assessment removes that stage's retained
   attempt for the subject in the same mutation, whatever input or profile failed it and
   whether `wiki audit-discover`/`wiki audit-record` or a native run publishes it (the shared
   `commands::audit` recording owners retire it), and a drain choosing its next probe skips

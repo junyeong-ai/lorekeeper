@@ -424,6 +424,13 @@ pub(in crate::commands) fn pending_holds(root: &Path) -> miette::Result<Vec<Pend
         if pending.is_empty() {
             continue;
         }
+        // A published or consumed Work sends no further request, as when its frontier was
+        // assessed in place of a held reduction, so nothing its attempts await will come.
+        if read_optional(root, &work_path(work_id, "publication.json")?)?.is_some()
+            || read_optional(root, &work_path(work_id, "consumption.json")?)?.is_some()
+        {
+            continue;
+        }
         let Some(plan) = read_optional(root, &work_path(work_id, "plan.json")?)? else {
             continue;
         };
@@ -820,6 +827,15 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
         let duplicate = raw.replacen("\"count\":2", "\"count\":1,\"count\":2", 1);
         assert!(InspectionAttempts::decode(&duplicate, &work, &nodes).is_err());
+        let publication = root
+            .path()
+            .join(work_path(&work.plan.id, "publication.json").unwrap());
+        std::fs::write(&publication, "{}").unwrap();
+        assert!(
+            pending_holds(root.path()).unwrap().is_empty(),
+            "a published Work awaits no request"
+        );
+        std::fs::remove_file(&publication).unwrap();
         let pending = pending_holds(root.path()).unwrap();
         assert_eq!(pending.len(), 1, "a probe scan reaches a legacy timeout");
         assert_eq!((pending[0].engine, pending[0].host.as_ref()), (None, None));
