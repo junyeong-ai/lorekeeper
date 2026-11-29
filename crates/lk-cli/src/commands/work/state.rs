@@ -1614,9 +1614,29 @@ impl Work {
         root: &Path,
         resources: &[SemanticResource],
     ) -> miette::Result<Closure> {
+        self.evaluated_closure(root, &self.evaluate(root, resources)?)
+    }
+
+    /// The tree's progress and the Work's closure from one evaluation.
+    pub(super) fn status(
+        &self,
+        root: &Path,
+        resources: &[SemanticResource],
+    ) -> miette::Result<(WorkProgress, Closure)> {
         let evaluated = self.evaluate(root, resources)?;
+        Ok((
+            evaluated.progress()?,
+            self.evaluated_closure(root, &evaluated)?,
+        ))
+    }
+
+    fn evaluated_closure(
+        &self,
+        root: &Path,
+        evaluated: &Evaluation<'_>,
+    ) -> miette::Result<Closure> {
         let closed =
-            self.guard_closed_observations(root, &evaluated, &mut MutationPlan::default())?;
+            self.guard_closed_observations(root, evaluated, &mut MutationPlan::default())?;
         let sealed =
             CompletionSeal::load(root, self, &evaluated.nodes)?.map(|seal| match seal.authority {
                 CompletionAuthority::Root(_) => CompletionKind::Root,

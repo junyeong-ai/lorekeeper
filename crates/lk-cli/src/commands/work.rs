@@ -4778,8 +4778,7 @@ fn progress(
     limit: usize,
     offset: usize,
 ) -> miette::Result<Value> {
-    let status = work.progress(root, &prepared.resources)?;
-    let closure = work.closure(root, &prepared.resources)?;
+    let (status, closure) = work.status(root, &prepared.resources)?;
     Ok(progress_value(
         work, prepared, status, &closure, limit, offset,
     ))
@@ -5246,10 +5245,14 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
             let (work, prepared) = load(&root, &config, &config_revision, &output.work_id)?;
             let mut mutation = work.plan_observation(&session, output, &prepared.resources)?;
             prepared.guard_pages(&mut mutation);
+            // Recording writes no seal or closure receipt, so the closure read before it is the
+            // one after it, and a corrupt seal refuses before anything is written.
+            let closure = work.closure(&root, &prepared.resources)?;
             session
                 .apply(mutation)
                 .map_err(crate::commands::typed_error)?;
-            progress(&work, &root, &prepared, 20, 0)?
+            let status = work.progress(&root, &prepared.resources)?;
+            progress_value(&work, &prepared, status, &closure, 20, 0)
         }
         WorkCommand::Reuse {
             work_id,
@@ -5263,10 +5266,14 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
             let mut mutation =
                 work.plan_reuse(&session, &prior, &from_node, &node_id, &prepared.resources)?;
             prepared.guard_pages(&mut mutation);
+            // Recording writes no seal or closure receipt, so the closure read before it is the
+            // one after it, and a corrupt seal refuses before anything is written.
+            let closure = work.closure(&root, &prepared.resources)?;
             session
                 .apply(mutation)
                 .map_err(crate::commands::typed_error)?;
-            progress(&work, &root, &prepared, 20, 0)?
+            let status = work.progress(&root, &prepared.resources)?;
+            progress_value(&work, &prepared, status, &closure, 20, 0)
         }
         WorkCommand::Finish {
             work_id,
