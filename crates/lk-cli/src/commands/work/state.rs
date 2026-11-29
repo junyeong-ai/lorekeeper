@@ -359,6 +359,14 @@ pub(super) enum CompletionKind {
     Frontier,
 }
 
+/// What a Work's completion settled beyond its tree's progress.
+pub(super) struct Closure {
+    /// The completion its seal records; `None` while unsealed.
+    pub sealed: Option<CompletionKind>,
+    /// Whether publication or source consumption closed it to further observations.
+    pub closed: bool,
+}
+
 #[derive(PartialEq, Eq)]
 enum CompletionAuthority {
     Root(String),
@@ -1597,6 +1605,24 @@ impl Work {
         resources: &[SemanticResource],
     ) -> miette::Result<WorkProgress> {
         self.evaluate(root, resources)?.progress()
+    }
+
+    /// The completion this Work sealed and whether it is closed, validated as recording
+    /// validates them before it refuses a closed Work's observation.
+    pub(super) fn closure(
+        &self,
+        root: &Path,
+        resources: &[SemanticResource],
+    ) -> miette::Result<Closure> {
+        let evaluated = self.evaluate(root, resources)?;
+        let closed =
+            self.guard_closed_observations(root, &evaluated, &mut MutationPlan::default())?;
+        let sealed =
+            CompletionSeal::load(root, self, &evaluated.nodes)?.map(|seal| match seal.authority {
+                CompletionAuthority::Root(_) => CompletionKind::Root,
+                CompletionAuthority::Frontier(_) => CompletionKind::Frontier,
+            });
+        Ok(Closure { sealed, closed })
     }
 
     #[cfg(unix)]

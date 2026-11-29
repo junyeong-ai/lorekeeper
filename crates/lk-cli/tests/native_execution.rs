@@ -6272,6 +6272,11 @@ fn parallel_native_audit_assesses_its_complete_frontier_without_reducing() {
     let status = execution_json(&fixture, &["work", "status", work]);
     assert_eq!(status["complete"], false);
     assert_eq!(status["completed"].as_u64().unwrap() as usize, inspected);
+    // Published, it is closed: the reductions its tree still holds are no longer ready.
+    assert_eq!(status["sealed"], "frontier");
+    assert_eq!(status["closed"], true);
+    assert_eq!(status["ready_total"], 0);
+    assert!(status["ready"].as_array().unwrap().is_empty());
     let directory = fixture.root().join("vault/.lorekeeper/work").join(work);
     assert!(directory.join("frontier-seal.json").exists());
     assert!(!directory.join("seal.json").exists());

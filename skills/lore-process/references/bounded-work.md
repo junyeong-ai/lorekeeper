@@ -62,7 +62,10 @@ most half its scalars and records the `refined` step. No other hold refines auto
 A reduction can contain more than two children; read the request's entire child list.
 `work status` paginates `ready_workload` with the same IDs as `ready`: assigned scalars,
 ranges and resources for an inspection, child observations for a reduction. It describes
-structural readiness, not admission or completion.
+structural readiness, not admission or completion. `complete` reports whether the root was
+reduced, `sealed` the completion a seal records (`root`, `frontier` or null) and `closed`
+whether publication or source consumption closed the Work; a closed Work lists no ready
+node, since none can be recorded.
 
 ## Native holds and retries
 

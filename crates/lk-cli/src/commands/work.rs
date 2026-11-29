@@ -4779,19 +4779,30 @@ fn progress(
     offset: usize,
 ) -> miette::Result<Value> {
     let status = work.progress(root, &prepared.resources)?;
-    Ok(progress_value(work, prepared, status, limit, offset))
+    let closure = work.closure(root, &prepared.resources)?;
+    Ok(progress_value(
+        work, prepared, status, &closure, limit, offset,
+    ))
 }
 
+/// The Work's progress as `work status` reports it. Its tree may stay unreduced once a
+/// frontier completed it (`complete` is the root's), and a closed Work records no further
+/// observation, so it lists no ready node.
 fn progress_value(
     work: &Work,
     prepared: &Prepared,
     status: state::WorkProgress,
+    closure: &state::Closure,
     limit: usize,
     offset: usize,
 ) -> Value {
-    let total_ready = status.ready.len();
-    let ready = status
-        .ready
+    let ready = if closure.closed {
+        Vec::new()
+    } else {
+        status.ready
+    };
+    let total_ready = ready.len();
+    let ready = ready
         .into_iter()
         .skip(offset)
         .take(limit)
@@ -4806,6 +4817,11 @@ fn progress_value(
         "context_revision":work.plan.subject_revision,
         "resources":work.plan.resources.len(),"parts":work.plan.parts.len(),
         "completed":status.completed,"total":status.total,"complete":status.complete,
+        "sealed":closure.sealed.map(|kind| match kind {
+            state::CompletionKind::Root => "root",
+            state::CompletionKind::Frontier => "frontier",
+        }),
+        "closed":closure.closed,
         "root_node":status.root_node,"ready_total":total_ready,"ready":ready,
         "max_input_bytes":work.max_input_bytes,"ready_workload":ready_workload,
         "max_part_characters":work.plan.max_part_characters,
@@ -5233,8 +5249,7 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
             session
                 .apply(mutation)
                 .map_err(crate::commands::typed_error)?;
-            let status = work.progress(&root, &prepared.resources)?;
-            progress_value(&work, &prepared, status, 20, 0)
+            progress(&work, &root, &prepared, 20, 0)?
         }
         WorkCommand::Reuse {
             work_id,
@@ -5251,8 +5266,7 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
             session
                 .apply(mutation)
                 .map_err(crate::commands::typed_error)?;
-            let status = work.progress(&root, &prepared.resources)?;
-            progress_value(&work, &prepared, status, 20, 0)
+            progress(&work, &root, &prepared, 20, 0)?
         }
         WorkCommand::Finish {
             work_id,
@@ -7869,7 +7883,9 @@ mod tests {
             assert!(result.kind == state::CompletionKind::Frontier);
             assert_eq!(result.completed["kind"], "finalize-frontier");
         }
-        let reported = progress_value(&work, &prepared, status, 1, 0);
+        let closure = work.closure(&root, &prepared.resources).unwrap();
+        assert!(!closure.closed && closure.sealed.is_none());
+        let reported = progress_value(&work, &prepared, status, &closure, 1, 0);
         assert_eq!(reported, progress(&work, &root, &prepared, 1, 0).unwrap());
         let ready = reported["ready"][0].as_str().unwrap();
         assert_eq!(reported["ready_workload"].as_object().unwrap().len(), 1);
