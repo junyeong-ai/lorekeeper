@@ -171,6 +171,70 @@ fn a_reply_breaking_its_contract_holds_only_its_subject_until_an_explicit_retry(
 }
 
 #[test]
+fn a_whole_assessment_hold_does_not_hold_the_bounded_route_a_recorded_work_takes() {
+    let behavior = RECORD_AUDIT
+        .replace(
+            "    assert all('resources' in subject and 'work' not in subject for subject in request['subjects'])\n",
+            "",
+        )
+        .replace(
+            "    (root/'maintain-command').write_text(json.dumps([subject['context']['subject']['path'] for subject in request['subjects']],separators=(',',':')))\n",
+            "",
+        )
+        .replace(
+            "if '--output-last-message' in sys.argv:",
+            "for reply, subject in zip(value.get('results', []), request.get('subjects', [])):\n    if 'work' not in subject and subject['context']['subject']['path']=='wiki/concepts/a-held.md':\n        reply['reason']=' '\nif '--output-last-message' in sys.argv:",
+        );
+    let fixture = Fixture::new("codex", 30, &behavior);
+    let config = std::fs::read_to_string(&fixture.config).unwrap()
+        + "graph:\n  audit:\n    batch_size: 2\n    subjects: [concept, document]\n";
+    std::fs::write(&fixture.config, config).unwrap();
+    for name in ["a-held", "b-ready"] {
+        write_audit_concept(&fixture, name);
+    }
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["semantic_calls"], 1, "{report}");
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(
+        report["semantic_calls"], 0,
+        "the whole hold stands: {report}"
+    );
+    // A writer records the subject's Work, so it now takes the bounded route.
+    let mut status = execution_json(
+        &fixture,
+        &["work", "plan", "--path", "wiki/concepts/a-held.md"],
+    );
+    let work = status["work_id"].as_str().unwrap().to_owned();
+    while status["complete"] != true {
+        let ready = status["ready"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|node| node.as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        for node in &ready {
+            let request = execution_json(&fixture, &["work", "read", &work, node]);
+            let output = serde_json::json!({"work_id":work, "node_id":node,
+                "input_revision":request["input_revision"],
+                "summary":"A writer observed the subject's assigned evidence.",
+                "findings":[], "source_questions":[], "unresolved":[], "resolutions":[]});
+            let file = fixture.root().join("observation.json");
+            std::fs::write(&file, output.to_string()).unwrap();
+            status = execution_json(
+                &fixture,
+                &["work", "record", "--file", file.to_str().unwrap()],
+            );
+        }
+    }
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["semantic_calls"], 1, "{report}");
+    assert_eq!(
+        report["audit"][0]["assessed_path"], "wiki/concepts/a-held.md",
+        "{report}"
+    );
+}
+
+#[test]
 fn a_recipe_stored_without_screening_state_holds_its_action_without_another_call() {
     let fixture = fixture("codex");
     let subject = "wiki/concepts/a-held.md";

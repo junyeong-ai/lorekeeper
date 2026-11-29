@@ -2932,7 +2932,9 @@ pub(super) fn audit_processing_hold_controlled(
             }
         }
     }
-    if let Some(reason) = audit::processing_hold(root, config_revision, candidate, &prepared)? {
+    if let Some(reason) =
+        audit::processing_hold(root, config_revision, candidate, &prepared, &work)?
+    {
         return Ok(Some(AuditProcessingHold::Action(reason)));
     }
     if !planned {

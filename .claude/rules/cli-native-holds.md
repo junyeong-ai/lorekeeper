@@ -107,4 +107,8 @@ paths:
   batch peers/order. A bounded assessment's hold also binds the completion its request reads
   (the reduced root's output or the frontier's proof), so observations recorded since, such
   as a root a writer reduced after a held frontier, are a fresh judgment rather than held by
-  it. Unfinished plan creation never clears a hold.
+  it. A whole assessment's attempt holds a subject only while its selected Work has recorded
+  no progress (`Work::has_recorded_progress`), the predicate that forces the bounded route:
+  admission and the whole capture then leave the subject to the holds of its bounded
+  requests, while a whole semantic action, a judgment of its context under the assessment
+  rules, holds every route. Unfinished plan creation never clears a hold.

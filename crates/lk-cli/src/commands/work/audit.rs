@@ -204,6 +204,8 @@ pub(in crate::commands) struct WholeSubject {
     stored_work: Option<String>,
     contract_revision: String,
     action: Option<crate::commands::audit::action::Snapshot>,
+    /// The hold of its whole assessment's attempt while its Work has recorded no progress;
+    /// recorded progress forces the bounded route, whose requests carry their own holds.
     attempt: Option<String>,
 }
 
@@ -304,12 +306,17 @@ pub(super) fn capture_prepared(
     work: &super::Work,
 ) -> miette::Result<WholeSubject> {
     let revision = prepared.revision(config_revision)?;
+    let stored_work = work
+        .has_recorded_progress(root)?
+        .then(|| work.plan.id.clone());
+    let attempt = match stored_work {
+        Some(_) => None,
+        None => assessment_binding(&prepared, &revision, None, &json!({}))?.held(root)?,
+    };
     Ok(WholeSubject {
-        attempt: assessment_binding(&prepared, &revision, None, &json!({}))?.held(root)?,
+        attempt,
         revision,
-        stored_work: work
-            .has_recorded_progress(root)?
-            .then(|| work.plan.id.clone()),
+        stored_work,
         prepared,
         candidate: candidate.clone(),
         contract_revision: contract_revision()?,
@@ -349,11 +356,16 @@ fn hash_contracts(dependencies: &[(&str, &str)], supplied: &[Value]) -> miette::
     ))
 }
 
+/// The hold on this subject that its Work's own requests do not decide: a semantic action on
+/// its context under the assessment rules, which holds every route, and, while `work` has
+/// recorded no progress, the attempt of its whole assessment. Recorded progress forces the
+/// bounded route, whose requests carry their own holds.
 pub(super) fn processing_hold(
     root: &std::path::Path,
     config_revision: &str,
     candidate: &lk_graph::audit::AuditCandidate,
     prepared: &Prepared,
+    work: &super::Work,
 ) -> miette::Result<Option<String>> {
     let revision = prepared.revision(config_revision)?;
     if let Some(action) = crate::commands::audit::action::read(root, &candidate.path)?
@@ -364,6 +376,9 @@ pub(super) fn processing_hold(
         })
     {
         return Ok(Some(reason.to_owned()));
+    }
+    if work.has_recorded_progress(root)? {
+        return Ok(None);
     }
     assessment_binding(prepared, &revision, None, &json!({}))?.held(root)
 }
