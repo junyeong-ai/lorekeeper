@@ -65,7 +65,7 @@ impl std::fmt::Display for CompletionRefusal {
                 "sealed frontier observations changed; a fresh final result is required"
             }
             Self::MissingObservation => {
-                "an observation the frontier seal names is missing from its Work"
+                "an observation the frontier seal depends on is missing from its Work"
             }
         })
     }
@@ -4474,6 +4474,81 @@ mod tests {
         );
         work.guard_completion(&mut MutationPlan::default(), root.path(), &source, &second)
             .unwrap();
+    }
+
+    #[test]
+    fn a_frontier_reduction_that_lost_a_child_observation_is_damage_not_changed_scope() {
+        let root = tempfile::tempdir().unwrap();
+        let session = MutationSession::acquire(root.path()).unwrap();
+        let source = evidence_pages(8, 1100);
+        let context = json!({"subject":{"kind":"queue","task_id":"task","cache_hash":"hash","target":"wiki/concepts/test.md","target_revision":"target"},
+            "purpose":{"task_kind":"synthesize-concept","target":{"vault_path":"wiki/concepts/test.md","kind":"concept-synthesis","anchor":"## Synthesis"}}});
+        let work = Work::create(
+            &session,
+            &source,
+            "subject",
+            context,
+            WorkLimits {
+                max_input_bytes: 12_000,
+                max_result_bytes: 1500,
+            },
+        )
+        .unwrap();
+        for part in &work.plan.parts {
+            work.record(
+                &session,
+                draft(&work, root.path(), &part.id, &source),
+                &source,
+            )
+            .unwrap();
+        }
+        let root_node = work.nodes().unwrap().last().unwrap().id.clone();
+        let reduction = work
+            .progress(root.path(), &source)
+            .unwrap()
+            .ready
+            .into_iter()
+            .find(|id| id != &root_node)
+            .expect("an intermediate reduction is ready once every inspection is recorded");
+        work.record(
+            &session,
+            draft(&work, root.path(), &reduction, &source),
+            &source,
+        )
+        .unwrap();
+        let completed = work
+            .capture_frontier(root.path(), &source)
+            .unwrap()
+            .into_completion()
+            .unwrap();
+        assert!(
+            completed.result()["proof"]["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|node| node["node_id"] == reduction.as_str())
+        );
+        let result = json!({"synthesis":"Result over an intermediate reduction."});
+        seal_frontier(&work, &session, &source, &result);
+        let nodes = work.nodes().unwrap();
+        let Some(NodeKind::Reduce { children }) = nodes
+            .iter()
+            .find(|node| node.id == reduction)
+            .map(|node| &node.kind)
+        else {
+            panic!("a ready node above the inspections is a reduction");
+        };
+        std::fs::remove_file(
+            root.path()
+                .join(output_path(&work.plan.id, &children[0]).unwrap()),
+        )
+        .unwrap();
+        assert!(matches!(
+            work.guard_completion(&mut MutationPlan::default(), root.path(), &source, &result)
+                .unwrap_err()
+                .downcast_ref::<CompletionRefusal>(),
+            Some(CompletionRefusal::MissingObservation)
+        ));
     }
 
     #[test]

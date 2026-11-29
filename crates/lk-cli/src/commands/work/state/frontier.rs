@@ -375,14 +375,25 @@ impl Work {
         if seal.final_result_revision != revision(final_result)? {
             return Err(miette::Report::new(CompletionRefusal::ChangedResult));
         }
-        // A sealed node whose output is gone is lost evidence, which no writer's re-recording
-        // explains; one recorded again reads as changed observations below.
-        for node in &seal.proof.nodes {
-            if !evaluated
-                .raw
-                .contains_key(&output_path(&self.plan.id, &node.node_id)?)
-            {
+        // A sealed node, or a node beneath one, whose output is gone is lost evidence, which no
+        // writer's re-recording explains; one recorded again reads as changed observations below.
+        let mut sealed = seal
+            .proof
+            .nodes
+            .iter()
+            .map(|node| node.node_id.as_str())
+            .collect::<Vec<_>>();
+        while let Some(id) = sealed.pop() {
+            if !evaluated.raw.contains_key(&output_path(&self.plan.id, id)?) {
                 return Err(miette::Report::new(CompletionRefusal::MissingObservation));
+            }
+            if let Some(NodeKind::Reduce { children }) = evaluated
+                .nodes
+                .iter()
+                .find(|node| node.id == id)
+                .map(|node| &node.kind)
+            {
+                sealed.extend(children.iter().map(String::as_str));
             }
         }
         let completed = self

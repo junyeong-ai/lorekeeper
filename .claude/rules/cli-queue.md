@@ -168,7 +168,7 @@ paths:
   request until the scope returned byte for byte. Citation changes stay held, because
   reconciliation retires their request; incomplete or unsealed Work, a stored Work that lost its
   manifest, a sealed final result that is missing or differs, an observation its frontier seal
-  names that is gone, or a sealed roster the store no longer holds (`retained-work-invalid`,
+  names, or one beneath a reduction it names, that is gone, or a sealed roster the store no longer holds (`retained-work-invalid`,
   `RejectionCause::Integrity`, never input drift) stays held for its store to be repaired, and
   it stops the report (`Report::can_continue`), so a native run halts as a fault and a
   scheduled operation pauses; native staging returns it as that failure instead of holding
