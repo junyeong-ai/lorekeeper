@@ -195,6 +195,42 @@ fn a_recipe_stored_without_screening_state_holds_its_action_without_another_call
 }
 
 #[test]
+fn a_plan_holding_no_observations_leaves_its_subject_to_the_whole_route() {
+    let fixture = Fixture::new("codex", 30, RECORD_AUDIT);
+    let config = std::fs::read_to_string(&fixture.config).unwrap()
+        + "graph:\n  audit:\n    batch_size: 2\n    subjects: [concept, document]\n";
+    std::fs::write(&fixture.config, config).unwrap();
+    for name in ["planned", "unplanned"] {
+        write_audit_concept(&fixture, name);
+    }
+    let planned = fixture
+        .command()
+        .args(["work", "plan", "--path", "wiki/concepts/planned.md"])
+        .output()
+        .unwrap();
+    assert!(
+        planned.status.success(),
+        "{}",
+        String::from_utf8_lossy(&planned.stderr)
+    );
+    let (output, report) = fixture.run("knowledge");
+    assert!(output.status.success(), "{report}");
+    assert_eq!(report["semantic_calls"], 1, "{report}");
+    let mut assessed = report["audit"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|assessment| assessment["assessed_path"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assessed.sort();
+    assert_eq!(
+        assessed,
+        ["wiki/concepts/planned.md", "wiki/concepts/unplanned.md"],
+        "one whole request answers both subjects and both record: {report}"
+    );
+}
+
+#[test]
 fn explicit_unfinished_plans_never_bypass_whole_holds_and_corrupt_holds_refuse() {
     let fixture = fixture("codex");
     let (_, report) = fixture.run("knowledge");

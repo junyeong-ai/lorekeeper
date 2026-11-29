@@ -1999,6 +1999,13 @@ pub(super) fn guard_audit_controlled(
     let root = root.canonicalize().into_diagnostic()?;
     let mut prepared = resources::audit_controlled(&root, config, &assessment.path, read)?;
     let work = expected(&root, &mut prepared, config, config_revision)?;
+    if work.plan.parts.len() == 1
+        && work.is_planned(&root)?
+        && !has_current_observations(&work, &root, &prepared)?
+    {
+        prepared.guard_beyond_pages(mutation);
+        return Ok(false);
+    }
     guard_prepared(
         &root,
         work,
@@ -2746,6 +2753,14 @@ pub(super) fn prepare_audit_controlled(
     Ok(work.plan.id)
 }
 
+/// Whether the stored Work `expected()` chose for an audit subject holds current observations,
+/// the state in which it carries the subject on. A manifest preparation wrote before the route
+/// was decided again holds none, so route choice, the whole capture and publication all leave
+/// the subject to the whole route.
+fn has_current_observations(work: &Work, root: &Path, prepared: &Prepared) -> miette::Result<bool> {
+    Ok(work.is_planned(root)? && work.progress(root, &prepared.resources)?.completed > 0)
+}
+
 pub(super) fn audit_needs_work_controlled(
     session: &lk_vault::MutationSession,
     config: &lk_core::config::Config,
@@ -2756,11 +2771,7 @@ pub(super) fn audit_needs_work_controlled(
     let root = session.root();
     let mut prepared = resources::audit_candidate_controlled(root, config, candidate, read)?;
     let work = expected(root, &mut prepared, config, config_revision)?;
-    // A stored Work continues only once it holds current observations; a manifest preparation
-    // wrote before the route was decided again does not choose the route.
-    if work.plan.parts.len() > 1
-        || (work.is_planned(root)? && work.progress(root, &prepared.resources)?.completed > 0)
-    {
+    if work.plan.parts.len() > 1 || has_current_observations(&work, root, &prepared)? {
         return Ok(true);
     }
     #[cfg(unix)]
@@ -6428,8 +6439,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_whole_audit_capture_changes_once_a_stored_work_continues_its_subject() {
-        // A semantic Work keeps the revision and is told apart by the stored Work; a revived
-        // exact-bytes Work also changes the reading.
+        // A semantic Work keeps the revision and is told apart once it holds observations; a
+        // revived exact-bytes Work also changes the reading.
         for reading in [
             resources::ContextReading::Semantic,
             resources::ContextReading::Exact,
@@ -6460,7 +6471,7 @@ mod tests {
                 .read_as(reading)
                 .unwrap();
             let session = MutationSession::acquire(&root).unwrap();
-            Work::create(
+            let work = Work::create(
                 &session,
                 &stored.resources,
                 &stored.revision(&revision).unwrap(),
@@ -6468,6 +6479,12 @@ mod tests {
                 limits(&config).unwrap(),
             )
             .unwrap();
+            assert_eq!(
+                whole.same_input(&capture()),
+                matches!(reading, resources::ContextReading::Semantic),
+                "{reading:?}: a plan holding no observations leaves the subject to the whole route"
+            );
+            record_every_inspection(&root, &session, &work, &stored.resources);
             drop(session);
             assert!(
                 !whole.same_input(&capture()),
