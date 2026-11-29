@@ -653,6 +653,15 @@ mod native {
 
     const MAX_PREPARED_QUEUE_TARGETS: usize = 64;
 
+    /// Whether `error` refuses an audit subject's request or result for its byte bounds, a
+    /// typed refusal that defers the subject rather than faulting the run.
+    fn is_audit_capacity(error: &miette::Report) -> bool {
+        error
+            .downcast_ref::<crate::commands::work::generation::ResultCapacity>()
+            .is_some()
+            || crate::commands::work::state::is_input_capacity(error)
+    }
+
     fn is_whole_input_batch_candidate(
         kind: lk_queue::TaskKind,
         context: lk_core::execution::ExtractionContext,
@@ -7521,6 +7530,26 @@ mod native {
             });
         }
 
+        /// Defers a subject whose request or result exceeds its byte bounds for the rest of
+        /// the invocation, as no later batch can change them.
+        fn defer_audit_capacity(
+            &mut self,
+            candidate: &lk_graph::audit::AuditCandidate,
+            error: &miette::Report,
+        ) {
+            self.deferred(
+                "audit result capacity",
+                format!("{}: {error}", candidate.path),
+            );
+            self.defer_audit(DeferredAudit {
+                kind: candidate.kind,
+                path: candidate.path.clone(),
+                file_revision: candidate.file_revision.clone(),
+                input_revision: candidate.input_revision.clone(),
+                reasons: vec![error.to_string()],
+            });
+        }
+
         /// Counts `path` with this run's deferred subjects, keeping its `detail` while the
         /// report has room.
         fn count_audit_deferral(&mut self, path: &str, detail: Option<DeferredAudit>) {
@@ -8021,23 +8050,8 @@ mod native {
                     Ok(id) => {
                         jobs.insert(candidate.path.clone(), id);
                     }
-                    Err(error)
-                        if error
-                            .downcast_ref::<crate::commands::work::generation::ResultCapacity>()
-                            .is_some()
-                            || crate::commands::work::state::is_input_capacity(&error) =>
-                    {
-                        self.deferred(
-                            "audit result capacity",
-                            format!("{}: {error}", candidate.path),
-                        );
-                        self.defer_audit(DeferredAudit {
-                            kind: candidate.kind,
-                            path: candidate.path.clone(),
-                            file_revision: candidate.file_revision.clone(),
-                            input_revision: candidate.input_revision.clone(),
-                            reasons: vec![error.to_string()],
-                        });
+                    Err(error) if is_audit_capacity(&error) => {
+                        self.defer_audit_capacity(candidate, &error);
                     }
                     // A page a writer edited or removed since the subject was planned.
                     Err(error) if is_semantic_context_changed(&error) => {
@@ -8540,7 +8554,7 @@ mod native {
                     else {
                         return false;
                     };
-                    let mut drifted = std::collections::BTreeSet::new();
+                    let mut left = std::collections::BTreeSet::new();
                     for candidate in &plan.candidates {
                         match crate::commands::work::audit_needs_work_controlled(
                             &session,
@@ -8552,7 +8566,11 @@ mod native {
                             Ok(required) => bounded |= required,
                             Err(error) if is_semantic_context_changed(&error) => {
                                 self.defer_audit_inputs(candidate, error.to_string());
-                                drifted.insert(candidate.path.clone());
+                                left.insert(candidate.path.clone());
+                            }
+                            Err(error) if is_audit_capacity(&error) => {
+                                self.defer_audit_capacity(candidate, &error);
+                                left.insert(candidate.path.clone());
                             }
                             Err(error) => {
                                 self.failure("audit request planning", error);
@@ -8561,13 +8579,13 @@ mod native {
                         }
                     }
                     drop(session);
-                    if drifted.is_empty() {
+                    if left.is_empty() {
                         break bounded;
                     }
                     let remaining = plan
                         .candidates
                         .iter()
-                        .filter(|candidate| !drifted.contains(&candidate.path))
+                        .filter(|candidate| !left.contains(&candidate.path))
                         .map(|candidate| candidate.path.clone())
                         .collect::<Vec<_>>();
                     if remaining.is_empty() {

@@ -260,7 +260,7 @@ impl Runner<'_> {
                 continue;
             }
             let mut required = Vec::with_capacity(subjects.len());
-            let mut drifted = false;
+            let mut left = false;
             for (subject, indexes) in subjects.iter().zip(&slots) {
                 match crate::commands::work::audit_needs_work_controlled(
                     &session,
@@ -276,7 +276,14 @@ impl Runner<'_> {
                         for index in indexes {
                             pending.remove(index);
                         }
-                        drifted = true;
+                        left = true;
+                    }
+                    Err(error) if is_audit_capacity(&error) => {
+                        self.defer_audit_capacity(&subject.candidate, &error);
+                        for index in indexes {
+                            pending.remove(index);
+                        }
+                        left = true;
                     }
                     Err(error) => {
                         drop(session);
@@ -286,7 +293,7 @@ impl Runner<'_> {
                 }
             }
             drop(session);
-            if drifted {
+            if left {
                 continue;
             }
             bounded |= required[0];
