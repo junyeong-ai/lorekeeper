@@ -1059,6 +1059,34 @@ impl Work {
         Ok(true)
     }
 
+    /// Whether this Work is stored and recorded something beyond its plan: an observation, an
+    /// attempt or action, a seal or a result. A manifest alone has carried no request.
+    pub fn has_recorded_progress(&self, root: &Path) -> miette::Result<bool> {
+        if !self.is_planned(root)? {
+            return Ok(false);
+        }
+        let directory = root.join(".lorekeeper/work").join(&self.plan.id);
+        for entry in std::fs::read_dir(directory).map_err(fail)? {
+            let entry = entry.map_err(fail)?;
+            let name = entry.file_name();
+            if name == "plan.json" {
+                continue;
+            }
+            if name == "nodes" && entry.file_type().map_err(fail)?.is_dir() {
+                if std::fs::read_dir(entry.path())
+                    .map_err(fail)?
+                    .next()
+                    .is_some()
+                {
+                    return Ok(true);
+                }
+                continue;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     fn decode(raw: &str) -> miette::Result<Self> {
         crate::commands::work::receipt::decode(raw).map_err(fail)
     }
@@ -2332,6 +2360,27 @@ mod tests {
                 .unwrap();
             }
         }
+    }
+
+    #[test]
+    fn a_manifest_alone_records_no_progress_and_any_other_record_does() {
+        let root = tempfile::tempdir().unwrap();
+        let session = MutationSession::acquire(root.path()).unwrap();
+        let mut source = resources();
+        source[0].text = "One guarded source observation.".into();
+        let unplanned = Work::build(&source, "subject", context("subject"), limits()).unwrap();
+        assert!(!unplanned.has_recorded_progress(root.path()).unwrap());
+        let work =
+            Work::create(&session, &source, "subject", context("subject"), limits()).unwrap();
+        assert!(!work.has_recorded_progress(root.path()).unwrap());
+        let directory = root.path().join(".lorekeeper/work").join(&work.plan.id);
+        // A seal left without its observations is a record, so the Work still proves its
+        // completion (and refuses as damaged) rather than passing for an untouched plan.
+        std::fs::write(directory.join("seal.json"), "{}").unwrap();
+        assert!(work.has_recorded_progress(root.path()).unwrap());
+        std::fs::remove_file(directory.join("seal.json")).unwrap();
+        finish(&work, &session, &source);
+        assert!(work.has_recorded_progress(root.path()).unwrap());
     }
 
     #[test]

@@ -19,10 +19,11 @@ paths:
   continue with the rest of the batch. The rest are planned, measured and routed again
   whenever request planning or bounded Work preparation leaves a subject out, so a
   discarded subject's bytes never decide the whole or bounded route of its peers. A stored
-  Work forces the bounded route only once it holds current observations; a manifest that
-  preparation wrote before the route was decided again does not, and the whole capture and
-  audit publication judge it the same way (`work::has_current_observations`), so a whole
-  judgment of that subject records.
+  Work forces the bounded route only once it recorded anything beyond its plan
+  (`Work::has_recorded_progress`: an observation, attempt, action, seal or result); a
+  manifest alone, as preparation writes before the route was decided again or `work plan`
+  leaves, does not, and the whole capture and audit publication judge it the same way, so a
+  whole judgment of that subject records while a Work holding records proves its completion.
   The screening loop plans the batch once and, after recording a packet, reads only that
   subject again from the scan the recording checked against; a deferral changes the batch
   and plans it again, and before admission the loop plans once more if it refreshed only

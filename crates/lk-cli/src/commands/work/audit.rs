@@ -296,7 +296,8 @@ pub(super) fn capture_prepared(
     Ok(WholeSubject {
         attempt: assessment_binding(&prepared, &revision, &json!({}))?.held(root)?,
         revision,
-        stored_work: super::has_current_observations(work, root, &prepared)?
+        stored_work: work
+            .has_recorded_progress(root)?
             .then(|| work.plan.id.clone()),
         prepared,
         candidate: candidate.clone(),

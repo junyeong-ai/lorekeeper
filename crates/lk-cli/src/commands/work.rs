@@ -2001,7 +2001,7 @@ pub(super) fn guard_audit_controlled(
     let work = expected(&root, &mut prepared, config, config_revision)?;
     if work.plan.parts.len() == 1
         && work.is_planned(&root)?
-        && !has_current_observations(&work, &root, &prepared)?
+        && !work.has_recorded_progress(&root)?
     {
         prepared.guard_beyond_pages(mutation);
         return Ok(false);
@@ -2753,14 +2753,10 @@ pub(super) fn prepare_audit_controlled(
     Ok(work.plan.id)
 }
 
-/// Whether the stored Work `expected()` chose for an audit subject holds current observations,
-/// the state in which it carries the subject on. A manifest preparation wrote before the route
-/// was decided again holds none, so route choice, the whole capture and publication all leave
-/// the subject to the whole route.
-fn has_current_observations(work: &Work, root: &Path, prepared: &Prepared) -> miette::Result<bool> {
-    Ok(work.is_planned(root)? && work.progress(root, &prepared.resources)?.completed > 0)
-}
-
+/// Whether an audit subject needs bounded Work. The Work `expected()` chose carries the subject
+/// on once it recorded anything beyond its plan (`Work::has_recorded_progress`); a manifest
+/// alone, as `work plan` or preparation before the route was decided again leaves it, carries
+/// nothing. The whole capture and publication judge the stored Work the same way.
 pub(super) fn audit_needs_work_controlled(
     session: &lk_vault::MutationSession,
     config: &lk_core::config::Config,
@@ -2771,7 +2767,7 @@ pub(super) fn audit_needs_work_controlled(
     let root = session.root();
     let mut prepared = resources::audit_candidate_controlled(root, config, candidate, read)?;
     let work = expected(root, &mut prepared, config, config_revision)?;
-    if work.plan.parts.len() > 1 || has_current_observations(&work, root, &prepared)? {
+    if work.plan.parts.len() > 1 || work.has_recorded_progress(root)? {
         return Ok(true);
     }
     #[cfg(unix)]

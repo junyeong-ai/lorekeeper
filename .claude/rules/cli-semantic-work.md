@@ -39,7 +39,8 @@ paths:
   reports measured bytes. Keep both local to their admitted target. Stored corruption,
   invalid evidence and I/O remain strict; shared preparation preserves independent work.
 - Resume current explicit Work plans even when the remaining batch fits whole input;
-  validate their exact manifest before using recorded observations. A Work directory of the
+  validate their exact manifest before using recorded observations. An audit subject's
+  single-part plan holding nothing beyond its manifest is the exception (cli-native-runs.md). A Work directory of the
   preparation's reading (under any partition policy or its legacy revision, and at
   publication the chosen Work's own) that holds artifacts but no manifest lost it: that is `RetainedWorkInvalid`, never a new plan or the whole-input route, while a
   directory retention judges empty (nothing but an empty `nodes/`,
