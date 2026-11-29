@@ -45,10 +45,15 @@ paths:
   finds an input page removed defers only that subject. The run plans again until every
   remaining subject has current discovery, so a recipe an edit invalidated is discovered
   before either audit route.
-  Deferral counts track encountered subject paths independently of bounded details. Every
-  deferral counts (`Runner::count_deferred_audit`): a planning skip for input drift (which
-  lk-graph returns as `AuditPlan::input_changed`), a removal, a replan allowance
-  exhausted, and a readiness hold in either audit route.
+  Deferral counts track encountered subject paths independently of bounded details: the
+  count is what the invocation met and left unassessed (`Runner::count_audit_deferral`).
+  Every deferral counts: a planning skip for input drift (which lk-graph returns as
+  `AuditPlan::input_changed`), a removal, a replan allowance exhausted, a readiness hold
+  in either audit route, and a held or action-bound assessment or held inspection in either
+  route, counted in the run that held it. Such a hold is counted without being retained, so a
+  probe can still release a pending hold in the same run. An admission adds what it checked
+  to the count (a probe's admission checks its focus alone), and final verification removes
+  a subject a later batch assessed.
   Selected replans replace those subjects while retaining other observed holds;
   final coverage checks add current readiness observations without clearing earlier holds.
   Final completion validates canonical assessments and readiness from the same captured
@@ -107,9 +112,9 @@ paths:
   helper (`Runner::defer_audit_subject`: planning drift skips, measurement drift, admission
   drift, readiness holds in either route and in an exact plan, screening limits, a second
   screening reopening, a subject whose host tripped, a held discovery or screening input,
-  a discovery capacity refusal, a subject changed during its discovery, a held or
-  action-bound assessment in either route), and an exact
-  replan leaves a retained subject out of its selection before
+  a discovery capacity refusal, a subject changed during its discovery, a bounded result or
+  input capacity refusal), and an exact replan leaves a retained subject out of its
+  selection before
   deriving it, so a further change to that subject cannot stop its peers' plan.
 - A newly retained semantic audit action or other verified progress can advance the
   next knowledge batch while the overall result stays incomplete. Operational

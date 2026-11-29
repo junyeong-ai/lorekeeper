@@ -8031,6 +8031,13 @@ mod native {
                             "audit result capacity",
                             format!("{}: {error}", candidate.path),
                         );
+                        self.defer_audit(DeferredAudit {
+                            kind: candidate.kind,
+                            path: candidate.path.clone(),
+                            file_revision: candidate.file_revision.clone(),
+                            input_revision: candidate.input_revision.clone(),
+                            reasons: vec![error.to_string()],
+                        });
                     }
                     // A page a writer edited or removed since the subject was planned.
                     Err(error) if is_semantic_context_changed(&error) => {
@@ -8197,12 +8204,25 @@ mod native {
                 self.supervisor.read_control(),
             )
             .map_err(|error| carried.into_inner().restore(error))?;
-            self.result.audit_deferred = readiness.deferred().to_vec();
-            self.result.audit_deferred.extend(processing_deferred);
-            self.result
-                .audit_deferred
-                .truncate(super::super::audit::MAX_DEFERRED_DETAILS);
-            self.audit_deferred_paths = input_deferred_paths;
+            // The count is what this invocation met and left unassessed: an admission adds what
+            // it checked (a probe's admission checks its focus alone) and replaces the details it
+            // checked again, while verification removes what a later batch assessed.
+            for item in readiness
+                .deferred()
+                .iter()
+                .cloned()
+                .chain(processing_deferred)
+            {
+                let details = &mut self.result.audit_deferred;
+                match details.iter().position(|kept| kept.path == item.path) {
+                    Some(index) => details[index] = item,
+                    None if details.len() < super::super::audit::MAX_DEFERRED_DETAILS => {
+                        details.push(item);
+                    }
+                    None => {}
+                }
+            }
+            self.audit_deferred_paths.extend(input_deferred_paths);
             self.audit_deferred_paths.extend(processing_deferred_paths);
             self.result.audit_deferred_count = self.audit_deferred_paths.len();
             // A subject edited while admission checked it is drift: it stays out of the rest of
@@ -8246,6 +8266,12 @@ mod native {
                 self.supervisor.read_control(),
             )
             .map_err(typed_error)?;
+            for completed in &verified.completed {
+                for path in [&completed.requested_path, &completed.assessed_path] {
+                    self.audit_deferred_paths.remove(path);
+                    self.result.audit_deferred.retain(|item| &item.path != path);
+                }
+            }
             for path in &verified.pending {
                 if !readiness
                     .deferred()
@@ -8602,14 +8628,16 @@ mod native {
                     .take()
                     .expect("the bounded route prepared its Work");
                 while !jobs.is_empty() {
-                    jobs.retain(|path, work| {
-                        if self.inspection_deferred.contains_key(work) {
-                            deferred_subjects.insert(path.clone());
-                            false
-                        } else {
-                            true
-                        }
-                    });
+                    let held = jobs
+                        .iter()
+                        .filter(|(_, work)| self.inspection_deferred.contains_key(*work))
+                        .map(|(path, _)| path.clone())
+                        .collect::<Vec<_>>();
+                    for path in held {
+                        self.count_audit_deferral(&path, None);
+                        deferred_subjects.insert(path.clone());
+                        jobs.remove(&path);
+                    }
                     if jobs.is_empty() {
                         break;
                     }
@@ -8670,9 +8698,7 @@ mod native {
                     match step {
                         WorkStep::Pending => continue,
                         WorkStep::Deferred(reason) => {
-                            for original in &originals[&selected] {
-                                self.defer_audit_subject(&original.path, reason.clone(), None);
-                            }
+                            self.count_audit_deferral(&selected, None);
                             self.deferred("bounded audit action", reason);
                             deferred_subjects.insert(selected.clone());
                             jobs.remove(&selected);
