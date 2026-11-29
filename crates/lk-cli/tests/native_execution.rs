@@ -1176,6 +1176,7 @@ fn audit_exit_zero_without_assessments_is_incomplete() {
     assert_eq!(result["ok"], false);
     assert_eq!(result["audit_progress"]["before"]["unreviewed"], 1);
     assert!(result["audit_progress"]["after"].is_null());
+    assert_eq!(result["audit_deferred_count"], 1, "{result}");
     assert!(
         result["work_steps"].as_array().unwrap().iter().any(|step| {
             step["stages"]
