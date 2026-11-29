@@ -270,8 +270,8 @@ paths:
   unanswered failure after that release exhausts them by the same any-host rule.
   A confirmed timeout, numeric nonzero exit or answerless exit of a tool-enabled finalizer, after completed process-group cleanup, holds only
   its exact request: each queue task's input in its
-  native generation receipt, each audit subject's context as an audit-assessment
-  preparation attempt. Inputs the host changed before failing are not held; they are
+  native generation receipt, each audit subject's context (and a bounded one's completion) as
+  an audit-assessment preparation attempt. Inputs the host changed before failing are not held; they are
   prepared afresh. Preserve valid wave peers. Every invocation that ends without an
   answer (a timeout, a failed exit, empty output, a missing terminal result or a successful
   Claude envelope without structured output, `execution::observation::is_answerless`, as
@@ -471,7 +471,10 @@ paths:
   on a failed invocation, and the subject is screened again before its next capture; a
   second reopening in the same assessment defers it.
   Whole-input holds bind per-subject semantic context and assessment rules, excluding
-  batch peers/order. Unfinished plan creation never clears a hold. Keep one bounded
+  batch peers/order. A bounded assessment's hold also binds the completion its request reads
+  (the reduced root's output or the frontier's proof), so observations recorded since, such as
+  a root a writer reduced after a held frontier, are a fresh judgment rather than held by it.
+  Unfinished plan creation never clears a hold. Keep one bounded
   latest receipt per subject; canonical assessment removes it in the same journal.
   Retention under a workflow lease removes only expired receipts for proven-absent
   subjects, with absence and captured-byte guards; existing subjects stay held.

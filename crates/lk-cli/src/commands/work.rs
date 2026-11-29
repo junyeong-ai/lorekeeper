@@ -3785,15 +3785,19 @@ fn audit_frontier(
     if serde_json::to_vec(&request).into_diagnostic()?.len() > work.max_input_bytes {
         return Ok(None);
     }
-    let hold =
-        match audit::assessment_binding(prepared, &prepared.revision(config_revision)?, &request)?
-            .held(root)?
-        {
-            Some(reason) => Some(FrontierHold::Attempt(reason)),
-            None => work
-                .load_finalization_action_for(root, &request, &completed["result_revision"])?
-                .map(|_| FrontierHold::Action),
-        };
+    let hold = match audit::assessment_binding(
+        prepared,
+        &prepared.revision(config_revision)?,
+        Some(&completed),
+        &request,
+    )?
+    .held(root)?
+    {
+        Some(reason) => Some(FrontierHold::Attempt(reason)),
+        None => work
+            .load_finalization_action_for(root, &request, &completed["result_revision"])?
+            .map(|_| FrontierHold::Action),
+    };
     Ok(Some((
         ResultFinalization {
             request,
@@ -3949,15 +3953,18 @@ fn prepare_finalization_from_capture(
                 max_input_bytes: work.max_input_bytes,
             });
         }
-        if let Some(reason) =
-            audit::assessment_binding(prepared, &prepared.revision(config_revision)?, &request)?
-                .held(root)?
-                .or(work.load_finalization_action_for(
-                    root,
-                    &request,
-                    &completed["result_revision"],
-                )?)
-        {
+        if let Some(reason) = audit::assessment_binding(
+            prepared,
+            &prepared.revision(config_revision)?,
+            Some(&completed),
+            &request,
+        )?
+        .held(root)?
+        .or(work.load_finalization_action_for(
+            root,
+            &request,
+            &completed["result_revision"],
+        )?) {
             return Ok(FinalizationPreparation::NeedsAction(reason));
         }
         return Ok(FinalizationPreparation::Result(Box::new(
@@ -4416,6 +4423,7 @@ pub(super) fn hold_result(
             let binding = audit::assessment_binding(
                 &prepared,
                 &prepared.revision(config_revision)?,
+                Some(&result.completed),
                 &result.request,
             )?;
             plan.extend(

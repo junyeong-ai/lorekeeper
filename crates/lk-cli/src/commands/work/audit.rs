@@ -159,10 +159,13 @@ pub(super) fn assemble(
     }
 }
 
-/// The audit-assessment attempt binding for this prepared subject and its context revision.
+/// The audit-assessment attempt binding for this prepared subject and its context revision. A
+/// bounded assessment passes the `completed` Work its request reads, whose reduced root or
+/// frontier proof the binding also names: a hold on one completion never holds another.
 pub(super) fn assessment_binding(
     prepared: &Prepared,
     context_revision: &str,
+    completed: Option<&Value>,
     request: &Value,
 ) -> miette::Result<super::preparation::Binding> {
     let Subject::Audit {
@@ -175,10 +178,18 @@ pub(super) fn assessment_binding(
             "audit assessment requires an audit subject"
         ));
     };
+    let completion = completed
+        .map(|completed| {
+            completed["result_revision"]
+                .as_str()
+                .ok_or_else(|| miette::miette!("completed Work names no result revision"))
+        })
+        .transpose()?;
     super::preparation::Binding::audit_assessment(
         path,
         file_revision,
         context_revision,
+        completion,
         request,
         &audit::schema(),
     )
@@ -263,7 +274,7 @@ impl WholeSubject {
         mutation: &mut lk_vault::MutationPlan,
     ) -> miette::Result<super::preparation::Binding> {
         self.guard(mutation);
-        let binding = assessment_binding(&self.prepared, &self.revision, request)?;
+        let binding = assessment_binding(&self.prepared, &self.revision, None, request)?;
         mutation.extend(binding.plan_record(
             root,
             super::preparation::Disposition::invocation_failed(failure),
@@ -294,7 +305,7 @@ pub(super) fn capture_prepared(
 ) -> miette::Result<WholeSubject> {
     let revision = prepared.revision(config_revision)?;
     Ok(WholeSubject {
-        attempt: assessment_binding(&prepared, &revision, &json!({}))?.held(root)?,
+        attempt: assessment_binding(&prepared, &revision, None, &json!({}))?.held(root)?,
         revision,
         stored_work: work
             .has_recorded_progress(root)?
@@ -354,7 +365,7 @@ pub(super) fn processing_hold(
     {
         return Ok(Some(reason.to_owned()));
     }
-    assessment_binding(prepared, &revision, &json!({}))?.held(root)
+    assessment_binding(prepared, &revision, None, &json!({}))?.held(root)
 }
 
 pub(in crate::commands) fn whole_request(

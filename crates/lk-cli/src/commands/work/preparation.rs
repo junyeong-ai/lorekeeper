@@ -313,19 +313,26 @@ impl Binding {
     }
 
     /// A tool-enabled whole or bounded assessment of one audit subject, bound to its
-    /// semantic context so that assessment-rule changes alone keep the hold.
+    /// semantic context so that assessment-rule changes alone keep the hold. A bounded one also
+    /// binds the `completion` it reads (its reduced root or frontier proof), so observations
+    /// recorded since are a fresh judgment.
     pub fn audit_assessment(
         path: &str,
         subject_revision: &str,
         context_revision: &str,
+        completion: Option<&str>,
         request: &serde_json::Value,
         schema: &serde_json::Value,
     ) -> miette::Result<Self> {
+        let mut input = serde_json::json!({"path":path,"context_revision":context_revision});
+        if let Some(completion) = completion {
+            input["completion"] = completion.into();
+        }
         Self::build(
             Key::AuditAssessment { path: path.into() },
             path.into(),
             subject_revision.into(),
-            &serde_json::json!({"path":path,"context_revision":context_revision}),
+            &input,
             request,
             schema,
         )
