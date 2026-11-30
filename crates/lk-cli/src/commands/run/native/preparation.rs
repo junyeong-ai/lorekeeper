@@ -45,6 +45,14 @@ impl DiscoverySubject {
     }
 }
 
+/// The reason `binding` holds its request, read while the session that recorded the attempt
+/// still keeps every other writer from settling it.
+fn recorded_hold(root: &Path, binding: &Binding) -> miette::Result<String> {
+    binding
+        .held(root)?
+        .ok_or_else(|| miette::miette!("recorded preparation attempt does not hold its request"))
+}
+
 impl Runner<'_> {
     pub(super) fn invalid_preparation_response(
         &self,
@@ -86,10 +94,10 @@ impl Runner<'_> {
         let Some((session, _)) = self.mutation_session("audit screening attempt").await else {
             return false;
         };
-        let recorded = (|| -> miette::Result<bool> {
+        let recorded = (|| -> miette::Result<Option<String>> {
             let fresh = self.audit_plan(&[path.into()])?;
             let Some(current) = fresh.candidates.iter().find(|current| current.path == path) else {
-                return Ok(false);
+                return Ok(None);
             };
             let mut plan = binding.plan_record(session.root(), disposition.clone())?;
             match lk_graph::audit::selection::guard_packet(
@@ -105,7 +113,7 @@ impl Runner<'_> {
                     lk_graph::audit::selection::PacketStatus::Recorded
                     | lk_graph::audit::selection::PacketStatus::Changed,
                 )
-                | Err(lk_graph::GraphError::AuditInputChanged(_)) => return Ok(false),
+                | Err(lk_graph::GraphError::AuditInputChanged(_)) => return Ok(None),
                 Err(error) => return Err(typed_error(error)),
             }
             self.supervisor
@@ -113,12 +121,12 @@ impl Runner<'_> {
                 .check()
                 .map_err(typed_error)?;
             session.apply(plan).map_err(typed_error)?;
-            Ok(true)
+            recorded_hold(session.root(), binding).map(Some)
         })();
         drop(session);
         metrics.revalidation_record_duration_ms = Some(started.elapsed().as_millis() as u64);
         match recorded {
-            Ok(true) => {
+            Ok(Some(reason)) => {
                 metrics.outcome = if matches!(disposition, Disposition::NeedsAction { .. }) {
                     WorkOutcome::NeedsAction
                 } else {
@@ -126,23 +134,11 @@ impl Runner<'_> {
                 };
                 self.result.work_telemetry.retained_progress.action_receipts +=
                     usize::from(matches!(disposition, Disposition::NeedsAction { .. }));
-                let reason = match binding.held(&self.root) {
-                    Ok(Some(reason)) => reason,
-                    Ok(None) => {
-                        return self.failure(
-                            "audit attempt verification",
-                            miette::miette!(
-                                "recorded preparation hold changed before verification"
-                            ),
-                        );
-                    }
-                    Err(error) => return self.failure("audit attempt verification", error),
-                };
                 self.defer_audit_subject(path, reason.clone(), None);
                 self.deferred("audit screening input held", reason);
                 true
             }
-            Ok(false) => {
+            Ok(None) => {
                 metrics.outcome = WorkOutcome::InputsChanged;
                 self.defer_audit_inputs(
                     candidate,
@@ -211,7 +207,7 @@ impl Runner<'_> {
         let Some((session, _)) = self.mutation_session("discovery attempt recording").await else {
             return false;
         };
-        let recorded = (|| -> miette::Result<bool> {
+        let recorded = (|| -> miette::Result<Option<String>> {
             let _queue = task
                 .map(|_| {
                     crate::commands::queue::claim_writer(
@@ -223,7 +219,7 @@ impl Runner<'_> {
             let mut plan = binding.plan_record(session.root(), disposition.clone())?;
             let Some(raw) = subject.read_current(session.root(), self.supervisor.read_control())?
             else {
-                return Ok(false);
+                return Ok(None);
             };
             plan.require(Path::new(&subject.path), raw, lk_vault::Pin::Editable);
             if let Some(task) = task {
@@ -234,7 +230,7 @@ impl Runner<'_> {
                 .check()
                 .map_err(typed_error)?;
             session.apply(plan).map_err(typed_error)?;
-            Ok(true)
+            recorded_hold(session.root(), binding).map(Some)
         })();
         drop(session);
         metrics.revalidation_record_duration_ms = Some(
@@ -242,7 +238,7 @@ impl Runner<'_> {
                 + started.elapsed().as_millis() as u64,
         );
         match recorded {
-            Ok(true) => {
+            Ok(Some(reason)) => {
                 metrics.outcome = if matches!(disposition, Disposition::NeedsAction { .. }) {
                     WorkOutcome::NeedsAction
                 } else {
@@ -250,18 +246,6 @@ impl Runner<'_> {
                 };
                 self.result.work_telemetry.retained_progress.action_receipts +=
                     usize::from(matches!(disposition, Disposition::NeedsAction { .. }));
-                let reason = match binding.held(&self.root) {
-                    Ok(Some(reason)) => reason,
-                    Ok(None) => {
-                        return self.failure(
-                            "discovery attempt verification",
-                            miette::miette!(
-                                "recorded preparation hold changed before verification"
-                            ),
-                        );
-                    }
-                    Err(error) => return self.failure("discovery attempt verification", error),
-                };
                 if task.is_none() {
                     self.defer_audit_subject(&subject.path, reason.clone(), None);
                 }
@@ -271,7 +255,7 @@ impl Runner<'_> {
                 );
                 true
             }
-            Ok(false) => {
+            Ok(None) => {
                 if task.is_some() {
                     self.defer_for_drift("discovery input changed", &subject.path);
                 } else {
