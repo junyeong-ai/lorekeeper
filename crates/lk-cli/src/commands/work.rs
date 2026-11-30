@@ -2781,7 +2781,7 @@ pub(super) fn prepare_audit_controlled(
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum AuditRoute {
     Either,
-    /// Only its Work (`audit_needs_work`).
+    /// Only its Work (`audit_needs_work`, `exceeds_audit_input`).
     Bounded,
     /// Only a whole request: its Work's smallest assessment request (`audit::floor`) reaches the
     /// input bound.
@@ -2811,9 +2811,36 @@ pub(super) fn audit_route_controlled(
     }
     #[cfg(unix)]
     if audit::floor(&work, &prepared)? >= work.max_input_bytes {
-        return Ok(AuditRoute::Whole);
+        return Ok(if exceeds_audit_input(root, config, candidate, read)? {
+            AuditRoute::Bounded
+        } else {
+            AuditRoute::Whole
+        });
     }
     Ok(AuditRoute::Either)
+}
+
+/// Whether the subject's complete input alone exceeds the audit's bound, so that no whole
+/// assessment of it is ever published and only its Work can assess it.
+#[cfg(unix)]
+fn exceeds_audit_input(
+    root: &Path,
+    config: &lk_core::config::Config,
+    candidate: &lk_graph::audit::AuditCandidate,
+    read: &lk_vault::ReadControl,
+) -> miette::Result<bool> {
+    match lk_graph::audit::measure_selection_controlled(
+        root,
+        std::slice::from_ref(candidate),
+        config.graph.audit.max_input_bytes,
+        read,
+    ) {
+        Ok(input) => Ok(input.ensure_ready().is_err()),
+        Err(error @ lk_graph::GraphError::AuditSubjectInputChanged { .. }) => {
+            Err(miette::Report::new(SourceChanged::new(error.to_string())))
+        }
+        Err(error) => Err(super::typed_error(error)),
+    }
 }
 
 /// Whether only `work`, the Work `expected()` chose for `prepared`, can assess the subject: it
@@ -3024,14 +3051,14 @@ pub(super) fn audit_processing_hold_controlled(
         }
     }
     if let Some(hold) = audit_floor_hold(&work, &prepared, || {
-        audit_needs_work(
+        Ok(audit_needs_work(
             root,
             config,
             config_revision,
             candidate,
             prepared.clone(),
             &work,
-        )
+        )? || exceeds_audit_input(root, config, candidate, read)?)
     })? {
         return Ok(Some(hold));
     }

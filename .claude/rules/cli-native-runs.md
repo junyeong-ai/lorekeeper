@@ -390,7 +390,8 @@ paths:
   an undiscovered subject's Work: discovery only adds selected owners to what it reads and
   queries to its context, so a Work over its input bound before discovery stays over it
   after. A subject only its Work's bounded route can assess (more than one part, recorded
-  progress, or a whole request over the bound) whose smallest assessment request, built
+  progress, a whole request over the bound, or a complete input that alone exceeds
+  `graph.audit.max_input_bytes`) whose smallest assessment request, built
   around the smallest completion that route carries (`audit::floor`), reaches the bound can
   never be assessed: admission refuses it once its discovery and screening settled its Work,
   and preparing the bounded route refuses it again before persisting the Work

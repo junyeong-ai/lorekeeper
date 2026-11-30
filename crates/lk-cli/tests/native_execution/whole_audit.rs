@@ -649,11 +649,9 @@ fn a_subject_whose_smallest_assessment_request_reaches_the_bound_spends_no_call(
     );
 }
 
-/// Two subjects whose combined input exceeds the audit's bound, each of which fits a whole
-/// request while its smallest bounded request does not, are assessed whole, one per batch: the
-/// bounded route their combination would take can assess neither.
-#[test]
-fn subjects_only_a_whole_request_fits_are_assessed_alone_rather_than_deferred_together() {
+/// Two concepts whose pages hold `bodies` and whose whole requests fit the native bound while
+/// their smallest bounded requests do not, under an audit input bound of `audit(page bytes)`.
+fn whole_only_fixture(bodies: [&str; 2], audit: impl Fn([u64; 2]) -> u64) -> Fixture {
     let fixture = Fixture::new("codex", 30, RECORD_AUDIT);
     let base = std::fs::read_to_string(&fixture.config).unwrap();
     let configure = |max_input_bytes: u64, audit: u64| {
@@ -666,36 +664,44 @@ fn subjects_only_a_whole_request_fits_are_assessed_alone_rather_than_deferred_to
         )
         .unwrap();
     };
-    for name in ["a-whole", "b-whole"] {
-        let path = format!("wiki/concepts/{name}.md");
-        let page = fixture.root().join("vault").join(&path);
-        std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+    let page = |name| {
+        fixture
+            .root()
+            .join(format!("vault/wiki/concepts/{name}.md"))
+    };
+    for (name, body) in ["a-whole", "b-whole"].into_iter().zip(bodies) {
+        let path = page(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
-            page,
-            format!("---\ntype: concept\ntitle: {name}\n---\n## Synthesis\nBrief.\n"),
+            path,
+            format!("---\ntype: concept\ntitle: {name}\n---\n## Synthesis\n{body}\n"),
         )
         .unwrap();
-        record_discovery(&fixture, &path);
+        record_discovery(&fixture, &format!("wiki/concepts/{name}.md"));
     }
     // Under a bound neither route fits, the deferral names the bounded floor.
     configure(4096, 262_144);
     let (_, report) = fixture.run("knowledge");
     assert_eq!(report["semantic_calls"], 0, "{report}");
-    let reason = report["audit_deferred"][0]["reasons"][0].as_str().unwrap();
-    let floor = reason
-        .split_whitespace()
-        .find_map(|word| word.parse::<u64>().ok())
-        .unwrap();
-    let pages = ["a-whole", "b-whole"].map(|name| {
-        std::fs::read(
-            fixture
-                .root()
-                .join(format!("vault/wiki/concepts/{name}.md")),
-        )
+    let floor = report["audit_deferred"][0]["reasons"][0]
+        .as_str()
         .unwrap()
-        .len() as u64
-    });
-    configure(floor, pages.iter().sum::<u64>() - 1);
+        .split_once(" takes ")
+        .and_then(|(_, rest)| rest.split_whitespace().next())
+        .unwrap()
+        .parse()
+        .unwrap();
+    let bytes = ["a-whole", "b-whole"].map(|name| std::fs::metadata(page(name)).unwrap().len());
+    configure(floor, audit(bytes));
+    fixture
+}
+
+/// Two subjects whose combined input exceeds the audit's bound, each of which fits a whole
+/// request while its smallest bounded request does not, are assessed whole, one per batch: the
+/// bounded route their combination would take can assess neither.
+#[test]
+fn subjects_only_a_whole_request_fits_are_assessed_alone_rather_than_deferred_together() {
+    let fixture = whole_only_fixture(["Brief.", "Brief."], |bytes| bytes[0] + bytes[1] - 1);
     let mut assessed = Vec::new();
     for _ in 0..2 {
         let (_, report) = fixture.run("knowledge");
@@ -710,5 +716,24 @@ fn subjects_only_a_whole_request_fits_are_assessed_alone_rather_than_deferred_to
             r#"["wiki/concepts/a-whole.md"]"#,
             r#"["wiki/concepts/b-whole.md"]"#
         ]
+    );
+}
+
+/// A subject neither route can assess, its input alone above the audit's bound and its smallest
+/// bounded request above the native one, is refused at admission and never keeps a ready peer
+/// waiting.
+#[test]
+fn a_subject_neither_route_fits_leaves_its_ready_peer_assessed() {
+    let fixture = whole_only_fixture(["Longer than its peer.", "Brief."], |bytes| bytes[0] - 1);
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["semantic_calls"], 1, "{report}");
+    assert_eq!(
+        std::fs::read_to_string(fixture.root().join("maintain-command")).unwrap(),
+        r#"["wiki/concepts/b-whole.md"]"#
+    );
+    assert_eq!(report["audit_deferred_count"], 1, "{report}");
+    assert_eq!(
+        report["audit_deferred"][0]["path"], "wiki/concepts/a-whole.md",
+        "{report}"
     );
 }

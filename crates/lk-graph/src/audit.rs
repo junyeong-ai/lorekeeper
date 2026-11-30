@@ -1280,7 +1280,7 @@ fn measure_inputs_controlled<'a>(
 /// Measures an exact selection subject by subject, so a dependency a writer edited or removed
 /// since derivation is reported with the subject that read it
 /// (`GraphError::AuditSubjectInputChanged`).
-fn measure_selection_controlled(
+pub fn measure_selection_controlled(
     root: &Path,
     candidates: &[AuditCandidate],
     max_input_bytes: u64,
