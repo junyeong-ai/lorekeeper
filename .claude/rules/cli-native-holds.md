@@ -77,7 +77,10 @@ paths:
   discovery or screening that must come first). Each hold names the request it keeps back
   (`host::HeldRequest`: a Work's node, a Work's bounded finalizer, a task's selected,
   screening, discovery or section request, an audit subject's stage), so a recovery turn is
-  never spent on a call that does not retry it. The probe goes to whichever profile the run
+  never spent on a call that does not retry it. The plan sends that request at the input it
+  reads now, as an operator's retry would: an input that moved on within the same request
+  (a task's changed context, a packet's other rows) is still its retry, while another Work's
+  request is not. The probe goes to whichever profile the run
   routes its request's stage to, so a hold of a profile no configuration uses any more is still
   retried. A probe is sent exactly: when
   its hold is one of a Work's ready nodes, admission and request preparation take that node
