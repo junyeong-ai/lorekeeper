@@ -2777,18 +2777,43 @@ pub(super) fn prepare_audit_controlled(
     Ok(persist_expected(session, &mut prepared, work)?.plan.id)
 }
 
-/// Whether an audit subject needs bounded Work.
-pub(super) fn audit_needs_work_controlled(
+/// The routes that can assess an audit subject.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AuditRoute {
+    Either,
+    /// Only its Work (`audit_needs_work`).
+    Bounded,
+    /// Only a whole request: its Work's smallest assessment request (`audit::floor`) reaches the
+    /// input bound.
+    Whole,
+}
+
+/// The routes that can assess `candidate` as it reads now.
+pub(super) fn audit_route_controlled(
     session: &lk_vault::MutationSession,
     config: &lk_core::config::Config,
     config_revision: &str,
     candidate: &lk_graph::audit::AuditCandidate,
     read: &lk_vault::ReadControl,
-) -> miette::Result<bool> {
+) -> miette::Result<AuditRoute> {
     let root = session.root();
     let mut prepared = resources::audit_candidate_controlled(root, config, candidate, read)?;
     let work = expected(root, &mut prepared, config, config_revision)?;
-    audit_needs_work(root, config, config_revision, candidate, prepared, &work)
+    if audit_needs_work(
+        root,
+        config,
+        config_revision,
+        candidate,
+        prepared.clone(),
+        &work,
+    )? {
+        return Ok(AuditRoute::Bounded);
+    }
+    #[cfg(unix)]
+    if audit::floor(&work, &prepared)? >= work.max_input_bytes {
+        return Ok(AuditRoute::Whole);
+    }
+    Ok(AuditRoute::Either)
 }
 
 /// Whether only `work`, the Work `expected()` chose for `prepared`, can assess the subject: it
@@ -6952,20 +6977,20 @@ mod tests {
         .remove(0);
         let read = lk_vault::ReadControl::default();
         let session = MutationSession::acquire(&root).unwrap();
-        let needs_work = || {
-            audit_needs_work_controlled(&session, &config, &revision, &candidate, &read).unwrap()
-        };
-        assert!(!needs_work());
+        let route =
+            || audit_route_controlled(&session, &config, &revision, &candidate, &read).unwrap();
+        assert_eq!(route(), AuditRoute::Either);
         prepare_audit_controlled(&session, &config, &revision, &candidate, &read).unwrap();
-        assert!(
-            !needs_work(),
+        assert_eq!(
+            route(),
+            AuditRoute::Either,
             "a manifest with no observations leaves the route to the subject's size"
         );
     }
 
-    /// The bounded route prepares an audit Work whatever admission judged (a batch another
-    /// subject sends that route, or the audit's combined input bound), so it measures the Work's
-    /// smallest assessment request itself and persists nothing of a Work that cannot complete.
+    /// The bounded route prepares an audit Work whatever admission judged (a subject replanned
+    /// during its batch), so it measures the Work's smallest assessment request itself and
+    /// persists nothing of a Work that cannot complete.
     #[cfg(unix)]
     #[test]
     fn a_bounded_audit_work_whose_smallest_assessment_request_reaches_its_bound_is_not_persisted() {

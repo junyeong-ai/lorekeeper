@@ -394,8 +394,11 @@ paths:
   around the smallest completion that route carries (`audit::floor`), reaches the bound can
   never be assessed: admission refuses it once its discovery and screening settled its Work,
   and preparing the bounded route refuses it again before persisting the Work
-  (`state::FinalizerFloor`), since a batch another subject sends that route, or the audit's
-  combined input bound, takes it there whatever admission judged. Discovery and screening
+  (`state::FinalizerFloor`), unless the Work holds a sealed assessment, which sends no request.
+  A subject whose whole request fits while that floor does not (`work::AuditRoute::Whole`) can
+  only be assessed whole: a batch that a peer, or the audit's combined input bound, would send
+  the bounded route keeps that subject alone, and its peers wait for a later batch, so the same
+  batch is never planned and deferred again. Discovery and screening
   are not judged by an earlier Work: screening can read a review's evidence page as context
   instead of exact bytes and shrink the Work. A typed capacity refusal defers that subject
   without a paid call or a durable semantic action.

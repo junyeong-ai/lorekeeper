@@ -8583,6 +8583,7 @@ mod native {
         /// Plans and runs one audit batch. Returns whether a released probe asks for planning
         /// again.
         async fn audit(&mut self) -> bool {
+            use crate::commands::work::AuditRoute;
             if !self.inspect_review_health() {
                 return false;
             }
@@ -8746,15 +8747,20 @@ mod native {
                         return false;
                     };
                     let mut left = std::collections::BTreeSet::new();
+                    let mut whole = None;
                     for candidate in &plan.candidates {
-                        match crate::commands::work::audit_needs_work_controlled(
+                        match crate::commands::work::audit_route_controlled(
                             &session,
                             &self.config,
                             &self.config_revision,
                             candidate,
                             self.supervisor.read_control(),
                         ) {
-                            Ok(required) => bounded |= required,
+                            Ok(AuditRoute::Either) => {}
+                            Ok(AuditRoute::Bounded) => bounded = true,
+                            Ok(AuditRoute::Whole) => {
+                                whole.get_or_insert_with(|| candidate.path.clone());
+                            }
                             Err(error) if is_semantic_context_changed(&error) => {
                                 self.defer_audit_inputs(candidate, error.to_string());
                                 left.insert(candidate.path.clone());
@@ -8770,15 +8776,30 @@ mod native {
                         }
                     }
                     drop(session);
-                    if left.is_empty() {
+                    let remaining = if !left.is_empty() {
+                        plan.candidates
+                            .iter()
+                            .filter(|candidate| !left.contains(&candidate.path))
+                            .map(|candidate| candidate.path.clone())
+                            .collect::<Vec<_>>()
+                    } else if bounded
+                        && plan.candidates.len() > 1
+                        && let Some(path) = whole
+                    {
+                        // The bounded route its peers, or the batch's combined input, take would
+                        // defer this subject whenever they are planned together.
+                        self.record(
+                            "audit request planning",
+                            StageState::Skipped,
+                            Some(format!(
+                                "{path} fits only a whole request; the {} other selected subjects wait for a later batch",
+                                plan.candidates.len() - 1,
+                            )),
+                        );
+                        vec![path]
+                    } else {
                         break bounded;
-                    }
-                    let remaining = plan
-                        .candidates
-                        .iter()
-                        .filter(|candidate| !left.contains(&candidate.path))
-                        .map(|candidate| candidate.path.clone())
-                        .collect::<Vec<_>>();
+                    };
                     if remaining.is_empty() {
                         return false;
                     }

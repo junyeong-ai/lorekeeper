@@ -648,3 +648,67 @@ fn a_subject_whose_smallest_assessment_request_reaches_the_bound_spends_no_call(
         "{report}"
     );
 }
+
+/// Two subjects whose combined input exceeds the audit's bound, each of which fits a whole
+/// request while its smallest bounded request does not, are assessed whole, one per batch: the
+/// bounded route their combination would take can assess neither.
+#[test]
+fn subjects_only_a_whole_request_fits_are_assessed_alone_rather_than_deferred_together() {
+    let fixture = Fixture::new("codex", 30, RECORD_AUDIT);
+    let base = std::fs::read_to_string(&fixture.config).unwrap();
+    let configure = |max_input_bytes: u64, audit: u64| {
+        std::fs::write(
+            &fixture.config,
+            base.replace(
+                "  default_profile: primary\n",
+                &format!("  default_profile: primary\n  work: {{max_input_bytes: {max_input_bytes}, max_result_bytes: 1024}}\n"),
+            ) + &format!("graph:\n  audit:\n    batch_size: 2\n    max_input_bytes: {audit}\n"),
+        )
+        .unwrap();
+    };
+    for name in ["a-whole", "b-whole"] {
+        let path = format!("wiki/concepts/{name}.md");
+        let page = fixture.root().join("vault").join(&path);
+        std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+        std::fs::write(
+            page,
+            format!("---\ntype: concept\ntitle: {name}\n---\n## Synthesis\nBrief.\n"),
+        )
+        .unwrap();
+        record_discovery(&fixture, &path);
+    }
+    // Under a bound neither route fits, the deferral names the bounded floor.
+    configure(4096, 262_144);
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["semantic_calls"], 0, "{report}");
+    let reason = report["audit_deferred"][0]["reasons"][0].as_str().unwrap();
+    let floor = reason
+        .split_whitespace()
+        .find_map(|word| word.parse::<u64>().ok())
+        .unwrap();
+    let pages = ["a-whole", "b-whole"].map(|name| {
+        std::fs::read(
+            fixture
+                .root()
+                .join(format!("vault/wiki/concepts/{name}.md")),
+        )
+        .unwrap()
+        .len() as u64
+    });
+    configure(floor, pages.iter().sum::<u64>() - 1);
+    let mut assessed = Vec::new();
+    for _ in 0..2 {
+        let (_, report) = fixture.run("knowledge");
+        assert_eq!(report["semantic_calls"], 1, "{report}");
+        assert_eq!(report["audit_deferred_count"], 0, "{report}");
+        assessed.push(std::fs::read_to_string(fixture.root().join("maintain-command")).unwrap());
+    }
+    assessed.sort();
+    assert_eq!(
+        assessed,
+        [
+            r#"["wiki/concepts/a-whole.md"]"#,
+            r#"["wiki/concepts/b-whole.md"]"#
+        ]
+    );
+}

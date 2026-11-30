@@ -64,6 +64,7 @@ impl Runner<'_> {
     }
 
     pub(super) async fn whole_audit(&mut self, batch: &[lk_graph::audit::AuditCandidate]) {
+        use crate::commands::work::AuditRoute;
         use crate::commands::work::audit::{capture_controlled, whole_request};
         use execution::audit::Judgment;
         let bindings = batch
@@ -268,14 +269,14 @@ impl Runner<'_> {
             let mut required = Vec::with_capacity(subjects.len());
             let mut left = false;
             for (subject, indexes) in subjects.iter().zip(&slots) {
-                match crate::commands::work::audit_needs_work_controlled(
+                match crate::commands::work::audit_route_controlled(
                     &session,
                     &self.config,
                     &self.config_revision,
                     &subject.candidate,
                     self.supervisor.read_control(),
                 ) {
-                    Ok(needed) => required.push(needed),
+                    Ok(route) => required.push(route == AuditRoute::Bounded),
                     // That subject is deferred; the rest are captured and measured again.
                     Err(error) if is_semantic_context_changed(&error) => {
                         self.defer_audit_inputs(&subject.candidate, error.to_string());
