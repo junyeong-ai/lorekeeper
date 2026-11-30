@@ -76,8 +76,8 @@ paths:
   (another Work's, once a changed configuration planned the target anew, an audit subject's
   discovery or screening that must come first, or its assessment, once an inventory refresh
   left a held screening nothing to screen). Each audit batch is judged at admission and once its
-  route is decided, so an external edit between the two that puts another stage first (a changed
-  subject's discovery) still spends the turn on that stage. An audit batch admitted for a probe
+  route is decided, so an external edit after either that puts another stage first (a changed
+  subject's discovery or screening) still spends the turn on that stage. An audit batch admitted for a probe
   alone that its planning emptied plans again in the same run, since it never reached the
   ordinary subjects. Each hold names the request it keeps back
   (`host::HeldRequest`: a Work's node, a Work's bounded finalizer, a task's selected,
@@ -108,7 +108,9 @@ paths:
   `wiki audit-select`/`wiki audit-record` or a native run publishes it (the shared
   `commands::audit` recording owners retire it). Screening decisions that leave the first
   undecided candidate as it was (an earlier packet's, a reassessment's) and an inventory
-  refresh answer no packet a run sends and keep it. A drain choosing its next
+  refresh answer no packet a run sends and keep it. The attempt keeps no row of its packet, so
+  deciding a reopened row that sorts before them retires it although its packet returns: that
+  request is sent once more. A drain choosing its next
   probe skips candidates no longer pending. A changed observation of a Work (its output or refinement, not
   provenance alone) supersedes the finalizer hold bound to that Work (`host::plan_supersede`):
   a queue task's generation receipt, or an audit subject's bounded assessment attempt, which
