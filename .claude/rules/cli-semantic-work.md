@@ -204,10 +204,10 @@ paths:
   switches its targets to that finalization as a complete root switches to its own, without
   planning the queue again. A released probe's Work sends its exact held node instead.
   An audit assesses its frontier in place of its root (`work::audit_frontier_step`), in its
-  own step and outside evidence waves. A semantic action on that exact assessment request
-  leaves the Work to reduce as planned, as for a queue frontier, since a reduction may settle
-  what it needed; an operational hold on it (an unusable reply, a host failure) holds the
-  subject as a root finalizer's does. A completion that is gone when a reply returns (a writer
+  own step and outside evidence waves. Any hold on that exact assessment request, a semantic
+  action or an operational hold (an unusable reply, a host failure), leaves the Work to reduce
+  as planned, as for a queue frontier: a reduction may settle what it needed, and the root it
+  reaches is a fresh request. A completion that is gone when a reply returns (a writer
   recorded the root, or changed an observation the frontier held) is changed scope, never a
   fault, for either kind.
   Distinguish discovery recovery: its current hold still defers the whole target.

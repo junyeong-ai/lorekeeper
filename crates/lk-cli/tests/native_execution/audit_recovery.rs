@@ -247,48 +247,36 @@ fn bounded_audit_actions_are_guarded_and_unchanged_holds_spend_no_calls() {
 }
 
 #[test]
-fn a_held_frontier_assessment_does_not_hold_the_root_a_writer_reduces_after_it() {
+fn a_held_frontier_assessment_leaves_its_work_to_reduce_and_assess_the_root() {
     let fixture = bounded_audit_fixture("codex", 64, RECORD_BOUNDED_AUDIT);
-    std::fs::write(fixture.root().join("audit-response-mode"), "blank-reason").unwrap();
+    let mode = fixture.root().join("audit-response-mode");
+    std::fs::write(&mode, "blank-reason").unwrap();
     let (_, report) = fixture.run("knowledge");
     assert_eq!(report["halted"], false, "{report}");
-    let finish = bounded_calls(&fixture)
-        .into_iter()
-        .find(|call| call["action"] == "finish")
-        .unwrap();
-    assert_eq!(finish["work_kind"], "finalize-frontier");
-    let work = finish["work_id"].as_str().unwrap().to_owned();
-    std::fs::remove_file(fixture.root().join("audit-response-mode")).unwrap();
-    let (_, held) = fixture.run("knowledge");
-    assert_eq!(held["semantic_calls"], 0, "{held}");
-    // A writer reduces the root the held frontier was assessed in place of.
-    let status = execution_json(&fixture, &["work", "status", &work]);
-    for node in status["ready"].as_array().unwrap() {
-        let node = node.as_str().unwrap();
-        let request = execution_json(&fixture, &["work", "read", &work, node]);
-        let output = serde_json::json!({"work_id":work, "node_id":node,
-            "input_revision":request["input_revision"],
-            "summary":"A writer reduced the observations the held assessment read.",
-            "findings":[], "source_questions":[], "unresolved":[], "resolutions":[]});
-        let file = fixture.root().join("root-observation.json");
-        std::fs::write(&file, output.to_string()).unwrap();
-        let recorded = fixture
-            .command()
-            .args(["work", "record", "--file"])
-            .arg(&file)
-            .output()
-            .unwrap();
-        assert!(
-            recorded.status.success(),
-            "{}",
-            String::from_utf8_lossy(&recorded.stderr)
-        );
-    }
-    // The root is another completion, so the frontier's hold does not hold its assessment.
+    let held = bounded_calls(&fixture);
+    assert_eq!(held.last().unwrap()["work_kind"], "finalize-frontier");
+    std::fs::remove_file(&mode).unwrap();
+    // The rejected reply holds only the frontier's request: without any writer the Work
+    // reduces, which supersedes that hold, and its root is a fresh request.
     let (_, report) = fixture.run("knowledge");
-    assert_eq!(report["semantic_calls"], 1, "{report}");
+    assert_eq!(report["halted"], false, "{report}");
+    let calls = bounded_calls(&fixture);
+    assert!(
+        calls[held.len()..]
+            .iter()
+            .any(|call| call["kind"] == "reduce"),
+        "{report}"
+    );
+    assert_eq!(calls.last().unwrap()["work_kind"], "finalize", "{report}");
     assert_eq!(
         report["audit"][0]["assessed_path"], "wiki/concepts/large.md",
+        "{report}"
+    );
+    let attempts = fixture
+        .root()
+        .join("vault/.lorekeeper/audit-preparation-attempts");
+    assert!(
+        !attempts.exists() || std::fs::read_dir(attempts).unwrap().next().is_none(),
         "{report}"
     );
 }
@@ -484,6 +472,15 @@ fn a_bounded_reply_breaking_its_contract_holds_its_subject_without_halting() {
     assert_eq!(
         receipt["disposition"]["failure"]["kind"], "invalid-response",
         "{receipt}"
+    );
+    // The held frontier leaves its Work to reduce; the root's reply breaks the contract too and
+    // holds that request, which no later run repeats.
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(
+        bounded_calls(&fixture).last().unwrap()["work_kind"],
+        "finalize",
+        "{report}"
     );
     let calls = bounded_calls(&fixture).len();
     let (_, report) = fixture.run("knowledge");

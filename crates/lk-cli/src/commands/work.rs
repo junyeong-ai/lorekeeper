@@ -2954,12 +2954,11 @@ pub(super) fn audit_processing_hold_controlled(
         Err(error) => return Err(error),
     };
     if !progress.complete {
-        // A complete frontier is assessed in place of the root unless a semantic action rests on
-        // it, so then its hold decides, not the next node's.
+        // An admissible frontier is assessed in place of the root; otherwise the Work reduces as
+        // planned and the next node's hold decides.
         let hold = match audit_frontier(root, config_revision, &work, &prepared)? {
-            Some((_, None)) => None,
-            Some((_, Some(FrontierHold::Attempt(reason)))) => Some(reason),
-            Some((_, Some(FrontierHold::Action))) | None => hold,
+            Some(_) => None,
+            None => hold,
         };
         return Ok(hold.map(AuditProcessingHold::Action));
     }
@@ -3806,28 +3805,19 @@ fn sealed_finalization(
     }
 }
 
-/// What rests on an audit frontier's exact assessment request.
-#[cfg(unix)]
-enum FrontierHold {
-    /// An operational hold (an unusable reply, a host failure), which holds the subject as it
-    /// would a root finalizer.
-    Attempt(String),
-    /// A semantic action, which leaves the Work to reduce as planned: a reduction may settle
-    /// what the assessment needed, as it does for a queue frontier.
-    Action,
-}
-
 /// The assessment of an audit Work's complete current frontier (every planned inspection
 /// covered by current observations, without a processing concern), when its complete request
-/// fits the input bound, with what rests on that exact request. `None` while no such frontier
-/// exists.
+/// fits the input bound and nothing holds that exact request. `None` while no such frontier
+/// exists: a held one, by an operational hold (an unusable reply, a host failure) or a
+/// semantic action, leaves the Work to reduce as planned, as a queue frontier does, since a
+/// reduction may settle what the assessment needed and the root it reaches is a fresh request.
 #[cfg(unix)]
 fn audit_frontier(
     root: &Path,
     config_revision: &str,
     work: &Work,
     prepared: &Prepared,
-) -> miette::Result<Option<(ResultFinalization, Option<FrontierHold>)>> {
+) -> miette::Result<Option<ResultFinalization>> {
     let state::FrontierCapture::Ready(snapshot) =
         work.capture_frontier(root, &prepared.resources)?
     else {
@@ -3838,35 +3828,29 @@ fn audit_frontier(
     if serde_json::to_vec(&request).into_diagnostic()?.len() > work.max_input_bytes {
         return Ok(None);
     }
-    let hold = match audit::assessment_binding(
+    let held = audit::assessment_binding(
         prepared,
         &prepared.revision(config_revision)?,
         Some(&completed),
         &request,
     )?
     .held(root)?
-    {
-        Some(reason) => Some(FrontierHold::Attempt(reason)),
-        None => work
+    .is_some()
+        || work
             .load_finalization_action_for(root, &request, &completed["result_revision"])?
-            .map(|_| FrontierHold::Action),
-    };
-    Ok(Some((
-        ResultFinalization {
-            request,
-            completed,
-            kind: state::CompletionKind::Frontier,
-        },
-        hold,
-    )))
+            .is_some();
+    Ok((!held).then_some(ResultFinalization {
+        request,
+        completed,
+        kind: state::CompletionKind::Frontier,
+    }))
 }
 
 /// The finalization an audit Work takes in place of its root once a complete current frontier
-/// exists: the frontier it sealed, or that frontier's assessment, held like a root
-/// finalizer's while an operational hold rests on its exact request. Observations are small
+/// exists: the frontier it sealed, or that frontier's assessment. Observations are small
 /// beside the input bound, so an assessment usually reads them all at once and the planned
 /// reductions are never paid for. `None` leaves the Work to reduce as planned while no
-/// frontier can be formed or a semantic action rests on its assessment.
+/// admissible frontier exists (`audit_frontier`).
 #[cfg(unix)]
 fn audit_frontier_step(
     root: &Path,
@@ -3882,13 +3866,10 @@ fn audit_frontier_step(
     let state = match sealed {
         Some(state) => state,
         None => match audit_frontier(root, config_revision, work, prepared)? {
-            Some((result, None)) => {
+            Some(result) => {
                 NativeFinalization::Ready(FinalizationPreparation::Result(Box::new(result)))
             }
-            Some((_, Some(FrontierHold::Attempt(reason)))) => {
-                NativeFinalization::Ready(FinalizationPreparation::NeedsAction(reason))
-            }
-            Some((_, Some(FrontierHold::Action))) | None => return Ok(None),
+            None => return Ok(None),
         },
     };
     Ok(Some(FinalizationCheckpoint {
