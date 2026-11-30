@@ -1560,9 +1560,18 @@ mod native {
             if limited || self.result.is_halted() || self.result.cancelled {
                 return false;
             }
-            let deferred =
-                alone.is_some_and(|path| self.audit_deferrals.deferred.contains_key(path));
-            (self.withdraw_audit_probe(|_, _| false) || deferred) && !self.result.is_halted()
+            let deferred = alone.is_some_and(|path| {
+                self.audit_deferrals.deferred.contains_key(path)
+                    || self.audit_deferrals.removed.contains(path)
+            });
+            let node = self.probe_node_work(crate::commands::work::host::ProbeScope::Audit);
+            let withdrawn = self.withdraw_audit_probe(|_, _| false);
+            // The unsent node deferred its whole Work for the run; withdrawn, its hold stands again
+            // and admission decides what else that Work can send.
+            if withdrawn && let Some(work) = node {
+                self.inspection_deferred.remove(&work);
+            }
+            (withdrawn || deferred) && !self.result.is_halted()
         }
 
         /// Begins or continues `scope`'s drain, deciding once per run and drain who takes the
