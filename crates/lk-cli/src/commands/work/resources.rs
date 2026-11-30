@@ -1528,6 +1528,19 @@ pub(super) fn audit_candidate_controlled(
     )
 }
 
+/// What an audit subject reads before its discovery and screening decide anything: its subject,
+/// citations and direct links, with the queries it already recorded. Discovery and screening
+/// only add to that scope (selected owners to its pages, their state to its context).
+#[cfg(unix)]
+pub(super) fn audit_scope_before_selection_controlled(
+    root: &Path,
+    config: &Config,
+    candidate: &lk_graph::audit::AuditCandidate,
+    read: &lk_vault::ReadControl,
+) -> miette::Result<Prepared> {
+    capture_audit_scope_controlled(root, config, candidate, &candidate.linked_pages, None, read)
+}
+
 fn capture_audit_scope_controlled(
     root: &Path,
     config: &Config,

@@ -2754,10 +2754,7 @@ pub(super) fn prepare_audit_controlled(
     Ok(work.plan.id)
 }
 
-/// Whether an audit subject needs bounded Work. The Work `expected()` chose carries the subject
-/// on once it recorded anything beyond its plan (`Work::has_recorded_progress`); a manifest
-/// alone, as `work plan` or preparation before the route was decided again leaves it, carries
-/// nothing. The whole capture and publication judge the stored Work the same way.
+/// Whether an audit subject needs bounded Work.
 pub(super) fn audit_needs_work_controlled(
     session: &lk_vault::MutationSession,
     config: &lk_core::config::Config,
@@ -2768,12 +2765,29 @@ pub(super) fn audit_needs_work_controlled(
     let root = session.root();
     let mut prepared = resources::audit_candidate_controlled(root, config, candidate, read)?;
     let work = expected(root, &mut prepared, config, config_revision)?;
+    audit_needs_work(root, config, config_revision, candidate, prepared, &work)
+}
+
+/// Whether only `work`, the Work `expected()` chose for `prepared`, can assess the subject: it
+/// holds more than one part, or the subject's whole request exceeds its bound. The Work also
+/// carries the subject on once it recorded anything beyond its plan
+/// (`Work::has_recorded_progress`); a manifest alone, as `work plan` or preparation before the
+/// route was decided again leaves it, carries nothing. The whole capture and publication judge
+/// the stored Work the same way.
+fn audit_needs_work(
+    root: &Path,
+    config: &lk_core::config::Config,
+    config_revision: &str,
+    candidate: &lk_graph::audit::AuditCandidate,
+    prepared: Prepared,
+    work: &Work,
+) -> miette::Result<bool> {
     if work.plan.parts.len() > 1 || work.has_recorded_progress(root)? {
         return Ok(true);
     }
     #[cfg(unix)]
     {
-        let subject = audit::capture_prepared(root, config_revision, candidate, prepared, &work)?;
+        let subject = audit::capture_prepared(root, config_revision, candidate, prepared, work)?;
         let request = audit::whole_request(config, &[subject]);
         match request {
             Ok(request) => {
@@ -2802,21 +2816,44 @@ impl AuditProcessingHold {
     }
 }
 
-/// The capacity hold of an undiscovered audit subject whose Work cannot fit its input bound.
-/// Discovery only adds to what that Work reads (selected owners beside the direct links) and to
-/// its context (queries where there were none), so it would stay over its bound and its
-/// discovery call is not spent. The Work is planned in memory under the partition a new Work
-/// takes, reading no stored Work: the one discovery leads to has another identity.
+/// The capacity hold of an audit subject that only its Work's bounded route can assess, once
+/// even the smallest assessment request of that route (`audit::floor`) reaches the input bound,
+/// so that no discovery, screening or inspection is spent on it. `bounded` answers whether only
+/// that route can assess the subject, and is asked only once the floor reaches the bound.
 #[cfg(unix)]
-fn undiscovered_audit_capacity(
+fn audit_floor_hold(
+    work: &Work,
+    prepared: &Prepared,
+    bounded: impl FnOnce() -> miette::Result<bool>,
+) -> miette::Result<Option<AuditProcessingHold>> {
+    let floor = audit::floor(work, prepared)?;
+    if floor < work.max_input_bytes || !bounded()? {
+        return Ok(None);
+    }
+    Ok(Some(AuditProcessingHold::Capacity(format!(
+        "the smallest assessment request this subject's Work can send takes {floor} bytes before any observation, at or above max_input_bytes {}, so none can complete it; no call is spent on it",
+        work.max_input_bytes
+    ))))
+}
+
+/// The capacity hold of an audit subject whose discovery or screening is still to run, when the
+/// Work it reads already cannot fit its input bound or complete under it. Discovery and
+/// screening only add to what that Work reads (selected owners beside the direct links) and to
+/// its context (queries, the screening state), so it would stay over its bound, and a Work of
+/// more than one part would still be the only route, so neither call is spent. The Work is
+/// planned in memory under the partition a new Work takes, reading no stored Work: the one
+/// discovery and screening lead to has another identity.
+#[cfg(unix)]
+fn unselected_audit_capacity(
     root: &Path,
     config: &lk_core::config::Config,
     config_revision: &str,
     candidate: &lk_graph::audit::AuditCandidate,
     read: &lk_vault::ReadControl,
 ) -> miette::Result<Option<AuditProcessingHold>> {
-    let prepared = resources::audit_candidate_controlled(root, config, candidate, read)?
-        .read_as(resources::ContextReading::Semantic)?;
+    let prepared =
+        resources::audit_scope_before_selection_controlled(root, config, candidate, read)?
+            .read_as(resources::ContextReading::Semantic)?;
     match Work::build_partitioned(
         &prepared.resources,
         &prepared.revision(config_revision)?,
@@ -2824,7 +2861,7 @@ fn undiscovered_audit_capacity(
         limits(config)?,
         state::Partition::Inspection,
     ) {
-        Ok(_) => Ok(None),
+        Ok(work) => audit_floor_hold(&work, &prepared, || Ok(work.plan.parts.len() > 1)),
         Err(error) if state::is_input_capacity(&error) => {
             Ok(Some(AuditProcessingHold::Capacity(error.to_string())))
         }
@@ -2857,7 +2894,7 @@ pub(super) fn audit_processing_hold_controlled(
         if let Some(reason) = binding.held(root)? {
             return Ok(Some(AuditProcessingHold::Action(reason)));
         }
-        return undiscovered_audit_capacity(root, config, config_revision, candidate, read);
+        return unselected_audit_capacity(root, config, config_revision, candidate, read);
     }
     if let Some(progress) = candidate
         .discovery
@@ -2915,7 +2952,7 @@ pub(super) fn audit_processing_hold_controlled(
                 }
             }
         }
-        return Ok(None);
+        return unselected_audit_capacity(root, config, config_revision, candidate, read);
     }
     let mut prepared = resources::audit_candidate_controlled(root, config, candidate, read)?;
     let work = match expected(root, &mut prepared, config, config_revision) {
@@ -2937,6 +2974,18 @@ pub(super) fn audit_processing_hold_controlled(
                 };
             }
         }
+    }
+    if let Some(hold) = audit_floor_hold(&work, &prepared, || {
+        audit_needs_work(
+            root,
+            config,
+            config_revision,
+            candidate,
+            prepared.clone(),
+            &work,
+        )
+    })? {
+        return Ok(Some(hold));
     }
     if let Some(reason) =
         audit::processing_hold(root, config_revision, candidate, &prepared, &work)?

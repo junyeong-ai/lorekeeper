@@ -518,11 +518,17 @@ fn native_audit_screening_capacity_spends_no_screening_calls_and_preserves_ready
 #[test]
 fn native_audit_screening_indivisible_capacity_without_batch_cap_advances_ready_peer() {
     let fixture = fixture("codex", 1, "forbid", false, RECORD_BOUNDED_AUDIT);
+    // The peer's whole request exceeds the bound while the smallest bounded assessment request
+    // fits it, so the peer takes its bounded route and that route can complete.
     let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
         "max_input_bytes: 65536, max_result_bytes: 16384",
-        "max_input_bytes: 4096, max_result_bytes: 1024",
+        "max_input_bytes: 5632, max_result_bytes: 1024",
     );
     std::fs::write(&fixture.config, config).unwrap();
+    let peer_page = fixture.root().join("vault/wiki/documents/candidate-00.md");
+    let mut text = std::fs::read_to_string(&peer_page).unwrap();
+    text.push_str(&"The bounded peer evidence continues. ".repeat(40));
+    std::fs::write(&peer_page, text).unwrap();
     let subject = format!(
         "---\ntype: concept\ntitle: {}\n---\n## Synthesis\nA scoped claim.\n\n## Sources\n",
         "Bounded subject scope ".repeat(256),

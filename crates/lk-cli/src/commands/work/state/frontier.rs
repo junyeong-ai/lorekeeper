@@ -196,6 +196,65 @@ impl Work {
         ) && self.context["purpose"]["extraction_scope"]["policy"] != "source-proposals-v1")
     }
 
+    /// The frontier finalizer transport of this Work: `proof` and the observation of each node
+    /// it names, `outputs` in proof order.
+    fn frontier_transport(
+        &self,
+        proof: &FrontierProof,
+        outputs: &[&WorkOutput],
+    ) -> miette::Result<Value> {
+        let observations = proof
+            .nodes
+            .iter()
+            .zip(outputs)
+            .map(|(node, output)| {
+                json!({
+                    "node_id":node.node_id,"result_revision":node.output_revision,"output":output,
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut result = json!({
+            "kind":"finalize-frontier", "work_id":self.plan.id, "root_node":proof.root_node,
+            "max_result_bytes":self.plan.max_result_bytes, "context":self.context,
+            "proof":proof, "result_revision":revision(proof)?, "observations":observations,
+            "evidence":self.evidence_guards(outputs)?,
+        });
+        result["input_revision"] = revision(&result)?.into();
+        Ok(result)
+    }
+
+    /// The smallest completion each bounded route of this Work carries, root then frontier: the
+    /// route's own transport around one observation without content, whose identities are
+    /// placeholders of their real width. Every completion the Work records carries at least
+    /// these fields, so a request built around one is no larger than any request of its route.
+    #[cfg(unix)]
+    pub(in crate::commands::work) fn completion_floors(&self) -> miette::Result<[Value; 2]> {
+        let identity = "0".repeat(64);
+        let output = WorkOutput {
+            work_id: self.plan.id.clone(),
+            node_id: identity.clone(),
+            input_revision: identity.clone(),
+            summary: String::new(),
+            findings: Vec::new(),
+            source_questions: Vec::new(),
+            unresolved: Vec::new(),
+            resolutions: Vec::new(),
+        };
+        let proof = FrontierProof {
+            schema: "work-frontier-v1".into(),
+            work_id: self.plan.id.clone(),
+            root_node: identity.clone(),
+            nodes: vec![FrontierNode {
+                node_id: identity.clone(),
+                output_revision: identity.clone(),
+            }],
+        };
+        Ok([
+            self.root_transport(&identity, &identity, &output)?,
+            self.frontier_transport(&proof, &[&output])?,
+        ])
+    }
+
     pub(in crate::commands::work) fn capture_frontier(
         &self,
         root: &Path,
@@ -282,23 +341,7 @@ impl Work {
                 },
             ));
         }
-        let observations = proof
-            .nodes
-            .iter()
-            .zip(&outputs)
-            .map(|(node, output)| {
-                json!({
-                    "node_id":node.node_id,"result_revision":node.output_revision,"output":output,
-                })
-            })
-            .collect::<Vec<_>>();
-        let mut result = json!({
-            "kind":"finalize-frontier", "work_id":self.plan.id, "root_node":node.id,
-            "max_result_bytes":self.plan.max_result_bytes, "context":self.context,
-            "proof":proof, "result_revision":revision(&proof)?, "observations":observations,
-            "evidence":self.evidence_guards(&outputs)?,
-        });
-        result["input_revision"] = revision(&result)?.into();
+        let result = self.frontier_transport(&proof, &outputs)?;
         let actual_bytes = encoded(&result)?.len();
         if actual_bytes > self.max_input_bytes {
             return Ok(FrontierCapture::Unavailable(

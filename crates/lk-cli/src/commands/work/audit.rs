@@ -95,17 +95,15 @@ fn disclose_context_cards(
     Ok(())
 }
 
-pub(super) fn request(
-    work: &Work,
-    prepared: &Prepared,
-    completed: &Value,
-) -> miette::Result<Value> {
+/// The assessment request for `completed` before its context cards, which take only the room
+/// it leaves.
+fn evidence_request(work: &Work, prepared: &Prepared, completed: &Value) -> miette::Result<Value> {
     if completed["work_id"] != work.plan.id || completed["context"] != prepared.context {
         return Err(miette::miette!(
             "audit finalizer differs from completed Work"
         ));
     }
-    let mut request = json!({
+    Ok(json!({
         "schema":"native-audit-results-v1",
         "subjects":[{"subject_ref":"s0", "work":completed}],
         "max_input_bytes":work.max_input_bytes,
@@ -115,7 +113,26 @@ pub(super) fn request(
         "instructions":audit::instructions(),
         "contracts":audit::contracts()?,
         "contract_revision":contract_revision()?,
-    });
+    }))
+}
+
+/// The smallest assessment request `work` can send for its subject: either route's request
+/// around the smallest completion it carries (`Work::completion_floors`), before context cards.
+pub(super) fn floor(work: &Work, prepared: &Prepared) -> miette::Result<usize> {
+    work.completion_floors()?
+        .iter()
+        .try_fold(usize::MAX, |floor, completed| {
+            let request = evidence_request(work, prepared, completed)?;
+            Ok(floor.min(serde_json::to_vec(&request).into_diagnostic()?.len()))
+        })
+}
+
+pub(super) fn request(
+    work: &Work,
+    prepared: &Prepared,
+    completed: &Value,
+) -> miette::Result<Value> {
+    let mut request = evidence_request(work, prepared, completed)?;
     disclose_context_cards(
         &mut request,
         0,

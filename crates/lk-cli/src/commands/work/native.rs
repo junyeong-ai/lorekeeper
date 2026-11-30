@@ -766,9 +766,9 @@ pub(in crate::commands) fn finalizer_floor(
 }
 
 /// The smallest finalizer request a bounded knowledge Work can send: each route's request built
-/// as that route builds it around an observation holding only the Work's context, which every
-/// completion of the Work carries, and no evidence or roster disclosure, which only add to it.
-/// `None` for a Work that finalizes through no bounded route.
+/// as that route builds it around the smallest completion it carries (`Work::completion_floors`),
+/// without roster disclosure, which only adds to it. `None` for a Work that finalizes through no
+/// bounded route.
 pub(super) fn bounded_floor(
     config: &Config,
     task: &QueueTask,
@@ -779,12 +779,12 @@ pub(super) fn bounded_floor(
     if !finalizes_knowledge(work)? {
         return Ok(None);
     }
+    let [root, frontier] = work.completion_floors()?;
     let mut floor = usize::MAX;
-    for route in [BoundedRoute::Root, BoundedRoute::Frontier] {
-        let view = FinalizationView {
-            observation: json!({"context":work.context, "evidence_resources":[]}),
-            resources: work.inspection_guards()?,
-        };
+    for (route, completion) in [
+        (BoundedRoute::Root, root),
+        (BoundedRoute::Frontier, frontier),
+    ] {
         let request = bounded_request(
             config,
             task,
@@ -793,7 +793,7 @@ pub(super) fn bounded_floor(
             roster,
             &work.plan.subject_revision,
             route,
-            view,
+            FinalizationView::build(work, &completion)?,
         )?;
         floor = floor.min(serde_json::to_vec(&request).into_diagnostic()?.len());
     }
@@ -1219,11 +1219,24 @@ mod tests {
         for request in [&root, &frontier_request] {
             assert_eq!(request["rss_evidence_bindings"], expected);
             assert!(!serde_json::to_string(request).unwrap().contains(text));
-            assert!(
-                floor < serde_json::to_vec(request).unwrap().len(),
-                "even a minimal observation's request lies above the floor"
-            );
         }
+        let [mut observed, _] = work.completion_floors().unwrap();
+        observed["output"]["summary"] = "Source finding".into();
+        let observed = bounded_request(
+            &config(),
+            &task,
+            &work,
+            &super::super::generation::Owners::default(),
+            None,
+            &work.plan.subject_revision,
+            BoundedRoute::Root,
+            FinalizationView::build(&work, &observed).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            floor < serde_json::to_vec(&observed).unwrap().len(),
+            "even a one-sentence observation's request lies above the floor"
+        );
         assert_eq!(canonical_observation(&root, "completed"), completed);
         assert_eq!(
             canonical_observation(&frontier_request, "frontier"),

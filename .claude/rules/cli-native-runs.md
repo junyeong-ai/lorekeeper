@@ -389,5 +389,11 @@ paths:
   and again before persisting a scope expanded by discovery/repair. Admission also plans
   an undiscovered subject's Work: discovery only adds selected owners to what it reads and
   queries to its context, so a Work over its input bound before discovery stays over it
-  after. A typed capacity refusal defers that subject without a paid call or a durable
-  semantic action.
+  after. A subject only its Work's bounded route can assess (more than one part, recorded
+  progress, or a whole request over the bound) whose smallest assessment request, built
+  around the smallest completion that route carries (`audit::floor`), reaches the bound can
+  never be assessed: it is refused before its discovery, screening or inspections. While its
+  discovery or screening is still to run, the Work it reads already (subject, citations,
+  direct links) decides, refused once it holds more than one part, since both only add to it.
+  A typed capacity refusal defers that subject without a paid call or a durable semantic
+  action.

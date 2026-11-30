@@ -1793,17 +1793,7 @@ impl Work {
             .current
             .get(&node.id)
             .ok_or_else(|| fail("work reduction is incomplete"))?;
-        let mut result = json!({
-            "kind": "finalize", "work_id": self.plan.id, "node_id": node.id,
-            "max_result_bytes": self.plan.max_result_bytes,
-            "context": self.context, "result_revision": output.output_revision,
-            "output": output.output, "evidence": self.evidence_guards(&[&output.output])?,
-        });
-        let input_revision = revision(&result)?;
-        result
-            .as_object_mut()
-            .expect("result object")
-            .insert("input_revision".into(), input_revision.into());
+        let result = self.root_transport(&node.id, &output.output_revision, &output.output)?;
         let actual_bytes = encoded(&result)?.len();
         if actual_bytes > self.max_input_bytes {
             return Err(InputCapacity {
@@ -1812,6 +1802,24 @@ impl Work {
             }
             .into());
         }
+        Ok(result)
+    }
+
+    /// The root finalizer transport of this Work: its root observation `output`, recorded for
+    /// node `node_id` as `output_revision`.
+    fn root_transport(
+        &self,
+        node_id: &str,
+        output_revision: &str,
+        output: &WorkOutput,
+    ) -> miette::Result<Value> {
+        let mut result = json!({
+            "kind": "finalize", "work_id": self.plan.id, "node_id": node_id,
+            "max_result_bytes": self.plan.max_result_bytes,
+            "context": self.context, "result_revision": output_revision,
+            "output": output, "evidence": self.evidence_guards(&[output])?,
+        });
+        result["input_revision"] = revision(&result)?.into();
         Ok(result)
     }
 
@@ -4478,6 +4486,36 @@ mod tests {
         plan.publish_expected(session.root(), path, prior, encoded(result).unwrap())
             .unwrap();
         session.apply(plan).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_completion_floor_carries_every_field_and_no_more_than_any_completion_of_its_route() {
+        let root = tempfile::tempdir().unwrap();
+        let session = MutationSession::acquire(root.path()).unwrap();
+        let (work, source) = frontier_fixture(&session);
+        let [root_floor, frontier_floor] = work.completion_floors().unwrap();
+        let shape = |value: &Value| {
+            value
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let bytes = |value: &Value| encoded(value).unwrap().len();
+        inspect_frontier(&work, &session, &source);
+        let frontier = work
+            .capture_frontier(root.path(), &source)
+            .unwrap()
+            .into_completion()
+            .unwrap();
+        assert_eq!(shape(&frontier_floor), shape(frontier.result()));
+        assert!(bytes(&frontier_floor) < bytes(frontier.result()));
+        finish(&work, &session, &source);
+        let completed = work.result(root.path(), &source).unwrap();
+        assert_eq!(shape(&root_floor), shape(&completed));
+        assert!(bytes(&root_floor) < bytes(&completed));
     }
 
     #[test]
