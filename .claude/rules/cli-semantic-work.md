@@ -206,7 +206,7 @@ paths:
   their place once that finalization is admissible as its finalization step prepares it
   (`work::is_frontier_admissible`), after its inspections or after any reduction: the wave
   switches its targets to that finalization as a complete root switches to its own, without
-  planning the queue again. A released probe's Work sends its exact held node instead.
+  planning the queue again. A Work whose node a released probe holds sends that node instead.
   An audit assesses its frontier in place of its root (`work::audit_frontier_step`), in its
   own step and outside evidence waves. Any hold on that exact assessment request, a semantic
   action or an operational hold (an unusable reply, a host failure), leaves the Work to reduce

@@ -1,7 +1,7 @@
 use super::*;
-use crate::commands::work::host::{HoldIdentity, HostAnswers};
 #[cfg(unix)]
-use crate::commands::work::host::{HoldScope, PendingHold, Standing};
+use crate::commands::work::host::{HeldRequest, HoldScope, PendingHold, Standing};
+use crate::commands::work::host::{HoldIdentity, HostAnswers};
 
 const SCHEMA: &str = "screening-rejections-v1";
 
@@ -239,6 +239,7 @@ pub(in crate::commands::work) fn pending_holds(root: &Path) -> miette::Result<Ve
                     cache_hash: rejections.cache_hash.clone(),
                 },
                 host: hold.failure.host().cloned(),
+                request: HeldRequest::Screening,
             });
         }
     }

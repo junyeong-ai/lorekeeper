@@ -180,9 +180,17 @@ pub(super) fn assessment_binding(
     };
     let completion = completed
         .map(|completed| {
-            completed["result_revision"]
-                .as_str()
-                .ok_or_else(|| miette::miette!("completed Work names no result revision"))
+            match (
+                completed["work_id"].as_str(),
+                completed["result_revision"].as_str(),
+            ) {
+                (Some(work_id), Some(revision)) => {
+                    Ok(super::preparation::BoundedCompletion { work_id, revision })
+                }
+                _ => Err(miette::miette!(
+                    "completed Work names no Work or result revision"
+                )),
+            }
         })
         .transpose()?;
     super::preparation::Binding::audit_assessment(

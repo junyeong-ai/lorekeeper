@@ -7,7 +7,7 @@ use miette::IntoDiagnostic;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::super::host::{HoldIdentity, HoldScope, HostAnswers, PendingHold};
+use super::super::host::{HeldRequest, HoldIdentity, HoldScope, HostAnswers, PendingHold};
 use super::super::state::InvocationFailure;
 use super::super::{Subject, Work};
 
@@ -350,6 +350,12 @@ pub(in crate::commands::work) fn pending_holds(root: &Path) -> miette::Result<Ve
                     cache_hash: receipt.cache_hash.clone(),
                 },
                 host: failure.host().cloned(),
+                request: match &receipt.input {
+                    Input::Selected => HeldRequest::Selected,
+                    Input::Work { work_id, .. } => HeldRequest::Finalization {
+                        work_id: work_id.clone(),
+                    },
+                },
             });
         }
     }

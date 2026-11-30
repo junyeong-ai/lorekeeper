@@ -3198,7 +3198,7 @@ pub(super) enum EvidenceTurn {
 
 /// The ready evidence of queue Works. A Work whose ready requests are all reductions takes
 /// its frontier finalization instead once that is admissible, after its inspections or after
-/// any reduction, except `probe_work`, whose released probe is sent as is.
+/// any reduction, except `probe_work`, whose node a released probe holds and sends.
 #[cfg(unix)]
 pub(super) fn prepare_inspections_batch(
     session: &lk_vault::MutationSession,

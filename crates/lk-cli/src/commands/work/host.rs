@@ -305,6 +305,32 @@ pub(in crate::commands) struct PendingHold {
     pub scope: HoldScope,
     /// The host that ended the failed request, if it was recorded.
     pub host: Option<HostEnd>,
+    pub request: HeldRequest,
+}
+
+/// The request a pending hold keeps back, as its drain plans requests: a probe's turn is
+/// spent only when the plan sends this request.
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::commands) enum HeldRequest {
+    /// An inspection or reduction of a Work.
+    Node { work_id: String },
+    /// A Work's bounded finalizer: a queue result or an audit assessment. Every changed
+    /// observation of that Work supersedes its hold (`plan_supersede`), so a standing hold read
+    /// the Work's current completion and the Work names the request.
+    Finalization { work_id: String },
+    /// A queue task's selected whole-input result.
+    Selected,
+    /// A queue task's candidate screening packet.
+    Screening,
+    /// A queue task's extraction discovery.
+    Discovery,
+    /// A queue task's whole-input section.
+    Section,
+    /// An audit subject's discovery, screening or whole assessment, sent at that stage.
+    Subject {
+        stage: lk_core::execution::ExecutionStage,
+    },
 }
 
 #[cfg(unix)]
@@ -585,11 +611,11 @@ pub(in crate::commands) fn store_entries(
     Ok(paths)
 }
 
-/// Plans the removal of the queue finalizer hold that a changed observation of `work`
-/// supersedes: the task's generation receipt bound to this Work, whose request read a
-/// completion the Work has moved past (a reduction replaced the frontier it read), so no route
-/// sends it again and a probe never releases it. An audit subject's assessment attempt names
-/// only its subject, which another configuration's Work shares, so its publication retires it.
+/// Plans the removal of the finalizer hold that a changed observation of `work` supersedes:
+/// the queue task's generation receipt or the audit subject's bounded assessment attempt bound
+/// to this Work, whose request read a completion the Work has moved past (a reduction replaced
+/// the frontier it read), so no route sends it again and a probe never releases it. A hold
+/// another configuration's Work, or a whole assessment, left stays.
 #[cfg(unix)]
 pub(in crate::commands) fn plan_supersede(
     root: &Path,
@@ -608,7 +634,9 @@ pub(in crate::commands) fn plan_supersede(
             &work.plan.id,
             plan,
         ),
-        super::Subject::Audit { .. } => Ok(()),
+        super::Subject::Audit { path, .. } => {
+            super::preparation::plan_supersede(root, &path, &work.plan.id, plan)
+        }
     }
 }
 
@@ -821,6 +849,9 @@ mod tests {
                     subject_revision: "0".repeat(32),
                 },
                 host: host("synthesis", seconds),
+                request: HeldRequest::Finalization {
+                    work_id: "w".repeat(64),
+                },
             }]
         };
         assert_eq!(
@@ -918,6 +949,9 @@ mod tests {
                 subject_revision: subject_revision.into(),
             },
             host: host(profile, seconds),
+            request: HeldRequest::Node {
+                work_id: "w".repeat(64),
+            },
         };
         let candidates = |answers: &HostAnswers, scope, invoked: &InvokedHosts| {
             let holds = vec![

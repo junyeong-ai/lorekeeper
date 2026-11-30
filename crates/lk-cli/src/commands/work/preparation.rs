@@ -7,7 +7,10 @@ use miette::IntoDiagnostic;
 use serde::{Deserialize, Serialize};
 
 #[cfg(unix)]
-use super::host::{HoldIdentity, HoldScope, HostAnswers, PendingHold};
+use lk_core::execution::ExecutionStage;
+
+#[cfg(unix)]
+use super::host::{HeldRequest, HoldIdentity, HoldScope, HostAnswers, PendingHold};
 
 const QUEUE_DIRECTORY: &str = ".lorekeeper/queue/preparation-attempts";
 const AUDIT_DIRECTORY: &str = ".lorekeeper/audit-preparation-attempts";
@@ -109,6 +112,10 @@ struct Receipt {
     subject_revision: String,
     input_revision: String,
     contract_revision: String,
+    /// The Work whose completion a bounded assessment read; a whole assessment and every other
+    /// stage read none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    work_id: Option<String>,
     disposition: Disposition,
 }
 
@@ -169,11 +176,30 @@ pub(in crate::commands) fn pending_holds(root: &Path) -> miette::Result<Vec<Pend
                     subject_revision: receipt.subject_revision.clone(),
                 },
             };
+            let request = match &receipt.key {
+                Key::ExtractionDiscovery { .. } => HeldRequest::Discovery,
+                Key::WholeSection { .. } => HeldRequest::Section,
+                Key::AuditDiscovery { .. } => HeldRequest::Subject {
+                    stage: ExecutionStage::Discovery,
+                },
+                Key::AuditScreening { .. } => HeldRequest::Subject {
+                    stage: ExecutionStage::Screening,
+                },
+                Key::AuditAssessment { .. } => match &receipt.work_id {
+                    Some(work_id) => HeldRequest::Finalization {
+                        work_id: work_id.clone(),
+                    },
+                    None => HeldRequest::Subject {
+                        stage: ExecutionStage::Audit,
+                    },
+                },
+            };
             holds.push(PendingHold {
                 identity: receipt.host_identity(),
                 engine: Some(failure.engine()),
                 scope,
                 host: failure.host().cloned(),
+                request,
             });
         }
     }
@@ -222,6 +248,9 @@ fn read(root: &Path, path: &Path) -> miette::Result<Option<(String, Receipt)>> {
         || !revision(&receipt.subject_revision, 64)
         || !revision(&receipt.input_revision, 64)
         || !revision(&receipt.contract_revision, 64)
+        || receipt.work_id.as_ref().is_some_and(|work_id| {
+            !matches!(receipt.key, Key::AuditAssessment { .. }) || !revision(work_id, 64)
+        })
     {
         return Err(miette::miette!(
             "invalid preparation attempt identity or scope"
@@ -249,6 +278,13 @@ fn read(root: &Path, path: &Path) -> miette::Result<Option<(String, Receipt)>> {
     Ok(Some((raw, receipt)))
 }
 
+/// The completion a bounded assessment reads: the Work and its `result_revision`.
+#[cfg(unix)]
+pub(in crate::commands) struct BoundedCompletion<'a> {
+    pub work_id: &'a str,
+    pub revision: &'a str,
+}
+
 #[cfg(unix)]
 pub(in crate::commands) struct Binding {
     key: Key,
@@ -256,6 +292,7 @@ pub(in crate::commands) struct Binding {
     subject_revision: String,
     input_revision: String,
     contract_revision: String,
+    work_id: Option<String>,
 }
 
 #[cfg(unix)]
@@ -314,28 +351,32 @@ impl Binding {
 
     /// A tool-enabled whole or bounded assessment of one audit subject, bound to its
     /// semantic context so that assessment-rule changes alone keep the hold. A bounded one also
-    /// binds the `completion` it reads (its reduced root or frontier proof), so observations
-    /// recorded since are a fresh judgment.
+    /// binds the completion it reads (its reduced root or frontier proof), so observations
+    /// recorded since are a fresh judgment, and names the Work that completion belongs to, whose
+    /// changed observation supersedes it (`plan_supersede`).
     pub fn audit_assessment(
         path: &str,
         subject_revision: &str,
         context_revision: &str,
-        completion: Option<&str>,
+        completion: Option<BoundedCompletion<'_>>,
         request: &serde_json::Value,
         schema: &serde_json::Value,
     ) -> miette::Result<Self> {
         let mut input = serde_json::json!({"path":path,"context_revision":context_revision});
-        if let Some(completion) = completion {
-            input["completion"] = completion.into();
+        if let Some(completion) = &completion {
+            input["completion"] = completion.revision.into();
         }
-        Self::build(
-            Key::AuditAssessment { path: path.into() },
-            path.into(),
-            subject_revision.into(),
-            &input,
-            request,
-            schema,
-        )
+        Ok(Self {
+            work_id: completion.map(|completion| completion.work_id.to_owned()),
+            ..Self::build(
+                Key::AuditAssessment { path: path.into() },
+                path.into(),
+                subject_revision.into(),
+                &input,
+                request,
+                schema,
+            )?
+        })
     }
 
     pub fn build(
@@ -357,6 +398,7 @@ impl Binding {
             subject_revision,
             input_revision: digest(input)?,
             contract_revision: digest(&serde_json::json!({"request":request,"schema":schema}))?,
+            work_id: None,
         })
     }
 
@@ -428,6 +470,7 @@ impl Binding {
             subject_revision: self.subject_revision.clone(),
             input_revision: self.input_revision.clone(),
             contract_revision: self.contract_revision.clone(),
+            work_id: self.work_id.clone(),
             disposition,
         })
         .into_diagnostic()?;
@@ -458,6 +501,26 @@ pub(in crate::commands) fn plan_retire(
     let path = key.path();
     if let Some((raw, _)) = read(root, &path)? {
         plan.remove(path, raw);
+    }
+    Ok(())
+}
+
+/// Plans the removal of the bounded assessment attempt that a changed observation of the Work
+/// `work_id` supersedes: its request read a completion the Work has moved past, so no route
+/// sends it again. Another configuration's Work of the same subject, and a whole assessment,
+/// keep theirs.
+#[cfg(unix)]
+pub(in crate::commands) fn plan_supersede(
+    root: &Path,
+    path: &str,
+    work_id: &str,
+    plan: &mut MutationPlan,
+) -> miette::Result<()> {
+    let key = Key::AuditAssessment { path: path.into() };
+    if let Some((raw, receipt)) = read(root, &key.path())?
+        && receipt.work_id.as_deref() == Some(work_id)
+    {
+        plan.remove(key.path(), raw);
     }
     Ok(())
 }

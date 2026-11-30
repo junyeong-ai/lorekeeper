@@ -1,7 +1,7 @@
 use super::*;
-use crate::commands::work::host::{HoldIdentity, HostAnswers};
 #[cfg(unix)]
-use crate::commands::work::host::{HoldScope, PendingHold};
+use crate::commands::work::host::{HeldRequest, HoldScope, PendingHold};
+use crate::commands::work::host::{HoldIdentity, HostAnswers};
 
 /// The most session timeouts a record written before timeouts became unanswered failures
 /// could count.
@@ -467,6 +467,9 @@ pub(in crate::commands) fn pending_holds(root: &Path) -> miette::Result<Vec<Pend
                 engine,
                 scope: scope.clone(),
                 host,
+                request: HeldRequest::Node {
+                    work_id: work_id.into(),
+                },
             });
         }
     }

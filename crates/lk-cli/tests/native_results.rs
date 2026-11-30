@@ -396,6 +396,86 @@ fn a_probe_passes_over_holds_that_cannot_run_to_a_reachable_hold_in_the_same_run
     assert!(probes[2].contains(&reachable.task_id), "{report}");
 }
 
+/// A changed input bound plans a held finalizer's task under a new Work, whose first request is
+/// an inspection on another profile. The recovery turn passes that stale hold over and probes
+/// the next hold of the failed host, rather than spending its one call on the new inspection.
+#[test]
+fn a_recovery_turn_passes_over_a_hold_whose_work_was_planned_anew_to_one_it_can_send() {
+    let fixture = Fixture::new("codex");
+    fixture.route_synthesis();
+    let (replanned, _, _) =
+        fixture.build_paid_frontier(lk_queue::TaskKind::SynthesizeConcept, 6, 180);
+    let calls = |count: usize| {
+        let config = std::fs::read_to_string(&fixture.config).unwrap();
+        let start = config.find("max_calls: ").unwrap();
+        let end = start + config[start..].find(',').unwrap();
+        std::fs::write(
+            &fixture.config,
+            format!("{}max_calls: {count}{}", &config[..start], &config[end..]),
+        )
+        .unwrap();
+    };
+    calls(1);
+    std::fs::write(fixture.root().join("mode"), "host-exit-synthesizer").unwrap();
+    fixture.run();
+    // The new bound cuts the source into other parts, so the Work planned under it reuses no
+    // observation and starts with inspections on the primary profile.
+    let config = std::fs::read_to_string(&fixture.config).unwrap();
+    std::fs::write(
+        &fixture.config,
+        config
+            .replace("max_input_bytes: 262144", "max_input_bytes: 70000")
+            .replace("max_result_bytes: 32768", "max_result_bytes: 16384")
+            .replace(
+                "extraction_context:",
+                "max_consecutive_calls: 1, extraction_context:",
+            ),
+    )
+    .unwrap();
+    let (held, _) = fixture.add("held", lk_queue::TaskKind::SynthesizeConcept, false);
+    calls(2);
+    fixture.run();
+    let receipts = fixture
+        .root()
+        .join("vault/.lorekeeper/queue/generation-rejections");
+    assert_eq!(
+        std::fs::read_dir(&receipts).unwrap().count(),
+        2,
+        "the old Work's frontier and then the selected synthesis are held on the failed profile"
+    );
+
+    std::fs::write(fixture.root().join("mode"), "complete").unwrap();
+    calls(1);
+    let before = fixture.calls();
+    let report = fixture.run();
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(fixture.calls(), before + 1, "{report}");
+    let sent: Value = serde_json::from_str(
+        std::fs::read_to_string(fixture.root().join("calls.jsonl"))
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        sent["schema"], "native-selected-results-v4",
+        "the recovery turn probes the failed profile: {report}"
+    );
+    assert!(fixture.done(&held), "{report}");
+    assert!(!fixture.done(&replanned), "{report}");
+    let probes = report["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|stage| stage["name"] == "host probe")
+        .map(|stage| stage["detail"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(probes.len(), 2, "{report}");
+    assert!(probes[0].contains(&replanned.task_id), "{report}");
+    assert!(probes[1].contains(&held.task_id), "{report}");
+}
+
 #[test]
 fn a_task_retired_while_its_finalizer_failed_is_prepared_afresh_not_fatal() {
     let fixture = Fixture::new("codex");

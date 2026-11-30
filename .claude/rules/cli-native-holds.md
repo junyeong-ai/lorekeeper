@@ -70,12 +70,19 @@ paths:
   candidates wait, the ledger records that recovery is owed (`recovery_due`), and the next
   run of that drain releases a probe first, plans its target first and alone (never batched
   with another target) and sends it before other work; any release pays the debt. A released
-  probe that planning leaves out, because its target is no longer current work, waits on an
-  unfinished dependency or falls outside the drain's admission scope, is withdrawn and the
-  next oldest released in the same run. A probe is sent exactly: when its hold is one of a
-  Work's ready nodes, admission and request preparation take that node alone, so held
-  siblings neither block the Work nor are sent beside it; they release by the ordinary
-  answered-after-failure rule. Each side therefore waits at most one run, even at one call
+  probe whose plan does not send its held request is withdrawn and the next oldest released in
+  the same run: its target is no longer current work, waits on an unfinished dependency or
+  falls outside the drain's admission scope, or the plan sends another request in its place
+  (another Work's, once a changed configuration planned the target anew, or an audit subject's
+  discovery or screening that must come first). Each hold names the request it keeps back
+  (`host::HeldRequest`: a Work's node, a Work's bounded finalizer, a task's selected,
+  screening, discovery or section request, an audit subject's stage), so a recovery turn is
+  never spent on a call that does not retry it. The probe goes to whichever profile the run
+  routes its request's stage to, so a hold of a profile no configuration uses any more is still
+  retried. A probe is sent exactly: when
+  its hold is one of a Work's ready nodes, admission and request preparation take that node
+  alone, so held siblings neither block the Work nor are sent beside it; they release by the
+  ordinary answered-after-failure rule. Each side therefore waits at most one run, even at one call
   per run. While the probe's host has given no outcome in the run, waves send one call at a
   time; a probe an earlier run released counts as this run's probe, since that run may have
   stopped before sending it, while its hold still stands released: the same request, failed
@@ -90,13 +97,15 @@ paths:
   subject in the same mutation, whatever input or profile failed it and whether `wiki
   audit-discover`/`wiki audit-record` or a native run publishes it (the shared
   `commands::audit` recording owners retire it), and a drain choosing its next probe skips
-  candidates no longer pending. A changed observation of a queue Work (its output or
-  refinement, not provenance alone) supersedes the generation receipt bound to that Work
-  (`host::plan_supersede`): the same mutation removes it, since its request read a completion
-  the Work moved past, so a probe never releases a request no route sends again. An audit
-  assessment attempt names only its subject, which another configuration's Work shares, so
-  publication retires it. A probe that fails without an answer renews its failure time
-  and stays pending, so an outage costs at most one unanswered call per host per run and
+  candidates no longer pending. A changed observation of a Work (its output or refinement, not
+  provenance alone) supersedes the finalizer hold bound to that Work (`host::plan_supersede`):
+  a queue task's generation receipt, or an audit subject's bounded assessment attempt, which
+  names its Work beside its subject. The same mutation removes it, since its request read a
+  completion the Work moved past, so a probe never releases a request no route sends again;
+  the hold another configuration's Work of the subject left, and a whole assessment's, stay,
+  and the Work therefore names a standing finalizer hold's request. A probe that fails without
+  an answer renews its failure time and stays pending, so an outage costs at most one
+  unanswered call per host per run and
   exhausts nothing. The renewed failure counts its consecutive failed probes
   (`HostEnd.probe_failures`), and the hold is a probe candidate again only 5 minutes ×
   2^(n−1) after that failure, at most 24 hours (`work::host::probe_backoff`), so a request

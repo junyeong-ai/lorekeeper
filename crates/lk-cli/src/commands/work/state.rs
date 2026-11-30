@@ -2468,6 +2468,76 @@ mod tests {
     }
 
     #[test]
+    fn a_changed_observation_supersedes_only_the_assessment_attempt_its_work_left() {
+        use super::super::preparation::{Binding, BoundedCompletion, Disposition};
+        let root = tempfile::tempdir().unwrap();
+        let session = MutationSession::acquire(root.path()).unwrap();
+        let source = resources();
+        let path = "wiki/concepts/subject.md";
+        let subject = super::super::resources::Subject::Audit {
+            path: path.into(),
+            file_revision: "d".repeat(64),
+            input_revision: "e".repeat(64),
+        };
+        let audit = json!({"subject": subject, "purpose": {"kind": "synthesis", "locale": "ko"}, "output_contract": "synthesis"});
+        let work = Work::create(&session, &source, "subject", audit, limits()).unwrap();
+        let node = work.progress(root.path(), &source).unwrap().ready[0].clone();
+        let output = draft(&work, root.path(), &node, &source);
+        work.record(&session, output.clone(), &source).unwrap();
+        let attempts = root.path().join(".lorekeeper/audit-preparation-attempts");
+        let mut revision = 0;
+        let mut hold = |work_id: Option<&str>| {
+            revision += 1;
+            let binding = Binding::audit_assessment(
+                path,
+                &"d".repeat(64),
+                &format!("context-{revision}"),
+                work_id.map(|work_id| BoundedCompletion {
+                    work_id,
+                    revision: "f",
+                }),
+                &json!({}),
+                &json!({}),
+            )
+            .unwrap();
+            let failure = InvocationFailure::Exited {
+                engine: lk_core::execution::AgentEngine::Codex,
+                code: 7,
+                host: None,
+            };
+            session
+                .apply(
+                    binding
+                        .plan_record(root.path(), Disposition::invocation_failed(failure))
+                        .unwrap(),
+                )
+                .unwrap();
+        };
+        let held = || std::fs::read_dir(&attempts).unwrap().count();
+        let mut revised = output;
+        for bound in [Some("0".repeat(64)), None] {
+            hold(bound.as_deref());
+            revised.summary = format!("{} Again.", revised.summary);
+            work.record(&session, revised.clone(), &source).unwrap();
+            assert_eq!(
+                held(),
+                1,
+                "another Work's assessment and a whole one keep their holds"
+            );
+        }
+        hold(Some(&work.plan.id));
+        work.record(&session, revised.clone(), &source).unwrap();
+        assert_eq!(held(), 1, "an unchanged observation keeps the held request");
+        revised.summary = format!("{} Revised.", revised.summary);
+        work.record(&session, revised, &source).unwrap();
+        assert_eq!(
+            held(),
+            0,
+            "a changed observation of its Work moves the completion it read"
+        );
+    }
+
+    #[test]
     fn a_manifest_alone_records_no_progress_and_any_other_record_does() {
         let root = tempfile::tempdir().unwrap();
         let session = MutationSession::acquire(root.path()).unwrap();
