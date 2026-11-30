@@ -212,8 +212,8 @@ paths:
   switches its targets to that finalization as a complete root switches to its own, without
   planning the queue again. A Work whose node a released probe holds sends that node instead.
   An audit assesses its frontier in place of its root (`work::audit_frontier_step`), in its
-  own step and outside evidence waves; a Work whose node a released probe holds sends that node
-  instead, unless it already sealed an assessment. Any hold on that exact assessment request, a semantic
+  own step and outside evidence waves; a ready reduction a released probe holds is sent instead,
+  unless the Work already sealed an assessment. Any hold on that exact assessment request, a semantic
   action or an operational hold (an unusable reply, a host failure), leaves the Work to reduce
   as planned, as for a queue frontier: a reduction may settle what it needed, and the root it
   reaches is a fresh request. A completion that is gone when a reply returns (a writer

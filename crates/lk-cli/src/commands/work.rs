@@ -3124,14 +3124,14 @@ pub(super) enum NativeStep {
 }
 
 /// The step `id` takes next. An audit Work takes its admissible frontier's assessment in place
-/// of its reductions, except `probe_work`, whose node a released probe holds and sends.
+/// of its reductions, except when the next one is the request a released probe holds (`probed`).
 #[cfg(unix)]
 pub(super) fn prepare_native_step(
     session: &lk_vault::MutationSession,
     config: &lk_core::config::Config,
     config_revision: &str,
     id: &str,
-    probe_work: Option<&str>,
+    probed: Option<&host::HoldIdentity>,
     read: &lk_vault::ReadControl,
 ) -> miette::Result<NativeStep> {
     let started_at = std::time::Instant::now();
@@ -3152,7 +3152,11 @@ pub(super) fn prepare_native_step(
                 config_revision,
                 &work,
                 &prepared,
-                probe_work == Some(id),
+                matches!(
+                    (probed, &request),
+                    (Some(host::HoldIdentity::Inspection { work_id, node_id }), Some(request))
+                        if work_id == id && request["node_id"] == node_id.as_str()
+                ),
             )?
         {
             checkpoint.preparation_duration_ms += preparation_duration_ms;
@@ -8321,19 +8325,30 @@ mod tests {
             };
             assert!(result.kind == state::CompletionKind::Frontier);
             assert_eq!(result.completed["kind"], "finalize-frontier");
-            // A released probe of one of its nodes is sent instead, never the assessment.
-            assert!(matches!(
+            // A released probe of the reduction it would send next is sent instead, never the
+            // assessment; a probe of a node that is not ready leaves the assessment to go.
+            let step = |node: &str| {
                 prepare_native_step(
                     &session,
                     &config,
                     &revision,
                     &work.plan.id,
-                    Some(&work.plan.id),
+                    Some(&host::HoldIdentity::Inspection {
+                        work_id: work.plan.id.clone(),
+                        node_id: node.into(),
+                    }),
                     &lk_vault::ReadControl::default(),
                 )
-                .unwrap(),
+                .unwrap()
+            };
+            assert!(matches!(
+                step(&status.ready[0]),
                 NativeStep::Inspection { request: Some(request), .. }
                     if request["kind"] == "reduce"
+            ));
+            assert!(matches!(
+                step(&work.plan.parts[0].id),
+                NativeStep::Finalization { .. }
             ));
         }
         let closure = work.closure(&root, &prepared.resources).unwrap();

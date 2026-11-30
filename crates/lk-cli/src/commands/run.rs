@@ -5089,13 +5089,16 @@ mod native {
                 return WorkStep::Failed;
             }
             let started_at = Instant::now();
-            let probe_work = self.probe_node_work(crate::commands::work::host::ProbeScope::Audit);
+            let probed = self
+                .unsent_probe(crate::commands::work::host::ProbeScope::Audit)
+                .and_then(|probe| probe.released.as_ref())
+                .map(|hold| hold.identity.clone());
             let prepared = crate::commands::work::prepare_native_step(
                 &session,
                 &self.config,
                 &self.config_revision,
                 id,
-                probe_work.as_deref(),
+                probed.as_ref(),
                 self.supervisor.read_control(),
             );
             drop(session);
