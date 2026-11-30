@@ -1910,6 +1910,7 @@ impl Work {
         });
         // The completion a finalizer reads changes with an observation or its refinement, never
         // with provenance alone.
+        #[cfg(unix)]
         let moves_completion = evaluated.current.get(&node.id).is_none_or(|prior| {
             prior.output != stored.output || prior.refinement != stored.refinement
         });
