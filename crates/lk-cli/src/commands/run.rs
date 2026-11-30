@@ -1517,6 +1517,14 @@ mod native {
             true
         }
 
+        /// Whether an audit batch whose planning left no subject has others to plan: its released
+        /// probe was withdrawn for the next candidate, or its admission was `focused` on one that
+        /// sent its request or that a writer settled, and never reached the ordinary subjects.
+        fn is_emptied_audit_replanned(&mut self, focused: bool) -> bool {
+            let withdrawn = self.withdraw_audit_probe(|_, _| false);
+            (withdrawn || focused) && !self.result.is_halted()
+        }
+
         /// Decides, once per run and drain, who takes the first turn. When the previous run
         /// gave it to ordinary work while probes waited, a probe is released now and sent
         /// first; otherwise ordinary work goes first and, if probes wait, recovery is owed the
@@ -8604,6 +8612,9 @@ mod native {
                 return false;
             }
             self.take_recovery_turn(crate::commands::work::host::ProbeScope::Audit);
+            let focused = self
+                .probe_target(crate::commands::work::host::ProbeScope::Audit)
+                .is_some();
             let mut plan = match self.admit_audit().await {
                 Ok(plan) => plan,
                 Err(_) if self.result.is_halted() || self.result.cancelled => return false,
@@ -8721,11 +8732,8 @@ mod native {
                 );
             }
             if plan.candidates.is_empty() {
-                // A focused probe whose subject a writer removed or changed while its discovery
-                // or screening was planned passes its turn to the next candidate, or with none
-                // left to the ordinary subjects.
-                if self.withdraw_audit_probe(|_, _| false) {
-                    return !self.result.is_halted();
+                if self.is_emptied_audit_replanned(focused) {
+                    return true;
                 }
                 if selected_deferred == 0 {
                     self.result.audit = Some(Vec::new());
@@ -8803,14 +8811,14 @@ mod native {
                         break bounded;
                     };
                     if remaining.is_empty() {
-                        return self.withdraw_audit_probe(|_, _| false) && !self.result.is_halted();
+                        return self.is_emptied_audit_replanned(focused);
                     }
                     let Some(fresh) = self.replan_audit(&remaining).await else {
                         return false;
                     };
                     plan = fresh;
                     if plan.candidates.is_empty() {
-                        return self.withdraw_audit_probe(|_, _| false) && !self.result.is_halted();
+                        return self.is_emptied_audit_replanned(focused);
                     }
                 };
                 if !bounded {
@@ -8829,14 +8837,14 @@ mod native {
                     break (true, Some(jobs));
                 }
                 if remaining.is_empty() {
-                    return self.withdraw_audit_probe(|_, _| false) && !self.result.is_halted();
+                    return self.is_emptied_audit_replanned(focused);
                 }
                 let Some(fresh) = self.replan_audit(&remaining).await else {
                     return false;
                 };
                 plan = fresh;
                 if plan.candidates.is_empty() {
-                    return self.withdraw_audit_probe(|_, _| false) && !self.result.is_halted();
+                    return self.is_emptied_audit_replanned(focused);
                 }
             };
             // A released probe of a Work's node or bounded assessment is sent through that Work's

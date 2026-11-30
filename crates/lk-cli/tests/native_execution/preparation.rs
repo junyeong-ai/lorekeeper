@@ -166,6 +166,51 @@ fn discovery_action_preserves_independent_recipe_and_audit_publication() {
     }
 }
 
+/// A probe narrows its batch to its subject. Once that subject's reply defers it, the ordinary
+/// subjects the batch never reached take the rest of the run.
+#[test]
+fn ordinary_audit_subjects_follow_a_probe_whose_own_reply_deferred_its_subject() {
+    let behavior = format!(
+        "if [ -f \"$TEST_EXECUTION_ROOT/fail\" ]; then exit 51; fi\n{}",
+        RECORD_AUDIT.replace(
+            "    value={'subjects':rows}\n",
+            "    if (root/'action').exists(): rows=[{'subject_ref':subject['subject_ref'],'status':'needs-action','reason':'The subject needs an explicit decision.','queries':None} for subject in request['subjects']]\n    value={'subjects':rows}\n",
+        )
+    );
+    let fixture = Fixture::new("codex", 30, &behavior);
+    let config =
+        std::fs::read_to_string(&fixture.config).unwrap() + "graph:\n  audit: {batch_size: 1}\n";
+    std::fs::write(&fixture.config, config).unwrap();
+    let directory = fixture.root().join("vault/wiki/concepts");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(
+        directory.join("blocked.md"),
+        include_str!("../behaviour/corpus/small/vault/wiki/concepts/unlinked-note.md"),
+    )
+    .unwrap();
+    std::fs::write(fixture.root().join("fail"), "").unwrap();
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["work_steps"][0]["role"], "discovery", "{report}");
+    assert_eq!(report["semantic_calls"], 1, "{report}");
+    std::fs::remove_file(fixture.root().join("fail")).unwrap();
+    retire_audit_attempts_profile(&fixture);
+    let assessed =
+        || std::fs::read_to_string(fixture.root().join("maintain-command")).unwrap_or_default();
+    write_audit_concept(&fixture, "first-peer");
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["semantic_calls"], 1, "{report}");
+    assert_eq!(assessed(), r#"["wiki/concepts/first-peer.md"]"#);
+    write_audit_concept(&fixture, "second-peer");
+    std::fs::write(fixture.root().join("action"), "").unwrap();
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(
+        report["work_steps"][0]["outcome"], "needs-action",
+        "{report}"
+    );
+    assert_eq!(report["semantic_calls"], 2, "{report}");
+    assert_eq!(assessed(), r#"["wiki/concepts/second-peer.md"]"#);
+}
+
 #[test]
 fn native_discovery_holds_failed_inputs_and_explicit_actions_without_pausing_operations() {
     let engine = "codex";

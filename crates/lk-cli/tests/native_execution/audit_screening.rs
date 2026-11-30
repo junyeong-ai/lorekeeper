@@ -443,17 +443,7 @@ fn a_screening_probe_left_nothing_to_screen_passes_its_turn_to_the_next_hold() {
                 .contains("A peer note."),
         "{held:?}"
     );
-    // Only a probe retries a request whose profile ordinary work no longer uses.
-    let attempts = fixture
-        .root()
-        .join("vault/.lorekeeper/audit-preparation-attempts");
-    for entry in std::fs::read_dir(attempts).unwrap() {
-        let path = entry.unwrap().path();
-        let mut attempt: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        attempt["disposition"]["failure"]["host"]["profile"] = "retired".into();
-        std::fs::write(&path, serde_json::to_vec(&attempt).unwrap()).unwrap();
-    }
+    retire_audit_attempts_profile(&fixture);
     std::fs::remove_file(documents.join("candidate-00.md")).unwrap();
     std::fs::write(fixture.root().join("screen-mode"), "inspect").unwrap();
     let (_, report) = fixture.run("knowledge");

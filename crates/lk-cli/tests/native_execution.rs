@@ -279,6 +279,21 @@ print(json.dumps(value))
 ASSESS
 "#;
 
+/// Leaves every retained audit attempt to a profile ordinary work no longer uses, so that only
+/// a probe retries its request.
+fn retire_audit_attempts_profile(fixture: &Fixture) {
+    let attempts = fixture
+        .root()
+        .join("vault/.lorekeeper/audit-preparation-attempts");
+    for entry in std::fs::read_dir(attempts).unwrap() {
+        let path = entry.unwrap().path();
+        let mut attempt: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        attempt["disposition"]["failure"]["host"]["profile"] = "retired".into();
+        std::fs::write(&path, serde_json::to_vec(&attempt).unwrap()).unwrap();
+    }
+}
+
 fn write_audit_concept(fixture: &Fixture, name: &str) {
     let concepts = fixture.root().join("vault/wiki/concepts");
     std::fs::create_dir_all(&concepts).unwrap();

@@ -75,7 +75,11 @@ paths:
   falls outside the drain's admission scope, or the plan sends another request in its place
   (another Work's, once a changed configuration planned the target anew, an audit subject's
   discovery or screening that must come first, or its assessment, once an inventory refresh
-  left a held screening nothing to screen). Each hold names the request it keeps back
+  left a held screening nothing to screen). Each audit batch is judged at admission and once its
+  route is decided, so an external edit between the two that puts another stage first (a changed
+  subject's discovery) still spends the turn on that stage. An audit batch admitted for a probe
+  alone that its planning emptied plans again in the same run, since it never reached the
+  ordinary subjects. Each hold names the request it keeps back
   (`host::HeldRequest`: a Work's node, a Work's bounded finalizer, a task's selected,
   screening, discovery or section request, an audit subject's stage), so a recovery turn is
   never spent on a call that does not retry it. The plan sends that request at the input it
