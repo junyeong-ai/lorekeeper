@@ -192,10 +192,11 @@ paths:
   its input revision stay in Rust, separate from the projected host request.
   A queue frontier-finalizer hold also retains normal Reduce admission; do not block
   its whole Work by identity. Keep the next node's own exact hold and capacity checks.
-  Queue planning that finds a frontier unavailable for incomplete coverage marks its
-  evidence turn (`TaskWork::Partitioned::awaits_frontier`): once its observations form a
-  frontier, the wave sends none of the planned reductions and planning weighs that frontier's
-  finalization against them, so inspections finished within one turn are not reduced first.
+  A queue Work whose ready requests are all reductions takes its frontier finalization in
+  their place once that finalization is admissible as its finalization step prepares it
+  (`work::is_frontier_admissible`), after its inspections or after any reduction: the wave
+  switches its targets to that finalization as a complete root switches to its own, without
+  planning the queue again. A released probe's Work sends its exact held node instead.
   An audit assesses its frontier in place of its root (`work::audit_frontier_step`), in its
   own step and outside evidence waves. A semantic action on that exact assessment request
   leaves the Work to reduce as planned, as for a queue frontier, since a reduction may settle

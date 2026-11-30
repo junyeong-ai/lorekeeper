@@ -591,8 +591,6 @@ mod native {
         Partitioned {
             id: String,
             task: lk_queue::QueueTask,
-            /// `TaskWork::Partitioned::awaits_frontier`.
-            awaits_frontier: bool,
         },
         Finalization {
             id: String,
@@ -5449,17 +5447,13 @@ mod native {
                 .zip(screenings)
                 .collect::<std::collections::BTreeMap<_, _>>();
             let demands = demands.into_iter().collect::<Vec<_>>();
-            let awaiting_frontier = jobs
-                .values()
-                .filter_map(|job| match job {
-                    QueueDispatch::Partitioned {
-                        id,
-                        awaits_frontier: true,
-                        ..
-                    } => Some(id.clone()),
+            // A released probe sends its exact held node, never a finalization in its place.
+            let probe_work = self
+                .probe_target(crate::commands::work::host::ProbeScope::Queue)
+                .and_then(|target| match jobs.get(&target) {
+                    Some(QueueDispatch::Partitioned { id, .. }) => Some(id.clone()),
                     _ => None,
-                })
-                .collect::<std::collections::BTreeSet<_>>();
+                });
             let mut prepared = std::collections::BTreeMap::new();
             let mut preparation_duration_ms = None;
             if !demands.is_empty() {
@@ -5468,7 +5462,7 @@ mod native {
                     &self.config,
                     &self.config_revision,
                     &demands,
-                    &awaiting_frontier,
+                    probe_work.as_deref(),
                     self.supervisor.read_control(),
                 ) {
                     Ok(captured) => captured,
@@ -5481,10 +5475,35 @@ mod native {
                         Ok(crate::commands::work::EvidenceTurn::Evidence(progress, requests)) => {
                             (progress, requests)
                         }
-                        // Its observations now form a frontier, so planning weighs that
-                        // finalization against the reductions before any is sent.
+                        // Its admissible frontier is finalized in place of the reductions, as a
+                        // complete root becomes its root finalization below.
                         Ok(crate::commands::work::EvidenceTurn::Frontier) => {
-                            self.queue_replan.refresh();
+                            let readers = jobs
+                                .iter()
+                                .filter_map(|(target, job)| match job {
+                                    QueueDispatch::Partitioned { id: current, task }
+                                        if current == &id =>
+                                    {
+                                        Some((target.clone(), task.clone()))
+                                    }
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>();
+                            if readers.is_empty() {
+                                return self.failure(
+                                    "bounded work progress",
+                                    miette::miette!("a frontier finalization has no queue target"),
+                                );
+                            }
+                            for (target, task) in readers {
+                                jobs.insert(
+                                    target,
+                                    QueueDispatch::Finalization {
+                                        id: id.clone(),
+                                        task,
+                                    },
+                                );
+                            }
                             return true;
                         }
                         Err(error) if crate::commands::work::state::is_input_capacity(&error) => {
@@ -5531,9 +5550,11 @@ mod native {
                         let completed = jobs
                             .iter()
                             .filter_map(|(target, job)| match job {
-                                QueueDispatch::Partitioned {
-                                    id: current, task, ..
-                                } if current == &id => Some((target.clone(), task.clone())),
+                                QueueDispatch::Partitioned { id: current, task }
+                                    if current == &id =>
+                                {
+                                    Some((target.clone(), task.clone()))
+                                }
                                 _ => None,
                             })
                             .collect::<Vec<_>>();
@@ -6625,10 +6646,7 @@ mod native {
                                 QueueDispatch::RootFinalization { id, task },
                             );
                         }
-                        crate::commands::work::TaskWork::Partitioned {
-                            id,
-                            awaits_frontier,
-                        } => {
+                        crate::commands::work::TaskWork::Partitioned { id } => {
                             flush(&mut batch, &mut jobs);
                             if let Some(reason) = self.inspection_deferred.get(&id) {
                                 keys.remove(target);
@@ -6636,11 +6654,7 @@ mod native {
                             } else {
                                 jobs.insert(
                                     target.clone(),
-                                    QueueDispatch::Partitioned {
-                                        id,
-                                        task,
-                                        awaits_frontier,
-                                    },
+                                    QueueDispatch::Partitioned { id, task },
                                 );
                             }
                         }

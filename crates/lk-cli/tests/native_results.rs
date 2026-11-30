@@ -830,13 +830,16 @@ impl Fixture {
     }
 
     fn paid_frontier(&self, kind: lk_queue::TaskKind) -> (lk_queue::QueueTask, Value, Vec<Value>) {
-        self.build_paid_frontier(kind, 6)
+        self.build_paid_frontier(kind, 6, 180)
     }
 
+    /// A bounded Work of at least `minimum_inspection_parts` parts whose every inspection is
+    /// recorded, each observation stating `detail_repetitions` repetitions of its detail.
     fn build_paid_frontier(
         &self,
         kind: lk_queue::TaskKind,
         minimum_inspection_parts: usize,
+        detail_repetitions: usize,
     ) -> (lk_queue::QueueTask, Value, Vec<Value>) {
         let config = std::fs::read_to_string(&self.config).unwrap();
         std::fs::write(
@@ -869,7 +872,7 @@ impl Fixture {
             let evidence = request["input"]["ranges"][0]["range"].clone();
             let output = json!({"work_id":id,"node_id":node,"input_revision":request["input_revision"],
                 "summary":"Complete assigned source; deployment remains unknown.",
-                "findings":[{"statement":format!("Source {index}: {}", "observed detail ".repeat(180)),"evidence":[evidence.clone()]}],
+                "findings":[{"statement":format!("Source {index}: {}", "observed detail ".repeat(detail_repetitions)),"evidence":[evidence.clone()]}],
                 "source_questions":(0..4).map(|n|json!({"id":format!("{node}:source:{n}"),"question":format!("Was condition {index}/{n} verified? {}", "unknown source condition ".repeat(35)),"evidence":[evidence.clone()]})).collect::<Vec<_>>(),
                 "unresolved":[],"resolutions":[]});
             let file = self.root().join("observation.json");
@@ -2928,7 +2931,8 @@ fn changed_publication_contract_recovers_frontier_without_retrying_capacity_held
     )
     .unwrap();
     let (independent, _) = fixture.add("independent", lk_queue::TaskKind::SynthesizeConcept, false);
-    let (task, plan, _) = fixture.build_paid_frontier(lk_queue::TaskKind::SynthesizeConcept, 10);
+    let (task, plan, _) =
+        fixture.build_paid_frontier(lk_queue::TaskKind::SynthesizeConcept, 10, 180);
     let id = plan["work_id"].as_str().unwrap();
     let status = fixture.json(&["work", "status", id]);
     let root = status["root_node"].as_str().unwrap();
@@ -3039,6 +3043,55 @@ fn frontier_finalization_keeps_exact_action_and_fresh_scope_guards() {
 }
 
 #[test]
+fn a_frontier_that_fits_after_a_reduction_is_finalized_before_the_planned_root() {
+    let fixture = Fixture::new("codex");
+    let config = std::fs::read_to_string(&fixture.config).unwrap();
+    std::fs::write(
+        &fixture.config,
+        config.replace("max_calls: 6", "max_calls: 64"),
+    )
+    .unwrap();
+    let (task, plan, _) =
+        fixture.build_paid_frontier(lk_queue::TaskKind::SynthesizeConcept, 9, 1650);
+    let id = plan["work_id"].as_str().unwrap();
+    std::fs::write(fixture.root().join("mode"), "reduce-to-fit").unwrap();
+    let report = fixture.run();
+    assert_eq!(report["halted"], false, "{report}");
+    assert!(
+        report["finalization_admissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["work_id"] == id
+                && check["mode"] == "frontier"
+                && check["reason"]["kind"] == "observations-capacity"),
+        "the complete frontier first exceeds its input bound: {report}"
+    );
+    assert!(fixture.done(&task), "{report}");
+    let directory = fixture.root().join("vault/.lorekeeper/work").join(id);
+    assert!(directory.join("frontier-seal.json").is_file());
+    let request: Value =
+        serde_json::from_slice(&std::fs::read(fixture.root().join("last-frontier.json")).unwrap())
+            .unwrap();
+    let root = request["frontier"]["root_node"].as_str().unwrap();
+    assert!(
+        !directory
+            .join("nodes")
+            .join(format!("{root}.json"))
+            .exists(),
+        "the frontier a reduction made admissible is finalized before the planned root: {report}"
+    );
+    let reductions = report["work_steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|step| step["node_kind"] == "reduce")
+        .count();
+    assert_eq!(reductions, 1, "{report}");
+    assert_eq!(report["semantic_calls"], 2, "{report}");
+}
+
+#[test]
 fn held_frontier_reduces_under_native_supervision_and_preserves_paid_history() {
     for (engine, held_reduce) in [("codex", false), ("claude-code", false), ("codex", true)] {
         let fixture = Fixture::new(engine);
@@ -3054,6 +3107,7 @@ fn held_frontier_reduces_under_native_supervision_and_preserves_paid_history() {
         let (task, plan, observations) = fixture.build_paid_frontier(
             lk_queue::TaskKind::SynthesizeConcept,
             if multilevel { 10 } else { 6 },
+            180,
         );
         let id = plan["work_id"].as_str().unwrap();
         let directory = fixture.root().join("vault/.lorekeeper/work").join(id);

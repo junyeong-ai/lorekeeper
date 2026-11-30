@@ -2135,10 +2135,6 @@ pub(super) enum TaskWork {
     },
     Partitioned {
         id: String,
-        /// Planning found its frontier unavailable for incomplete coverage, so its evidence
-        /// turn ends once its observations form a frontier and planning weighs that frontier's
-        /// finalization against the planned reductions.
-        awaits_frontier: bool,
     },
     #[cfg(unix)]
     Finalization {
@@ -2586,7 +2582,6 @@ fn prepare_task_in_session(
     persist_prepared(session, config, config_revision, &mut prepared)?;
     let mut preparation = TaskPreparation::from(TaskWork::Partitioned {
         id: work.plan.id.clone(),
-        awaits_frontier: false,
     });
     #[cfg(unix)]
     {
@@ -2672,10 +2667,6 @@ fn prepare_task_in_session(
         }
         match frontier_result(root, config, task, &work, &prepared)? {
             FrontierFinalization::Unavailable(admission) => {
-                preparation.work = TaskWork::Partitioned {
-                    id: work.plan.id.clone(),
-                    awaits_frontier: admission.awaits_coverage(),
-                };
                 preparation.admissions.push(admission);
             }
             FrontierFinalization::Ready { result, admission } => {
@@ -3194,21 +3185,22 @@ pub(super) struct PreparedInspections<T> {
 pub(super) enum EvidenceTurn {
     /// Its ready evidence requests, with its progress.
     Evidence(state::WorkProgress, Vec<Value>),
-    /// Nothing: its complete current frontier decides its next step in place of the
-    /// reductions it planned. An audit assesses it (`audit_frontier_step`); a queue Work
-    /// returns to planning, which weighs its frontier finalization against those reductions.
+    /// Nothing: its current frontier is finalized in place of the reductions it planned. An
+    /// audit assesses it (`audit_frontier_step`); a queue Work takes the finalization its
+    /// finalization step would prepare (`is_frontier_admissible`).
     Frontier,
 }
 
-/// The ready evidence of queue Works. One in `awaiting_frontier` (`TaskWork::Partitioned`)
-/// leaves its reductions to planning once its current observations form a frontier.
+/// The ready evidence of queue Works. A Work whose ready requests are all reductions takes
+/// its frontier finalization instead once that is admissible, after its inspections or after
+/// any reduction, except `probe_work`, whose released probe is sent as is.
 #[cfg(unix)]
 pub(super) fn prepare_inspections_batch(
     session: &lk_vault::MutationSession,
     config: &lk_core::config::Config,
     config_revision: &str,
     demands: &[(String, usize)],
-    awaiting_frontier: &std::collections::BTreeSet<String>,
+    probe_work: Option<&str>,
     read: &lk_vault::ReadControl,
 ) -> miette::Result<PreparedInspections<EvidenceTurn>> {
     let root = session.root();
@@ -3221,20 +3213,43 @@ pub(super) fn prepare_inspections_batch(
         |work, prepared, limit| {
             let (progress, requests) =
                 work.prepare_inspections(root, &prepared.resources, limit)?;
-            if awaiting_frontier.contains(&work.plan.id)
+            if probe_work != Some(work.plan.id.as_str())
                 && !progress.complete
                 && !requests.is_empty()
                 && requests.iter().all(|request| request["kind"] == "reduce")
-                && matches!(
-                    work.capture_frontier(root, &prepared.resources)?,
-                    state::FrontierCapture::Ready(_)
-                )
+                && is_frontier_admissible(root, config, config_revision, work, prepared)?
             {
                 return Ok(EvidenceTurn::Frontier);
             }
             Ok(EvidenceTurn::Evidence(progress, requests))
         },
     )
+}
+
+/// Whether a queue Work's frontier finalization is admissible now, as its finalization step
+/// prepares it (`prepare_native_finalization` with the frontier): a sealed frontier that
+/// finished, or a current frontier whose exact request fits its bound and carries no hold.
+#[cfg(unix)]
+fn is_frontier_admissible(
+    root: &Path,
+    config: &lk_core::config::Config,
+    config_revision: &str,
+    work: &Work,
+    prepared: &Prepared,
+) -> miette::Result<bool> {
+    Ok(matches!(
+        prepare_native_finalization_from_capture(
+            root,
+            config,
+            config_revision,
+            work,
+            prepared,
+            true
+        )?
+        .state,
+        NativeFinalization::Finished
+            | NativeFinalization::Ready(FinalizationPreparation::Result(_))
+    ))
 }
 
 #[cfg(unix)]
@@ -7855,7 +7870,7 @@ mod tests {
                 &config,
                 &revision,
                 &[(work.plan.id.clone(), 2)],
-                &Default::default(),
+                None,
                 &read
             )
             .is_err()
@@ -8711,7 +8726,7 @@ mod tests {
                     .unwrap()
                     .work
             };
-            let TaskWork::Partitioned { id, .. } = prepared else {
+            let TaskWork::Partitioned { id } = prepared else {
                 panic!("fixture must require bounded work");
             };
             let (work, prepared) = load_controlled(
