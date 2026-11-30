@@ -3123,12 +3123,15 @@ pub(super) enum NativeStep {
     },
 }
 
+/// The step `id` takes next. An audit Work takes its admissible frontier's assessment in place
+/// of its reductions, except `probe_work`, whose node a released probe holds and sends.
 #[cfg(unix)]
 pub(super) fn prepare_native_step(
     session: &lk_vault::MutationSession,
     config: &lk_core::config::Config,
     config_revision: &str,
     id: &str,
+    probe_work: Option<&str>,
     read: &lk_vault::ReadControl,
 ) -> miette::Result<NativeStep> {
     let started_at = std::time::Instant::now();
@@ -3143,8 +3146,14 @@ pub(super) fn prepare_native_step(
             && request
                 .as_ref()
                 .is_none_or(|request| request["kind"] == "reduce")
-            && let Some(mut checkpoint) =
-                audit_frontier_step(root, config, config_revision, &work, &prepared)?
+            && let Some(mut checkpoint) = audit_frontier_step(
+                root,
+                config,
+                config_revision,
+                &work,
+                &prepared,
+                probe_work == Some(id),
+            )?
         {
             checkpoint.preparation_duration_ms += preparation_duration_ms;
             read.check().into_diagnostic()?;
@@ -3403,7 +3412,8 @@ pub(super) fn prepare_audit_inspections_batch(
             if !progress.complete
                 && !requests.is_empty()
                 && requests.iter().all(|request| request["kind"] == "reduce")
-                && audit_frontier_step(root, config, config_revision, work, prepared)?.is_some()
+                && audit_frontier_step(root, config, config_revision, work, prepared, false)?
+                    .is_some()
             {
                 return Ok(EvidenceTurn::Frontier);
             }
@@ -3978,7 +3988,7 @@ fn audit_frontier(
 /// exists: the frontier it sealed, or that frontier's assessment. Observations are small
 /// beside the input bound, so an assessment usually reads them all at once and the planned
 /// reductions are never paid for. `None` leaves the Work to reduce as planned while no
-/// admissible frontier exists (`audit_frontier`).
+/// admissible frontier exists (`audit_frontier`), or none is sealed and the Work is `probed`.
 #[cfg(unix)]
 fn audit_frontier_step(
     root: &Path,
@@ -3986,6 +3996,7 @@ fn audit_frontier_step(
     config_revision: &str,
     work: &Work,
     prepared: &Prepared,
+    probed: bool,
 ) -> miette::Result<Option<FinalizationCheckpoint>> {
     let started_at = std::time::Instant::now();
     let sealed = sealed_finalization(root, config, config_revision, work, prepared)?;
@@ -3993,6 +4004,7 @@ fn audit_frontier_step(
     let started_at = std::time::Instant::now();
     let state = match sealed {
         Some(state) => state,
+        None if probed => return Ok(None),
         None => match audit_frontier(root, config_revision, work, prepared)? {
             Some(result) => {
                 NativeFinalization::Ready(FinalizationPreparation::Result(Box::new(result)))
@@ -8097,6 +8109,7 @@ mod tests {
                 &config,
                 &config_revision,
                 &work.plan.id,
+                None,
                 &lk_vault::ReadControl::default()
             )
             .unwrap(),
@@ -8121,6 +8134,7 @@ mod tests {
                 &config,
                 &config_revision,
                 &work.plan.id,
+                None,
                 &lk_vault::ReadControl::default()
             )
             .unwrap(),
@@ -8150,6 +8164,7 @@ mod tests {
                 &config,
                 &config_revision,
                 &work.plan.id,
+                None,
                 &lk_vault::ReadControl::default()
             )
             .is_err()
@@ -8176,6 +8191,7 @@ mod tests {
                 &config,
                 &config_revision,
                 &work.plan.id,
+                None,
                 &lk_vault::ReadControl::default()
             )
             .is_err()
@@ -8228,6 +8244,7 @@ mod tests {
                 &config,
                 &revision,
                 &work.plan.id,
+                None,
                 &read
             )
             .is_err()
@@ -8295,6 +8312,7 @@ mod tests {
                 &config,
                 &revision,
                 &work.plan.id,
+                None,
                 &lk_vault::ReadControl::default(),
             )
             .unwrap()
@@ -8303,6 +8321,20 @@ mod tests {
             };
             assert!(result.kind == state::CompletionKind::Frontier);
             assert_eq!(result.completed["kind"], "finalize-frontier");
+            // A released probe of one of its nodes is sent instead, never the assessment.
+            assert!(matches!(
+                prepare_native_step(
+                    &session,
+                    &config,
+                    &revision,
+                    &work.plan.id,
+                    Some(&work.plan.id),
+                    &lk_vault::ReadControl::default(),
+                )
+                .unwrap(),
+                NativeStep::Inspection { request: Some(request), .. }
+                    if request["kind"] == "reduce"
+            ));
         }
         let closure = work.closure(&root, &prepared.resources).unwrap();
         assert!(!closure.closed && closure.sealed.is_none());
