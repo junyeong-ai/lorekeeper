@@ -718,7 +718,7 @@ pub async fn run(opts: &super::GlobalOptions, cmd: WikiCommand) -> miette::Resul
                 .execution
                 .effective_work()
                 .map_err(|error| miette::miette!("{error}"))?;
-            let changed = lk_graph::audit::selection::record(
+            let changed = super::audit::record_screening_controlled(
                 &session,
                 &config.vault.dirs,
                 &pages,

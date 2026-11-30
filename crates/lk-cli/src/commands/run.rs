@@ -7921,7 +7921,7 @@ mod native {
                             self.config.graph.scope.follow_links,
                             self.supervisor.read_control(),
                         )?;
-                        lk_graph::audit::selection::record(
+                        crate::commands::audit::record_screening_controlled(
                             &session,
                             &self.config.vault.dirs,
                             &pages,
@@ -8105,7 +8105,7 @@ mod native {
                         self.config.graph.scope.follow_links,
                         self.supervisor.read_control(),
                     )?;
-                    lk_graph::audit::selection::record(
+                    crate::commands::audit::record_screening_controlled(
                         &session,
                         &self.config.vault.dirs,
                         &pages,

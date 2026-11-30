@@ -231,6 +231,48 @@ pub(super) fn record_discovery_controlled(
     )
 }
 
+/// Records an audit screening state through the shared audit owner. A packet's decisions also
+/// retire the subject's retained audit-screening attempt in the same mutation: whichever path
+/// records them (`wiki audit-select`, a native packet), the packet the attempt held is
+/// answered, or is no longer the subject's next. An inventory refresh answers no packet, so the
+/// attempt stays. Whether a state was recorded.
+pub(super) fn record_screening_controlled(
+    session: &lk_vault::MutationSession,
+    dirs: &lk_core::config::VaultDirs,
+    pages: &[lk_graph::scan::ScannedPage],
+    output: lk_graph::audit::selection::ScreeningOutput,
+    limits: lk_graph::audit::selection::ScreeningLimits,
+    read: &lk_vault::ReadControl,
+) -> Result<bool, lk_graph::GraphError> {
+    let root = session.root();
+    let answered = match &output {
+        lk_graph::audit::selection::ScreeningOutput::Record { path, .. } => Some(path.clone()),
+        lk_graph::audit::selection::ScreeningOutput::Refresh { .. } => None,
+    };
+    lk_graph::audit::selection::record_with_guard(
+        session,
+        dirs,
+        pages,
+        output,
+        limits,
+        |mutation| {
+            #[cfg(unix)]
+            if let Some(path) = answered {
+                super::work::preparation::plan_retire(
+                    root,
+                    &super::work::preparation::Key::AuditScreening { path },
+                    mutation,
+                )
+                .map_err(into_graph_error)?;
+            }
+            #[cfg(not(unix))]
+            let _ = (root, answered, mutation);
+            Ok(())
+        },
+        read,
+    )
+}
+
 pub(super) const MAX_DEFERRED_DETAILS: usize = 100;
 
 #[derive(Clone, Serialize)]

@@ -1112,6 +1112,19 @@ pub fn record(
     limits: ScreeningLimits,
     read: &ReadControl,
 ) -> Result<bool, GraphError> {
+    record_with_guard(session, dirs, pages, output, limits, |_| Ok(()), read)
+}
+
+/// `record`, adding `guard`'s steps to the plan that publishes the screening state.
+pub fn record_with_guard(
+    session: &MutationSession,
+    dirs: &lk_core::config::VaultDirs,
+    pages: &[crate::scan::ScannedPage],
+    output: ScreeningOutput,
+    limits: ScreeningLimits,
+    guard: impl FnOnce(&mut MutationPlan) -> Result<(), GraphError>,
+    read: &ReadControl,
+) -> Result<bool, GraphError> {
     let root = session.root();
     let (path, supplied_purpose) = match &output {
         ScreeningOutput::Record {
@@ -1304,6 +1317,7 @@ pub fn record(
             serde_json::to_string_pretty(&receipts).map_err(error)? + "\n",
         )
         .map_err(error)?;
+    guard(&mut mutation)?;
     read.check().map_err(GraphError::from)?;
     session.apply(mutation)?;
     Ok(true)
