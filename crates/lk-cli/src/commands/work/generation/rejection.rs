@@ -14,7 +14,6 @@ use super::super::{Subject, Work};
 const DIRECTORY: &str = ".lorekeeper/queue/generation-rejections";
 const MAX_BYTES: usize = 65_536;
 const MAX_REPLY_BYTES: usize = 16_384;
-const PROPOSAL_SCHEMA: &str = "native-generation-rejection-v1";
 
 /// Why Rust refused a decoded proposal for its current input.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -179,46 +178,6 @@ impl std::fmt::Display for Cause {
     }
 }
 
-/// The proposal-only receipt written before invocation causes existed; read, never written.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ProposalReceipt {
-    schema: String,
-    task_id: String,
-    cache_hash: String,
-    input_revision: String,
-    input: Input,
-    request_revision: String,
-    rejection: ProposalRejection,
-    reply_revision: String,
-    reply_bytes: usize,
-    reply: Value,
-}
-
-impl ProposalReceipt {
-    fn into_receipt(self) -> miette::Result<Receipt> {
-        if self.schema != PROPOSAL_SCHEMA {
-            return Err(miette::miette!(
-                "invalid native generation rejection schema"
-            ));
-        }
-        Ok(Receipt {
-            schema: Schema::V2,
-            task_id: self.task_id,
-            cache_hash: self.cache_hash,
-            input_revision: self.input_revision,
-            input: self.input,
-            request_revision: self.request_revision,
-            cause: Cause::Proposal {
-                rejection: self.rejection,
-                reply_revision: self.reply_revision,
-                reply_bytes: self.reply_bytes,
-                reply: self.reply,
-            },
-        })
-    }
-}
-
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub(in crate::commands::work) enum Input {
@@ -226,10 +185,8 @@ pub(in crate::commands::work) enum Input {
     Work {
         work_id: String,
         /// The `result_revision` of the completion its request read: the reduced root's output
-        /// or the frontier's proof. Absent only from receipts recorded before completions were
-        /// bound, which name no request and hold none.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        completion: Option<String>,
+        /// or the frontier's proof.
+        completion: String,
     },
 }
 
@@ -238,7 +195,7 @@ impl Input {
     pub(in crate::commands::work) fn work(work: &Work, completed: &Value) -> miette::Result<Self> {
         Ok(Self::Work {
             work_id: work.plan.id.clone(),
-            completion: Some(completion(completed)?.to_owned()),
+            completion: completion(completed)?.to_owned(),
         })
     }
 
@@ -251,7 +208,7 @@ impl Input {
             Self::Selected => completion.is_none(),
             Self::Work {
                 completion: held, ..
-            } => held.is_some() && held.as_deref() == completion,
+            } => completion == Some(held.as_str()),
         }
     }
 }
@@ -304,21 +261,14 @@ fn parse(raw: &str, path: &Path) -> miette::Result<Receipt> {
         ));
     }
     let value = lk_core::json::decode_object(raw.as_bytes()).into_diagnostic()?;
-    let receipt: Receipt = if value["schema"] == PROPOSAL_SCHEMA {
-        serde_json::from_value::<ProposalReceipt>(value)
-            .into_diagnostic()?
-            .into_receipt()?
-    } else {
-        serde_json::from_value(value).into_diagnostic()?
-    };
+    let receipt: Receipt = serde_json::from_value(value).into_diagnostic()?;
     if receipt.task_id.trim().is_empty()
         || !is_revision(&receipt.cache_hash, 32)
         || !is_revision(&receipt.input_revision, 64)
         || !is_revision(&receipt.request_revision, 64)
         || identity_path(&receipt.task_id, &receipt.cache_hash) != path
         || matches!(&receipt.input, Input::Work { work_id, completion }
-            if !is_revision(work_id, 64)
-                || completion.as_ref().is_some_and(|completion| !is_revision(completion, 64)))
+            if !is_revision(work_id, 64) || !is_revision(completion, 64))
     {
         return Err(miette::miette!(
             "invalid native generation rejection identity"
@@ -391,13 +341,6 @@ pub(in crate::commands::work) fn pending_holds(root: &Path) -> miette::Result<Ve
             exhausted: false,
         } = &receipt.cause
             && failure.is_unanswered()
-            && !matches!(
-                receipt.input,
-                Input::Work {
-                    completion: None,
-                    ..
-                }
-            )
         {
             holds.push(PendingHold {
                 identity: identity(&receipt),
@@ -572,11 +515,11 @@ mod tests {
         })).unwrap();
         let reply = json!({"status":"complete","value":{"concepts":[]},"reason":null});
         let receipt = json!({
-            "schema":PROPOSAL_SCHEMA, "task_id":task.task_id, "cache_hash":task.cache_hash,
+            "schema":"native-generation-rejection-v2", "task_id":task.task_id, "cache_hash":task.cache_hash,
             "input":{"kind":"selected"}, "input_revision":"b".repeat(64), "request_revision":"c".repeat(64),
-            "reply_revision":super::super::digest(&reply).unwrap(),
-            "reply_bytes":serde_json::to_vec(&reply).unwrap().len(), "reply":reply,
-            "rejection":{"reason":"unknown-owner-reference"},
+            "cause":{"kind":"proposal", "rejection":{"reason":"unknown-owner-reference"},
+                "reply_revision":super::super::digest(&reply).unwrap(),
+                "reply_bytes":serde_json::to_vec(&reply).unwrap().len(), "reply":reply},
         });
         let destination = path(&task);
         std::fs::create_dir_all(directory.path().join(destination.parent().unwrap())).unwrap();
@@ -652,8 +595,8 @@ mod tests {
         .unwrap();
         let reason = held(root, &task, &"b".repeat(64), None).unwrap().unwrap();
         assert!(reason.contains("again after the host answered"), "{reason}");
-        let mut guarded = json!({"kind":"proposal","reply_revision":proposal["reply_revision"],
-            "reply_bytes":proposal["reply_bytes"],"reply":proposal["reply"],
+        let mut guarded = json!({"kind":"proposal","reply_revision":proposal["cause"]["reply_revision"],
+            "reply_bytes":proposal["cause"]["reply_bytes"],"reply":proposal["cause"]["reply"],
             "rejection":{"reason":"publication-guard","kind":"evidence-scope-changed","detail":"owner left the captured scope"}});
         receipt["cause"] = guarded.clone();
         std::fs::write(
@@ -666,7 +609,7 @@ mod tests {
         guarded["rejection"]["detail"] = json!(" ");
         for cause in [
             json!({"kind":"invocation","failure":{"kind":"exited","engine":"codex","code":0}}),
-            json!({"kind":"proposal","rejection":proposal["rejection"]}),
+            json!({"kind":"proposal","rejection":proposal["cause"]["rejection"]}),
             guarded,
             json!({"kind":"unknown"}),
         ] {
@@ -681,14 +624,28 @@ mod tests {
                 "{receipt}"
             );
         }
-        let mut layout = proposal;
-        layout["schema"] = json!("native-generation-rejection-v2");
+        let mut retired = proposal["cause"].clone();
+        let retired = retired.as_object_mut().unwrap();
+        retired.remove("kind");
+        for (field, value) in [
+            ("schema", json!("native-generation-rejection-v1")),
+            ("task_id", json!(task.task_id)),
+            ("cache_hash", json!(task.cache_hash)),
+            ("input", json!({"kind":"selected"})),
+            ("input_revision", json!("b".repeat(64))),
+            ("request_revision", json!("c".repeat(64))),
+        ] {
+            retired.insert(field.into(), value);
+        }
         std::fs::write(
             root.join(&destination),
-            serde_json::to_vec(&layout).unwrap(),
+            serde_json::to_vec(&retired).unwrap(),
         )
         .unwrap();
-        assert!(held(root, &task, &"b".repeat(64), None).is_err());
+        assert!(
+            held(root, &task, &"b".repeat(64), None).is_err(),
+            "the retired proposal-only layout is no receipt"
+        );
     }
 
     #[test]
@@ -732,12 +689,9 @@ mod tests {
         );
         write(json!({"kind":"work","work_id":"d".repeat(64)}));
         assert!(
-            held(root, &task, input, Some(&"f".repeat(64)))
-                .unwrap()
-                .is_none(),
-            "a receipt recorded before completions were bound names no request"
+            held(root, &task, input, Some(&"f".repeat(64))).is_err(),
+            "a bounded receipt names the completion its request read"
         );
-        assert!(pending_holds(root).unwrap().is_empty());
         write(json!({"kind":"work","work_id":"d".repeat(64),"completion":"unknown"}));
         assert!(held(root, &task, input, Some(&"f".repeat(64))).is_err());
     }
@@ -788,16 +742,16 @@ mod tests {
         let (directory, task, destination, receipt) = fixture();
         let root = directory.path();
         for (field, value) in [
-            ("schema", json!("unknown")),
-            ("input_revision", json!("unknown")),
-            ("task_id", json!("another-task")),
-            ("rejection", json!({"reason":"unknown"})),
-            ("reply", Value::Null),
-            ("reply_bytes", json!(0)),
-            ("reply_revision", json!("f".repeat(64))),
+            ("/schema", json!("unknown")),
+            ("/input_revision", json!("unknown")),
+            ("/task_id", json!("another-task")),
+            ("/cause/rejection", json!({"reason":"unknown"})),
+            ("/cause/reply", Value::Null),
+            ("/cause/reply_bytes", json!(0)),
+            ("/cause/reply_revision", json!("f".repeat(64))),
         ] {
             let mut invalid = receipt.clone();
-            invalid[field] = value;
+            *invalid.pointer_mut(field).unwrap() = value;
             std::fs::write(
                 root.join(&destination),
                 serde_json::to_vec(&invalid).unwrap(),

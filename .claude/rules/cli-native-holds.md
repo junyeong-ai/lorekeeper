@@ -24,9 +24,8 @@ paths:
   a bounded one's completion) in its native generation receipt, each audit subject's context
   (and a bounded one's completion) as an audit-assessment preparation attempt, so a held
   frontier leaves its reductions, and the frontiers and root they reach, to fresh requests;
-  a selected request's receipt holds only that route, and one recorded before completions
-  were bound names no request and holds none. Inputs the host changed before failing are
-  not held; they are prepared afresh. Preserve valid wave peers. Every
+  a selected request's receipt holds only that route. Inputs the host changed before failing
+  are not held; they are prepared afresh. Preserve valid wave peers. Every
   invocation that ends without an answer (a timeout, a failed exit, empty output, a missing
   terminal result or a successful Claude envelope without structured output,
   `execution::observation::is_answerless`, as distinct from a malformed or oversized
