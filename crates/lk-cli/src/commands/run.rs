@@ -1103,6 +1103,8 @@ mod native {
         host_probes: HostProbes,
         /// The drains whose first turn this run already decided (`take_recovery_turn`).
         recovery_turns: std::collections::BTreeSet<crate::commands::work::host::ProbeScope>,
+        /// The drain whose work the run is planning or sending.
+        drain: Option<crate::commands::work::host::ProbeScope>,
         audit_deferred_paths: std::collections::BTreeSet<String>,
         audit_batch: Option<Vec<lk_graph::audit::AuditCandidate>>,
         /// Bounded audit subjects whose wave replies found their Work's inputs changed; the
@@ -1253,16 +1255,14 @@ mod native {
             }
             if let (Some(execution), Some(host)) = (&step.execution, &step.host_end) {
                 self.hosts_invoked.insert(execution.engine, &host.profile);
-                // A released probe goes first and alone in its drain, so the drain's first outcome
-                // is its own. One inherited by a drain yet to begin still awaits its turn.
-                for scope in &self.recovery_turns {
-                    if let Some(hold) = self
-                        .host_probes
-                        .get(*scope)
-                        .and_then(|probe| probe.released.as_ref())
-                    {
-                        self.hosts_invoked.insert_probed(hold);
-                    }
+                // A released probe goes first and alone in its drain, so that drain's first outcome
+                // is its own; another drain's still awaits its turn.
+                if let Some(hold) = self
+                    .drain
+                    .and_then(|drain| self.host_probes.get(drain))
+                    .and_then(|probe| probe.released.as_ref())
+                {
+                    self.hosts_invoked.insert_probed(hold);
                 }
             }
             if step.answered
@@ -1344,7 +1344,16 @@ mod native {
             };
             probe.remaining = Some(remaining);
             *self.host_probes.scope(scope) = Some(probe);
-            if let Err(error) = host::record_probe(&root, next.as_ref()) {
+            // The vault keeps one probe: with none to release here, another drain's inherited one
+            // stands until its own turn.
+            let another = [host::ProbeScope::Queue, host::ProbeScope::Audit]
+                .into_iter()
+                .filter(|drain| *drain != scope)
+                .filter_map(|drain| self.host_probes.get(drain))
+                .any(|probe| probe.released.is_some());
+            if (next.is_some() || !another)
+                && let Err(error) = host::record_probe(&root, next.as_ref())
+            {
                 self.failure("host probe", error);
                 return false;
             }
@@ -1536,13 +1545,14 @@ mod native {
             (withdrawn || focused) && !self.result.is_halted()
         }
 
-        /// Decides, once per run and drain, who takes the first turn. When the previous run
-        /// gave it to ordinary work while probes waited, a probe is released now and sent
-        /// first; otherwise ordinary work goes first and, if probes wait, recovery is owed the
-        /// next run's first turn. Either side thus waits at most one run, even at one call per
-        /// run.
+        /// Begins or continues `scope`'s drain, deciding once per run and drain who takes the
+        /// first turn. When the previous run gave it to ordinary work while probes waited, a
+        /// probe is released now and sent first; otherwise ordinary work goes first and, if
+        /// probes wait, recovery is owed the next run's first turn. Either side thus waits at
+        /// most one run, even at one call per run.
         fn take_recovery_turn(&mut self, scope: crate::commands::work::host::ProbeScope) {
             use crate::commands::work::host;
+            self.drain = Some(scope);
             if !self.recovery_turns.insert(scope) {
                 return;
             }
@@ -9350,6 +9360,7 @@ mod native {
             hosts_invoked: crate::commands::work::host::InvokedHosts::default(),
             host_probes: HostProbes::default(),
             recovery_turns: std::collections::BTreeSet::new(),
+            drain: None,
             audit_deferred_paths: std::collections::BTreeSet::new(),
             audit_batch: None,
             audit_wave_replans: std::collections::BTreeSet::new(),
