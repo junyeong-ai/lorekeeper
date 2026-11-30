@@ -2761,10 +2761,10 @@ pub(super) fn prepare_audit_controlled(
     let root = session.root();
     let mut prepared = resources::audit_candidate_controlled(root, config, candidate, read)?;
     let work = expected(root, &mut prepared, config, config_revision)?;
-    // This route alone assesses the subject, so a Work whose smallest assessment request
-    // reaches its bound can never complete, and nothing of it is persisted.
+    // A Work without a sealed assessment whose smallest assessment request reaches its bound
+    // can never complete on this route, and nothing of it is persisted.
     #[cfg(unix)]
-    {
+    if sealed_finalization(root, config, config_revision, &work, &prepared)?.is_none() {
         let floor_bytes = audit::floor(&work, &prepared)?;
         if floor_bytes >= work.max_input_bytes {
             return Err(state::FinalizerFloor {
@@ -7001,6 +7001,44 @@ mod tests {
         );
         assert!(state::is_input_capacity(&error));
         assert!(!root.join(".lorekeeper/work").exists());
+    }
+
+    /// A sealed assessment sends no request, so its publication never depends on the size of
+    /// the request that would have made it.
+    #[cfg(unix)]
+    #[test]
+    fn a_sealed_audit_assessment_is_prepared_whatever_its_smallest_request() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        context_audit_fixture(&root);
+        let (config, revision) = bounded_config(&root, 4096, 1024);
+        let pages = lk_graph::scan::scan_vault(&root, false).unwrap();
+        let candidate = lk_graph::audit::plan_selected(
+            &root,
+            &config.vault.dirs,
+            lk_graph::audit::AuditCorpus::from(&config.graph.audit),
+            &pages,
+            1,
+            &[CONTEXT_SUBJECT.into()],
+            u64::MAX,
+        )
+        .unwrap()
+        .candidates
+        .remove(0);
+        let read = lk_vault::ReadControl::default();
+        let session = MutationSession::acquire(&root).unwrap();
+        let prepare = || prepare_audit_controlled(&session, &config, &revision, &candidate, &read);
+        let mut prepared = resources::audit(&root, &config, CONTEXT_SUBJECT).unwrap();
+        let work = persist_prepared(&session, &config, &revision, &mut prepared).unwrap();
+        record_every_inspection(&root, &session, &work, &prepared.resources);
+        assert!(
+            prepare()
+                .unwrap_err()
+                .downcast_ref::<state::FinalizerFloor>()
+                .is_some()
+        );
+        finish(&session, &work, &prepared, reviewed_assessment(&prepared)).unwrap();
+        assert_eq!(prepare().unwrap(), work.plan.id);
     }
 
     #[cfg(unix)]
