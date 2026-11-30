@@ -99,12 +99,14 @@ impl Runner<'_> {
                 request,
                 &mut plan,
                 self.supervisor.read_control(),
-            )
-            .map_err(typed_error)?
-            {
-                lk_graph::audit::selection::PacketStatus::Unrecorded => {}
-                lk_graph::audit::selection::PacketStatus::Recorded
-                | lk_graph::audit::selection::PacketStatus::Changed => return Ok(false),
+            ) {
+                Ok(lk_graph::audit::selection::PacketStatus::Unrecorded) => {}
+                Ok(
+                    lk_graph::audit::selection::PacketStatus::Recorded
+                    | lk_graph::audit::selection::PacketStatus::Changed,
+                )
+                | Err(lk_graph::GraphError::AuditInputChanged(_)) => return Ok(false),
+                Err(error) => return Err(typed_error(error)),
             }
             self.supervisor
                 .read_control()
