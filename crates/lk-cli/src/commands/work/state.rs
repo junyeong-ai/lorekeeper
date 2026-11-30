@@ -658,9 +658,31 @@ impl std::fmt::Display for PlanningCapacity {
 impl std::error::Error for PlanningCapacity {}
 impl miette::Diagnostic for PlanningCapacity {}
 
+/// The smallest finalizer request a Work can send, built around the smallest completion it
+/// carries (`Work::completion_floors`), reaches its input bound, so no request of it completes.
+#[derive(Debug)]
+pub(crate) struct FinalizerFloor {
+    pub floor_bytes: usize,
+    pub max_bytes: usize,
+}
+
+impl std::fmt::Display for FinalizerFloor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the smallest finalizer request this Work can send takes {} bytes before any observation, at or above max_input_bytes {}, so none can complete it; no call is spent on it",
+            self.floor_bytes, self.max_bytes
+        )
+    }
+}
+
+impl std::error::Error for FinalizerFloor {}
+impl miette::Diagnostic for FinalizerFloor {}
+
 pub(crate) fn is_input_capacity(error: &miette::Report) -> bool {
     error.downcast_ref::<InputCapacity>().is_some()
         || error.downcast_ref::<PlanningCapacity>().is_some()
+        || error.downcast_ref::<FinalizerFloor>().is_some()
 }
 
 fn planning_capacity(overhead: usize, input: usize, max_bytes: usize) -> miette::Report {

@@ -431,6 +431,16 @@ fn persist_prepared(
     prepared: &mut Prepared,
 ) -> miette::Result<Work> {
     let work = expected(session.root(), prepared, config, config_revision)?;
+    persist_expected(session, prepared, work)
+}
+
+/// Persists `work`, the Work `expected()` chose for `prepared`, with the context snapshot it
+/// reads; a newly created Work reuses the observations other Works recorded for its parts.
+fn persist_expected(
+    session: &lk_vault::MutationSession,
+    prepared: &mut Prepared,
+    work: Work,
+) -> miette::Result<Work> {
     let created = !work.is_planned(session.root())?;
     let mut snapshot = lk_vault::MutationPlan::default();
     prepared.plan_snapshot(session.root(), &mut snapshot)?;
@@ -2750,8 +2760,21 @@ pub(super) fn prepare_audit_controlled(
     audit::validate_result_capacity(candidate, limits(config)?.max_result_bytes)?;
     let root = session.root();
     let mut prepared = resources::audit_candidate_controlled(root, config, candidate, read)?;
-    let work = persist_prepared(session, config, config_revision, &mut prepared)?;
-    Ok(work.plan.id)
+    let work = expected(root, &mut prepared, config, config_revision)?;
+    // This route alone assesses the subject, so a Work whose smallest assessment request
+    // reaches its bound can never complete, and nothing of it is persisted.
+    #[cfg(unix)]
+    {
+        let floor_bytes = audit::floor(&work, &prepared)?;
+        if floor_bytes >= work.max_input_bytes {
+            return Err(state::FinalizerFloor {
+                floor_bytes,
+                max_bytes: work.max_input_bytes,
+            }
+            .into());
+        }
+    }
+    Ok(persist_expected(session, &mut prepared, work)?.plan.id)
 }
 
 /// Whether an audit subject needs bounded Work.
@@ -2818,42 +2841,42 @@ impl AuditProcessingHold {
 
 /// The capacity hold of an audit subject that only its Work's bounded route can assess, once
 /// even the smallest assessment request of that route (`audit::floor`) reaches the input bound,
-/// so that no discovery, screening or inspection is spent on it. `bounded` answers whether only
-/// that route can assess the subject, and is asked only once the floor reaches the bound.
+/// so that no inspection is spent on it. `bounded` answers whether only that route can assess
+/// the subject, and is asked only once the floor reaches the bound.
 #[cfg(unix)]
 fn audit_floor_hold(
     work: &Work,
     prepared: &Prepared,
     bounded: impl FnOnce() -> miette::Result<bool>,
 ) -> miette::Result<Option<AuditProcessingHold>> {
-    let floor = audit::floor(work, prepared)?;
-    if floor < work.max_input_bytes || !bounded()? {
+    let floor_bytes = audit::floor(work, prepared)?;
+    if floor_bytes < work.max_input_bytes || !bounded()? {
         return Ok(None);
     }
-    Ok(Some(AuditProcessingHold::Capacity(format!(
-        "the smallest assessment request this subject's Work can send takes {floor} bytes before any observation, at or above max_input_bytes {}, so none can complete it; no call is spent on it",
-        work.max_input_bytes
-    ))))
+    Ok(Some(AuditProcessingHold::Capacity(
+        state::FinalizerFloor {
+            floor_bytes,
+            max_bytes: work.max_input_bytes,
+        }
+        .to_string(),
+    )))
 }
 
-/// The capacity hold of an audit subject whose discovery or screening is still to run, when the
-/// Work it reads already cannot fit its input bound or complete under it. Discovery and
-/// screening only add to what that Work reads (selected owners beside the direct links) and to
-/// its context (queries, the screening state), so it would stay over its bound, and a Work of
-/// more than one part would still be the only route, so neither call is spent. The Work is
-/// planned in memory under the partition a new Work takes, reading no stored Work: the one
-/// discovery and screening lead to has another identity.
+/// The capacity hold of an undiscovered audit subject whose Work cannot fit its input bound.
+/// Discovery only adds to what that Work reads (selected owners beside the direct links) and to
+/// its context (queries where there were none), so it would stay over its bound and its
+/// discovery call is not spent. The Work is planned in memory under the partition a new Work
+/// takes, reading no stored Work: the one discovery leads to has another identity.
 #[cfg(unix)]
-fn unselected_audit_capacity(
+fn undiscovered_audit_capacity(
     root: &Path,
     config: &lk_core::config::Config,
     config_revision: &str,
     candidate: &lk_graph::audit::AuditCandidate,
     read: &lk_vault::ReadControl,
 ) -> miette::Result<Option<AuditProcessingHold>> {
-    let prepared =
-        resources::audit_scope_before_selection_controlled(root, config, candidate, read)?
-            .read_as(resources::ContextReading::Semantic)?;
+    let prepared = resources::audit_candidate_controlled(root, config, candidate, read)?
+        .read_as(resources::ContextReading::Semantic)?;
     match Work::build_partitioned(
         &prepared.resources,
         &prepared.revision(config_revision)?,
@@ -2861,7 +2884,7 @@ fn unselected_audit_capacity(
         limits(config)?,
         state::Partition::Inspection,
     ) {
-        Ok(work) => audit_floor_hold(&work, &prepared, || Ok(work.plan.parts.len() > 1)),
+        Ok(_) => Ok(None),
         Err(error) if state::is_input_capacity(&error) => {
             Ok(Some(AuditProcessingHold::Capacity(error.to_string())))
         }
@@ -2894,7 +2917,7 @@ pub(super) fn audit_processing_hold_controlled(
         if let Some(reason) = binding.held(root)? {
             return Ok(Some(AuditProcessingHold::Action(reason)));
         }
-        return unselected_audit_capacity(root, config, config_revision, candidate, read);
+        return undiscovered_audit_capacity(root, config, config_revision, candidate, read);
     }
     if let Some(progress) = candidate
         .discovery
@@ -2952,7 +2975,7 @@ pub(super) fn audit_processing_hold_controlled(
                 }
             }
         }
-        return unselected_audit_capacity(root, config, config_revision, candidate, read);
+        return Ok(None);
     }
     let mut prepared = resources::audit_candidate_controlled(root, config, candidate, read)?;
     let work = match expected(root, &mut prepared, config, config_revision) {
@@ -3988,10 +4011,11 @@ fn bounded_floor_reason(
         Err(error) => return Err(error),
     };
     Ok((floor >= work.max_input_bytes).then(|| {
-        format!(
-            "the smallest finalizer request this Work can send takes {floor} bytes before any observation, at or above max_input_bytes {}, so none can complete it; no inspection is spent on it",
-            work.max_input_bytes
-        )
+        state::FinalizerFloor {
+            floor_bytes: floor,
+            max_bytes: work.max_input_bytes,
+        }
+        .to_string()
     }))
 }
 
@@ -6827,6 +6851,46 @@ mod tests {
             !needs_work(),
             "a manifest with no observations leaves the route to the subject's size"
         );
+    }
+
+    /// The bounded route prepares an audit Work whatever admission judged (a batch another
+    /// subject sends that route, or the audit's combined input bound), so it measures the Work's
+    /// smallest assessment request itself and persists nothing of a Work that cannot complete.
+    #[cfg(unix)]
+    #[test]
+    fn a_bounded_audit_work_whose_smallest_assessment_request_reaches_its_bound_is_not_persisted() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        context_audit_fixture(&root);
+        let (config, revision) = bounded_config(&root, 4096, 1024);
+        let pages = lk_graph::scan::scan_vault(&root, false).unwrap();
+        let candidate = lk_graph::audit::plan_selected(
+            &root,
+            &config.vault.dirs,
+            lk_graph::audit::AuditCorpus::from(&config.graph.audit),
+            &pages,
+            1,
+            &[CONTEXT_SUBJECT.into()],
+            u64::MAX,
+        )
+        .unwrap()
+        .candidates
+        .remove(0);
+        let session = MutationSession::acquire(&root).unwrap();
+        let error = prepare_audit_controlled(
+            &session,
+            &config,
+            &revision,
+            &candidate,
+            &lk_vault::ReadControl::default(),
+        )
+        .unwrap_err();
+        assert!(
+            error.downcast_ref::<state::FinalizerFloor>().is_some(),
+            "{error}"
+        );
+        assert!(state::is_input_capacity(&error));
+        assert!(!root.join(".lorekeeper/work").exists());
     }
 
     #[cfg(unix)]

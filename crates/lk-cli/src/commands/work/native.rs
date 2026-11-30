@@ -766,9 +766,8 @@ pub(in crate::commands) fn finalizer_floor(
 }
 
 /// The smallest finalizer request a bounded knowledge Work can send: each route's request built
-/// as that route builds it around the smallest completion it carries (`Work::completion_floors`),
-/// without roster disclosure, which only adds to it. `None` for a Work that finalizes through no
-/// bounded route.
+/// as that route builds it, roster disclosure included, around the smallest completion it carries
+/// (`Work::completion_floors`). `None` for a Work that finalizes through no bounded route.
 pub(super) fn bounded_floor(
     config: &Config,
     task: &QueueTask,
@@ -785,7 +784,7 @@ pub(super) fn bounded_floor(
         (BoundedRoute::Root, root),
         (BoundedRoute::Frontier, frontier),
     ] {
-        let request = bounded_request(
+        let mut request = bounded_request(
             config,
             task,
             work,
@@ -795,6 +794,7 @@ pub(super) fn bounded_floor(
             route,
             FinalizationView::build(work, &completion)?,
         )?;
+        disclose_roster(&mut request, roster)?;
         floor = floor.min(serde_json::to_vec(&request).into_diagnostic()?.len());
     }
     Ok(Some(floor))

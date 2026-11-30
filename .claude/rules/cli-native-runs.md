@@ -392,8 +392,10 @@ paths:
   after. A subject only its Work's bounded route can assess (more than one part, recorded
   progress, or a whole request over the bound) whose smallest assessment request, built
   around the smallest completion that route carries (`audit::floor`), reaches the bound can
-  never be assessed: it is refused before its discovery, screening or inspections. While its
-  discovery or screening is still to run, the Work it reads already (subject, citations,
-  direct links) decides, refused once it holds more than one part, since both only add to it.
-  A typed capacity refusal defers that subject without a paid call or a durable semantic
-  action.
+  never be assessed: admission refuses it once its discovery and screening settled its Work,
+  and preparing the bounded route refuses it again before persisting the Work
+  (`state::FinalizerFloor`), since a batch another subject sends that route, or the audit's
+  combined input bound, takes it there whatever admission judged. Discovery and screening
+  are not judged by an earlier Work: screening can read a review's evidence page as context
+  instead of exact bytes and shrink the Work. A typed capacity refusal defers that subject
+  without a paid call or a durable semantic action.

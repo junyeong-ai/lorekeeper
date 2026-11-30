@@ -573,64 +573,78 @@ fn a_subject_whose_work_cannot_fit_its_input_bound_is_deferred_before_discovery(
     );
 }
 
-/// Below the smallest assessment request its Work's bounded route can send, a subject only that
-/// route can assess is deferred before any call: before its discovery, and once discovered,
-/// before its inspections, so no discovery, inspection or reduction is spent on a Work that
-/// cannot complete.
+/// A subject only its Work's bounded route can assess, its Work needing several parts, whose
+/// smallest assessment request reaches the bound is deferred at admission, so neither its
+/// inspections nor its reductions are spent on a Work that cannot complete.
 #[test]
 fn a_subject_whose_smallest_assessment_request_reaches_the_bound_spends_no_call() {
-    for discovered in [false, true] {
-        let fixture = Fixture::new(
-            "codex",
-            30,
-            "touch \"$TEST_EXECUTION_ROOT/host-called\"\nexit 1\n",
-        );
-        let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
-            "  default_profile: primary\n",
-            "  default_profile: primary\n  work: {max_input_bytes: 4096, max_result_bytes: 1024}\n",
-        ) + "graph:\n  audit:\n    batch_size: 1\n";
-        std::fs::write(&fixture.config, config).unwrap();
-        let subject = "wiki/concepts/long-body.md";
-        std::fs::create_dir_all(fixture.root().join("vault/wiki/concepts")).unwrap();
-        // The body fills several inspection parts; each fits the bound, so the Work plans.
-        let raw = include_str!("../behaviour/corpus/small/vault/wiki/concepts/unlinked-note.md")
+    let fixture = Fixture::new(
+        "codex",
+        30,
+        "touch \"$TEST_EXECUTION_ROOT/host-called\"\nexit 1\n",
+    );
+    let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
+        "  default_profile: primary\n",
+        "  default_profile: primary\n  work: {max_input_bytes: 4096, max_result_bytes: 1024}\n",
+    ) + "graph:\n  audit:\n    batch_size: 1\n";
+    std::fs::write(&fixture.config, config).unwrap();
+    let subject = "wiki/concepts/long-body.md";
+    let path = fixture.root().join("vault").join(subject);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        include_str!("../behaviour/corpus/small/vault/wiki/concepts/unlinked-note.md")
             .replace("unlinked-note", "long-body")
-            + &"A bounded audit body sentence. ".repeat(400);
-        std::fs::write(fixture.root().join("vault").join(subject), &raw).unwrap();
-        if discovered {
-            let file = fixture.root().join("discovery.json");
-            std::fs::write(
-                &file,
-                serde_json::to_vec(&serde_json::json!({
-                    "path":subject,"file_revision":lk_core::concept::file_revision(&raw),
-                    "queries":[{"query":"unmatched fixture phrase","phrase":true,"spacing":false}],
-                }))
-                .unwrap(),
-            )
-            .unwrap();
-            let output = fixture
-                .command()
-                .args(["wiki", "audit-discover", "--file"])
-                .arg(&file)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-        }
-        let (_, report) = fixture.run("knowledge");
-        assert_eq!(report["halted"], false, "{report}");
-        assert_eq!(report["semantic_calls"], 0, "{report}");
-        assert!(!fixture.root().join("host-called").exists(), "{report}");
-        assert_eq!(report["audit_deferred"][0]["path"], subject, "{report}");
-        assert!(
-            report["audit_deferred"][0]["reasons"][0]
-                .as_str()
-                .unwrap()
-                .starts_with("the smallest assessment request"),
-            "discovered {discovered}: {report}"
-        );
-    }
+            + &"A bounded audit body sentence. ".repeat(400),
+    )
+    .unwrap();
+    // The recipe binds the revision reconciliation leaves, as a run reconciles first.
+    let synced = fixture
+        .command()
+        .args(["graph", "backlinks-sync"])
+        .output()
+        .unwrap();
+    assert!(
+        synced.status.success(),
+        "{}",
+        String::from_utf8_lossy(&synced.stderr)
+    );
+    let raw = std::fs::read_to_string(&path).unwrap();
+    let file = fixture.root().join("discovery.json");
+    std::fs::write(
+        &file,
+        serde_json::to_vec(&serde_json::json!({
+            "path":subject,"file_revision":lk_core::concept::file_revision(&raw),
+            "queries":[{"query":"unmatched fixture phrase","phrase":true,"spacing":false}],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let output = fixture
+        .command()
+        .args(["wiki", "audit-discover", "--file"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(report["semantic_calls"], 0, "{report}");
+    assert!(!fixture.root().join("host-called").exists(), "{report}");
+    assert_eq!(report["audit_deferred"][0]["path"], subject, "{report}");
+    assert!(
+        report["audit_deferred"][0]["reasons"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("the smallest finalizer request"),
+        "{report}"
+    );
+    assert!(
+        !fixture.root().join("vault/.lorekeeper/work").exists(),
+        "{report}"
+    );
 }

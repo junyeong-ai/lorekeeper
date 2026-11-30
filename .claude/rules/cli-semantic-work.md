@@ -42,9 +42,10 @@ paths:
   (`native::finalizer_floor`), so queue planning defers a task whose floor reaches
   `max_input_bytes` before its discovery, screening or source observation
   (`work::finalizer_floor_reason`). A planned bounded Work measures its smallest root or
-  frontier request, each built as its route builds it around the smallest completion that
-  route carries (`Work::completion_floors`: the route's own transport around one observation
-  without content, every field it sends present; `native::bounded_floor`), and is deferred
+  frontier request, each built as its route builds it, roster disclosure included, around the
+  smallest completion that route carries (`Work::completion_floors`: the route's own transport
+  around one observation without content, every field it sends present;
+  `native::bounded_floor`), and is deferred
   before any inspection or reduction when that reaches its bound. An audit subject only its
   Work's bounded route can assess measures its smallest assessment request the same way
   (`audit::floor`; cli-native-runs.md). A sealed result, a fitting whole-input request or a prepared
