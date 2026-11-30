@@ -2475,6 +2475,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_changed_observation_supersedes_only_the_assessment_attempt_its_work_left() {
         use super::super::preparation::{Binding, BoundedCompletion, Disposition};
