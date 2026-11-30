@@ -135,6 +135,17 @@ impl InvokedHosts {
         self.profiles.insert(ProfileKey::from_profile(profile));
     }
 
+    /// Counts the host a released probe's hold failed on as invoked once the probe is sent,
+    /// whichever profile its stage routed to.
+    pub(in crate::commands) fn insert_probed(
+        &mut self,
+        engine: Option<AgentEngine>,
+        profile: Option<ProfileKey>,
+    ) {
+        self.engines.extend(engine);
+        self.profiles.extend(profile);
+    }
+
     /// Whether this run already invoked the host a hold failed on.
     pub(in crate::commands) fn reached(
         &self,

@@ -1253,6 +1253,10 @@ mod native {
             }
             if let (Some(execution), Some(host)) = (&step.execution, &step.host_end) {
                 self.hosts_invoked.insert(execution.engine, &host.profile);
+                // A released probe goes first and alone, so this outcome is its own.
+                for (engine, profile) in self.host_probes.released() {
+                    self.hosts_invoked.insert_probed(engine, profile);
+                }
             }
             if step.answered
                 && let (Some(execution), Some(host)) = (&step.execution, &step.host_end)

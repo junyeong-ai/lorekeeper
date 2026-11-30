@@ -211,6 +211,33 @@ fn ordinary_audit_subjects_follow_a_probe_whose_own_reply_deferred_its_subject()
     assert_eq!(assessed(), r#"["wiki/concepts/second-peer.md"]"#);
 }
 
+/// A probe of a hold whose profile ordinary work no longer uses goes to the profile its stage
+/// routes to. Its failure there is that run's answer for the held profile: no other hold of it
+/// is probed until the next run.
+#[test]
+fn a_failed_probe_of_a_retired_profile_is_the_only_probe_of_its_run() {
+    let fixture = Fixture::new("codex", 30, "exit 51");
+    let config =
+        std::fs::read_to_string(&fixture.config).unwrap() + "graph:\n  audit: {batch_size: 1}\n";
+    std::fs::write(&fixture.config, config).unwrap();
+    let directory = fixture.root().join("vault/wiki/concepts");
+    std::fs::create_dir_all(&directory).unwrap();
+    for name in ["first", "second"] {
+        std::fs::write(
+            directory.join(format!("{name}.md")),
+            include_str!("../behaviour/corpus/small/vault/wiki/concepts/unlinked-note.md")
+                .replace("Unlinked note", name)
+                .replace("unlinked-note", name),
+        )
+        .unwrap();
+        let (_, report) = fixture.run("knowledge");
+        assert_eq!(report["semantic_calls"], 1, "{report}");
+    }
+    retire_audit_attempts_profile(&fixture);
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["semantic_calls"], 1, "{report}");
+}
+
 #[test]
 fn native_discovery_holds_failed_inputs_and_explicit_actions_without_pausing_operations() {
     let engine = "codex";
