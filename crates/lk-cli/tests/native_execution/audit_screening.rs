@@ -407,6 +407,69 @@ fn a_subject_removed_during_its_screening_packet_is_deferred_and_its_peer_screen
     assert!(screened > 0, "the peer still screens: {report}");
 }
 
+/// An inventory refresh leaves a released screening probe nothing to send once its undecided
+/// candidate left the vault: its turn passes to the next held request, never to an assessment
+/// of its own subject.
+#[test]
+fn a_screening_probe_left_nothing_to_screen_passes_its_turn_to_the_next_hold() {
+    let fixture = fixture("codex", 1, "failed", false, RECORD_AUDIT);
+    let peer = "wiki/documents/peer.md";
+    let documents = fixture.root().join("vault/wiki/documents");
+    std::fs::write(
+        documents.join("peer.md"),
+        "---\ntype: document\ntitle: Peer\n---\nA peer note.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        documents.join("peer-candidate.md"),
+        "---\ntype: document\ntitle: Peer candidate\n---\nThe peer-window scope.\n",
+    )
+    .unwrap();
+    discover(&fixture, peer, &["peer-window"]);
+    let mut held = Vec::new();
+    for _ in 0..2 {
+        let (_, report) = fixture.run("knowledge");
+        assert_eq!(report["semantic_calls"], 1, "{report}");
+        held = calls(&fixture);
+    }
+    assert!(
+        held[0]["subject_text"]
+            .as_str()
+            .unwrap()
+            .contains("Subject")
+            && held[1]["subject_text"]
+                .as_str()
+                .unwrap()
+                .contains("A peer note."),
+        "{held:?}"
+    );
+    // Only a probe retries a request whose profile ordinary work no longer uses.
+    let attempts = fixture
+        .root()
+        .join("vault/.lorekeeper/audit-preparation-attempts");
+    for entry in std::fs::read_dir(attempts).unwrap() {
+        let path = entry.unwrap().path();
+        let mut attempt: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        attempt["disposition"]["failure"]["host"]["profile"] = "retired".into();
+        std::fs::write(&path, serde_json::to_vec(&attempt).unwrap()).unwrap();
+    }
+    std::fs::remove_file(documents.join("candidate-00.md")).unwrap();
+    std::fs::write(fixture.root().join("screen-mode"), "inspect").unwrap();
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["semantic_calls"], 1, "{report}");
+    let sent = calls(&fixture);
+    assert!(
+        sent.len() == 3
+            && sent[2]["subject_text"]
+                .as_str()
+                .unwrap()
+                .contains("A peer note."),
+        "{sent:?}"
+    );
+    assert!(!fixture.root().join("maintain-command").exists());
+}
+
 #[test]
 fn a_subject_edited_during_its_screening_packet_is_drift_not_a_halt() {
     let fixture = fixture("codex", 3, "edit-subject", false, RECORD_AUDIT);

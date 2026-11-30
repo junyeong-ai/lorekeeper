@@ -1501,6 +1501,22 @@ mod native {
             })
         }
 
+        /// Withdraws the audit's released probe when the plan does not send its request
+        /// (`is_probe_unplanned`), releasing the next candidate in its place. Returns whether it
+        /// was: the batch then ends for that candidate, or with none left the ordinary subjects,
+        /// to be planned.
+        fn withdraw_audit_probe(
+            &mut self,
+            sends: impl Fn(&crate::commands::work::host::PendingHold, &str) -> bool,
+        ) -> bool {
+            let scope = crate::commands::work::host::ProbeScope::Audit;
+            if !self.is_probe_unplanned(scope, sends) {
+                return false;
+            }
+            self.release_host_probe(scope, ProbeRelease::Unplannable);
+            true
+        }
+
         /// Decides, once per run and drain, who takes the first turn. When the previous run
         /// gave it to ordinary work while probes waited, a probe is released now and sent
         /// first; otherwise ordinary work goes first and, if probes wait, recovery is owed the
@@ -8600,50 +8616,43 @@ mod native {
             // filters or inputs do not admit is withdrawn, and admission runs again for the
             // next candidate or, with none left, for ordinary subjects. So is one whose subject
             // sends another stage first: its discovery, or candidates left to screen.
-            if self.is_probe_unplanned(
-                crate::commands::work::host::ProbeScope::Audit,
-                |hold, target| {
-                    use crate::commands::work::host::HeldRequest;
-                    let Some(candidate) = plan
-                        .candidates
-                        .iter()
-                        .find(|candidate| candidate.path == target)
-                    else {
-                        return false;
-                    };
-                    let first = match &candidate.discovery {
-                        None => Some(ExecutionStage::Discovery),
-                        Some(discovery)
-                            if discovery
-                                .selection
-                                .as_ref()
-                                .is_some_and(|progress| !progress.is_ready()) =>
-                        {
-                            Some(ExecutionStage::Screening)
-                        }
-                        Some(_) => None,
-                    };
-                    let held = match &hold.request {
-                        HeldRequest::Subject { stage }
-                            if matches!(
-                                stage,
-                                ExecutionStage::Discovery | ExecutionStage::Screening
-                            ) =>
-                        {
-                            Some(*stage)
-                        }
-                        HeldRequest::Subject { .. }
-                        | HeldRequest::Node { .. }
-                        | HeldRequest::Finalization { .. } => None,
-                        _ => return false,
-                    };
-                    first == held
-                },
-            ) {
-                self.release_host_probe(
-                    crate::commands::work::host::ProbeScope::Audit,
-                    ProbeRelease::Unplannable,
-                );
+            if self.withdraw_audit_probe(|hold, target| {
+                use crate::commands::work::host::HeldRequest;
+                let Some(candidate) = plan
+                    .candidates
+                    .iter()
+                    .find(|candidate| candidate.path == target)
+                else {
+                    return false;
+                };
+                let first = match &candidate.discovery {
+                    None => Some(ExecutionStage::Discovery),
+                    Some(discovery)
+                        if discovery
+                            .selection
+                            .as_ref()
+                            .is_some_and(|progress| !progress.is_ready()) =>
+                    {
+                        Some(ExecutionStage::Screening)
+                    }
+                    Some(_) => None,
+                };
+                let held = match &hold.request {
+                    HeldRequest::Subject { stage }
+                        if matches!(
+                            stage,
+                            ExecutionStage::Discovery | ExecutionStage::Screening
+                        ) =>
+                    {
+                        Some(*stage)
+                    }
+                    HeldRequest::Subject { .. }
+                    | HeldRequest::Node { .. }
+                    | HeldRequest::Finalization { .. } => None,
+                    _ => return false,
+                };
+                first == held
+            }) {
                 return !self.result.is_halted();
             }
             self.result.audit_progress = Some(AuditProgress {
@@ -8713,17 +8722,10 @@ mod native {
             }
             if plan.candidates.is_empty() {
                 // A focused probe whose subject a writer removed or changed while its discovery
-                // or screening was planned passes its turn to the next candidate.
-                if self
-                    .is_probe_unplanned(crate::commands::work::host::ProbeScope::Audit, |_, _| {
-                        false
-                    })
-                    && self.release_host_probe(
-                        crate::commands::work::host::ProbeScope::Audit,
-                        ProbeRelease::Unplannable,
-                    )
-                {
-                    return true;
+                // or screening was planned passes its turn to the next candidate, or with none
+                // left to the ordinary subjects.
+                if self.withdraw_audit_probe(|_, _| false) {
+                    return !self.result.is_halted();
                 }
                 if selected_deferred == 0 {
                     self.result.audit = Some(Vec::new());
@@ -8801,14 +8803,14 @@ mod native {
                         break bounded;
                     };
                     if remaining.is_empty() {
-                        return false;
+                        return self.withdraw_audit_probe(|_, _| false) && !self.result.is_halted();
                     }
                     let Some(fresh) = self.replan_audit(&remaining).await else {
                         return false;
                     };
                     plan = fresh;
                     if plan.candidates.is_empty() {
-                        return false;
+                        return self.withdraw_audit_probe(|_, _| false) && !self.result.is_halted();
                     }
                 };
                 if !bounded {
@@ -8827,39 +8829,34 @@ mod native {
                     break (true, Some(jobs));
                 }
                 if remaining.is_empty() {
-                    return false;
+                    return self.withdraw_audit_probe(|_, _| false) && !self.result.is_halted();
                 }
                 let Some(fresh) = self.replan_audit(&remaining).await else {
                     return false;
                 };
                 plan = fresh;
                 if plan.candidates.is_empty() {
-                    return false;
+                    return self.withdraw_audit_probe(|_, _| false) && !self.result.is_halted();
                 }
             };
             // A released probe of a Work's node or bounded assessment is sent through that Work's
             // bounded route, and a whole assessment's through the whole route: a subject routed
             // otherwise, or planned under another Work since its hold was recorded (a changed
-            // configuration plans anew), cannot send it.
-            if self.is_probe_unplanned(
-                crate::commands::work::host::ProbeScope::Audit,
-                |hold, target| {
-                    use crate::commands::work::host::HeldRequest;
-                    match &hold.request {
-                        HeldRequest::Node { work_id } | HeldRequest::Finalization { work_id } => {
-                            prepared.as_ref().and_then(|jobs| jobs.get(target)) == Some(work_id)
-                        }
-                        HeldRequest::Subject {
-                            stage: ExecutionStage::Audit,
-                        } => !bounded,
-                        _ => true,
+            // configuration plans anew), cannot send it. A discovery or screening that its
+            // subject no longer needed (an inventory refresh left nothing to screen) was not
+            // sent either.
+            if self.withdraw_audit_probe(|hold, target| {
+                use crate::commands::work::host::HeldRequest;
+                match &hold.request {
+                    HeldRequest::Node { work_id } | HeldRequest::Finalization { work_id } => {
+                        prepared.as_ref().and_then(|jobs| jobs.get(target)) == Some(work_id)
                     }
-                },
-            ) {
-                self.release_host_probe(
-                    crate::commands::work::host::ProbeScope::Audit,
-                    ProbeRelease::Unplannable,
-                );
+                    HeldRequest::Subject {
+                        stage: ExecutionStage::Audit,
+                    } => !bounded,
+                    _ => false,
+                }
+            }) {
                 return !self.result.is_halted();
             }
             let mut deferred_subjects = std::collections::BTreeSet::new();

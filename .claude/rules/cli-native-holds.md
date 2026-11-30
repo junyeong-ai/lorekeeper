@@ -73,8 +73,9 @@ paths:
   probe whose plan does not send its held request is withdrawn and the next oldest released in
   the same run: its target is no longer current work, waits on an unfinished dependency or
   falls outside the drain's admission scope, or the plan sends another request in its place
-  (another Work's, once a changed configuration planned the target anew, or an audit subject's
-  discovery or screening that must come first). Each hold names the request it keeps back
+  (another Work's, once a changed configuration planned the target anew, an audit subject's
+  discovery or screening that must come first, or its assessment, once an inventory refresh
+  left a held screening nothing to screen). Each hold names the request it keeps back
   (`host::HeldRequest`: a Work's node, a Work's bounded finalizer, a task's selected,
   screening, discovery or section request, an audit subject's stage), so a recovery turn is
   never spent on a call that does not retry it. The plan sends that request at the input it
