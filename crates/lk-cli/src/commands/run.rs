@@ -8711,6 +8711,19 @@ mod native {
                 );
             }
             if plan.candidates.is_empty() {
+                // A focused probe whose subject a writer removed or changed while its discovery
+                // or screening was planned passes its turn to the next candidate.
+                if self
+                    .is_probe_unplanned(crate::commands::work::host::ProbeScope::Audit, |_, _| {
+                        false
+                    })
+                    && self.release_host_probe(
+                        crate::commands::work::host::ProbeScope::Audit,
+                        ProbeRelease::Unplannable,
+                    )
+                {
+                    return true;
+                }
                 if selected_deferred == 0 {
                     self.result.audit = Some(Vec::new());
                     self.record(
