@@ -1038,14 +1038,9 @@ mod tests {
                     std::fs::write(queue.join("results/pending.section.json"), body).unwrap();
                 }
                 "work-subject" => {
-                    Work::create(
-                        &session,
-                        &source,
-                        "unknown",
-                        test_context("unknown"),
-                        limits(),
-                    )
-                    .unwrap();
+                    let mut unknown = test_context("unknown");
+                    unknown["subject"] = json!("unknown");
+                    Work::create(&session, &source, "unknown", unknown, limits()).unwrap();
                 }
                 "reuse-reference" => {
                     let path = output_path(&work.plan.id, &work.plan.parts[0].id).unwrap();

@@ -5998,7 +5998,7 @@ mod tests {
             let work = Work::build_partitioned(
                 &resources,
                 "subject",
-                json!({"purpose":{"kind":"synthesis","locale":"en"}}),
+                json!({"subject":Subject::Queue{task_id:"task".into(),cache_hash:"a".repeat(32),target:"wiki/concepts/subject.md".into(),target_revision:"captured-target".into()},"purpose":{"kind":"synthesis","locale":"en"}}),
                 WorkLimits {
                     max_input_bytes: 8192,
                     max_result_bytes: 2048,

@@ -1908,6 +1908,11 @@ impl Work {
                 && prior.reused_from == stored.reused_from
                 && prior.refinement == stored.refinement
         });
+        // The completion a finalizer reads changes with an observation or its refinement, never
+        // with provenance alone.
+        let moves_completion = evaluated.current.get(&node.id).is_none_or(|prior| {
+            prior.output != stored.output || prior.refinement != stored.refinement
+        });
         if closed && !unchanged {
             return Err(fail(
                 "published or consumed work observations cannot be replaced",
@@ -1946,6 +1951,10 @@ impl Work {
             mutation
                 .publish_expected(root, path, before, encoded(&stored)?)
                 .map_err(fail)?;
+            #[cfg(unix)]
+            if moves_completion {
+                super::host::plan_supersede(root, self, &mut mutation)?;
+            }
         }
         Ok(mutation)
     }
@@ -2352,6 +2361,12 @@ mod tests {
     }
 
     pub(super) fn context(subject: &str) -> Value {
+        let subject = super::super::resources::Subject::Queue {
+            task_id: subject.into(),
+            cache_hash: "a".repeat(32),
+            target: format!("wiki/concepts/{subject}.md"),
+            target_revision: "captured-target".into(),
+        };
         json!({"subject": subject, "purpose": {"kind": "synthesis", "locale": "ko"}, "output_contract": "synthesis"})
     }
 
@@ -2412,6 +2427,43 @@ mod tests {
                 .unwrap();
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_changed_observation_supersedes_its_works_generation_receipt() {
+        let root = tempfile::tempdir().unwrap();
+        let session = MutationSession::acquire(root.path()).unwrap();
+        let source = resources();
+        let work = Work::create(&session, &source, "subject", context("one"), limits()).unwrap();
+        let node = work.progress(root.path(), &source).unwrap().ready[0].clone();
+        let output = draft(&work, root.path(), &node, &source);
+        work.record(&session, output.clone(), &source).unwrap();
+        let receipt = root
+            .path()
+            .join(super::super::generation::rejection::identity_path(
+                "one",
+                &"a".repeat(32),
+            ));
+        std::fs::create_dir_all(receipt.parent().unwrap()).unwrap();
+        std::fs::write(&receipt, json!({
+            "schema":"native-generation-rejection-v2", "task_id":"one", "cache_hash":"a".repeat(32),
+            "input":{"kind":"work","work_id":work.plan.id,"completion":"f".repeat(64)},
+            "input_revision":"b".repeat(64), "request_revision":"c".repeat(64),
+            "cause":{"kind":"invocation","failure":{"kind":"exited","engine":"codex","code":7}},
+        }).to_string()).unwrap();
+        work.record(&session, output.clone(), &source).unwrap();
+        assert!(
+            receipt.exists(),
+            "an unchanged observation keeps the held request"
+        );
+        let mut revised = output;
+        revised.summary = "A revised reading of the same assigned range.".into();
+        work.record(&session, revised, &source).unwrap();
+        assert!(
+            !receipt.exists(),
+            "a changed observation moves the completion it read"
+        );
     }
 
     #[test]
@@ -4267,8 +4319,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let session = MutationSession::acquire(root.path()).unwrap();
         let source = resources();
-        let context =
-            json!({"subject":"one", "purpose":{"kind":"synthesis", "padding":"p".repeat(2000)}});
+        let context = json!({"subject":context("one")["subject"], "purpose":{"kind":"synthesis", "padding":"p".repeat(2000)}});
         let work = Work::create(
             &session,
             &source,

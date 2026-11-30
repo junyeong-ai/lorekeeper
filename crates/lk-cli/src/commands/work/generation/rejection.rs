@@ -268,7 +268,7 @@ fn path(task: &QueueTask) -> PathBuf {
     identity_path(&task.task_id, &task.cache_hash)
 }
 
-fn identity_path(task_id: &str, cache_hash: &str) -> PathBuf {
+pub(in crate::commands::work) fn identity_path(task_id: &str, cache_hash: &str) -> PathBuf {
     let identity = serde_json::to_vec(&(task_id, cache_hash)).expect("identity serializes");
     Path::new(DIRECTORY).join(format!("{}.json", blake3::hash(&identity).to_hex()))
 }
@@ -359,6 +359,24 @@ fn identity(receipt: &Receipt) -> HoldIdentity {
         task_id: receipt.task_id.clone(),
         cache_hash: receipt.cache_hash.clone(),
     }
+}
+
+/// Plans the removal of the task's receipt when it holds a request of the Work `work_id`, whose
+/// newly recorded observation supersedes the completion that request read.
+pub(in crate::commands::work) fn plan_supersede(
+    root: &Path,
+    task_id: &str,
+    cache_hash: &str,
+    work_id: &str,
+    plan: &mut lk_vault::MutationPlan,
+) -> miette::Result<()> {
+    let destination = identity_path(task_id, cache_hash);
+    if let Some((raw, receipt)) = read(root, &destination)?
+        && matches!(&receipt.input, Input::Work { work_id: held, .. } if held == work_id)
+    {
+        plan.remove(destination, raw);
+    }
+    Ok(())
 }
 
 /// Every pending unanswered generation hold, for choosing a probe.
@@ -722,6 +740,47 @@ mod tests {
         assert!(pending_holds(root).unwrap().is_empty());
         write(json!({"kind":"work","work_id":"d".repeat(64),"completion":"unknown"}));
         assert!(held(root, &task, input, Some(&"f".repeat(64))).is_err());
+    }
+
+    #[test]
+    fn an_observation_supersedes_only_the_receipt_of_its_own_work() {
+        let (directory, task, destination, _) = fixture();
+        let root = directory.path();
+        let receipt = json!({
+            "schema":"native-generation-rejection-v2", "task_id":task.task_id, "cache_hash":task.cache_hash,
+            "input":{"kind":"work","work_id":"d".repeat(64),"completion":"f".repeat(64)},
+            "input_revision":"b".repeat(64), "request_revision":"c".repeat(64),
+            "cause":{"kind":"invocation","failure":{"kind":"exited","engine":"codex","code":7}},
+        });
+        std::fs::write(
+            root.join(&destination),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
+        let session = lk_vault::MutationSession::acquire(root).unwrap();
+        let mut other = lk_vault::MutationPlan::default();
+        plan_supersede(
+            root,
+            &task.task_id,
+            &task.cache_hash,
+            &"e".repeat(64),
+            &mut other,
+        )
+        .unwrap();
+        session.apply(other).unwrap();
+        assert!(root.join(&destination).exists());
+        let mut own = lk_vault::MutationPlan::default();
+        plan_supersede(
+            root,
+            &task.task_id,
+            &task.cache_hash,
+            &"d".repeat(64),
+            &mut own,
+        )
+        .unwrap();
+        session.apply(own).unwrap();
+        assert!(!root.join(&destination).exists());
+        assert!(pending_holds(root).unwrap().is_empty());
     }
 
     #[test]

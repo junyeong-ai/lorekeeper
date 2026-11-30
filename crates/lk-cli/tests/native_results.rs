@@ -3106,9 +3106,19 @@ fn a_failed_frontier_finalizer_leaves_its_reductions_and_the_root_they_reach() {
     std::fs::write(fixture.root().join("mode"), "frontier-exit").unwrap();
     // Each frontier a reduction reaches is a fresh request; two failed in a row trip the
     // result host for the run, and the next run sends the root they reduced to.
-    for _ in 0..2 {
+    let receipts = fixture
+        .root()
+        .join("vault/.lorekeeper/queue/generation-rejections");
+    for run in 0..2 {
         let report = fixture.run();
         assert_eq!(report["halted"], false, "{report}");
+        if run == 0 {
+            assert_eq!(
+                std::fs::read_dir(&receipts).unwrap().count(),
+                0,
+                "each reduction supersedes the failed frontier it replaced: {report}"
+            );
+        }
     }
     assert!(
         fixture.done(&task),

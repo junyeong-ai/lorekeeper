@@ -585,6 +585,33 @@ pub(in crate::commands) fn store_entries(
     Ok(paths)
 }
 
+/// Plans the removal of the queue finalizer hold that a changed observation of `work`
+/// supersedes: the task's generation receipt bound to this Work, whose request read a
+/// completion the Work has moved past (a reduction replaced the frontier it read), so no route
+/// sends it again and a probe never releases it. An audit subject's assessment attempt names
+/// only its subject, which another configuration's Work shares, so its publication retires it.
+#[cfg(unix)]
+pub(in crate::commands) fn plan_supersede(
+    root: &Path,
+    work: &super::Work,
+    plan: &mut lk_vault::MutationPlan,
+) -> miette::Result<()> {
+    match serde_json::from_value(work.context["subject"].clone()).into_diagnostic()? {
+        super::Subject::Queue {
+            task_id,
+            cache_hash,
+            ..
+        } => super::generation::rejection::plan_supersede(
+            root,
+            &task_id,
+            &cache_hash,
+            &work.plan.id,
+            plan,
+        ),
+        super::Subject::Audit { .. } => Ok(()),
+    }
+}
+
 /// Every pending unanswered hold of every store, for choosing a probe.
 #[cfg(unix)]
 pub(in crate::commands) fn pending_holds(root: &Path) -> miette::Result<Vec<PendingHold>> {
