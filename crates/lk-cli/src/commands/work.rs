@@ -6643,12 +6643,12 @@ mod tests {
         );
     }
 
-    /// Decisions on undecided candidates answer the screening request a failed attempt held, so
-    /// they retire that attempt with them, whichever profile or operator answered. A reassessed
-    /// `Defer` answers another packet, so the attempt on the undecided candidate stays.
+    /// Only decisions that answer the subject's next packet retire the attempt that held it,
+    /// whichever profile or operator answered. A packet issued before an earlier candidate
+    /// joined, or a reassessed `Defer`, answers another packet, so the attempt stays.
     #[cfg(unix)]
     #[test]
-    fn only_decisions_on_undecided_candidates_retire_the_subjects_screening_attempt() {
+    fn only_decisions_answering_the_next_packet_retire_the_subjects_screening_attempt() {
         use lk_core::discovery::ScreeningDecision;
         use lk_graph::audit::selection::{
             CandidateDecision, CandidatePacket, ScreeningLimits, ScreeningOutput,
@@ -6660,13 +6660,14 @@ mod tests {
         let raw =
             "---\ntype: document\ntitle: Subject\n---\n## Content\nA source-scoped observation.\n";
         write(&root, subject, raw);
-        for name in ["first", "second"] {
+        let candidate = |name: &str| {
             write(
                 &root,
                 &format!("wiki/documents/{name}.md"),
                 &format!("---\ntype: document\ntitle: {name}\n---\nScreen candidate.\n"),
             );
-        }
+        };
+        candidate("second");
         let session = MutationSession::acquire(&root).unwrap();
         let pages = || lk_graph::scan::scan_vault(&root, false).unwrap();
         lk_graph::audit::record_discovery(
@@ -6729,7 +6730,8 @@ mod tests {
             )
             .unwrap()
         };
-        assert!(record(packet(false), ScreeningDecision::Defer));
+        let issued = packet(false);
+        candidate("first");
         let undecided = packet(false);
         let revision = undecided.request_revision.clone();
         let undecided = undecided.request.unwrap();
@@ -6746,9 +6748,14 @@ mod tests {
             .unwrap();
         let attempts = root.join(".lorekeeper/audit-preparation-attempts");
         assert_eq!(std::fs::read_dir(&attempts).unwrap().count(), 1);
-        assert!(record(packet(true), ScreeningDecision::Inspect));
-        assert_eq!(packet(false).request_revision, revision);
-        assert!(held.held(&root).unwrap().is_some());
+        for (other, decision) in [
+            (Some(issued), ScreeningDecision::Defer),
+            (None, ScreeningDecision::Inspect),
+        ] {
+            assert!(record(other.unwrap_or_else(|| packet(true)), decision));
+            assert_eq!(packet(false).request_revision, revision);
+            assert!(held.held(&root).unwrap().is_some());
+        }
         assert!(record(packet(false), ScreeningDecision::Inspect));
         assert_eq!(std::fs::read_dir(&attempts).unwrap().count(), 0);
     }

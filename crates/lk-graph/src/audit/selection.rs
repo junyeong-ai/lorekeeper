@@ -1112,17 +1112,20 @@ pub fn record(
     limits: ScreeningLimits,
     read: &ReadControl,
 ) -> Result<bool, GraphError> {
-    record_with_guard(session, dirs, pages, output, limits, |_| Ok(()), read)
+    record_with_guard(session, dirs, pages, output, limits, |_, _| Ok(()), read)
 }
 
-/// `record`, adding `guard`'s steps to the plan that publishes the screening state.
+/// `record`, adding `guard`'s steps to the plan that publishes the screening state. `guard` is
+/// told whether the recording answers the subject's next packet: a packet holds the undecided
+/// candidates from the first on, so decisions that leave the first undecided, a reassessment of
+/// deferred candidates or an inventory refresh do not.
 pub fn record_with_guard(
     session: &MutationSession,
     dirs: &lk_core::config::VaultDirs,
     pages: &[crate::scan::ScannedPage],
     output: ScreeningOutput,
     limits: ScreeningLimits,
-    guard: impl FnOnce(&mut MutationPlan) -> Result<(), GraphError>,
+    guard: impl FnOnce(&mut MutationPlan, bool) -> Result<(), GraphError>,
     read: &ReadControl,
 ) -> Result<bool, GraphError> {
     let root = session.root();
@@ -1291,6 +1294,11 @@ pub fn record_with_guard(
             }
         }
     }
+    let answered = progress
+        .rows
+        .iter()
+        .position(|row| row.decision.is_none())
+        .is_some_and(|first| rows[first].decision.is_some());
     let state = SelectionState {
         schema: STATE_SCHEMA.into(),
         created_at: jiff::Timestamp::now(),
@@ -1317,7 +1325,7 @@ pub fn record_with_guard(
             serde_json::to_string_pretty(&receipts).map_err(error)? + "\n",
         )
         .map_err(error)?;
-    guard(&mut mutation)?;
+    guard(&mut mutation, answered)?;
     read.check().map_err(GraphError::from)?;
     session.apply(mutation)?;
     Ok(true)

@@ -97,12 +97,13 @@ paths:
   retained attempt is no longer a pending hold, nor is any attempt of a published or
   consumed Work, which sends no further request (a frontier assessed in place of a held
   reduction), and a drain retires a released probe whose hold is no longer pending.
-  Publishing an audit discovery or assessment, or recording a screening packet's decisions,
-  removes that stage's retained attempt for the subject in the same mutation, whatever input
-  or profile failed it and whether `wiki audit-discover`/`wiki audit-select`/`wiki
-  audit-record` or a native run publishes it (the shared `commands::audit` recording owners
-  retire it); an inventory refresh, or a reassessment of deferred candidates, answers no packet
-  a run sends and keeps it. A drain choosing its next
+  Publishing an audit discovery or assessment, or recording the screening decisions that
+  answer the subject's next packet, removes that stage's retained attempt for the subject in
+  the same mutation, whatever input or profile failed it and whether `wiki audit-discover`/
+  `wiki audit-select`/`wiki audit-record` or a native run publishes it (the shared
+  `commands::audit` recording owners retire it). Screening decisions that leave the first
+  undecided candidate as it was (an earlier packet's, a reassessment's) and an inventory
+  refresh answer no packet a run sends and keep it. A drain choosing its next
   probe skips candidates no longer pending. A changed observation of a Work (its output or refinement, not
   provenance alone) supersedes the finalizer hold bound to that Work (`host::plan_supersede`):
   a queue task's generation receipt, or an audit subject's bounded assessment attempt, which

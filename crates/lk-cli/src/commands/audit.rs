@@ -231,12 +231,11 @@ pub(super) fn record_discovery_controlled(
     )
 }
 
-/// Records an audit screening state through the shared audit owner. Decisions on undecided
-/// candidates also retire the subject's retained audit-screening attempt in the same mutation:
+/// Records an audit screening state through the shared audit owner. Decisions that answer the
+/// subject's next packet also retire its retained audit-screening attempt in the same mutation:
 /// whichever path records them (`wiki audit-select`, a native packet), the packet the attempt
-/// held is answered, or is no longer the subject's next. An inventory refresh, or a reassessment
-/// of deferred candidates, answers no packet a run sends, so the attempt stays. Whether a state
-/// was recorded.
+/// held is answered or no run sends it again. Any other recording leaves that packet as it was,
+/// so the attempt stays. Whether a state was recorded.
 pub(super) fn record_screening_controlled(
     session: &lk_vault::MutationSession,
     dirs: &lk_core::config::VaultDirs,
@@ -246,14 +245,9 @@ pub(super) fn record_screening_controlled(
     read: &lk_vault::ReadControl,
 ) -> Result<bool, lk_graph::GraphError> {
     let root = session.root();
-    let answered = match &output {
-        lk_graph::audit::selection::ScreeningOutput::Record {
-            path,
-            reassess: false,
-            ..
-        } => Some(path.clone()),
-        lk_graph::audit::selection::ScreeningOutput::Record { .. }
-        | lk_graph::audit::selection::ScreeningOutput::Refresh { .. } => None,
+    let path = match &output {
+        lk_graph::audit::selection::ScreeningOutput::Record { path, .. }
+        | lk_graph::audit::selection::ScreeningOutput::Refresh { path, .. } => path.clone(),
     };
     lk_graph::audit::selection::record_with_guard(
         session,
@@ -261,9 +255,9 @@ pub(super) fn record_screening_controlled(
         pages,
         output,
         limits,
-        |mutation| {
+        |mutation, answered| {
             #[cfg(unix)]
-            if let Some(path) = answered {
+            if answered {
                 super::work::preparation::plan_retire(
                     root,
                     &super::work::preparation::Key::AuditScreening { path },
@@ -272,7 +266,7 @@ pub(super) fn record_screening_controlled(
                 .map_err(into_graph_error)?;
             }
             #[cfg(not(unix))]
-            let _ = (root, answered, mutation);
+            let _ = (root, path, mutation, answered);
             Ok(())
         },
         read,
