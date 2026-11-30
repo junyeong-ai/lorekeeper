@@ -79,7 +79,8 @@ paths:
   route is decided, so an external edit after either that puts another stage first (a changed
   subject's discovery or screening) still spends the turn on that stage. An audit batch admitted for a probe
   alone that its planning emptied plans again in the same run, since it never reached the
-  ordinary subjects. Each hold names the request it keeps back
+  ordinary subjects. So does one that ended with its probe unsent (its host cannot start in the
+  run), which is withdrawn, unless a limit ended it. Each hold names the request it keeps back
   (`host::HeldRequest`: a Work's node, a Work's bounded finalizer, a task's selected,
   screening, discovery or section request, an audit subject's stage), so a recovery turn is
   never spent on a call that does not retry it. The plan sends that request at the input it

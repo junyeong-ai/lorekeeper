@@ -399,7 +399,8 @@ paths:
   A subject whose whole request fits while that floor does not (`work::AuditRoute::Whole`) can
   only be assessed whole: a batch that a peer, or the audit's combined input bound, would send
   the bounded route keeps that subject alone, and its peers wait for a later batch, so the same
-  batch is never planned and deferred again. Discovery and screening
+  batch is never planned and deferred again; they are planned in the same run once that subject
+  is deferred for it. Discovery and screening
   are not judged by an earlier Work: screening can read a review's evidence page as context
   instead of exact bytes and shrink the Work. A typed capacity refusal defers that subject
   without a paid call or a durable semantic action.

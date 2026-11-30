@@ -719,6 +719,32 @@ fn subjects_only_a_whole_request_fits_are_assessed_alone_rather_than_deferred_to
     );
 }
 
+/// A subject its peers were set aside for that its host cannot assess ends only its own turn:
+/// the peers are planned again in the same run.
+#[test]
+fn a_whole_only_subject_whose_host_cannot_start_leaves_its_peers_their_turn() {
+    let fixture = whole_only_fixture(["Brief.", "Brief."], |bytes| bytes[0] + bytes[1] - 1);
+    super::stage_profiles::route_profiles(
+        &fixture,
+        "codex",
+        &[("audit", "auditor")],
+        &[("auditor", "codex")],
+    );
+    let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
+        "execution:\n",
+        "execution:\n  automation: {process_schedule: '0,15,30,45 * * * *', max_calls_per_day: 20, max_run_seconds: 120}\n",
+    );
+    std::fs::write(&fixture.config, config).unwrap();
+    std::fs::remove_file(fixture.root().join("auditor executable")).unwrap();
+    let output = fixture
+        .command()
+        .args(["run", "knowledge", "--scheduled", "--json"])
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["runs"][0]["audit_deferred_count"], 2, "{report}");
+}
+
 /// A subject neither route can assess, its input alone above the audit's bound and its smallest
 /// bounded request above the native one, is refused at admission and never keeps a ready peer
 /// waiting.

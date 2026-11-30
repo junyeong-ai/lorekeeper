@@ -598,6 +598,67 @@ fn a_scheduled_run_defers_only_the_work_of_a_profile_that_cannot_start() {
     );
 }
 
+/// A released probe whose host cannot start is never sent. It is withdrawn within its run, so
+/// neither that run nor the ones after it keep every other subject out of the audit.
+#[test]
+fn a_probe_whose_host_cannot_start_leaves_the_audit_to_other_subjects() {
+    let behavior = format!(
+        "case \"$0\" in *reducer*) if [ -f \"$TEST_EXECUTION_ROOT/fail\" ]; then exit 7; fi;; esac\n{RECORD_BOUNDED_AUDIT}"
+    );
+    let fixture = reducing_audit_fixture("codex", 64, &behavior);
+    super::stage_profiles::route_profiles(
+        &fixture,
+        "codex",
+        &[("reduce", "reducer")],
+        &[("reducer", "codex")],
+    );
+    configure(&fixture, Some(200), 120);
+    std::fs::write(fixture.root().join("fail"), "").unwrap();
+    run(&fixture, "knowledge", false);
+    assert!(
+        super::stage_profiles::routed_calls(&fixture)
+            .iter()
+            .any(|call| call["profile"] == "reducer"),
+        "the reduction is held on its own profile"
+    );
+    std::fs::remove_file(fixture.root().join("reducer executable")).unwrap();
+    // The held reduction is a probe candidate again: its failure is old and no failed probe's.
+    let path = walkdir::WalkDir::new(fixture.root().join("vault/.lorekeeper/work"))
+        .into_iter()
+        .map(Result::unwrap)
+        .find(|entry| entry.file_name() == "inspection-timeouts.json")
+        .unwrap()
+        .into_path();
+    let mut held: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for entry in held["entries"].as_object_mut().unwrap().values_mut() {
+        let host = entry["failure"]["host"].as_object_mut().unwrap();
+        host.insert("at".into(), "2026-01-01T00:00:00Z".into());
+        host.remove("probe_failures");
+    }
+    std::fs::write(&path, serde_json::to_vec(&held).unwrap()).unwrap();
+    let mut released = 0;
+    for name in ["first", "second", "third"] {
+        write_audit_concept(&fixture, name);
+        let subject = format!("wiki/concepts/{name}.md");
+        let page = fixture.root().join("vault").join(&subject);
+        let body = std::fs::read_to_string(&page).unwrap()
+            + &"\nEvidence clause with Unicode 한🙂 remains source scoped.\n".repeat(180);
+        std::fs::write(page, body).unwrap();
+        record_discovery(&fixture, &subject);
+        let report = run(&fixture, "knowledge", false);
+        released += report["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|run| run["stages"].as_array().unwrap())
+            .filter(|stage| stage["name"] == "host probe")
+            .count();
+        assert!(calls(&report) > 0, "{name} keeps its turn: {report}");
+    }
+    assert!(released > 0, "the held reduction was released as a probe");
+}
+
 #[test]
 fn an_assessment_whose_host_cannot_start_is_recorded_as_unsent() {
     let fixture = Fixture::new("codex", 30, RECORD_AUDIT);

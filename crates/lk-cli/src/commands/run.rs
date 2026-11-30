@@ -1545,6 +1545,26 @@ mod native {
             (withdrawn || focused) && !self.result.is_halted()
         }
 
+        /// Whether an audit batch that ended has others to plan: its released probe was never
+        /// sent (its host cannot start) and is withdrawn, or `alone`, the subject its peers were
+        /// set aside for, was deferred for the run. A batch its limits ended leaves both to the
+        /// next run.
+        fn is_ended_audit_replanned(&mut self, alone: Option<&str>) -> bool {
+            let limited = self.result.budget_exhausted
+                || self.result.yield_reason.is_some()
+                || self
+                    .result
+                    .automation
+                    .as_ref()
+                    .is_some_and(|report| report.stop.is_some());
+            if limited || self.result.is_halted() || self.result.cancelled {
+                return false;
+            }
+            let deferred =
+                alone.is_some_and(|path| self.audit_deferrals.deferred.contains_key(path));
+            (self.withdraw_audit_probe(|_, _| false) || deferred) && !self.result.is_halted()
+        }
+
         /// Begins or continues `scope`'s drain, deciding once per run and drain who takes the
         /// first turn. When the previous run gave it to ordinary work while probes waited, a
         /// probe is released now and sent first; otherwise ordinary work goes first and, if
@@ -8790,6 +8810,7 @@ mod native {
             // The route reads the combined input of the subjects it keeps: a subject whose
             // inputs drifted, during request planning or while its bounded Work was prepared,
             // is deferred, and the rest are planned, measured and routed again without it.
+            let mut alone = None;
             let (bounded, mut prepared) = loop {
                 let bounded = loop {
                     let mut bounded = plan.input.ensure_ready().is_err();
@@ -8848,6 +8869,7 @@ mod native {
                                 plan.candidates.len() - 1,
                             )),
                         );
+                        alone = Some(path.clone());
                         vec![path]
                     } else {
                         break bounded;
@@ -9138,7 +9160,7 @@ mod native {
                 }
             } else {
                 self.whole_audit(&plan.candidates).await;
-                return false;
+                return self.is_ended_audit_replanned(alone.as_deref());
             }
             if !deferred_subjects.is_empty() {
                 self.deferred("audit inspection dependencies", format!("{} selected audit subjects require explicit processing action; no assessment was recorded for them", deferred_subjects.len()));
@@ -9146,7 +9168,7 @@ mod native {
             if self.audit_batch.as_ref().is_none_or(Vec::is_empty) {
                 self.result.audit = Some(Vec::new());
             }
-            false
+            self.is_ended_audit_replanned(alone.as_deref())
         }
     }
 
