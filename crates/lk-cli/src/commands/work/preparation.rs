@@ -351,9 +351,10 @@ impl Binding {
 
     /// A tool-enabled whole or bounded assessment of one audit subject, bound to its
     /// semantic context so that assessment-rule changes alone keep the hold. A bounded one also
-    /// binds the completion it reads (its reduced root or frontier proof), so observations
-    /// recorded since are a fresh judgment, and names the Work that completion belongs to, whose
-    /// changed observation supersedes it (`plan_supersede`).
+    /// binds the completion it reads (its reduced root or frontier proof) and the Work that
+    /// completion belongs to: observations recorded since are a fresh judgment, another
+    /// configuration's Work reading the same subject sends another request, and a changed
+    /// observation of that Work supersedes it (`plan_supersede`).
     pub fn audit_assessment(
         path: &str,
         subject_revision: &str,
@@ -365,6 +366,7 @@ impl Binding {
         let mut input = serde_json::json!({"path":path,"context_revision":context_revision});
         if let Some(completion) = &completion {
             input["completion"] = completion.revision.into();
+            input["work_id"] = completion.work_id.into();
         }
         Ok(Self {
             work_id: completion.map(|completion| completion.work_id.to_owned()),
@@ -771,6 +773,46 @@ mod tests {
             }
             assert!(!root.join(key.path()).exists());
         }
+    }
+
+    #[test]
+    fn a_bounded_assessment_attempt_holds_only_the_request_of_its_own_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::create_dir_all(root.join("wiki/concepts")).unwrap();
+        let subject = "wiki/concepts/subject.md";
+        std::fs::write(root.join(subject), "Subject").unwrap();
+        let revision = lk_core::concept::file_revision("Subject");
+        let binding = |work_id: &str| {
+            Binding::audit_assessment(
+                subject,
+                &revision,
+                "context",
+                Some(BoundedCompletion {
+                    work_id,
+                    revision: "completion",
+                }),
+                &json!({}),
+                &json!({}),
+            )
+            .unwrap()
+        };
+        let held = binding(&"a".repeat(64));
+        let failure =
+            Disposition::invocation_failed(super::super::state::InvocationFailure::Exited {
+                engine: lk_core::execution::AgentEngine::Codex,
+                code: 1,
+                host: None,
+            });
+        MutationSession::acquire(root)
+            .unwrap()
+            .apply(held.plan_record(root, failure).unwrap())
+            .unwrap();
+        assert!(held.held(root).unwrap().is_some());
+        assert!(
+            binding(&"b".repeat(64)).held(root).unwrap().is_none(),
+            "the same completion read by another Work is another request"
+        );
     }
 
     #[test]
