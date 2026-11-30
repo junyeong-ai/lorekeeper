@@ -8682,6 +8682,10 @@ mod native {
             }) {
                 return !self.result.is_halted();
             }
+            // A writer settled the probe this admission was focused on, so it kept every peer out.
+            if focused && plan.candidates.is_empty() {
+                return !self.result.is_halted();
+            }
             self.result.audit_progress = Some(AuditProgress {
                 before: plan.coverage(),
                 after: None,
