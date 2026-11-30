@@ -352,7 +352,8 @@ fn map_entry(
     bases: &base::EntryBases,
 ) -> Option<MappedEntry> {
     let dt = entry.published.or(entry.updated)?;
-    let ts = jiff::Timestamp::from_millisecond(dt.timestamp_millis()).ok()?;
+    // Entry times keep the millisecond precision every capture has recorded.
+    let ts = jiff::Timestamp::from_millisecond(dt.timestamp().as_millisecond()).ok()?;
 
     let title = entry.title.map(|t| t.content)?;
     if title.trim().is_empty() {

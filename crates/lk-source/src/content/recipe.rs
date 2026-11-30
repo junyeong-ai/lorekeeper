@@ -110,7 +110,7 @@ const PARSER_IDENTITIES: &[(&str, &str)] = &[
     ("dom_query", "0.30.0"),
     ("dom_smoothie", "0.20.0"),
     ("encoding_rs", "0.8.44"),
-    ("htmd", "0.6.0"),
+    ("htmd", "0.7.0"),
     ("html-escape", "0.2.15"),
     ("html5ever", "0.40.1"),
     ("icu_collections", "2.4.0"),

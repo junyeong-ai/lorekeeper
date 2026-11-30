@@ -6,7 +6,7 @@ members = ["crates/*"]
 # Workspace crates and embedded skill metadata share the release version.
 version = "0.168.0"
 edition = "2024"
-rust-version = "1.100.0"
+rust-version = "1.100.1"
 license = "MIT"
 
 [workspace.lints.rust]
@@ -25,7 +25,7 @@ lk-dist = { path = "crates/lk-dist" }
 lk-task = { path = "crates/lk-task" }
 
 tokio = { version = "1", features = ["full"] }
-signal-hook = { version = "0.4.5", default-features = false }
+signal-hook = { version = "0.4.6", default-features = false }
 async-trait = "0.1"
 reqwest = { version = "0.13", features = ["json", "query", "form", "gzip"] }
 # Both already in the tree through reqwest; named here because this workspace decodes a
@@ -37,22 +37,22 @@ serde = { version = "1", features = ["derive"] }
 # Stored records digest the JSON values they keep and check that digest when read back, so
 # a float must parse to the value it was written from.
 serde_json = { version = "1", features = ["float_roundtrip"] }
-serde-saphyr = { version = "2.0.0", default-features = false, features = [
+serde-saphyr = { version = "2.2.0", default-features = false, features = [
   "deserialize",
 ] }
 strum = { version = "0.28", features = ["derive"] }
-clap = { version = "4.6.8", features = ["derive", "env"] }
+clap = { version = "4.6.10", features = ["derive", "env"] }
 jiff = { version = "1", features = ["serde"] }
 thiserror = "2"
 miette = { version = "7", features = ["fancy"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
-minijinja = { version = "3.0.2", features = ["serde", "json"] }
+minijinja = { version = "3.1.0", features = ["serde", "json"] }
 blake3 = "1"
 semver = "1"
 tar = "0.4"
 flate2 = "1"
-htmd = "0.6"
+htmd = "0.7"
 # One HTML parser family: htmd parses with html5ever, and search, remote text and
 # table serialization read or write the same HTML directly. Upgrade them together
 # when htmd's html5ever requirement changes.
@@ -69,18 +69,18 @@ dialoguer = "0.12"
 unicode-normalization = "0.1"
 rust-stemmers = "1.2.0"
 rusqlite = { version = "0.43.0", features = ["bundled"] }
-pulldown-cmark = { version = "0.13.5", default-features = false }
-pulldown-cmark-to-cmark = "23.0.0"
+pulldown-cmark = { version = "0.13.6", default-features = false }
+pulldown-cmark-to-cmark = "23.0.3"
 petgraph = "0.8"
 rayon = "1"
 same-file = "1"
-rustix = { version = "1.1.5", features = ["fs"] }
+rustix = { version = "1.1.6", features = ["fs"] }
 walkdir = "2"
 globset = "0.4"
 aho-corasick = "1"
 regex = "1"
 tempfile = "3"
-insta = "1.44.5"
+insta = "1.49.0"
 assert_cmd = "2"
 proptest = "1"
 unicode-width = "0.2"
