@@ -1669,10 +1669,11 @@ Path(os.environ['TEST_ROOT'],'received.json').write_text(json.dumps(request,ensu
                 (result, started.elapsed())
             }
         };
-        // The child answers shortly before the deadline while a helper keeps stderr open: the
-        // deadline passes during cleanup, and the answer stands.
+        // The child answers before the deadline while a helper keeps stderr open for the whole
+        // cleanup grace, which outlasts the deadline: it passes during cleanup, and the answer
+        // stands.
         let (result, _) = run(
-            "sleep 0.7; printf '%s' '{\"ok\":true}'; (sleep 30 >/dev/null </dev/null &); exit 0",
+            "sleep 0.2; printf '%s' '{\"ok\":true}'; (sleep 30 >/dev/null </dev/null &); exit 0",
             Duration::from_secs(1),
             Some(1024),
         )
