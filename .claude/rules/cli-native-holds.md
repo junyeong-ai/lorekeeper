@@ -88,7 +88,8 @@ paths:
   request is not. The probe goes to whichever profile the run
   routes its request's stage to, so a hold of a profile no configuration uses any more is still
   retried, and its outcome there counts as that of the host the hold failed on: the run probes no
-  other hold of that host. A probe is sent exactly: when
+  other hold of that host. A probe inherited by a drain the run has not begun still awaits its
+  turn there. A probe is sent exactly: when
   its hold is one of a Work's ready nodes, admission and request preparation take that node
   alone, so held siblings neither block the Work nor are sent beside it; they release by the
   ordinary answered-after-failure rule. Each side therefore waits at most one run, even at one call

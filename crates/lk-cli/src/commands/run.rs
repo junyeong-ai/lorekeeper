@@ -1253,9 +1253,16 @@ mod native {
             }
             if let (Some(execution), Some(host)) = (&step.execution, &step.host_end) {
                 self.hosts_invoked.insert(execution.engine, &host.profile);
-                // A released probe goes first and alone, so this outcome is its own.
-                for (engine, profile) in self.host_probes.released() {
-                    self.hosts_invoked.insert_probed(engine, profile);
+                // A released probe goes first and alone in its drain, so the drain's first outcome
+                // is its own. One inherited by a drain yet to begin still awaits its turn.
+                for scope in &self.recovery_turns {
+                    if let Some(hold) = self
+                        .host_probes
+                        .get(*scope)
+                        .and_then(|probe| probe.released.as_ref())
+                    {
+                        self.hosts_invoked.insert_probed(hold);
+                    }
                 }
             }
             if step.answered
