@@ -87,7 +87,7 @@ pub(super) fn source_evidence_fixture(
     behavior: &str,
     context: &str,
 ) -> (Fixture, lk_queue::QueueTask) {
-    let (fixture, original) = progressive_extraction_fixture(engine, behavior, 2, 32768, 4096);
+    let (fixture, original) = progressive_extraction_fixture(engine, behavior, 2, 65536, 4096);
     let config = std::fs::read_to_string(&fixture.config)
         .unwrap()
         .replace(

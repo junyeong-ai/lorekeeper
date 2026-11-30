@@ -3077,11 +3077,11 @@ fn independent_synthesis_progresses_while_another_sources_publication_is_blocked
     let fixture = Fixture::new("codex", 30, RECORD_BOUNDED_AUDIT);
     let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
         "  default_profile: primary\n",
-        "  default_profile: primary\n  work: {max_input_bytes: 8192, max_result_bytes: 1024, max_calls: 1}\n",
+        "  default_profile: primary\n  work: {max_input_bytes: 65536, max_result_bytes: 1024, max_calls: 1}\n",
     );
     std::fs::write(&fixture.config, config).unwrap();
-    write_synthesis_pair(&fixture, "a-blocked", Some("pending"), 400);
-    write_synthesis_pair(&fixture, "z-ready", None, 400);
+    write_synthesis_pair(&fixture, "a-blocked", Some("pending"), 1600);
+    write_synthesis_pair(&fixture, "z-ready", None, 1600);
     for _ in 0..2 {
         let (output, result) = fixture.run("process");
         assert!(
@@ -3365,6 +3365,34 @@ fn oversized_extraction_fixture(names: &[&str]) -> (Fixture, PathBuf) {
     }
     std::fs::write(queue.join("fixture.jsonl"), lines).unwrap();
     (fixture, root)
+}
+
+#[test]
+fn an_extraction_whose_finalizer_contracts_reach_the_input_bound_spends_no_call() {
+    let (fixture, root) = oversized_extraction_fixture(&["source"]);
+    let config = std::fs::read_to_string(&fixture.config)
+        .unwrap()
+        .replace("max_input_bytes: 65536", "max_input_bytes: 8192");
+    std::fs::write(&fixture.config, config).unwrap();
+    let (_, report) = fixture.run("process");
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(report["semantic_calls"], 0, "{report}");
+    assert!(
+        report["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|stage| stage["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("finalizer contracts alone take"))),
+        "{report}"
+    );
+    assert!(!fixture.root().join("discovery-called").exists());
+    assert!(
+        !std::fs::read_to_string(root.join("wiki/documents/source.md"))
+            .unwrap()
+            .contains("concepts_done:")
+    );
 }
 
 #[test]
@@ -6389,11 +6417,11 @@ fn native_synthesis_queue_planning_captures_two_ready_subjects_once_per_checkpoi
     let fixture = Fixture::new("codex", 30, RECORD_BOUNDED_AUDIT);
     let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
         "  default_profile: primary\n",
-        "  default_profile: primary\n  work: {max_input_bytes: 8192, max_result_bytes: 1024, max_calls: 1}\n",
+        "  default_profile: primary\n  work: {max_input_bytes: 65536, max_result_bytes: 1024, max_calls: 1}\n",
     );
     std::fs::write(&fixture.config, config).unwrap();
-    write_synthesis_pair(&fixture, "a-ready", None, 400);
-    write_synthesis_pair(&fixture, "b-ready", None, 400);
+    write_synthesis_pair(&fixture, "a-ready", None, 1600);
+    write_synthesis_pair(&fixture, "b-ready", None, 1600);
     let (output, report) = fixture.run("process");
     assert!(
         !output.status.success(),

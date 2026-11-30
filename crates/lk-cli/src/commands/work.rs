@@ -3897,6 +3897,32 @@ pub(super) fn finalization_capacity_reason(request_bytes: usize, max_input_bytes
     )
 }
 
+/// Why no finalizer request of `task` can fit the input bound, before any call is spent on
+/// it: every extraction and synthesis finalizer request, whole or bounded, carries the task's
+/// generation contracts verbatim, so contracts that alone reach the bound leave no route that
+/// completes it. `None` for other kinds and for contracts below the bound.
+#[cfg(unix)]
+pub(super) fn contract_capacity_reason(
+    config: &lk_core::config::Config,
+    task: &lk_queue::QueueTask,
+) -> miette::Result<Option<String>> {
+    if !matches!(
+        task.kind,
+        lk_queue::TaskKind::ExtractConcepts | lk_queue::TaskKind::SynthesizeConcept
+    ) {
+        return Ok(None);
+    }
+    let contracts =
+        super::execution::finalization::generation_contracts(config, task.kind, task.target.kind)?;
+    let contract_bytes = serde_json::to_vec(&contracts).into_diagnostic()?.len();
+    let max_input_bytes = limits(config)?.max_input_bytes;
+    Ok((contract_bytes >= max_input_bytes).then(|| {
+        format!(
+            "its finalizer contracts alone take {contract_bytes} bytes, at or above max_input_bytes {max_input_bytes}, so no finalizer request can complete it; no call is spent on it"
+        )
+    }))
+}
+
 #[cfg(unix)]
 fn event_headings(body: &str) -> Vec<String> {
     lk_core::markdown::root_headings(body)

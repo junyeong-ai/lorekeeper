@@ -6480,7 +6480,14 @@ mod native {
                         Err(error) => return Err(error),
                     };
                     if needs_discovery {
-                        if let Some(reason) = self.extraction_discovery_hold(task)? {
+                        let hold = match crate::commands::work::contract_capacity_reason(
+                            &self.config,
+                            task,
+                        )? {
+                            Some(reason) => Some(reason),
+                            None => self.extraction_discovery_hold(task)?,
+                        };
+                        if let Some(reason) = hold {
                             keys.remove(target);
                             deferred.insert(target.clone(), vec![reason]);
                         } else {
@@ -6555,6 +6562,21 @@ mod native {
                         flush(&mut batch, &mut jobs);
                         continue;
                     };
+                    // Calls that precede a finalizer; a whole-input request or a prepared
+                    // finalization already fits its bound, and a sealed one finishes without one.
+                    if matches!(
+                        work,
+                        crate::commands::work::TaskWork::Partitioned { .. }
+                            | crate::commands::work::TaskWork::Source { .. }
+                            | crate::commands::work::TaskWork::Screening { .. }
+                    ) && let Some(reason) =
+                        crate::commands::work::contract_capacity_reason(&self.config, &task)?
+                    {
+                        flush(&mut batch, &mut jobs);
+                        keys.remove(target);
+                        deferred.insert(target.clone(), vec![reason]);
+                        continue;
+                    }
                     match work {
                         crate::commands::work::TaskWork::Admission { reason } => {
                             flush(&mut batch, &mut jobs);
