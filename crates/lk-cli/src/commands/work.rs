@@ -2708,6 +2708,10 @@ fn prepare_task_in_session(
                 }
             }
         }
+        if let Some(reason) = bounded_floor_reason(config, task, &work, &prepared)? {
+            preparation.work = TaskWork::Admission { reason };
+            return Ok(preparation);
+        }
     }
     if let Some(reason) = inspection_admission(root, &work, &prepared.resources)? {
         preparation.work = TaskWork::Admission { reason };
@@ -3886,12 +3890,11 @@ pub(super) fn finalization_capacity_reason(request_bytes: usize, max_input_bytes
     )
 }
 
-/// Why no finalizer request of `task` can fit the input bound, before any call is spent on
-/// it: every extraction and synthesis finalizer request, whole or bounded, carries the task's
-/// generation contracts verbatim, so contracts that alone reach the bound leave no route that
-/// completes it. `None` for other kinds and for contracts below the bound.
+/// Why no finalizer request of `task` can fit the input bound, before any call is spent on it:
+/// every route carries what `native::finalizer_floor` measures and more, so a floor that
+/// reaches the bound leaves no route that completes it. `None` for other kinds and below it.
 #[cfg(unix)]
-pub(super) fn contract_capacity_reason(
+pub(super) fn finalizer_floor_reason(
     config: &lk_core::config::Config,
     task: &lk_queue::QueueTask,
 ) -> miette::Result<Option<String>> {
@@ -3901,13 +3904,44 @@ pub(super) fn contract_capacity_reason(
     ) {
         return Ok(None);
     }
-    let contracts =
-        super::execution::finalization::generation_contracts(config, task.kind, task.target.kind)?;
-    let contract_bytes = serde_json::to_vec(&contracts).into_diagnostic()?.len();
+    let floor = native::finalizer_floor(config, task.kind, task.target.kind)?;
     let max_input_bytes = limits(config)?.max_input_bytes;
-    Ok((contract_bytes >= max_input_bytes).then(|| {
+    Ok((floor >= max_input_bytes).then(|| {
         format!(
-            "its finalizer contracts alone take {contract_bytes} bytes, at or above max_input_bytes {max_input_bytes}, so no finalizer request can complete it; no call is spent on it"
+            "every finalizer request of this task carries at least {floor} bytes of generation contracts, response schema and reply instruction, at or above max_input_bytes {max_input_bytes}, so none can complete it; no call is spent on it"
+        )
+    }))
+}
+
+/// Why no finalizer request of a bounded knowledge Work can fit its bounds, before any of its
+/// inspections or reductions is paid: its smallest request (`native::bounded_floor`) reaches the
+/// input bound, or its result envelope alone exceeds the result bound.
+#[cfg(unix)]
+fn bounded_floor_reason(
+    config: &lk_core::config::Config,
+    task: &lk_queue::QueueTask,
+    work: &Work,
+    prepared: &Prepared,
+) -> miette::Result<Option<String>> {
+    let floor = match native::bounded_floor(
+        config,
+        task,
+        work,
+        &generation::Owners::build(config, prepared)?,
+        prepared.roster.as_ref(),
+    ) {
+        Ok(Some(floor)) => floor,
+        Ok(None) => return Ok(None),
+        // No finalizer request of this Work can reserve its result envelope either.
+        Err(error) if error.downcast_ref::<generation::ResultCapacity>().is_some() => {
+            return Ok(Some(error.to_string()));
+        }
+        Err(error) => return Err(error),
+    };
+    Ok((floor >= work.max_input_bytes).then(|| {
+        format!(
+            "the smallest finalizer request this Work can send takes {floor} bytes before any observation, at or above max_input_bytes {}, so none can complete it; no inspection is spent on it",
+            work.max_input_bytes
         )
     }))
 }
@@ -8679,7 +8713,7 @@ mod tests {
         for added_candidate in [false, true] {
             let directory = tempfile::tempdir().unwrap();
             let config_path = directory.path().join("config.yaml");
-            std::fs::write(&config_path, "vault:\n  root: vault\n  locale: en\nidentity: {name: Tester, email: tester@example.com}\nsources:\n  notes:\n    type: manual\n    params: {inbox_dir: inbox}\n    concept_policy: supported-new\nexecution:\n  work: {extraction_context: full-context, max_input_bytes: 8192, max_result_bytes: 1024, max_calls: 1}\n").unwrap();
+            std::fs::write(&config_path, "vault:\n  root: vault\n  locale: en\nidentity: {name: Tester, email: tester@example.com}\nsources:\n  notes:\n    type: manual\n    params: {inbox_dir: inbox}\n    concept_policy: supported-new\nexecution:\n  work: {extraction_context: full-context, max_input_bytes: 65536, max_result_bytes: 1024, max_calls: 1}\n").unwrap();
             let (config, config_revision) =
                 lk_core::config::Config::load_with_revision(&config_path).unwrap();
             std::fs::create_dir(directory.path().join("vault")).unwrap();
@@ -8694,7 +8728,7 @@ mod tests {
                 lk_queue::ExtractConceptsRequest {
                     concept_policy: lk_core::config::ConceptPolicy::SupportedNew,
                     rss_original: None,
-                    text: "Selected Candidate has source-scoped evidence.\n\n".repeat(400),
+                    text: "Selected Candidate has source-scoped evidence.\n\n".repeat(4000),
                     source_id: "notes".into(),
                     source_type: lk_core::config::SourceType::Manual,
                     date: jiff::civil::date(2026, 10, 20),

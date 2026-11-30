@@ -586,6 +586,87 @@ fn rss_evidence_bindings(task: &QueueTask, work: &Work) -> miette::Result<Value>
         .map(Value::Array)
 }
 
+/// A bounded finalizer route: the reduced root's completed observation, or the current
+/// frontier read in its place.
+#[derive(Clone, Copy)]
+enum BoundedRoute {
+    Root,
+    Frontier,
+}
+
+impl BoundedRoute {
+    fn schema(self) -> &'static str {
+        match self {
+            Self::Root => "native-finalize-results-v5",
+            Self::Frontier => "native-finalize-frontier-v5",
+        }
+    }
+
+    /// The request field carrying the route's observation.
+    fn observation(self) -> &'static str {
+        match self {
+            Self::Root => "completed",
+            Self::Frontier => "frontier",
+        }
+    }
+
+    fn instructions(self) -> &'static str {
+        match self {
+            Self::Root => {
+                "Finalize only this exact Work from its complete guarded root observation. inspected_resources is the complete planned read roster with every native resource index and full guard. completed.evidence_resources lists the exact cited subset by resource index into that roster; use it with this Work's finding/question/resolution ranges. Captured context retains its own mappings. No guard or observation content was dropped. input_revision identifies the canonical native observation, not a hash to reconstruct from this model view. The roster is not source content or a semantic identity judgment. rss_evidence_bindings supplies exact retained-manifest event_id/revision selectors and their inspected resource indices; copy selectors only for articles that support the reported concept. Do not reconstruct IDs from URLs, titles or payload filenames, infer support from roster membership, or upgrade legacy page-only evidence. The supplied completed object replaces work result/status setup reads. Use source_read for a necessary targeted reread of an inspected resource, with --resource INDEX (default: the retained task source). Its literal matches are text positions, never event identities or semantic support. Preserve page continuation and resource guards. Ordinary setup and paid inspections must not restart; targeted owner comparison remains permitted, and an extraction's required change of discovery scope uses the typed needs-discovery response with a complete explicit replacement query list."
+            }
+            Self::Frontier => {
+                "Finalize only this exact Work from the supplied complete current frontier. Its observations cover every planned inspection exactly once; no combined reduction or joint verdict has been recorded. Read every observation and evidence mapping. inspected_resources is the complete planned read roster with every native resource index and full guard. frontier.evidence_resources lists the exact cited subset by resource index into that roster; use it with this Work's finding/question/resolution ranges. Captured context retains its own mappings. No guard or observation content was dropped. input_revision identifies the canonical native frontier, not a hash to reconstruct from this model view. The roster is not source content or a semantic identity judgment. rss_evidence_bindings supplies exact retained-manifest event_id/revision selectors and their inspected resource indices; copy selectors only for articles that support the reported concept. Do not reconstruct IDs from URLs, titles or payload filenames, infer support from roster membership, or upgrade legacy page-only evidence. Compare claims only under their declared scope and effective time; an inherited resolution is not authority to resolve another open question. Processing concerns cannot be relabeled as source uncertainty. The frontier replaces work result/status setup reads; use source_read for a necessary targeted reread of an inspected resource, with --resource INDEX (default: the retained task source), following its page continuation and resource guards. Literal matches are positions, never event identities. Targeted owner comparison remains permitted; an extraction's required change of discovery scope uses the typed needs-discovery response with a complete explicit replacement query list. Do not restart paid inspections or write a reduction output. Rust owns its distinct guarded completion proof and final publication."
+            }
+        }
+    }
+}
+
+/// The request `route` sends for `work` around `view`, as every bounded finalizer builds it.
+#[allow(clippy::too_many_arguments)]
+fn bounded_request(
+    config: &Config,
+    task: &QueueTask,
+    work: &Work,
+    owners: &super::generation::Owners,
+    roster: Option<&super::selection::RosterBinding>,
+    context_revision: &str,
+    route: BoundedRoute,
+    view: FinalizationView,
+) -> miette::Result<Value> {
+    let purpose = &work.context["purpose"];
+    let kind: TaskKind = serde_json::from_value(purpose["task_kind"].clone()).into_diagnostic()?;
+    let target: TaskTarget = serde_json::from_value(purpose["target"].clone()).into_diagnostic()?;
+    let contracts =
+        crate::commands::execution::finalization::generation_contracts(config, kind, target.kind)?;
+    let subject: Subject =
+        serde_json::from_value(work.context["subject"].clone()).into_diagnostic()?;
+    let binding = super::resources::ResultBinding::build(&work.context, roster)?;
+    let mut request = json!({
+        "schema":route.schema(), "context_revision":context_revision, "contracts":contracts,
+        "inspected_resources":view.resources, "owners":owners.presentation(),
+        "rss_evidence_bindings":rss_evidence_bindings(task, work)?,
+        "source_read":super::source::descriptor(work)?,
+        "max_input_bytes":work.max_input_bytes, "max_result_bytes":work.plan.max_result_bytes,
+        "max_response_bytes":super::generation::response_limit(task, &subject, &binding, context_revision, owners, work.plan.max_result_bytes)?,
+        "response_schema":super::generation::schema(),
+        "instructions":format!("{} {}", route.instructions(), super::generation::instruction([kind])),
+    });
+    request[route.observation()] = view.observation;
+    Ok(request)
+}
+
+/// Whether `work` finalizes knowledge through the bounded routes: an extraction or synthesis
+/// Work, other than progressive source observations, which feed an extraction's Work instead.
+fn finalizes_knowledge(work: &Work) -> miette::Result<bool> {
+    let purpose = &work.context["purpose"];
+    let kind: TaskKind = serde_json::from_value(purpose["task_kind"].clone()).into_diagnostic()?;
+    Ok(matches!(
+        kind,
+        TaskKind::ExtractConcepts | TaskKind::SynthesizeConcept
+    ) && purpose["extraction_scope"]["policy"] != "source-proposals-v1")
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn finalization_request(
     config: &Config,
@@ -609,31 +690,21 @@ pub(super) fn finalization_request(
             "finalizer transport differs from completed work"
         ));
     }
-    let purpose = &work.context["purpose"];
-    if purpose["extraction_scope"]["policy"] == "source-proposals-v1" {
+    if work.context["purpose"]["extraction_scope"]["policy"] == "source-proposals-v1" {
         return Err(miette::miette!(
             "source observations cannot finalize knowledge extraction"
         ));
     }
-    let kind: TaskKind = serde_json::from_value(purpose["task_kind"].clone()).into_diagnostic()?;
-    let target: TaskTarget = serde_json::from_value(purpose["target"].clone()).into_diagnostic()?;
-    let contracts =
-        crate::commands::execution::finalization::generation_contracts(config, kind, target.kind)?;
-    let subject: Subject =
-        serde_json::from_value(work.context["subject"].clone()).into_diagnostic()?;
-    let view = FinalizationView::build(work, completed)?;
-    let binding = super::resources::ResultBinding::build(&work.context, roster)?;
-    let mut request = json!({
-        "schema":"native-finalize-results-v5", "context_revision":context_revision,
-        "completed":view.observation, "contracts":contracts,
-        "inspected_resources":view.resources, "owners":owners.presentation(),
-        "rss_evidence_bindings":rss_evidence_bindings(task, work)?,
-        "source_read":super::source::descriptor(work)?,
-        "max_input_bytes":work.max_input_bytes, "max_result_bytes":work.plan.max_result_bytes,
-        "max_response_bytes":super::generation::response_limit(task, &subject, &binding, context_revision, owners, work.plan.max_result_bytes)?,
-        "response_schema":super::generation::schema(),
-        "instructions":format!("Finalize only this exact Work from its complete guarded root observation. inspected_resources is the complete planned read roster with every native resource index and full guard. completed.evidence_resources lists the exact cited subset by resource index into that roster; use it with this Work's finding/question/resolution ranges. Captured context retains its own mappings. No guard or observation content was dropped. input_revision identifies the canonical native observation, not a hash to reconstruct from this model view. The roster is not source content or a semantic identity judgment. rss_evidence_bindings supplies exact retained-manifest event_id/revision selectors and their inspected resource indices; copy selectors only for articles that support the reported concept. Do not reconstruct IDs from URLs, titles or payload filenames, infer support from roster membership, or upgrade legacy page-only evidence. The supplied completed object replaces work result/status setup reads. Use source_read for a necessary targeted reread of an inspected resource, with --resource INDEX (default: the retained task source). Its literal matches are text positions, never event identities or semantic support. Preserve page continuation and resource guards. Ordinary setup and paid inspections must not restart; targeted owner comparison remains permitted, and an extraction's required change of discovery scope uses the typed needs-discovery response with a complete explicit replacement query list. {}", super::generation::instruction([kind])),
-    });
+    let mut request = bounded_request(
+        config,
+        task,
+        work,
+        owners,
+        roster,
+        context_revision,
+        BoundedRoute::Root,
+        FinalizationView::build(work, completed)?,
+    )?;
     disclose_roster(&mut request, roster)?;
     Ok(request)
 }
@@ -658,37 +729,75 @@ pub(super) fn frontier_request(
             "native frontier transport differs from its captured Work"
         ));
     }
-    let purpose = &work.context["purpose"];
-    let kind: TaskKind = serde_json::from_value(purpose["task_kind"].clone()).into_diagnostic()?;
-    let target: TaskTarget = serde_json::from_value(purpose["target"].clone()).into_diagnostic()?;
-    if !matches!(
-        kind,
-        TaskKind::ExtractConcepts | TaskKind::SynthesizeConcept
-    ) || purpose["extraction_scope"]["policy"] == "source-proposals-v1"
-    {
+    if !finalizes_knowledge(work)? {
         return Err(miette::miette!(
             "this Work cannot use native frontier finalization"
         ));
     }
-    let subject: Subject =
-        serde_json::from_value(work.context["subject"].clone()).into_diagnostic()?;
-    let contracts =
-        crate::commands::execution::finalization::generation_contracts(config, kind, target.kind)?;
-    let view = FinalizationView::build(work, frontier)?;
-    let binding = super::resources::ResultBinding::build(&work.context, roster)?;
-    let mut request = json!({
-        "schema":"native-finalize-frontier-v5", "context_revision":work.plan.subject_revision,
-        "frontier":view.observation, "contracts":contracts,
-        "inspected_resources":view.resources, "owners":owners.presentation(),
-        "rss_evidence_bindings":rss_evidence_bindings(task, work)?,
-        "source_read":super::source::descriptor(work)?,
-        "max_input_bytes":work.max_input_bytes,"max_result_bytes":work.plan.max_result_bytes,
-        "max_response_bytes":super::generation::response_limit(task, &subject, &binding, &work.plan.subject_revision, owners, work.plan.max_result_bytes)?,
-        "response_schema":super::generation::schema(),
-        "instructions":format!("Finalize only this exact Work from the supplied complete current frontier. Its observations cover every planned inspection exactly once; no combined reduction or joint verdict has been recorded. Read every observation and evidence mapping. inspected_resources is the complete planned read roster with every native resource index and full guard. frontier.evidence_resources lists the exact cited subset by resource index into that roster; use it with this Work's finding/question/resolution ranges. Captured context retains its own mappings. No guard or observation content was dropped. input_revision identifies the canonical native frontier, not a hash to reconstruct from this model view. The roster is not source content or a semantic identity judgment. rss_evidence_bindings supplies exact retained-manifest event_id/revision selectors and their inspected resource indices; copy selectors only for articles that support the reported concept. Do not reconstruct IDs from URLs, titles or payload filenames, infer support from roster membership, or upgrade legacy page-only evidence. Compare claims only under their declared scope and effective time; an inherited resolution is not authority to resolve another open question. Processing concerns cannot be relabeled as source uncertainty. The frontier replaces work result/status setup reads; use source_read for a necessary targeted reread of an inspected resource, with --resource INDEX (default: the retained task source), following its page continuation and resource guards. Literal matches are positions, never event identities. Targeted owner comparison remains permitted; an extraction's required change of discovery scope uses the typed needs-discovery response with a complete explicit replacement query list. Do not restart paid inspections or write a reduction output. Rust owns its distinct guarded completion proof and final publication. {}", super::generation::instruction([kind])),
-    });
+    let mut request = bounded_request(
+        config,
+        task,
+        work,
+        owners,
+        roster,
+        &work.plan.subject_revision,
+        BoundedRoute::Frontier,
+        FinalizationView::build(work, frontier)?,
+    )?;
     disclose_roster(&mut request, roster)?;
     Ok(request)
+}
+
+/// The bytes every finalizer request of a `kind` task carries, whatever its route: its
+/// generation contracts, the response schema and the kind's reply instruction, which the whole
+/// selected request carries for its tasks and each bounded request embeds in its own. A route
+/// only adds its scope and observations to them.
+pub(in crate::commands) fn finalizer_floor(
+    config: &Config,
+    kind: TaskKind,
+    target: lk_queue::TargetKind,
+) -> miette::Result<usize> {
+    let floor = json!({
+        "contracts":crate::commands::execution::finalization::generation_contracts(config, kind, target)?,
+        "response_schema":super::generation::schema(),
+        "instructions":super::generation::instruction([kind]),
+    });
+    Ok(serde_json::to_vec(&floor).into_diagnostic()?.len())
+}
+
+/// The smallest finalizer request a bounded knowledge Work can send: each route's request built
+/// as that route builds it around an observation holding only the Work's context, which every
+/// completion of the Work carries, and no evidence or roster disclosure, which only add to it.
+/// `None` for a Work that finalizes through no bounded route.
+pub(super) fn bounded_floor(
+    config: &Config,
+    task: &QueueTask,
+    work: &Work,
+    owners: &super::generation::Owners,
+    roster: Option<&super::selection::RosterBinding>,
+) -> miette::Result<Option<usize>> {
+    if !finalizes_knowledge(work)? {
+        return Ok(None);
+    }
+    let mut floor = usize::MAX;
+    for route in [BoundedRoute::Root, BoundedRoute::Frontier] {
+        let view = FinalizationView {
+            observation: json!({"context":work.context, "evidence_resources":[]}),
+            resources: work.inspection_guards()?,
+        };
+        let request = bounded_request(
+            config,
+            task,
+            work,
+            owners,
+            roster,
+            &work.plan.subject_revision,
+            route,
+            view,
+        )?;
+        floor = floor.min(serde_json::to_vec(&request).into_diagnostic()?.len());
+    }
+    Ok(Some(floor))
 }
 
 #[cfg(test)]
@@ -1098,9 +1207,22 @@ mod tests {
             &frontier,
         )
         .unwrap();
+        let floor = bounded_floor(
+            &config(),
+            &task,
+            &work,
+            &super::super::generation::Owners::default(),
+            None,
+        )
+        .unwrap()
+        .unwrap();
         for request in [&root, &frontier_request] {
             assert_eq!(request["rss_evidence_bindings"], expected);
             assert!(!serde_json::to_string(request).unwrap().contains(text));
+            assert!(
+                floor < serde_json::to_vec(request).unwrap().len(),
+                "even a minimal observation's request lies above the floor"
+            );
         }
         assert_eq!(canonical_observation(&root, "completed"), completed);
         assert_eq!(

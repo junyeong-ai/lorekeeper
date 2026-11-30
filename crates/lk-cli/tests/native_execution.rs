@@ -3367,24 +3367,29 @@ fn oversized_extraction_fixture(names: &[&str]) -> (Fixture, PathBuf) {
     (fixture, root)
 }
 
+fn floor_deferral(report: &serde_json::Value, phrase: &str) -> bool {
+    report["stages"].as_array().unwrap().iter().any(|stage| {
+        stage["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains(phrase))
+    })
+}
+
 #[test]
-fn an_extraction_whose_finalizer_contracts_reach_the_input_bound_spends_no_call() {
+fn an_extraction_whose_finalizer_floor_reaches_the_input_bound_spends_no_call() {
     let (fixture, root) = oversized_extraction_fixture(&["source"]);
     let config = std::fs::read_to_string(&fixture.config)
         .unwrap()
-        .replace("max_input_bytes: 65536", "max_input_bytes: 8192");
+        .replace("max_input_bytes: 65536", "max_input_bytes: 40000");
     std::fs::write(&fixture.config, config).unwrap();
     let (_, report) = fixture.run("process");
     assert_eq!(report["halted"], false, "{report}");
     assert_eq!(report["semantic_calls"], 0, "{report}");
     assert!(
-        report["stages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|stage| stage["detail"]
-                .as_str()
-                .is_some_and(|detail| detail.contains("finalizer contracts alone take"))),
+        floor_deferral(
+            &report,
+            "every finalizer request of this task carries at least"
+        ),
         "{report}"
     );
     assert!(!fixture.root().join("discovery-called").exists());
@@ -3393,6 +3398,31 @@ fn an_extraction_whose_finalizer_contracts_reach_the_input_bound_spends_no_call(
             .unwrap()
             .contains("concepts_done:")
     );
+}
+
+#[test]
+fn a_work_whose_smallest_finalizer_request_reaches_the_input_bound_pays_no_inspection() {
+    let (fixture, _) = oversized_extraction_fixture(&["source"]);
+    let config = std::fs::read_to_string(&fixture.config)
+        .unwrap()
+        .replace("max_input_bytes: 65536", "max_input_bytes: 44000");
+    std::fs::write(&fixture.config, config).unwrap();
+    let (_, report) = fixture.run("process");
+    assert_eq!(report["halted"], false, "{report}");
+    assert!(
+        floor_deferral(&report, "the smallest finalizer request this Work can send"),
+        "{report}"
+    );
+    assert!(
+        report["work_steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|step| step["role"] != "evidence" && step["role"] != "finalizer"),
+        "{report}"
+    );
+    let (_, again) = fixture.run("process");
+    assert_eq!(again["semantic_calls"], 0, "{again}");
 }
 
 #[test]

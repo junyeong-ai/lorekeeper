@@ -36,13 +36,17 @@ paths:
   native batch. Scheduled invocations share that call allowance across batches. Exhaustion retains unfinished work and
   fails explicitly, without clipping evidence.
   Fresh planning capacity reports a minimum byte requirement; completed request capacity
-  reports measured bytes. Keep both local to their admitted target. Every extraction and
-  synthesis finalizer request, whole or bounded, carries its generation contracts verbatim, so
-  queue planning defers a task whose contracts alone reach `max_input_bytes` before the
-  discovery, screening or inspection that would lead to its finalizer
-  (`work::contract_capacity_reason`); a sealed result still finishes without a call.
-  Stored corruption, invalid evidence and I/O remain strict; shared preparation preserves
-  independent work.
+  reports measured bytes. Keep both local to their admitted target. Finalizer floors come
+  from the request generator. Every extraction and synthesis finalizer route carries the
+  task's generation contracts, response schema and reply instruction
+  (`native::finalizer_floor`), so queue planning defers a task whose floor reaches
+  `max_input_bytes` before its discovery, screening or source observation
+  (`work::finalizer_floor_reason`). A planned bounded Work measures its smallest root or
+  frontier request, built around an observation holding only its context
+  (`native::bounded_floor`), and is deferred before any inspection or reduction when that
+  reaches its bound. A sealed result, a fitting whole-input request or a prepared
+  finalization is never deferred this way. Stored corruption, invalid evidence and I/O
+  remain strict; shared preparation preserves independent work.
 - Resume current explicit Work plans even when the remaining batch fits whole input;
   validate their exact manifest before using recorded observations. An audit subject's
   single-part plan holding nothing beyond its manifest is the exception (cli-native-runs.md). A Work directory of the

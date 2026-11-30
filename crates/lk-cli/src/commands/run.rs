@@ -6480,7 +6480,7 @@ mod native {
                         Err(error) => return Err(error),
                     };
                     if needs_discovery {
-                        let hold = match crate::commands::work::contract_capacity_reason(
+                        let hold = match crate::commands::work::finalizer_floor_reason(
                             &self.config,
                             task,
                         )? {
@@ -6562,15 +6562,15 @@ mod native {
                         flush(&mut batch, &mut jobs);
                         continue;
                     };
-                    // Calls that precede a finalizer; a whole-input request or a prepared
+                    // Calls that precede a finalizer before its Work exists; a partitioned Work
+                    // measures its own floor in preparation, a whole-input request or a prepared
                     // finalization already fits its bound, and a sealed one finishes without one.
                     if matches!(
                         work,
-                        crate::commands::work::TaskWork::Partitioned { .. }
-                            | crate::commands::work::TaskWork::Source { .. }
+                        crate::commands::work::TaskWork::Source { .. }
                             | crate::commands::work::TaskWork::Screening { .. }
                     ) && let Some(reason) =
-                        crate::commands::work::contract_capacity_reason(&self.config, &task)?
+                        crate::commands::work::finalizer_floor_reason(&self.config, &task)?
                     {
                         flush(&mut batch, &mut jobs);
                         keys.remove(target);
