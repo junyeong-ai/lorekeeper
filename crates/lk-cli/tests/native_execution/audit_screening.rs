@@ -460,6 +460,35 @@ fn a_screening_probe_left_nothing_to_screen_passes_its_turn_to_the_next_hold() {
     assert!(!fixture.root().join("maintain-command").exists());
 }
 
+/// A screening reply that holds its subject, or a host that gave none, leaves the batch's peers
+/// to the rest of the run, as a held discovery does.
+#[test]
+fn a_held_screening_leaves_its_peer_assessed_in_the_same_run() {
+    for mode in ["action", "failed"] {
+        let fixture = fixture("codex", 1, mode, false, RECORD_AUDIT);
+        let config = std::fs::read_to_string(&fixture.config)
+            .unwrap()
+            .replace("max_calls: 1", "max_calls: 2")
+            .replace("batch_size: 1", "batch_size: 2");
+        std::fs::write(&fixture.config, config).unwrap();
+        let peer = "wiki/documents/a-peer.md";
+        std::fs::write(
+            fixture.root().join("vault").join(peer),
+            "---\ntype: document\ntitle: Peer\n---\nA ready note.\n",
+        )
+        .unwrap();
+        discover(&fixture, peer, &["unmatched fixture phrase"]);
+        let (_, report) = fixture.run("knowledge");
+        assert_eq!(calls(&fixture).len(), 1, "{mode}: {report}");
+        assert_eq!(report["semantic_calls"], 2, "{mode}: {report}");
+        assert_eq!(
+            std::fs::read_to_string(fixture.root().join("maintain-command")).unwrap(),
+            r#"["wiki/documents/a-peer.md"]"#,
+            "{mode}: {report}"
+        );
+    }
+}
+
 #[test]
 fn a_subject_edited_during_its_screening_packet_is_drift_not_a_halt() {
     let fixture = fixture("codex", 3, "edit-subject", false, RECORD_AUDIT);

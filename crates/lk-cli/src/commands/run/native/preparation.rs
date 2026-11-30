@@ -70,32 +70,32 @@ impl Runner<'_> {
         }
     }
 
+    /// Holds `candidate`'s screening request for the reason its reply or host gave, or discards
+    /// that outcome once the packet changed. Either way the subject is deferred; returns whether
+    /// the run continues with its peers.
     pub(super) async fn hold_audit_screening(
         &mut self,
-        path: &str,
+        candidate: &lk_graph::audit::AuditCandidate,
         request: &lk_graph::audit::selection::ScreeningRequest,
         binding: &Binding,
         disposition: Disposition,
         metrics: &mut WorkStepMetrics,
     ) -> bool {
+        let path = candidate.path.as_str();
         let started = Instant::now();
         let Some((session, _)) = self.mutation_session("audit screening attempt").await else {
             return false;
         };
         let recorded = (|| -> miette::Result<bool> {
             let fresh = self.audit_plan(&[path.into()])?;
-            let Some(candidate) = fresh
-                .candidates
-                .iter()
-                .find(|candidate| candidate.path == path)
-            else {
+            let Some(current) = fresh.candidates.iter().find(|current| current.path == path) else {
                 return Ok(false);
             };
             let mut plan = binding.plan_record(session.root(), disposition.clone())?;
             match lk_graph::audit::selection::guard_packet(
                 session.root(),
                 &self.config.vault.dirs,
-                candidate,
+                current,
                 request,
                 &mut plan,
                 self.supervisor.read_control(),
@@ -142,11 +142,11 @@ impl Runner<'_> {
             }
             Ok(false) => {
                 metrics.outcome = WorkOutcome::InputsChanged;
-                self.defer_for_drift(
-                    "audit screening changed",
-                    "the returned failure no longer names an unrecorded current packet",
+                self.defer_audit_inputs(
+                    candidate,
+                    "the returned failure no longer names an unrecorded current packet".into(),
                 );
-                false
+                true
             }
             Err(error) => self.failure("audit screening attempt", error),
         }

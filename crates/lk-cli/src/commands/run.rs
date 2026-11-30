@@ -8111,16 +8111,28 @@ mod native {
                 let output = match output {
                     Ok(output) => output,
                     Err(disposition) => {
-                        self.hold_audit_screening(
-                            &candidate.path,
-                            &request,
-                            &binding,
-                            disposition,
-                            &mut metrics,
-                        )
-                        .await;
+                        let continued = self
+                            .hold_audit_screening(
+                                &candidate,
+                                &request,
+                                &binding,
+                                disposition,
+                                &mut metrics,
+                            )
+                            .await;
                         self.record_work_step(metrics);
-                        return None;
+                        if !continued {
+                            return None;
+                        }
+                        refreshed = false;
+                        plan = match self.audit_plan(paths) {
+                            Ok(plan) => plan,
+                            Err(error) => {
+                                self.failure("audit screening replanning", error);
+                                return None;
+                            }
+                        };
+                        continue;
                     }
                 };
                 let started = Instant::now();
