@@ -3930,15 +3930,6 @@ mod native {
             let mut metrics = WorkStepMetrics::new(WorkRole::Evidence);
             metrics.work_id = Some(id.into());
             metrics.preparation_duration_ms = Some(preparation_duration_ms);
-            let Some(node) = before.ready.first() else {
-                self.record_work_step(metrics);
-                self.failure(
-                    "bounded work progress",
-                    miette::miette!("incomplete work has no ready node"),
-                );
-                return ObservationStep::Failed;
-            };
-            metrics.node_id = Some(node.clone());
             let Some(request) = request else {
                 self.record_work_step(metrics);
                 self.failure(
@@ -3947,6 +3938,13 @@ mod native {
                 );
                 return ObservationStep::Failed;
             };
+            // A released probe's node is sent alone wherever it stands among the ready nodes, so
+            // the request names the node it observes.
+            let node = request["node_id"]
+                .as_str()
+                .expect("prepared node identity")
+                .to_owned();
+            metrics.node_id = Some(node.clone());
             metrics.node_kind = match request["kind"].as_str() {
                 Some("inspect") => Some(NodeKind::Inspect),
                 Some("reduce") => Some(NodeKind::Reduce),
@@ -3959,7 +3957,7 @@ mod native {
                     ObservationStep::Deferred(reason)
                 }
                 Ok(None) => {
-                    self.observe(id, node, request, before.completed, &mut metrics)
+                    self.observe(id, &node, request, before.completed, &mut metrics)
                         .await
                 }
                 Err(error) => {

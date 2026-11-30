@@ -871,6 +871,70 @@ fn a_knowledge_hold_of_a_profile_no_longer_used_gets_a_turn_beside_new_subjects(
     );
 }
 
+/// A serial turn sends a released probe's node alone wherever it stands among the ready nodes,
+/// and records the reply under that node rather than the first ready one.
+#[test]
+fn a_serial_probe_of_a_later_ready_node_records_its_observation() {
+    let behavior =
+        format!("if [ -f \"$TEST_EXECUTION_ROOT/fail\" ]; then exit 7; fi\n{RECORD_BOUNDED_AUDIT}");
+    let fixture = bounded_audit_fixture("codex", 64, &behavior);
+    let serial = std::fs::read_to_string(&fixture.config).unwrap();
+    // One wave fails every ready node, so each holds its own request.
+    std::fs::write(
+        &fixture.config,
+        serial.replace("max_calls: 64}", "max_calls: 64, max_parallel: 2}"),
+    )
+    .unwrap();
+    configure(&fixture, Some(20), 60);
+    std::fs::write(fixture.root().join("fail"), "").unwrap();
+    run(&fixture, "knowledge", false);
+    std::fs::remove_file(fixture.root().join("fail")).unwrap();
+    let config = std::fs::read_to_string(&fixture.config).unwrap();
+    std::fs::write(
+        &fixture.config,
+        config.replace("max_calls: 64, max_parallel: 2}", "max_calls: 64}"),
+    )
+    .unwrap();
+    let path = walkdir::WalkDir::new(fixture.root().join("vault/.lorekeeper/work"))
+        .into_iter()
+        .map(Result::unwrap)
+        .find(|entry| entry.file_name() == "inspection-timeouts.json")
+        .unwrap()
+        .into_path();
+    let mut held: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let work = held["work_id"].as_str().unwrap().to_owned();
+    let status = fixture
+        .command()
+        .args(["work", "status", &work, "--limit", "100"])
+        .output()
+        .unwrap();
+    let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    let ready = status["ready"].as_array().unwrap();
+    assert!(ready.len() >= 2, "{status}");
+    // The oldest hold is released first; make it a node that does not lead the ready list.
+    let probe = ready[1].as_str().unwrap().to_owned();
+    let nodes = held["entries"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(nodes.contains(&probe), "{held}");
+    for node in &nodes {
+        held["entries"][node]["failure"]["host"]["profile"] = "retired".into();
+    }
+    held["entries"][&probe]["failure"]["host"]["at"] = "2026-01-01T00:00:00Z".into();
+    std::fs::write(&path, serde_json::to_vec(&held).unwrap()).unwrap();
+    run(&fixture, "knowledge", false);
+    assert!(
+        path.with_file_name("nodes")
+            .join(format!("{probe}.json"))
+            .exists(),
+        "the probe's reply is recorded under its own node"
+    );
+}
+
 #[test]
 fn a_probe_reaches_its_node_while_a_sibling_of_the_same_subject_is_held() {
     for legacy in [false, true] {
