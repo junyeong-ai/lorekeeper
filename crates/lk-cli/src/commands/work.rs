@@ -6618,11 +6618,16 @@ mod tests {
         );
     }
 
-    /// A packet's recorded decisions answer the screening request a failed attempt held, so
-    /// they retire that attempt with them, whichever profile or operator answered.
+    /// Decisions on undecided candidates answer the screening request a failed attempt held, so
+    /// they retire that attempt with them, whichever profile or operator answered. A reassessed
+    /// `Defer` answers another packet, so the attempt on the undecided candidate stays.
     #[cfg(unix)]
     #[test]
-    fn recording_a_screening_packet_retires_the_subjects_screening_attempt() {
+    fn only_decisions_on_undecided_candidates_retire_the_subjects_screening_attempt() {
+        use lk_core::discovery::ScreeningDecision;
+        use lk_graph::audit::selection::{
+            CandidateDecision, CandidatePacket, ScreeningLimits, ScreeningOutput,
+        };
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         let (config, _) = bounded_config(&root, 262144, 32768);
@@ -6630,11 +6635,13 @@ mod tests {
         let raw =
             "---\ntype: document\ntitle: Subject\n---\n## Content\nA source-scoped observation.\n";
         write(&root, subject, raw);
-        write(
-            &root,
-            "wiki/documents/match.md",
-            "---\ntype: document\ntitle: Match\n---\nScreen candidate.\n",
-        );
+        for name in ["first", "second"] {
+            write(
+                &root,
+                &format!("wiki/documents/{name}.md"),
+                &format!("---\ntype: document\ntitle: {name}\n---\nScreen candidate.\n"),
+            );
+        }
         let session = MutationSession::acquire(&root).unwrap();
         let pages = || lk_graph::scan::scan_vault(&root, false).unwrap();
         lk_graph::audit::record_discovery(
@@ -6652,23 +6659,57 @@ mod tests {
             },
         )
         .unwrap();
-        let limits = lk_graph::audit::selection::ScreeningLimits {
+        let read = lk_vault::ReadControl::default();
+        let limits = ScreeningLimits {
             max_input_bytes: 262144,
             max_result_bytes: 32768,
-            max_candidates: 20,
+            max_candidates: 1,
             max_batches: None,
         };
-        let packet = lk_graph::audit::selection::candidates(
-            &root,
-            &config.vault.dirs,
-            &pages(),
-            subject,
-            limits,
-            false,
-            &lk_vault::ReadControl::default(),
-        )
-        .unwrap();
-        let request = packet.request.unwrap();
+        let packet = |reassess| {
+            lk_graph::audit::selection::candidates(
+                &root,
+                &config.vault.dirs,
+                &pages(),
+                subject,
+                limits,
+                reassess,
+                &read,
+            )
+            .unwrap()
+        };
+        let record = |packet: CandidatePacket, decision| {
+            let request = packet.request.unwrap();
+            crate::commands::audit::record_screening_controlled(
+                &session,
+                &config.vault.dirs,
+                &pages(),
+                ScreeningOutput::Record {
+                    path: subject.into(),
+                    purpose_revision: request.purpose_revision,
+                    packet_revision: packet.request_revision.unwrap(),
+                    reassess: request.reassess,
+                    decisions: request
+                        .candidates
+                        .iter()
+                        .map(|card| CandidateDecision {
+                            candidate_key: card.candidate_key.clone(),
+                            decision,
+                            reason: "The declared condition applies to this audit.".into(),
+                        })
+                        .collect(),
+                },
+                limits,
+                &read,
+            )
+            .unwrap()
+        };
+        assert!(record(packet(false), ScreeningDecision::Defer));
+        let undecided = packet(false);
+        let revision = undecided.request_revision.clone();
+        let undecided = undecided.request.unwrap();
+        let held =
+            preparation::Binding::audit_screening(&undecided, &json!({}), &json!({})).unwrap();
         let failure =
             preparation::Disposition::invocation_failed(state::InvocationFailure::Exited {
                 engine: lk_core::execution::AgentEngine::Codex,
@@ -6676,38 +6717,14 @@ mod tests {
                 host: None,
             });
         session
-            .apply(
-                preparation::Binding::audit_screening(&request, &json!({}), &json!({}))
-                    .unwrap()
-                    .plan_record(&root, failure)
-                    .unwrap(),
-            )
+            .apply(held.plan_record(&root, failure).unwrap())
             .unwrap();
         let attempts = root.join(".lorekeeper/audit-preparation-attempts");
         assert_eq!(std::fs::read_dir(&attempts).unwrap().count(), 1);
-        crate::commands::audit::record_screening_controlled(
-            &session,
-            &config.vault.dirs,
-            &pages(),
-            lk_graph::audit::selection::ScreeningOutput::Record {
-                path: subject.into(),
-                purpose_revision: request.purpose_revision.clone(),
-                packet_revision: packet.request_revision.unwrap(),
-                reassess: false,
-                decisions: request
-                    .candidates
-                    .iter()
-                    .map(|card| lk_graph::audit::selection::CandidateDecision {
-                        candidate_key: card.candidate_key.clone(),
-                        decision: lk_core::discovery::ScreeningDecision::Inspect,
-                        reason: "The declared condition applies to this audit.".into(),
-                    })
-                    .collect(),
-            },
-            limits,
-            &lk_vault::ReadControl::default(),
-        )
-        .unwrap();
+        assert!(record(packet(true), ScreeningDecision::Inspect));
+        assert_eq!(packet(false).request_revision, revision);
+        assert!(held.held(&root).unwrap().is_some());
+        assert!(record(packet(false), ScreeningDecision::Inspect));
         assert_eq!(std::fs::read_dir(&attempts).unwrap().count(), 0);
     }
 

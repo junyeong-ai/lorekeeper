@@ -231,11 +231,12 @@ pub(super) fn record_discovery_controlled(
     )
 }
 
-/// Records an audit screening state through the shared audit owner. A packet's decisions also
-/// retire the subject's retained audit-screening attempt in the same mutation: whichever path
-/// records them (`wiki audit-select`, a native packet), the packet the attempt held is
-/// answered, or is no longer the subject's next. An inventory refresh answers no packet, so the
-/// attempt stays. Whether a state was recorded.
+/// Records an audit screening state through the shared audit owner. Decisions on undecided
+/// candidates also retire the subject's retained audit-screening attempt in the same mutation:
+/// whichever path records them (`wiki audit-select`, a native packet), the packet the attempt
+/// held is answered, or is no longer the subject's next. An inventory refresh, or a reassessment
+/// of deferred candidates, answers no packet a run sends, so the attempt stays. Whether a state
+/// was recorded.
 pub(super) fn record_screening_controlled(
     session: &lk_vault::MutationSession,
     dirs: &lk_core::config::VaultDirs,
@@ -246,8 +247,13 @@ pub(super) fn record_screening_controlled(
 ) -> Result<bool, lk_graph::GraphError> {
     let root = session.root();
     let answered = match &output {
-        lk_graph::audit::selection::ScreeningOutput::Record { path, .. } => Some(path.clone()),
-        lk_graph::audit::selection::ScreeningOutput::Refresh { .. } => None,
+        lk_graph::audit::selection::ScreeningOutput::Record {
+            path,
+            reassess: false,
+            ..
+        } => Some(path.clone()),
+        lk_graph::audit::selection::ScreeningOutput::Record { .. }
+        | lk_graph::audit::selection::ScreeningOutput::Refresh { .. } => None,
     };
     lk_graph::audit::selection::record_with_guard(
         session,

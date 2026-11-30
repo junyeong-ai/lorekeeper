@@ -100,7 +100,8 @@ paths:
   removes that stage's retained attempt for the subject in the same mutation, whatever input
   or profile failed it and whether `wiki audit-discover`/`wiki audit-select`/`wiki
   audit-record` or a native run publishes it (the shared `commands::audit` recording owners
-  retire it); an inventory refresh answers no packet and keeps it. A drain choosing its next
+  retire it); an inventory refresh, or a reassessment of deferred candidates, answers no packet
+  a run sends and keeps it. A drain choosing its next
   probe skips candidates no longer pending. A changed observation of a Work (its output or refinement, not
   provenance alone) supersedes the finalizer hold bound to that Work (`host::plan_supersede`):
   a queue task's generation receipt, or an audit subject's bounded assessment attempt, which
