@@ -2695,14 +2695,16 @@ fn prepare_task_in_session(
                         preparation.work = TaskWork::Finalization { id: work.plan.id };
                         return Ok(preparation);
                     }
-                    Some(
-                        FinalizationHold::DiscoveryRecovery(reason)
-                        | FinalizationHold::GenerationRejection(reason),
-                    ) => {
+                    Some(FinalizationHold::DiscoveryRecovery(reason)) => {
                         preparation.work = TaskWork::Admission { reason };
                         return Ok(preparation);
                     }
-                    Some(FinalizationHold::ProcessingAction(_)) => {}
+                    // A hold on this frontier's exact request leaves the reductions it would
+                    // have replaced; the frontiers and root they reach are fresh requests.
+                    Some(
+                        FinalizationHold::ProcessingAction(_)
+                        | FinalizationHold::GenerationRejection(_),
+                    ) => {}
                 }
             }
         }
@@ -3651,13 +3653,19 @@ fn native_finalization_hold(
     completed: &Value,
 ) -> miette::Result<Option<FinalizationHold>> {
     let action = work.load_finalization_action_for(root, request, &completed["result_revision"])?;
-    let recovery = discovery::recovery::blocked(root, task, request)?;
-    if let Some(reason) = generation::rejection::held(root, task, &work.plan.subject_revision)? {
+    // Discovery recovery holds the whole task; the other two hold only this request.
+    if let Some(reason) = discovery::recovery::blocked(root, task, request)? {
+        return Ok(Some(FinalizationHold::DiscoveryRecovery(reason)));
+    }
+    if let Some(reason) = generation::rejection::held(
+        root,
+        task,
+        &work.plan.subject_revision,
+        Some(generation::rejection::completion(completed)?),
+    )? {
         return Ok(Some(FinalizationHold::GenerationRejection(reason)));
     }
-    Ok(recovery
-        .map(FinalizationHold::DiscoveryRecovery)
-        .or_else(|| action.map(FinalizationHold::ProcessingAction)))
+    Ok(action.map(FinalizationHold::ProcessingAction))
 }
 
 #[cfg(unix)]
@@ -4142,8 +4150,13 @@ fn prepare_finalization_from_capture(
             max_input_bytes,
         });
     }
-    if let Some(reason) = generation::rejection::held(root, &task, &work.plan.subject_revision)?
-        .or(work.load_finalization_action(root, &request)?)
+    if let Some(reason) = generation::rejection::held(
+        root,
+        &task,
+        &work.plan.subject_revision,
+        Some(generation::rejection::completion(&completed)?),
+    )?
+    .or(work.load_finalization_action(root, &request)?)
     {
         return Ok(FinalizationPreparation::NeedsAction(reason));
     }
@@ -4240,9 +4253,7 @@ pub(super) fn finish_result(
                 generation::rejection::Binding {
                     task: &task,
                     work: &work,
-                    input: generation::rejection::Input::Work {
-                        work_id: work.plan.id.clone(),
-                    },
+                    input: generation::rejection::Input::work(&work, &result.completed)?,
                     request: &result.request,
                 },
                 generation::rejection::Cause::proposal(reply, reason)?,
@@ -4479,9 +4490,7 @@ pub(super) fn hold_result(
                 generation::rejection::Binding {
                     task: &task,
                     work: &work,
-                    input: generation::rejection::Input::Work {
-                        work_id: work.plan.id.clone(),
-                    },
+                    input: generation::rejection::Input::work(&work, &result.completed)?,
                     request: &result.request,
                 },
                 generation::rejection::Cause::invocation(failure),
@@ -4600,9 +4609,7 @@ fn record_section_hold(
         generation::rejection::Binding {
             task: &task,
             work: &work,
-            input: generation::rejection::Input::Work {
-                work_id: work.plan.id.clone(),
-            },
+            input: generation::rejection::Input::work(&work, &section.completed)?,
             request: &section.request,
         },
         cause,

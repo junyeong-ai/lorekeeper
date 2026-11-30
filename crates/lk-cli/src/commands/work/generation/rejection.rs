@@ -223,7 +223,45 @@ impl ProposalReceipt {
 #[serde(tag = "kind", rename_all = "kebab-case", deny_unknown_fields)]
 pub(in crate::commands::work) enum Input {
     Selected,
-    Work { work_id: String },
+    Work {
+        work_id: String,
+        /// The `result_revision` of the completion its request read: the reduced root's output
+        /// or the frontier's proof. Absent only from receipts recorded before completions were
+        /// bound, which name no request and hold none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        completion: Option<String>,
+    },
+}
+
+impl Input {
+    /// The input of a bounded finalizer request reading `completed`.
+    pub(in crate::commands::work) fn work(work: &Work, completed: &Value) -> miette::Result<Self> {
+        Ok(Self::Work {
+            work_id: work.plan.id.clone(),
+            completion: Some(completion(completed)?.to_owned()),
+        })
+    }
+
+    /// Whether this receipt holds a request reading `completion` (none for a selected
+    /// request): each receipt holds only its own route's request, and a bounded one only the
+    /// completion it read, so a held frontier leaves the reductions after it and the root they
+    /// reach to fresh requests.
+    fn holds(&self, completion: Option<&str>) -> bool {
+        match self {
+            Self::Selected => completion.is_none(),
+            Self::Work {
+                completion: held, ..
+            } => held.is_some() && held.as_deref() == completion,
+        }
+    }
+}
+
+/// The completion revision a bounded finalizer request reads.
+pub(in crate::commands::work) fn completion(completed: &Value) -> miette::Result<&str> {
+    completed["result_revision"]
+        .as_str()
+        .filter(|revision| is_revision(revision, 64))
+        .ok_or_else(|| miette::miette!("bounded finalizer completion has no result revision"))
 }
 
 fn path(task: &QueueTask) -> PathBuf {
@@ -278,7 +316,9 @@ fn parse(raw: &str, path: &Path) -> miette::Result<Receipt> {
         || !is_revision(&receipt.input_revision, 64)
         || !is_revision(&receipt.request_revision, 64)
         || identity_path(&receipt.task_id, &receipt.cache_hash) != path
-        || matches!(&receipt.input, Input::Work { work_id } if !is_revision(work_id, 64))
+        || matches!(&receipt.input, Input::Work { work_id, completion }
+            if !is_revision(work_id, 64)
+                || completion.as_ref().is_some_and(|completion| !is_revision(completion, 64)))
     {
         return Err(miette::miette!(
             "invalid native generation rejection identity"
@@ -292,10 +332,11 @@ pub(in crate::commands::work) fn held(
     root: &Path,
     task: &QueueTask,
     input_revision: &str,
+    completion: Option<&str>,
 ) -> miette::Result<Option<String>> {
-    let Some((_, receipt)) =
-        read(root, &path(task))?.filter(|(_, receipt)| receipt.input_revision == input_revision)
-    else {
+    let Some((_, receipt)) = read(root, &path(task))?.filter(|(_, receipt)| {
+        receipt.input_revision == input_revision && receipt.input.holds(completion)
+    }) else {
         return Ok(None);
     };
     let retry = format!(
@@ -332,6 +373,13 @@ pub(in crate::commands::work) fn pending_holds(root: &Path) -> miette::Result<Ve
             exhausted: false,
         } = &receipt.cause
             && failure.is_unanswered()
+            && !matches!(
+                receipt.input,
+                Input::Work {
+                    completion: None,
+                    ..
+                }
+            )
         {
             holds.push(PendingHold {
                 identity: identity(&receipt),
@@ -457,7 +505,7 @@ pub(in crate::commands::work) fn plan_retry(
             let work = super::super::expected(root, &mut prepared, config, config_revision)?;
             (work, prepared)
         }
-        Input::Work { work_id } => super::super::load(root, config, config_revision, work_id)?,
+        Input::Work { work_id, .. } => super::super::load(root, config, config_revision, work_id)?,
     };
     if receipt.input_revision != input_revision
         || work.plan.subject_revision != input_revision
@@ -525,8 +573,8 @@ mod tests {
             receipt["request_revision"] = json!(contract.repeat(64));
             let raw = serde_json::to_vec(&receipt).unwrap();
             std::fs::write(root.join(&destination), &raw).unwrap();
-            assert!(held(root, &task, &"b".repeat(64)).unwrap().is_some());
-            assert!(held(root, &task, &"e".repeat(64)).unwrap().is_none());
+            assert!(held(root, &task, &"b".repeat(64), None).unwrap().is_some());
+            assert!(held(root, &task, &"e".repeat(64), None).unwrap().is_none());
             assert_eq!(std::fs::read(root.join(&destination)).unwrap(), raw);
         }
         let session = lk_vault::MutationSession::acquire(root).unwrap();
@@ -554,7 +602,7 @@ mod tests {
         let root = directory.path();
         let mut receipt = json!({
             "schema":"native-generation-rejection-v2", "task_id":task.task_id, "cache_hash":task.cache_hash,
-            "input":{"kind":"work","work_id":"d".repeat(64)}, "input_revision":"b".repeat(64),
+            "input":{"kind":"selected"}, "input_revision":"b".repeat(64),
             "request_revision":"c".repeat(64),
             "cause":{"kind":"invocation","failure":{"kind":"exited","engine":"codex","code":7}},
         });
@@ -563,10 +611,10 @@ mod tests {
             serde_json::to_vec(&receipt).unwrap(),
         )
         .unwrap();
-        let reason = held(root, &task, &"b".repeat(64)).unwrap().unwrap();
+        let reason = held(root, &task, &"b".repeat(64), None).unwrap().unwrap();
         assert!(reason.contains("exited with status 7"), "{reason}");
         assert!(reason.contains("retried automatically"), "{reason}");
-        assert!(held(root, &task, &"e".repeat(64)).unwrap().is_none());
+        assert!(held(root, &task, &"e".repeat(64), None).unwrap().is_none());
         crate::commands::work::host::record_answer(
             root,
             lk_core::execution::AgentEngine::Codex,
@@ -575,7 +623,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            held(root, &task, &"b".repeat(64)).unwrap().is_none(),
+            held(root, &task, &"b".repeat(64), None).unwrap().is_none(),
             "a hold recorded without its failure time is released by any later answer"
         );
         receipt["cause"]["exhausted"] = json!(true);
@@ -584,7 +632,7 @@ mod tests {
             serde_json::to_vec(&receipt).unwrap(),
         )
         .unwrap();
-        let reason = held(root, &task, &"b".repeat(64)).unwrap().unwrap();
+        let reason = held(root, &task, &"b".repeat(64), None).unwrap().unwrap();
         assert!(reason.contains("again after the host answered"), "{reason}");
         let mut guarded = json!({"kind":"proposal","reply_revision":proposal["reply_revision"],
             "reply_bytes":proposal["reply_bytes"],"reply":proposal["reply"],
@@ -595,7 +643,7 @@ mod tests {
             serde_json::to_vec(&receipt).unwrap(),
         )
         .unwrap();
-        let reason = held(root, &task, &"b".repeat(64)).unwrap().unwrap();
+        let reason = held(root, &task, &"b".repeat(64), None).unwrap().unwrap();
         assert!(reason.contains("owner left the captured scope"), "{reason}");
         guarded["rejection"]["detail"] = json!(" ");
         for cause in [
@@ -610,7 +658,10 @@ mod tests {
                 serde_json::to_vec(&receipt).unwrap(),
             )
             .unwrap();
-            assert!(held(root, &task, &"b".repeat(64)).is_err(), "{receipt}");
+            assert!(
+                held(root, &task, &"b".repeat(64), None).is_err(),
+                "{receipt}"
+            );
         }
         let mut layout = proposal;
         layout["schema"] = json!("native-generation-rejection-v2");
@@ -619,7 +670,58 @@ mod tests {
             serde_json::to_vec(&layout).unwrap(),
         )
         .unwrap();
-        assert!(held(root, &task, &"b".repeat(64)).is_err());
+        assert!(held(root, &task, &"b".repeat(64), None).is_err());
+    }
+
+    #[test]
+    fn a_bounded_receipt_holds_only_the_completion_its_request_read() {
+        let (directory, task, destination, _) = fixture();
+        let root = directory.path();
+        let write = |input: Value| {
+            let receipt = json!({
+                "schema":"native-generation-rejection-v2", "task_id":task.task_id, "cache_hash":task.cache_hash,
+                "input":input, "input_revision":"b".repeat(64), "request_revision":"c".repeat(64),
+                "cause":{"kind":"invocation","failure":{"kind":"exited","engine":"codex","code":7}},
+            });
+            std::fs::write(
+                root.join(&destination),
+                serde_json::to_vec(&receipt).unwrap(),
+            )
+            .unwrap();
+        };
+        let input = &"b".repeat(64);
+        write(json!({"kind":"work","work_id":"d".repeat(64),"completion":"f".repeat(64)}));
+        assert!(
+            held(root, &task, input, Some(&"f".repeat(64)))
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            held(root, &task, input, Some(&"a".repeat(64)))
+                .unwrap()
+                .is_none(),
+            "a reduction past the held frontier reaches a fresh request"
+        );
+        assert!(held(root, &task, input, None).unwrap().is_none());
+        assert_eq!(pending_holds(root).unwrap().len(), 1);
+        write(json!({"kind":"selected"}));
+        assert!(held(root, &task, input, None).unwrap().is_some());
+        assert!(
+            held(root, &task, input, Some(&"f".repeat(64)))
+                .unwrap()
+                .is_none(),
+            "a selected request's hold leaves the bounded route's requests"
+        );
+        write(json!({"kind":"work","work_id":"d".repeat(64)}));
+        assert!(
+            held(root, &task, input, Some(&"f".repeat(64)))
+                .unwrap()
+                .is_none(),
+            "a receipt recorded before completions were bound names no request"
+        );
+        assert!(pending_holds(root).unwrap().is_empty());
+        write(json!({"kind":"work","work_id":"d".repeat(64),"completion":"unknown"}));
+        assert!(held(root, &task, input, Some(&"f".repeat(64))).is_err());
     }
 
     #[test]
@@ -642,7 +744,7 @@ mod tests {
                 serde_json::to_vec(&invalid).unwrap(),
             )
             .unwrap();
-            assert!(held(root, &task, &"b".repeat(64)).is_err(), "{field}");
+            assert!(held(root, &task, &"b".repeat(64), None).is_err(), "{field}");
         }
         let raw = serde_json::to_string(&receipt).unwrap().replacen(
             "\"concepts\":[]",
@@ -650,9 +752,9 @@ mod tests {
             1,
         );
         std::fs::write(root.join(&destination), raw).unwrap();
-        assert!(held(root, &task, &"b".repeat(64)).is_err());
+        assert!(held(root, &task, &"b".repeat(64), None).is_err());
         std::fs::write(root.join(&destination), " ".repeat(MAX_BYTES + 1)).unwrap();
-        assert!(held(root, &task, &"b".repeat(64)).is_err());
+        assert!(held(root, &task, &"b".repeat(64), None).is_err());
     }
 
     #[test]
@@ -700,7 +802,7 @@ mod tests {
             let raw = serde_json::to_string(&receipt).unwrap();
             parse(&raw, &destination).unwrap();
             std::fs::write(root.join(&destination), &raw).unwrap();
-            let reason = held(root, &task, &"b".repeat(64)).unwrap().unwrap();
+            let reason = held(root, &task, &"b".repeat(64), None).unwrap().unwrap();
             assert!(reason.contains("breaks its result contract"), "{reason}");
         }
         let mut receipt: Value =
@@ -711,6 +813,6 @@ mod tests {
             serde_json::to_vec(&receipt).unwrap(),
         )
         .unwrap();
-        assert!(held(root, &task, &"b".repeat(64)).is_err());
+        assert!(held(root, &task, &"b".repeat(64), None).is_err());
     }
 }

@@ -34,6 +34,8 @@ if mode=='host-empty' and request.get('schema') in ['native-selected-results-v4'
 if mode=='host-exit-retired' and request.get('schema') in ['native-selected-results-v4','native-finalize-results-v5','native-finalize-frontier-v5']:
     for queued in (root/'vault/.lorekeeper/queue').glob('*.jsonl'): queued.unlink()
     raise SystemExit(7)
+if mode=='frontier-exit' and request.get('schema')=='native-finalize-frontier-v5':
+    raise SystemExit(7)
 if mode=='host-exit-synthesizer' and '--model=stage-synthesis' in sys.argv:
     raise SystemExit(7)
 if mode=='host-exit-target' and request.get('schema') in ['native-selected-results-v4','native-finalize-results-v5','native-finalize-frontier-v5'] and 'concepts/failing.md' in raw:
@@ -3089,6 +3091,46 @@ fn a_frontier_that_fits_after_a_reduction_is_finalized_before_the_planned_root()
         .count();
     assert_eq!(reductions, 1, "{report}");
     assert_eq!(report["semantic_calls"], 2, "{report}");
+}
+
+#[test]
+fn a_failed_frontier_finalizer_leaves_its_reductions_and_the_root_they_reach() {
+    let fixture = Fixture::new("codex");
+    let config = std::fs::read_to_string(&fixture.config).unwrap();
+    std::fs::write(
+        &fixture.config,
+        config.replace("max_calls: 6", "max_calls: 64"),
+    )
+    .unwrap();
+    let (task, _, _) = fixture.build_paid_frontier(lk_queue::TaskKind::SynthesizeConcept, 6, 180);
+    std::fs::write(fixture.root().join("mode"), "frontier-exit").unwrap();
+    // Each frontier a reduction reaches is a fresh request; two failed in a row trip the
+    // result host for the run, and the next run sends the root they reduced to.
+    for _ in 0..2 {
+        let report = fixture.run();
+        assert_eq!(report["halted"], false, "{report}");
+    }
+    assert!(
+        fixture.done(&task),
+        "a held frontier blocks neither its reductions nor the root finalization"
+    );
+    let schemas = std::fs::read_to_string(fixture.root().join("calls.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let request: Value = serde_json::from_str(line).unwrap();
+            request["schema"]
+                .as_str()
+                .or(request["kind"].as_str())
+                .unwrap()
+                .to_owned()
+        })
+        .collect::<Vec<_>>();
+    let count = |schema: &str| schemas.iter().filter(|sent| *sent == schema).count();
+    assert!(count("native-finalize-frontier-v5") >= 1, "{schemas:?}");
+    assert!(count("reduce") >= 1, "{schemas:?}");
+    assert_eq!(count("native-finalize-results-v5"), 1, "{schemas:?}");
+    assert_eq!(schemas.last().unwrap(), "native-finalize-results-v5");
 }
 
 #[test]

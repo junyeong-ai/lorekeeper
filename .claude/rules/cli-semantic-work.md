@@ -195,8 +195,9 @@ paths:
   Root/frontier model views share one complete resource guard table and exact cited
   indices. Preserve every guard value and observation; the canonical completion and
   its input revision stay in Rust, separate from the projected host request.
-  A queue frontier-finalizer hold also retains normal Reduce admission; do not block
-  its whole Work by identity. Keep the next node's own exact hold and capacity checks.
+  A queue frontier-finalizer hold, a processing action or a generation receipt bound to that
+  frontier's completion, also retains normal Reduce admission; do not block its whole Work
+  by identity. Keep the next node's own exact hold and capacity checks.
   A queue Work whose ready requests are all reductions takes its frontier finalization in
   their place once that finalization is admissible as its finalization step prepares it
   (`work::is_frontier_admissible`), after its inspections or after any reduction: the wave

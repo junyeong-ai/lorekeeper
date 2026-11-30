@@ -497,7 +497,7 @@ pub(super) fn admission(
     let revision = input["context_revision"]
         .as_str()
         .ok_or_else(|| miette::miette!("missing native generation input revision"))?;
-    let rejection = rejection::held(root, &task, revision)?;
+    let rejection = rejection::held(root, &task, revision, None)?;
     let history = match super::discovery::recovery::admission(root, &task, &request)? {
         super::discovery::recovery::Admission::Blocked(reason) => {
             return Ok(Admission::Deferred(reason));

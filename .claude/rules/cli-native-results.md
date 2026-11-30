@@ -210,7 +210,8 @@ paths:
   result, earns no action progress and does not pause independent work. Unchanged input
   holds survive instruction changes. The same per-task receipt holds a confirmed
   timeout/numeric exit of a tool-enabled selected, bounded result or bounded section
-  finalizer for its exact input. Receipts are strict native-generation-rejection-v2 with a
+  finalizer for its exact input and, for a bounded one, the completion its request read
+  (cli-native-holds.md). Receipts are strict native-generation-rejection-v2 with a
   typed proposal or invocation cause; a proposal is refused for an unknown owner reference,
   by publication guards while its input is current, or because the reply attributed to the
   task breaks its result contract (`invalid-reply`: a missing or malformed field, an
