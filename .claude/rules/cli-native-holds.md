@@ -103,8 +103,8 @@ paths:
   retire it); an inventory refresh answers no packet and keeps it. A drain choosing its next
   probe skips candidates no longer pending. A changed observation of a Work (its output or refinement, not
   provenance alone) supersedes the finalizer hold bound to that Work (`host::plan_supersede`):
-  a queue task's generation receipt, or an audit subject's bounded assessment attempt, whose
-  input binds its Work beside its subject and completion. The same mutation removes it, since its request read a
+  a queue task's generation receipt, or an audit subject's bounded assessment attempt, which
+  names its Work beside its subject. The same mutation removes it, since its request read a
   completion the Work moved past, so a probe never releases a request no route sends again;
   the hold another configuration's Work of the subject left, and a whole assessment's, stay,
   and the Work therefore names a standing finalizer hold's request. A probe that fails without
