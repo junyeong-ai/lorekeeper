@@ -230,25 +230,28 @@ fn citation_sources<'a>(
     let canonical_root = root
         .canonicalize()
         .map_err(|e| GraphError::Io(e.to_string()))?;
+    let owner = |page: &ScannedPage| {
+        existence
+            .owner(&page.id)
+            .expect("existence names every page")
+    };
     // Source role belongs to the verified owner, not whichever eligible alias exposes it.
-    // Canonical paths collapse symlinks while keeping distinct hard-link entries distinct.
+    // Owners collapse symlinks while keeping distinct hard-link entries distinct.
     let concept_owners = pages
         .iter()
         .filter(|page| {
             is_concept_page(&page.path, dirs) || page.format.as_deref() == Some("concept")
         })
-        .map(|page| lk_vault::canonical_page(root, &page.path))
-        .collect::<Result<BTreeSet<_>, _>>()?;
+        .map(owner)
+        .collect::<BTreeSet<_>>();
     let mut groups: BTreeMap<PathBuf, Vec<&ScannedPage>> = BTreeMap::new();
     for page in pages
         .iter()
         .filter(|page| crate::scan::is_citation_origin(page, dirs, existence))
     {
-        let canonical = lk_vault::canonical_page(root, &page.path)?;
-        let owner = canonical
-            .strip_prefix(&canonical_root)
-            .map_err(|error| GraphError::Io(error.to_string()))?;
-        if is_concept_page(owner, dirs) || concept_owners.contains(&canonical) {
+        let owner = owner(page);
+        let canonical = canonical_root.join(owner);
+        if is_concept_page(owner, dirs) || concept_owners.contains(owner) {
             continue;
         }
         if page.revision.is_none() {

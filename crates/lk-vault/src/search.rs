@@ -805,18 +805,14 @@ impl CollectionFiles {
                 if reserved.contains(&path)? {
                     continue;
                 }
-                let started_at = metrics.as_ref().map(|_| std::time::Instant::now());
                 let relative = path
                     .strip_prefix(vault_root)
-                    .map_err(std::io::Error::other)?;
-                let full = crate::page_path(vault_root, relative)?;
-                if let Some(metrics) = metrics.as_mut() {
-                    metrics.address_duration_us +=
-                        started_at.expect("measured address").elapsed().as_micros() as u64;
-                }
+                    .map_err(std::io::Error::other)?
+                    .to_path_buf();
+                // The inventory validated every owner it listed.
                 listed.push(CollectionFile {
-                    relative: relative.to_path_buf(),
-                    full,
+                    relative,
+                    full: path,
                     concept_collection,
                 });
             }

@@ -42,6 +42,7 @@ pub(crate) fn load_markdown_inventory_controlled(
         }
         Err(error) => return Err(error.into()),
     }
+    let vault = crate::VaultRoot::new(root)?;
     let mut owners = std::collections::BTreeMap::<PathBuf, (bool, PathBuf)>::new();
     let mut addresses = Vec::new();
     let mut directories = std::collections::BTreeSet::new();
@@ -61,7 +62,7 @@ pub(crate) fn load_markdown_inventory_controlled(
                 .path()
                 .strip_prefix(root)
                 .map_err(std::io::Error::other)?;
-            directory_aliases.push(crate::page_path(root, relative)?.canonicalize()?);
+            directory_aliases.push(vault.destination(relative)?);
             continue;
         }
         if entry
@@ -75,13 +76,12 @@ pub(crate) fn load_markdown_inventory_controlled(
             .path()
             .strip_prefix(root)
             .map_err(std::io::Error::other)?;
-        let checked = crate::page_path(root, relative)?;
-        if !std::fs::metadata(&checked)?.is_file() {
+        let canonical = vault.destination(relative)?;
+        if !std::fs::metadata(&canonical)?.is_file() {
             return Err(
                 std::io::Error::other("Markdown collection entry is not a regular file").into(),
             );
         }
-        let canonical = checked.canonicalize()?;
         addresses.push(relative.to_path_buf());
         let candidate = (entry.file_type().is_symlink(), relative.to_path_buf());
         owners

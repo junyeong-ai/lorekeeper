@@ -27,7 +27,6 @@ pub struct DiscoveryReadMetrics {
     /// text for knowledge and matched rereads. Excludes buffered read-ahead.
     pub bytes: usize,
     pub enumeration_duration_us: u64,
-    pub address_duration_us: u64,
     pub read_duration_us: u64,
     pub max_read_duration_us: u64,
     pub parse_duration_us: u64,
@@ -47,7 +46,6 @@ impl DiscoveryReadMetrics {
         self.reused_files += other.reused_files;
         self.bytes += other.bytes;
         self.enumeration_duration_us += other.enumeration_duration_us;
-        self.address_duration_us += other.address_duration_us;
         self.read_duration_us += other.read_duration_us;
         self.max_read_duration_us = self.max_read_duration_us.max(other.max_read_duration_us);
         self.parse_duration_us += other.parse_duration_us;
