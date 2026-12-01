@@ -2208,7 +2208,6 @@ mod native {
                     &session,
                     self.supervisor.read_control(),
                 )
-                .map_err(miette::Report::msg)
                 .map(|closed| (report, closed))
             });
             drop(session);
@@ -2330,7 +2329,7 @@ mod native {
             }
             let report = match linted {
                 Ok(report) => report,
-                Err(error) => return self.failure(name, miette::miette!("{}", error)),
+                Err(error) => return self.failure(name, error),
             };
             if !report.errors.is_empty() {
                 return self.halt(name, Some(report.errors.join("; ")));

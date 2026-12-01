@@ -237,20 +237,14 @@ fn citation_sources<'a>(
         .filter(|page| {
             is_concept_page(&page.path, dirs) || page.format.as_deref() == Some("concept")
         })
-        .map(|page| {
-            lk_vault::page_path(root, &page.path)
-                .and_then(std::fs::canonicalize)
-                .map_err(|error| GraphError::Io(error.to_string()))
-        })
-        .collect::<Result<BTreeSet<_>, GraphError>>()?;
+        .map(|page| lk_vault::canonical_page(root, &page.path))
+        .collect::<Result<BTreeSet<_>, _>>()?;
     let mut groups: BTreeMap<PathBuf, Vec<&ScannedPage>> = BTreeMap::new();
     for page in pages
         .iter()
         .filter(|page| crate::scan::is_citation_origin(page, dirs, existence))
     {
-        let canonical = lk_vault::page_path(root, &page.path)
-            .and_then(std::fs::canonicalize)
-            .map_err(|e| GraphError::Io(e.to_string()))?;
+        let canonical = lk_vault::canonical_page(root, &page.path)?;
         let owner = canonical
             .strip_prefix(&canonical_root)
             .map_err(|error| GraphError::Io(error.to_string()))?;
@@ -729,8 +723,9 @@ fn resynthesis_from(
     dirs: &VaultDirs,
     path: &Path,
 ) -> Result<ConceptResynthesis, GraphError> {
-    let fail = |message: &str| GraphError::Io(message.to_owned());
-    lk_vault::page_path(vault_root, path).map_err(|e| fail(&e.to_string()))?;
+    let named = |message: &str| format!("{}: {message}", path.display());
+    let fail = |message: &str| GraphError::Io(named(message));
+    let full = lk_vault::page_path(vault_root, path).map_err(|e| fail(&e.to_string()))?;
     let page = pages
         .iter()
         .find(|p| p.path == path)
@@ -740,10 +735,10 @@ fn resynthesis_from(
     if sources.is_empty() {
         return Err(Unresynthesizable::NoCurrentCitations.into());
     }
-    let raw = std::fs::read_to_string(
-        lk_vault::page_path(vault_root, path).map_err(|e| fail(&e.to_string()))?,
-    )
-    .map_err(|e| fail(&e.to_string()))?;
+    let raw = std::fs::read_to_string(full).map_err(|e| {
+        let failure = std::io::Error::new(e.kind(), named(&e.to_string()));
+        lk_vault::page_read_failure(vault_root, path, failure)
+    })?;
     frontmatter::parse_page(&raw).map_err(|e| fail(&e.to_string()))?;
     let section = resolve_section(&raw, |s| s.concept_synthesis)
         .ok_or(Unresynthesizable::MissingSynthesisHeading)?;
@@ -865,9 +860,13 @@ fn plan_concept_backlinks_inner(
         let citations = evidence.citations_for(page, &sources);
 
         let full_path = vault_root.join(&page.path);
-        let (text, _) = read.page_text(&full_path).map_err(|error| match error {
-            lk_vault::VaultError::Cancelled => GraphError::Cancelled,
-            error => GraphError::Io(format!("failed to read {}: {error}", full_path.display())),
+        let (text, _) = read.page_text(&full_path).map_err(|error| {
+            match lk_vault::page_read_failure(vault_root, &page.path, error) {
+                lk_vault::VaultError::Io(error) => {
+                    GraphError::Io(format!("failed to read {}: {error}", full_path.display()))
+                }
+                error => GraphError::from(error),
+            }
         })?;
         let raw: &str = &text;
 
@@ -1160,6 +1159,11 @@ fn plan_concept_backlinks_inner(
     Ok((plan, report))
 }
 
+/// A page a writer changed after the scan a plan was derived from.
+fn changed_since_scan(page: &Path) -> GraphError {
+    GraphError::Vault(lk_vault::VaultError::MutationConflict(page.to_path_buf()))
+}
+
 fn guard_backlink_sources(
     plan: &mut MutationPlan,
     root: &Path,
@@ -1172,16 +1176,16 @@ fn guard_backlink_sources(
     // Sources with no old incoming links are negative dependencies too: adding a
     // citation after scanning must not publish a stale empty set or source count.
     for source in evidence.sources.values() {
-        let raw = text(&source.owner)?;
+        let (raw, _) = read
+            .page_text(&source.owner)
+            .map_err(|error| lk_vault::page_read_failure(root, &source.page.path, error))?;
+        let raw = raw.to_string();
         let page = frontmatter::parse_page(&raw)
             .map_err(|_| GraphError::UnreadableSource(source.page.path.clone()))?;
         if source.page.revision.as_deref()
             != Some(lk_core::concept::source_revision(&page).as_str())
         {
-            return Err(GraphError::Io(format!(
-                "backlink source changed since scan: {}",
-                source.page.path.display()
-            )));
+            return Err(changed_since_scan(&source.page.path));
         }
         guard_source_aliases(root, canonical_root, source, &raw, text)?;
         let owner = source
@@ -1209,18 +1213,10 @@ fn guard_source_aliases(
         .strip_prefix(canonical_root)
         .map_err(|error| GraphError::Io(error.to_string()))?;
     for alias in &source.aliases {
-        let full = lk_vault::page_path(root, &alias.path)
-            .map_err(|error| GraphError::Io(error.to_string()))?;
-        if full
-            .canonicalize()
-            .map_err(|error| GraphError::Io(error.to_string()))?
-            != source.owner
-            || (alias.path != direct && read(&full)? != raw)
+        if lk_vault::canonical_page(root, &alias.path)? != source.owner
+            || (alias.path != direct && read(&root.join(&alias.path))? != raw)
         {
-            return Err(GraphError::Io(format!(
-                "backlink source alias changed during planning: {}",
-                alias.path.display()
-            )));
+            return Err(changed_since_scan(&alias.path));
         }
     }
     Ok(())
@@ -1460,6 +1456,14 @@ mod tests {
         }
     }
 
+    fn assert_conflict(error: &GraphError, page: &str) {
+        assert!(
+            matches!(error, GraphError::Vault(lk_vault::VaultError::MutationConflict(path))
+                if path == Path::new(page)),
+            "{error}"
+        );
+    }
+
     #[test]
     fn zero_link_source_changes_are_guarded_before_planning_and_publication() {
         for (after_plan, reuse) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -1515,10 +1519,7 @@ mod tests {
                 )
                 .err()
                 .unwrap();
-                assert!(
-                    error.to_string().contains("source changed since scan"),
-                    "{error}"
-                );
+                assert_conflict(&error, "daily/quiet.md");
                 assert!(!root.path().join(".lorekeeper").exists());
             }
             assert_eq!(
@@ -1565,10 +1566,7 @@ mod tests {
         )
         .err()
         .unwrap();
-        assert!(
-            error.to_string().contains("source changed since scan"),
-            "{error}"
-        );
+        assert_conflict(&error, "daily/quiet.md");
     }
 
     #[test]
@@ -1624,10 +1622,7 @@ mod tests {
         )
         .err()
         .unwrap();
-        assert!(
-            error.to_string().contains("source changed since scan"),
-            "{error}"
-        );
+        assert_conflict(&error, "daily/report.md");
         assert_eq!(std::fs::read_to_string(&target).unwrap(), before);
         assert!(!root.path().join(".lorekeeper").exists());
         std::fs::write(&source, original).unwrap();

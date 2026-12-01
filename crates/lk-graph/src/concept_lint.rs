@@ -92,7 +92,12 @@ pub fn scan_concept_collection(
             .map_err(|error| GraphError::Io(format!("read concept: {error}")))?;
         let raw = match std::fs::read_to_string(&path) {
             Ok(s) => s,
-            Err(e) => return Err(GraphError::Io(format!("read {}: {e}", path.display()))),
+            Err(e) => match lk_vault::page_read_failure(vault_root, &rel_path, e) {
+                lk_vault::VaultError::Io(e) => {
+                    return Err(GraphError::Io(format!("read {}: {e}", path.display())));
+                }
+                removed => return Err(GraphError::from(removed)),
+            },
         };
         let file_stem = path
             .file_stem()

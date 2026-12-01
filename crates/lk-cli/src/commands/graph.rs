@@ -261,11 +261,11 @@ fn lint_report(
     rc: &ResolvedConfig,
     g: &graph::WikiGraph,
     views: &scan::VaultViews,
-) -> Result<output::LintReport, String> {
+) -> miette::Result<output::LintReport> {
     // Read the concepts collection once; the concept lints are pure functions over the result
     // rather than each re-walking `{wiki}/concepts/`.
     let collection = concept_lint::scan_concept_collection(&rc.root, &rc.vault_dirs.wiki)
-        .map_err(|e| format!("{e}"))?;
+        .map_err(super::typed_error)?;
     let concept_pages = &collection.concepts;
 
     Ok(output::LintReport {
@@ -312,8 +312,8 @@ fn content_errors(pages: &[scan::ScannedPage], existence: &scan::VaultExistence)
 pub(crate) fn lint(
     opts: &GlobalOptions,
     root_override: Option<PathBuf>,
-) -> Result<output::LintReport, String> {
-    let (rc, _) = resolve_config_full(opts, root_override)?;
+) -> miette::Result<output::LintReport> {
+    let (rc, _) = resolve_config_full(opts, root_override).map_err(miette::Report::msg)?;
     lint_resolved(&rc, &lk_vault::ReadControl::default())
 }
 
@@ -322,7 +322,7 @@ pub(crate) fn lint_controlled(
     config: &lk_core::config::Config,
     root: &Path,
     read: &lk_vault::ReadControl,
-) -> Result<output::LintReport, String> {
+) -> miette::Result<output::LintReport> {
     lint_resolved(
         &ResolvedConfig::from_config(root.to_path_buf(), Some(config)),
         read,
@@ -332,9 +332,9 @@ pub(crate) fn lint_controlled(
 fn lint_resolved(
     rc: &ResolvedConfig,
     read: &lk_vault::ReadControl,
-) -> Result<output::LintReport, String> {
+) -> miette::Result<output::LintReport> {
     let views = scan::VaultViews::resolve(&rc.root, &rc.graph, &rc.vault_dirs, read)
-        .map_err(|e| format!("{e}"))?;
+        .map_err(super::typed_error)?;
     let g = graph::WikiGraph::build_with_existence(&views.pages, &views.existence, &rc.vault_dirs);
     lint_report(rc, &g, &views)
 }
@@ -379,7 +379,7 @@ pub(crate) fn request_review_resyntheses_in_session(
     config: &lk_core::config::Config,
     session: &lk_vault::MutationSession,
     read: &lk_vault::ReadControl,
-) -> Result<ReviewCallouts, String> {
+) -> miette::Result<ReviewCallouts> {
     let rc = ResolvedConfig::from_config(session.root().to_path_buf(), Some(config));
     review_callouts(&rc, session, read)
 }
@@ -388,13 +388,19 @@ fn review_callouts(
     rc: &ResolvedConfig,
     session: &lk_vault::MutationSession,
     read: &lk_vault::ReadControl,
-) -> Result<ReviewCallouts, String> {
+) -> miette::Result<ReviewCallouts> {
     let mut callouts = ReviewCallouts::default();
     if rc.llm.provider != lk_core::config::LlmProvider::Queue {
         return Ok(callouts);
     }
     let views = scan::VaultViews::resolve(&rc.root, &rc.graph, &rc.vault_dirs, read)
-        .map_err(|e| format!("{e}"))?;
+        .map_err(super::typed_error)?;
+    let read_failure = |path: &Path, error: lk_vault::VaultError| match lk_vault::page_read_failure(
+        &rc.root, path, error,
+    ) {
+        lk_vault::VaultError::Io(error) => miette::miette!("{}: {error}", path.display()),
+        error => super::typed_error(error),
+    };
     let mut recorded = Vec::new();
     let mut pages = std::collections::BTreeMap::new();
     for page in &views.scanned {
@@ -405,13 +411,13 @@ fn review_callouts(
         }
         let (raw, _) = read
             .page_text(&rc.root.join(&page.path))
-            .map_err(|e| format!("{}: {e}", page.path.display()))?;
+            .map_err(|error| read_failure(&page.path, error))?;
         let has_record = raw.contains(lk_core::frontmatter::field::SYNTHESIS_REVIEWS);
         if !has_record && !raw.contains("> [!gap] ") {
             continue;
         }
         let owner = lk_vault::resolve_page_owner(&rc.root, &page.path)
-            .map_err(|e| format!("{}: {e}", page.path.display()))?;
+            .map_err(|error| read_failure(&page.path, error))?;
         if owner != page.path {
             continue;
         }
@@ -433,7 +439,7 @@ fn review_callouts(
         &pages,
         read,
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(super::typed_error)?;
     let dependencies = scope.dependencies;
     callouts.held = scope.held.into_keys().map(PathBuf::from).collect();
     let mut reviews = std::collections::BTreeMap::new();
@@ -447,7 +453,7 @@ fn review_callouts(
             .map(|review| review.path.clone())
             .collect::<Vec<_>>();
         for review in &scoped {
-            read.check().map_err(|e| e.to_string())?;
+            read.check().map_err(super::typed_error)?;
             let Ok(owner) = lk_vault::resolve_page_owner(&rc.root, Path::new(review)) else {
                 continue;
             };
@@ -460,13 +466,12 @@ fn review_callouts(
                 }
                 Err(lk_vault::VaultError::Io(error))
                     if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(format!("{review}: {error}")),
+                Err(error) => return Err(read_failure(Path::new(review), error)),
             }
         }
         let open = super::work::open_reviews(&rc.root, &address, "", &scoped, |path| {
             reviews.get(path).map(String::as_str)
-        })
-        .map_err(|e| format!("{address}: {e}"))?;
+        })?;
         match super::work::published_state(&raw, &open) {
             super::work::PublishedState::Current => {}
             super::work::PublishedState::Unrecorded => callouts.unrecorded.push(path),
@@ -476,18 +481,19 @@ fn review_callouts(
     }
     let evidence =
         lk_graph::backlinks::concept_resyntheses(&views.scanned, &rc.root, &rc.vault_dirs, &owed)
-            .map_err(|e| e.to_string())?;
+            .map_err(super::typed_error)?;
     for (path, evidence) in owed.into_iter().zip(evidence) {
-        read.check().map_err(|e| e.to_string())?;
+        read.check().map_err(super::typed_error)?;
         let evidence = match evidence {
             Ok(evidence) => evidence,
             Err(lk_graph::GraphError::Unresynthesizable(_)) => {
                 callouts.unresynthesizable.push(path);
                 continue;
             }
-            Err(error) => return Err(format!("{}: {error}", path.display())),
+            Err(error) => return Err(super::typed_error(error)),
         };
-        let response = resynthesize::request_for(rc, evidence, false, Some(session))?;
+        let response = resynthesize::request_for(rc, evidence, false, Some(session))
+            .map_err(miette::Report::msg)?;
         if response["data"]["already_pending"] == false {
             callouts.requested.push(path);
         }
@@ -717,7 +723,7 @@ fn run_resolved(
             false
         }
         GraphCommand::Lint => {
-            let report = lint_report(&rc, &g, &views)?;
+            let report = lint_report(&rc, &g, &views).map_err(|error| error.to_string())?;
             let violated = report.violations.count() > 0;
             if json {
                 output::print_json(&report, violated || !report.errors.is_empty())?;
@@ -970,8 +976,7 @@ fn synchronize_backlinks(
     } else {
         None
     };
-    let (plan, report) =
-        plan_backlinks_publication(rc, pages, policy, read).map_err(miette::Report::msg)?;
+    let (plan, report) = plan_backlinks_publication(rc, pages, policy, read)?;
     if report.changed > 0 || report.queued > 0 {
         read.check().map_err(super::typed_error)?;
         session
@@ -989,10 +994,10 @@ fn plan_backlinks_publication(
     pages: &[scan::ScannedPage],
     policy: backlinks::SynthesisPolicy,
     read: &lk_vault::ReadControl,
-) -> Result<(lk_vault::MutationPlan, output::BacklinksSyncReport), String> {
+) -> miette::Result<(lk_vault::MutationPlan, output::BacklinksSyncReport)> {
     let (mut plan, sync) =
         backlinks::plan_concept_backlinks_for_work(pages, &rc.root, &rc.vault_dirs, policy, read)
-            .map_err(|error| error.to_string())?;
+            .map_err(super::typed_error)?;
     // A task already waiting for the SAME INPUT is the same task. This sweep runs on every
     // pipeline pass and by hand, and re-queueing what a drain has not reached yet accumulates
     // identical jobs that all classify `current` — so `queue prune` keeps them and the drain
@@ -1047,18 +1052,18 @@ fn plan_backlinks_publication(
             },
         );
         task.validate_retained_input()
-            .map_err(|error| error.to_string())?;
+            .map_err(miette::Report::msg)?;
         tasks.push(task);
     }
     let tasks = if tasks.is_empty() {
         tasks
     } else {
-        lk_queue::new_requests(&queue, &tasks).map_err(|error| error.to_string())?
+        lk_queue::new_requests(&queue, &tasks).map_err(miette::Report::msg)?
     };
     if !tasks.is_empty() {
         plan.create(
             PathBuf::from(".lorekeeper/queue").join(format!("{}.backlinks.jsonl", client.run_id())),
-            lk_queue::serialize_tasks(&tasks).map_err(|error| error.to_string())?,
+            lk_queue::serialize_tasks(&tasks).map_err(miette::Report::msg)?,
         );
     }
     Ok((
