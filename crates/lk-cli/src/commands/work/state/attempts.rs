@@ -552,8 +552,9 @@ impl Work {
             }
             AttemptUpdate::Failed(mut failure) => {
                 failure.validate()?;
-                if attempts.reason(request, contract, &answers)?.is_some() {
-                    return Err(fail("inspection already has a current operational hold"));
+                // A hold another writer placed while the host ran keeps the request as it is.
+                if let Some(held) = attempts.reason(request, contract, &answers)? {
+                    return Ok((MutationPlan::default(), Some(held)));
                 }
                 let exhausted = match current {
                     Some(Attempt::Failed {
@@ -940,10 +941,10 @@ mod tests {
             .unwrap();
         assert!(held.unwrap().contains("session timeout"));
         session.apply(plan).unwrap();
-        assert!(
-            work.plan_inspection_attempt(root.path(), &source, &request, contract, timed_out())
-                .is_err()
-        );
+        let (plan, standing) = work
+            .plan_inspection_attempt(root.path(), &source, &request, contract, timed_out())
+            .unwrap();
+        assert!(!plan.has_changes() && standing.unwrap().contains("session timeout"));
         assert!(
             work.load_inspection_hold(root.path(), &request, "different-contract")
                 .unwrap()

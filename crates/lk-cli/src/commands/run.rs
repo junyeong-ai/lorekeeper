@@ -316,6 +316,8 @@ mod native {
         InvocationFailed(crate::commands::work::state::InvocationFailure),
         /// Not sent: its host tripped `HOST_FAILURE_LIMIT` in this run.
         HostUnavailable(String),
+        /// Not sent: the Work moved on before the call was reserved, and is prepared again.
+        Moved,
     }
 
     enum ResultReply {
@@ -325,9 +327,19 @@ mod native {
         HostUnavailable(String),
     }
 
+    /// What became of a prepared single turn at the claim that reserves its call.
+    enum Reservation {
+        Reserved,
+        /// Its Work moved on, so it is prepared again; nothing was reserved.
+        Moved,
+        Refused,
+    }
+
     enum ObservationStep {
         Recorded,
         Refined,
+        /// Nothing was sent: the Work moved on and is prepared again.
+        Moved,
         Deferred(String),
         /// The Work's inputs changed while its host ran; the reply is discarded unrecorded.
         InputsChanged(miette::Report),
@@ -336,7 +348,6 @@ mod native {
     }
 
     struct PreparedObservations {
-        completed: usize,
         requests: std::collections::VecDeque<serde_json::Value>,
     }
 
@@ -363,7 +374,6 @@ mod native {
         audit_subject: Option<String>,
         work_id: String,
         node_id: String,
-        completed: usize,
         request: serde_json::Value,
         metrics: WorkStepMetrics,
     }
@@ -2895,11 +2905,16 @@ mod native {
                     return None;
                 }
             }
-            if !self.reserve_turn().await {
-                if self.result.cancelled {
-                    metrics.outcome = WorkOutcome::Cancelled;
+            let node = (metrics.role == WorkRole::Evidence).then_some(&request);
+            match self.reserve_turn(metrics, node).await {
+                Reservation::Reserved => {}
+                Reservation::Moved => return Some(ObservationReply::Moved),
+                Reservation::Refused => {
+                    if self.result.cancelled {
+                        metrics.outcome = WorkOutcome::Cancelled;
+                    }
+                    return None;
                 }
-                return None;
             }
             let started_at = Instant::now();
             let outcome = self
@@ -2995,7 +3010,6 @@ mod native {
             id: &str,
             node: &str,
             request: serde_json::Value,
-            completed: usize,
             metrics: &mut WorkStepMetrics,
         ) -> ObservationStep {
             let Some(reply) = self.request_observation(request.clone(), metrics).await else {
@@ -3007,7 +3021,10 @@ mod native {
                 self.deferred("host unavailable", format!("{node}: {reason}"));
                 return ObservationStep::Deferred(reason);
             }
-            self.record_observation(id, node, &request, completed, reply, metrics)
+            if matches!(reply, ObservationReply::Moved) {
+                return ObservationStep::Moved;
+            }
+            self.record_observation(id, node, &request, reply, metrics)
                 .await
         }
 
@@ -3028,8 +3045,8 @@ mod native {
                         failure,
                     ));
                 }
-                ObservationReply::HostUnavailable(_) => {
-                    unreachable!("an unsent observation is deferred before it is decoded")
+                ObservationReply::HostUnavailable(_) | ObservationReply::Moved => {
+                    unreachable!("an unsent observation is settled before it is decoded")
                 }
             };
             let bytes = &child.stdout;
@@ -3177,7 +3194,6 @@ mod native {
             &mut self,
             id: &str,
             node: &str,
-            completed: usize,
             result: miette::Result<crate::commands::work::InspectionRecordOutcome>,
             metrics: &mut WorkStepMetrics,
         ) -> ObservationStep {
@@ -3199,9 +3215,7 @@ mod native {
                     ObservationStep::Refined
                 }
                 Ok(InspectionRecordOutcome::Recorded(progress)) => {
-                    if progress.completed <= completed
-                        || progress.ready.iter().any(|ready| ready == node)
-                    {
+                    if progress.ready.iter().any(|ready| ready == node) {
                         self.failure("bounded work receipt", miette::miette!("worker exited without completing its selected node; unfinished work retained"));
                         return ObservationStep::Failed;
                     }
@@ -3210,6 +3224,17 @@ mod native {
                         "bounded work receipt",
                         StageState::Completed,
                         Some(node.into()),
+                    );
+                    ObservationStep::Recorded
+                }
+                Ok(InspectionRecordOutcome::Answered) => {
+                    metrics.outcome = WorkOutcome::AlreadyComplete;
+                    self.record(
+                        "bounded work receipt",
+                        StageState::Skipped,
+                        Some(format!(
+                            "{node}: another writer recorded its observation first, which is kept"
+                        )),
                     );
                     ObservationStep::Recorded
                 }
@@ -3232,6 +3257,7 @@ mod native {
                             ("bounded observation evidence", reason)
                         }
                         InspectionRecordOutcome::Recorded(_)
+                        | InspectionRecordOutcome::Answered
                         | InspectionRecordOutcome::InvocationFailed(_)
                         | InspectionRecordOutcome::Refined { .. } => unreachable!(),
                     };
@@ -3256,7 +3282,6 @@ mod native {
             id: &str,
             node: &str,
             request: &serde_json::Value,
-            completed: usize,
             reply: ObservationReply,
             metrics: &mut WorkStepMetrics,
         ) -> ObservationStep {
@@ -3285,7 +3310,7 @@ mod native {
             };
             let record = recorded.records.pop().expect("one selected observation");
             metrics.revalidation_record_duration_ms = Some(shared_ms + record.duration_ms);
-            self.finish_observation_record(id, node, completed, record.result, metrics)
+            self.finish_observation_record(id, node, record.result, metrics)
         }
 
         fn yield_to_waiter(&mut self) -> bool {
@@ -3459,45 +3484,92 @@ mod native {
             );
         }
 
-        /// Reserves the pending single turn's call and then its place, a queue turn or an audit
-        /// subject. The call is reserved under the scheduling claim, after any wait for it, and
-        /// the cursor is written only once the call was reserved, so a turn the budget,
-        /// duration or cancellation refuses keeps its place.
-        async fn reserve_turn(&mut self) -> bool {
-            if !self.admits_calls(1) {
-                return false;
-            }
-            if let Some((keys, subject)) = self.audit_turn.take() {
-                let Some((session, _)) = self.mutation_session("audit scheduling").await else {
-                    return false;
-                };
-                if !self.reserve_calls(1) {
-                    return false;
+        /// Whether the evidence `requests` may still be sent, judged under the claim that reserves
+        /// their calls. A failure halts and admits none.
+        fn are_requests_ready<'r>(
+            &mut self,
+            session: &lk_vault::MutationSession,
+            requests: impl Iterator<Item = (&'r str, &'r serde_json::Value)>,
+        ) -> Option<bool> {
+            match crate::commands::work::are_inspections_ready(
+                session,
+                &self.config,
+                &self.config_revision,
+                requests,
+                self.supervisor.read_control(),
+            ) {
+                Ok(ready) => Some(ready),
+                Err(error) => {
+                    self.failure("call admission", error);
+                    None
                 }
+            }
+        }
+
+        /// Reserves the pending single turn's call and then its place, a queue turn or an audit
+        /// subject. Preparing the host and waiting for the claim let another writer in, so the
+        /// request is judged again under the claim that reserves the call: whether it still
+        /// retries the drain's probe, and whether `node`, an evidence request, may still be sent.
+        /// The cursor is written only once the call was reserved, so a turn the budget, duration
+        /// or cancellation refuses keeps its place.
+        async fn reserve_turn(
+            &mut self,
+            metrics: &mut WorkStepMetrics,
+            node: Option<&serde_json::Value>,
+        ) -> Reservation {
+            if !self.admits_calls(1) {
+                return Reservation::Refused;
+            }
+            let audit = self.audit_turn.take();
+            let turn = self.queue_turn.take();
+            if let Some(turn) = &turn {
+                self.reserved_targets = turn.targets.clone();
+            }
+            let claim = match (&audit, &turn) {
+                (Some(_), _) => "audit scheduling",
+                (None, Some(_)) => "queue scheduling",
+                (None, None) => "call admission",
+            };
+            let Some((session, waited)) = self.mutation_session(claim).await else {
+                return Reservation::Refused;
+            };
+            if waited && audit.is_none() && turn.is_some() {
+                self.refresh_queue_inputs();
+                return Reservation::Refused;
+            }
+            if self.passes_probe_turn(metrics) {
+                return Reservation::Refused;
+            }
+            if let Some(request) = node {
+                let id = request["work_id"].as_str().expect("prepared work identity");
+                match self.are_requests_ready(&session, std::iter::once((id, request))) {
+                    Some(true) => {}
+                    Some(false) => {
+                        metrics.outcome = WorkOutcome::Unsent;
+                        self.refresh_queue_inputs();
+                        return Reservation::Moved;
+                    }
+                    None => return Reservation::Refused,
+                }
+            }
+            if !self.reserve_calls(1) {
+                return Reservation::Refused;
+            }
+            if let Some((keys, subject)) = audit {
                 if let Err(error) = scheduler::reserve_in_session(
                     &session,
                     scheduler::Stage::Audit,
                     &keys,
                     std::slice::from_ref(&subject),
                 ) {
-                    return self.failure("audit scheduling", error);
+                    self.failure("audit scheduling", error);
+                    return Reservation::Refused;
                 }
-                return true;
+                return Reservation::Reserved;
             }
-            let Some(turn) = self.queue_turn.take() else {
-                return self.reserve_calls(1);
+            let Some(turn) = turn else {
+                return Reservation::Reserved;
             };
-            self.reserved_targets = turn.targets.clone();
-            let Some((session, waited)) = self.mutation_session("queue scheduling").await else {
-                return false;
-            };
-            if waited {
-                self.refresh_queue_inputs();
-                return false;
-            }
-            if !self.reserve_calls(1) {
-                return false;
-            }
             let continuation = turn.binding.as_ref().is_some_and(|binding| {
                 self.queue_admitted
                     .can_continue(std::slice::from_ref(binding))
@@ -3509,21 +3581,24 @@ mod native {
                     &turn.keys,
                     &turn.targets,
                 ) {
-                    return self.failure("queue scheduling", error);
+                    self.failure("queue scheduling", error);
+                    return Reservation::Refused;
                 }
                 self.queue_admitted.clear();
                 if let Some(binding) = &turn.binding
                     && let Err(error) = self.queue_admitted.admit(std::slice::from_ref(binding))
                 {
-                    return self.failure("queue scheduling", error);
+                    self.failure("queue scheduling", error);
+                    return Reservation::Refused;
                 }
             }
             if let Some(binding) = &turn.binding
                 && let Err(error) = self.queue_admitted.charge(std::slice::from_ref(binding))
             {
-                return self.failure("queue scheduling", error);
+                self.failure("queue scheduling", error);
+                return Reservation::Refused;
             }
-            true
+            Reservation::Reserved
         }
 
         async fn bounded_audit_wave(
@@ -3601,7 +3676,6 @@ mod native {
                 prepared.insert(
                     id,
                     PreparedObservations {
-                        completed: progress.completed,
                         requests: requests.into(),
                     },
                 );
@@ -3650,7 +3724,6 @@ mod native {
                     audit_subject: Some(target.clone()),
                     work_id: id.clone(),
                     node_id,
-                    completed: work.completed,
                     request,
                     metrics,
                 });
@@ -3752,29 +3825,24 @@ mod native {
                 return Some(false);
             }
             {
-                let Some((session, waited)) =
-                    self.mutation_session("bounded work scheduling").await
+                let Some((session, _)) = self.mutation_session("bounded work scheduling").await
                 else {
                     self.record_uninvoked_observations(turns);
                     return Some(false);
                 };
-                if waited {
-                    for turn in &turns {
-                        if let Err(error) = crate::commands::work::validate_inspection_request(
-                            session.root(),
-                            &self.config,
-                            &self.config_revision,
-                            &turn.work_id,
-                            &turn.node_id,
-                            &turn.request,
-                            self.supervisor.read_control(),
-                        ) {
-                            if is_semantic_context_changed(&error) {
-                                self.record_uninvoked_observations(turns);
-                                return None;
-                            }
-                            return Some(self.failure("bounded work scheduling", error));
+                // Preparing the hosts and waiting for the claim let another writer in: a wave
+                // holding a request it answered or changed is prepared again.
+                let pending = turns
+                    .iter()
+                    .map(|turn| (turn.work_id.as_str(), &turn.request));
+                match self.are_requests_ready(&session, pending) {
+                    Some(true) => {}
+                    ready => {
+                        for mut turn in turns {
+                            turn.metrics.outcome = WorkOutcome::Unsent;
+                            self.record_work_step(turn.metrics);
                         }
+                        return Some(ready.is_some());
                     }
                 }
                 // The calls are reserved before the cursor passes their subjects, so a wave
@@ -3997,7 +4065,6 @@ mod native {
                             let step = self.finish_observation_record(
                                 &turn.work_id,
                                 &turn.node_id,
-                                turn.completed,
                                 record.result,
                                 &mut turn.metrics,
                             );
@@ -4091,7 +4158,6 @@ mod native {
         async fn bounded_observation_step(
             &mut self,
             id: &str,
-            before: crate::commands::work::state::WorkProgress,
             request: Option<serde_json::Value>,
             preparation_duration_ms: u64,
         ) -> ObservationStep {
@@ -4124,10 +4190,7 @@ mod native {
                     self.deferred("bounded work action", &reason);
                     ObservationStep::Deferred(reason)
                 }
-                Ok(None) => {
-                    self.observe(id, &node, request, before.completed, &mut metrics)
-                        .await
-                }
+                Ok(None) => self.observe(id, &node, request, &mut metrics).await,
                 Err(error) => {
                     self.failure("bounded work action", error);
                     ObservationStep::Failed
@@ -4221,7 +4284,10 @@ mod native {
             };
             self.configure_child(&mut agent.command);
             agent.command.current_dir(&self.root);
-            if !self.reserve_turn().await {
+            if !matches!(
+                self.reserve_turn(metrics, None).await,
+                Reservation::Reserved
+            ) {
                 return None;
             }
             let started = Instant::now();
@@ -4948,6 +5014,7 @@ mod native {
                 Some(ObservationReply::HostUnavailable(reason)) => {
                     return self.defer_turn_for_host(&reason);
                 }
+                Some(ObservationReply::Moved) => unreachable!("a section request has no node"),
                 Some(ObservationReply::InvocationFailed(failure)) => Err(failure),
                 Some(ObservationReply::Output { engine, child, .. }) => {
                     let bytes = child.stdout.as_slice();
@@ -5255,14 +5322,15 @@ mod native {
             };
             match step {
                 crate::commands::work::NativeStep::Inspection {
-                    progress,
                     request,
                     preparation_duration_ms,
                 } => match self
-                    .bounded_observation_step(id, progress, request, preparation_duration_ms)
+                    .bounded_observation_step(id, request, preparation_duration_ms)
                     .await
                 {
-                    ObservationStep::Recorded | ObservationStep::Refined => WorkStep::Pending,
+                    ObservationStep::Recorded
+                    | ObservationStep::Refined
+                    | ObservationStep::Moved => WorkStep::Pending,
                     ObservationStep::Deferred(reason) => WorkStep::Deferred(reason),
                     ObservationStep::InputsChanged(error) => self.work_inputs_changed(stage, error),
                     ObservationStep::InvocationFailed => {
@@ -5804,7 +5872,6 @@ mod native {
                     prepared.insert(
                         id,
                         PreparedObservations {
-                            completed: progress.completed,
                             requests: requests.into(),
                         },
                     );
@@ -5852,7 +5919,6 @@ mod native {
                             audit_subject: None,
                             work_id: id.clone(),
                             node_id,
-                            completed: work.completed,
                             request,
                             metrics,
                         })
@@ -5947,7 +6013,7 @@ mod native {
                 directories.push(directory);
                 ready.push((target, turn));
             }
-            let turns = ready;
+            let mut turns = ready;
             if turns.is_empty() {
                 self.replan_after_hold();
                 return true;
@@ -5967,6 +6033,27 @@ mod native {
                     self.refresh_queue_inputs();
                     self.record_uninvoked_queue_reads(turns, WorkOutcome::Unsent);
                     return true;
+                }
+                // Preparing the hosts let another writer in: a wave holding a request that is no
+                // longer its probe's, or that the writer answered or changed, is prepared again.
+                let passed = turns
+                    .iter_mut()
+                    .any(|(_, turn)| self.passes_probe_turn(turn.metrics_mut()));
+                let pending = turns.iter().filter_map(|(_, turn)| match turn {
+                    QueueReadTurn::Evidence(turn) => Some((turn.work_id.as_str(), &turn.request)),
+                    QueueReadTurn::Screening(_) => None,
+                });
+                let ready = if passed {
+                    Some(false)
+                } else {
+                    self.are_requests_ready(&session, pending)
+                };
+                if ready != Some(true) {
+                    if ready.is_some() && !passed {
+                        self.refresh_queue_inputs();
+                    }
+                    self.record_uninvoked_queue_reads(turns, WorkOutcome::Unsent);
+                    return ready.is_some();
                 }
                 // The calls are reserved before the cursor passes their targets, so a wave
                 // the budget refuses keeps its place.

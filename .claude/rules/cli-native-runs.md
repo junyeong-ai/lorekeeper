@@ -345,8 +345,16 @@ paths:
   finds a Work's inputs changed before any call spends the same allowance for each target
   reading that Work, so repeated edits defer those targets while their peers proceed.
   Replies to one Work share its fresh validation, which spends the allowance once, not once
-  per reply. A bounded audit reply whose Work's inputs changed replans its subject through
-  the bounded route (`audit_wave_replans`), spending that subject's slot once; the route
+  per reply. A writer can also settle one request while its host is checked, its claim awaited or
+  its call made, so every evidence request, serial or in a wave, a probe's or not, is judged
+  twice by `Work::request_standing`: under the claim that reserves its call, where one that is
+  not ready, carries a hold or no longer retries its drain's probe is not sent and its Work is
+  prepared again; and before its reply is recorded, whatever the host answered or how it failed.
+  A valid observation of exactly that request recorded first is kept and the reply adds nothing
+  (`already-complete`); a node or input that moved on is changed input as above. A hold placed
+  during a call that then fails stands as it is. Recording one node never depends on how many
+  the Work completes, which another writer's amendment lowers. A bounded audit reply whose
+  Work's inputs changed replans its subject through the bounded route (`audit_wave_replans`), spending that subject's slot once; the route
   takes that replan before its call budget can end the batch, and the replan it takes charges
   every wave replan still pending before its own discovery or screening can end the batch, so
   a checkpoint never drops one.

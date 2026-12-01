@@ -343,6 +343,18 @@ struct Evaluation<'a> {
     refinements: Option<refinement::Refinements>,
 }
 
+/// How an evidence request prepared earlier stands against its Work now.
+#[cfg(unix)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestStanding {
+    /// Its node is ready and reads exactly this request.
+    Ready,
+    /// A valid observation of exactly this request is recorded.
+    Answered,
+    /// Its node, what it reads or the Work it belongs to moved on.
+    Changed,
+}
+
 pub(super) struct CompletedWork {
     work_id: String,
     root_node: String,
@@ -1627,6 +1639,44 @@ impl Work {
         resources: &[SemanticResource],
     ) -> miette::Result<WorkProgress> {
         self.evaluate(root, resources)?.progress()
+    }
+
+    /// How the evidence `request`, prepared earlier, stands against the Work now: another writer
+    /// may have observed its node, changed what it reads or closed the Work since.
+    #[cfg(unix)]
+    pub fn request_standing(
+        &self,
+        root: &Path,
+        resources: &[SemanticResource],
+        request: &Value,
+    ) -> miette::Result<RequestStanding> {
+        let evaluated = self.evaluate(root, resources)?;
+        let Some(node) = evaluated
+            .nodes
+            .iter()
+            .find(|node| request["node_id"].as_str() == Some(node.id.as_str()))
+        else {
+            return Ok(RequestStanding::Changed);
+        };
+        let answered = evaluated.current.contains_key(&node.id);
+        if !answered && !evaluated.ready.contains(&node.id) {
+            return Ok(RequestStanding::Changed);
+        }
+        match self.node_input(node, &evaluated.inputs, &evaluated.current) {
+            Ok(input) if input == *request => {}
+            Ok(_) | Err(NodeInputError::Bound(_)) => return Ok(RequestStanding::Changed),
+            Err(error) => return Err(error.report()),
+        }
+        if answered {
+            return Ok(RequestStanding::Answered);
+        }
+        let closed =
+            self.guard_closed_observations(root, &evaluated, &mut MutationPlan::default())?;
+        Ok(if closed {
+            RequestStanding::Changed
+        } else {
+            RequestStanding::Ready
+        })
     }
 
     /// The completion this Work sealed and whether it is closed, validated as recording

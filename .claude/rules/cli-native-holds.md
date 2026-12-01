@@ -80,8 +80,8 @@ paths:
   request it keeps back (`host::HeldRequest`: a Work's node by Work and node, a Work's bounded
   finalizer by Work, a task's selected, screening, discovery or section request, an audit
   subject's stage), and while the probe is unsent every request its drain prepares is compared
-  with it, and the hold confirmed pending, before the request's host is prepared or its call
-  reserved (`passes_probe_turn`). Any other request, or the same request of a settled hold, is
+  with it, and the hold confirmed pending, before the request's host is prepared and again under
+  the claim that reserves its call (`passes_probe_turn`). Any other request, or the same request of a settled hold, is
   not sent and spends neither a call nor a cursor turn, and the drain plans again without that
   probe: a sibling node the Work readied while the held node is not ready, another Work's once
   a changed configuration planned the target anew, the Work's finalizer, an audit subject's

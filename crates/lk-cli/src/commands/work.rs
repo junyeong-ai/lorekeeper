@@ -3113,7 +3113,6 @@ pub(super) fn audit_processing_hold_controlled(
 #[cfg(unix)]
 pub(super) enum NativeStep {
     Inspection {
-        progress: state::WorkProgress,
         request: Option<Value>,
         preparation_duration_ms: u64,
     },
@@ -3167,7 +3166,6 @@ pub(super) fn prepare_native_step(
             });
         }
         return Ok(NativeStep::Inspection {
-            progress,
             request,
             preparation_duration_ms,
         });
@@ -3189,22 +3187,40 @@ pub(super) fn prepare_native_step(
 }
 
 #[cfg(unix)]
-pub(super) fn validate_inspection_request(
-    root: &Path,
+/// Whether every one of these prepared evidence requests may still be sent: the judgment its
+/// recording makes of its reply (`Work::request_standing`), made under the claim that reserves
+/// its call, and that no hold stands on it. A Work whose inputs moved on may not.
+pub(super) fn are_inspections_ready<'a>(
+    session: &lk_vault::MutationSession,
     config: &lk_core::config::Config,
     config_revision: &str,
-    id: &str,
-    node: &str,
-    request: &Value,
+    requests: impl Iterator<Item = (&'a str, &'a Value)>,
     read: &lk_vault::ReadControl,
-) -> miette::Result<()> {
-    let (work, prepared) = load_controlled(root, config, config_revision, id, read)?;
-    if work.input(root, node, &prepared.resources)? != *request {
-        return Err(miette::miette!(
-            "inspection inputs changed while waiting for writer access; unfinished work retained"
-        ));
+) -> miette::Result<bool> {
+    let root = session.root();
+    let requests = requests.collect::<Vec<_>>();
+    let ids = requests.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+    let loaded = load_inspection_works(root, config, config_revision, &ids, read)?;
+    for (id, request) in requests {
+        let (work, prepared) = match &loaded.works[id] {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                let error = fresh_validation_failure(error);
+                return if super::queue::application::is_work_input_changed(&error) {
+                    Ok(false)
+                } else {
+                    Err(error)
+                };
+            }
+        };
+        if work.request_standing(root, &prepared.resources, request)?
+            != state::RequestStanding::Ready
+            || inspection_action(root, id, request)?.is_some()
+        {
+            return Ok(false);
+        }
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(unix)]
@@ -3244,7 +3260,12 @@ pub(super) struct InspectionReply {
 pub(super) enum InspectionRecordOutcome {
     InvocationFailed(String),
     Recorded(state::WorkProgress),
-    Refined { added_nodes: usize },
+    /// Another writer recorded a valid observation of this exact request first. It is kept, and
+    /// the reply adds nothing.
+    Answered,
+    Refined {
+        added_nodes: usize,
+    },
     Deferred(String),
     Rejected(String),
     InvalidText(String),
@@ -3507,6 +3528,21 @@ fn record_prepared_inspections(
                 let (work, prepared) = loaded.works[&reply.work_id]
                     .as_ref()
                     .map_err(fresh_validation_failure)?;
+                match work.request_standing(root, &prepared.resources, &reply.request)? {
+                    state::RequestStanding::Ready => {}
+                    state::RequestStanding::Answered => {
+                        return Ok(InspectionRecordOutcome::Answered);
+                    }
+                    state::RequestStanding::Changed => {
+                        return Err(publication_rejection(
+                            super::queue::application::RejectionKind::EvidenceScopeChanged,
+                            format!(
+                                "work {}: the request of node {} changed while its host ran",
+                                reply.work_id, reply.node_id
+                            ),
+                        ));
+                    }
+                }
                 match reply.response {
                     InspectionResponse::Complete(candidate) => {
                         if candidate.output.work_id != reply.work_id

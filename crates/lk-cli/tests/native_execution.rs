@@ -28,6 +28,9 @@ mod observation_rejections;
 #[path = "native_execution/audit_recovery.rs"]
 mod audit_recovery;
 
+#[path = "native_execution/concurrent_writers.rs"]
+mod concurrent_writers;
+
 #[path = "native_execution/whole_audit.rs"]
 mod whole_audit;
 
@@ -73,7 +76,7 @@ impl Fixture {
         } else {
             "2.1.303 (Claude Code)"
         };
-        std::fs::write(&agent, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then printf '%s\\n' '{version}'; exit; fi\nprintf '%s\\n' \"$@\" > \"$TEST_EXECUTION_ROOT/arguments\"\nexport TEST_INTERACTIVE_INPUT=\"$TEST_EXECUTION_ROOT/interactive-request-$$.txt\"\ncase \"$*\" in *--output-last-message*|*--safe-mode*--tools\\ Read*) /bin/cat > \"$TEST_INTERACTIVE_INPUT\" ;; *--output-schema*|*--safe-mode*) ;; *) /bin/cat > \"$TEST_INTERACTIVE_INPUT\" ;; esac\nif [ -f \"$TEST_INTERACTIVE_INPUT\" ]; then /bin/cp \"$TEST_INTERACTIVE_INPUT\" \"$TEST_EXECUTION_ROOT/interactive-request.txt\"; fi\n{behavior}\n")).unwrap();
+        std::fs::write(&agent, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then printf '%s\\n' '{version}'; if [ -x \"$TEST_EXECUTION_ROOT/on-version\" ]; then \"$TEST_EXECUTION_ROOT/on-version\"; fi; exit; fi\nprintf '%s\\n' \"$@\" > \"$TEST_EXECUTION_ROOT/arguments\"\nexport TEST_INTERACTIVE_INPUT=\"$TEST_EXECUTION_ROOT/interactive-request-$$.txt\"\ncase \"$*\" in *--output-last-message*|*--safe-mode*--tools\\ Read*) /bin/cat > \"$TEST_INTERACTIVE_INPUT\" ;; *--output-schema*|*--safe-mode*) ;; *) /bin/cat > \"$TEST_INTERACTIVE_INPUT\" ;; esac\nif [ -f \"$TEST_INTERACTIVE_INPUT\" ]; then /bin/cp \"$TEST_INTERACTIVE_INPUT\" \"$TEST_EXECUTION_ROOT/interactive-request.txt\"; fi\n{behavior}\n")).unwrap();
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
         let config = root.join("config.yaml");
         std::fs::write(&config, format!("vault:\n  root: vault\nidentity:\n  name: Test\n  email: test@example.com\nsources:\n  notes:\n    type: manual\n    params: {{inbox_dir: inbox}}\n    labels: [knowledge]\n    concept_policy: supported-new\nexecution:\n  default_profile: primary\n  profiles:\n    primary:\n      engine: {engine}\n      executable: {}\n      timeout_seconds: {timeout}\n      work: {{extraction_context: full-context}}\n", serde_json::to_string(&agent).unwrap())).unwrap();
