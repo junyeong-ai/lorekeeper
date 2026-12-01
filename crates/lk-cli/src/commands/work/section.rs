@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use miette::IntoDiagnostic;
 use serde_json::{Value, json};
 
+use super::state::{RequestHold, Standing};
 use super::{Prepared, Subject};
 
 pub(in crate::commands) struct Section {
@@ -162,24 +163,52 @@ pub(in crate::commands) fn prepare_controlled(
     })))
 }
 
+/// `section` as it prepares now, or none once its request changed. Inputs that no longer prepare a
+/// section are a typed drift.
+fn load_current(
+    session: &lk_vault::MutationSession,
+    config: &lk_core::config::Config,
+    config_revision: &str,
+    section: &Section,
+) -> miette::Result<Option<Box<Section>>> {
+    Ok(
+        match prepare_controlled(
+            session,
+            config,
+            config_revision,
+            &section.result.task_id,
+            section.prepared.read_control(),
+        )? {
+            Preparation::Ready(current) if current.request == section.request => Some(current),
+            _ => None,
+        },
+    )
+}
+
+pub(in crate::commands) fn standing(
+    session: &lk_vault::MutationSession,
+    config: &lk_core::config::Config,
+    config_revision: &str,
+    section: &Section,
+) -> miette::Result<Standing> {
+    super::drift_as_changed(
+        load_current(session, config, config_revision, section)
+            .map(|current| current.map_or(Standing::Changed, |_| Standing::Open(()))),
+    )
+}
+
 pub(in crate::commands) fn hold(
     session: &lk_vault::MutationSession,
     config: &lk_core::config::Config,
     config_revision: &str,
     section: Section,
     failure: super::state::InvocationFailure,
-) -> miette::Result<Option<String>> {
+) -> miette::Result<RequestHold> {
     let read = section.prepared.read_control().clone();
-    let current = match prepare_controlled(
-        session,
-        config,
-        config_revision,
-        &section.result.task_id,
-        &read,
-    ) {
-        Ok(Preparation::Ready(current)) if current.request == section.request => current,
-        Ok(_) => return Ok(None),
-        Err(error) if super::is_work_input_changed(&error) => return Ok(None),
+    let current = match load_current(session, config, config_revision, &section) {
+        Ok(Some(current)) => current,
+        Ok(None) => return Ok(RequestHold::Changed),
+        Err(error) if super::is_work_input_changed(&error) => return Ok(RequestHold::Changed),
         Err(error) => return Err(error),
     };
     let mut plan = current.binding.plan_record(
@@ -195,7 +224,7 @@ pub(in crate::commands) fn hold(
         &read,
     ) {
         Ok(task) => task,
-        Err(error) if super::is_work_input_changed(&error) => return Ok(None),
+        Err(error) if super::is_work_input_changed(&error) => return Ok(RequestHold::Changed),
         Err(error) => return Err(error),
     };
     crate::commands::queue::guard_current_task(session.root(), &task, &mut plan)?;
@@ -204,7 +233,7 @@ pub(in crate::commands) fn hold(
     current
         .binding
         .held(session.root())?
-        .map(Some)
+        .map(RequestHold::Held)
         .ok_or_else(|| miette::miette!("section hold changed after recording"))
 }
 
@@ -217,23 +246,11 @@ pub(in crate::commands) fn finish(
 ) -> miette::Result<Option<String>> {
     let root = session.root();
     let read = section.prepared.read_control().clone();
-    let current = prepare_controlled(
-        session,
-        config,
-        config_revision,
-        &section.result.task_id,
-        &read,
-    )?;
-    let Preparation::Ready(current) = current else {
-        return Err(miette::Report::new(super::SourceChanged::new(
-            "section requires a fresh action before publication",
-        )));
-    };
-    if current.request != section.request {
+    let Some(current) = load_current(session, config, config_revision, &section)? else {
         return Err(miette::Report::new(super::SourceChanged::new(
             "section inputs changed; retained work must be reread",
         )));
-    }
+    };
     let path = action_path(&section.result.task_id, &section.result.cache_hash);
     let before =
         read_action(root, &section.result.task_id, &section.result.cache_hash)?.map(|(raw, _)| raw);

@@ -146,7 +146,12 @@ fn an_observation_recorded_during_its_call_is_kept_whatever_the_host_answers() {
         (REDUCE, "completes", "pass"),
     ] {
         let case = format!("{when} {answer}");
-        let fixture = reducing_audit_fixture("codex", 64, &during_call(when, "node_id", ending));
+        let behavior = during_call(when, "node_id", ending);
+        let fixture = if when == REDUCE {
+            reducing_audit_fixture("codex", 64, &behavior)
+        } else {
+            bounded_audit_fixture("codex", 64, &behavior)
+        };
         install(&fixture, "writer", OBSERVE);
         let (_, report) = fixture.run("knowledge");
         assert_eq!(
@@ -396,15 +401,28 @@ fn stored(fixture: &Fixture, path: &str) -> String {
 
 #[test]
 fn a_section_whose_work_moves_during_its_call_neither_replaces_it_nor_halts() {
-    // (writer, whether the source's Work is bounded, whether its body is the writer's)
-    for (case, writer, bounded, wrote) in [
-        ("amended", AMEND.to_owned(), true, false),
-        ("finished", FINISH_SECTION.to_owned(), true, true),
-        ("applied", format!("{FINISH_SECTION}{APPLY}"), true, true),
-        ("reopened", format!("{FINISH_SECTION}{REOPEN}"), true, false),
-        ("planned", PLAN.to_owned(), false, false),
+    // (writer, whether the source's Work is bounded, whether its body is the writer's, endings)
+    let both = ["pass", EXITS];
+    for (case, writer, bounded, wrote, endings) in [
+        ("amended", AMEND.to_owned(), true, false, &both[..1]),
+        ("finished", FINISH_SECTION.to_owned(), true, true, &both[..]),
+        (
+            "applied",
+            format!("{FINISH_SECTION}{APPLY}"),
+            true,
+            true,
+            &both[..1],
+        ),
+        (
+            "reopened",
+            format!("{FINISH_SECTION}{REOPEN}"),
+            true,
+            false,
+            &both[1..],
+        ),
+        ("planned", PLAN.to_owned(), false, false, &both[..]),
     ] {
-        for ending in ["pass", EXITS] {
+        for ending in endings {
             let case = format!("{case} {ending}");
             let behavior = interrupted(WHOLE_SECTION, "work=request['work']", ending);
             let fixture = queue_quantum_fixture(
@@ -433,6 +451,16 @@ fn a_section_whose_work_moves_during_its_call_neither_replaces_it_nor_halts() {
                 wrote || body.contains("Completed the evidence review task"),
                 "{case}: {report}\n{body}"
             );
+            if case == format!("finished {EXITS}") {
+                // The failed call itself adopts the writer's completion, as no later step does.
+                let steps = report["work_steps"].as_array().unwrap();
+                let adopted = steps
+                    .iter()
+                    .filter(|step| step["outcome"] == "already-complete")
+                    .collect::<Vec<_>>();
+                assert_eq!(adopted.len(), 1, "{case}: {report}");
+                assert!(!adopted[0]["host_failure"].is_null(), "{case}: {report}");
+            }
         }
     }
 }
@@ -574,47 +602,6 @@ fn a_subject_assessed_elsewhere_during_a_bounded_call_leaves_the_run_with_that_a
     }
 }
 
-#[test]
-fn a_subject_assessed_during_its_whole_call_keeps_that_assessment_and_holds_nothing() {
-    for (case, ending) in [("completes", "pass"), ("exits", EXITS)] {
-        let behavior = interrupted(
-            RECORD_AUDIT,
-            "if '--output-last-message' in sys.argv:",
-            ending,
-        );
-        let fixture = Fixture::new("codex", 30, &behavior);
-        let config = std::fs::read_to_string(&fixture.config).unwrap()
-            + "graph:\n  audit:\n    batch_size: 2\n    subjects: [concept, document]\n";
-        std::fs::write(&fixture.config, config).unwrap();
-        for name in ["a", "b"] {
-            write_audit_concept(&fixture, name);
-        }
-        install(&fixture, "writer", ASSESS);
-        let (_, report) = fixture.run("knowledge");
-        assert_wrote(&fixture, case);
-        assert_unhalted(&report, case);
-        let assessed: serde_json::Value =
-            serde_json::from_str(&stored(&fixture, ".lorekeeper/knowledge-audit.json")).unwrap();
-        assert_eq!(
-            assessed["entries"]["wiki/concepts/a.md"]["reason"], "Written by another writer.",
-            "{case}: {assessed}"
-        );
-        assert_eq!(
-            assessed["entries"]["wiki/concepts/b.md"].is_null(),
-            ending == EXITS,
-            "{case}: the peer's own judgment is recorded: {assessed}"
-        );
-        for store in ["audit-actions", "audit-preparation-attempts"] {
-            let held = std::fs::read_dir(fixture.root().join("vault/.lorekeeper").join(store))
-                .into_iter()
-                .flatten()
-                .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
-                .any(|held| held.contains("wiki/concepts/a.md"));
-            assert!(!held, "{case}: {store}");
-        }
-    }
-}
-
 fn serial_screening_fixture() -> Fixture {
     let fixture = parallel_screening_fixture("codex", "good", 2);
     let config = std::fs::read_to_string(&fixture.config)
@@ -737,17 +724,18 @@ for queued in (root/'vault/.lorekeeper/queue').glob('*.jsonl'): queued.unlink()
 wrote(None)
 "#;
 
+fn one_call(fixture: &Fixture) {
+    let config = std::fs::read_to_string(&fixture.config).unwrap();
+    let limited = config.replace("max_calls: 64", "max_calls: 1").replace(
+        "  default_profile: primary\n  profiles",
+        "  default_profile: primary\n  work: {max_calls: 1}\n  profiles",
+    );
+    assert_ne!(limited, config);
+    std::fs::write(&fixture.config, limited).unwrap();
+}
+
 #[test]
 fn a_discovery_recorded_during_its_call_holds_nothing_and_a_retired_task_halts_nothing() {
-    let one_call = |fixture: &Fixture| {
-        let config = std::fs::read_to_string(&fixture.config).unwrap();
-        let limited = config.replace("max_calls: 64", "max_calls: 1").replace(
-            "  default_profile: primary\n  profiles",
-            "  default_profile: primary\n  work: {max_calls: 1}\n  profiles",
-        );
-        assert_ne!(limited, config);
-        std::fs::write(&fixture.config, limited).unwrap();
-    };
     for (case, writer, ending, outcome) in [
         ("recorded", DISCOVER, "pass", "already-complete"),
         ("recorded", DISCOVER, EXITS, "already-complete"),
@@ -808,4 +796,563 @@ fn a_discovery_recorded_during_its_call_holds_nothing_and_a_retired_task_halts_n
         "{report}"
     );
     assert_eq!(report["audit_deferred_count"], 0, "{report}");
+}
+
+/// Two whole subjects `a` and `b`, audited `batch` at a time.
+fn whole_audit_fixture(behavior: &str, batch: usize) -> Fixture {
+    let fixture = Fixture::new("codex", 30, behavior);
+    let config = std::fs::read_to_string(&fixture.config).unwrap()
+        + &format!(
+            "graph:\n  audit:\n    batch_size: {batch}\n    subjects: [concept, document]\n"
+        );
+    std::fs::write(&fixture.config, config).unwrap();
+    for name in ["a", "b"] {
+        write_audit_concept(&fixture, name);
+    }
+    fixture
+}
+
+/// The reason `name` was assessed with.
+fn assessed(fixture: &Fixture, name: &str) -> String {
+    let store: serde_json::Value =
+        serde_json::from_str(&stored(fixture, ".lorekeeper/knowledge-audit.json")).unwrap();
+    store["entries"][format!("wiki/concepts/{name}.md")]["reason"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The batches of one invocation.
+fn batches(fixture: &Fixture, count: usize) -> Vec<serde_json::Value> {
+    let output = fixture
+        .command()
+        .args([
+            "run",
+            "knowledge",
+            "--batches",
+            &count.to_string(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    report["runs"].as_array().unwrap().clone()
+}
+
+/// The outcome of every step, and the calls made, over `runs`.
+fn steps(runs: &[serde_json::Value]) -> (Vec<&str>, u64) {
+    let outcomes = runs
+        .iter()
+        .flat_map(|run| run["work_steps"].as_array().unwrap())
+        .map(|step| step["outcome"].as_str().unwrap())
+        .collect();
+    let calls = runs
+        .iter()
+        .map(|run| run["semantic_calls"].as_u64().unwrap())
+        .sum();
+    (outcomes, calls)
+}
+
+#[test]
+fn a_whole_subject_assessed_before_or_during_its_call_keeps_that_assessment() {
+    let call = Some("if '--output-last-message' in sys.argv:");
+    let mismatched = "value['results'][0]['subject_ref']='s9'";
+    // Without an anchor the writer runs while the host is checked, before any call.
+    // (batch size, anchor, ending, step outcomes, calls, whether the peer is assessed, halts)
+    for (case, batch, anchor, ending, outcomes, calls, peer, halts) in [
+        ("completes", 2, call, "pass", vec!["staged"], 1, true, false),
+        (
+            "exits",
+            1,
+            call,
+            EXITS,
+            vec!["already-complete", "staged"],
+            2,
+            true,
+            false,
+        ),
+        (
+            "batch exits",
+            2,
+            call,
+            EXITS,
+            vec!["failed"],
+            1,
+            false,
+            false,
+        ),
+        (
+            "mismatched",
+            1,
+            call,
+            mismatched,
+            vec!["already-complete", "staged"],
+            2,
+            true,
+            false,
+        ),
+        (
+            "batch mismatched",
+            2,
+            call,
+            mismatched,
+            vec!["unsettled"],
+            1,
+            false,
+            true,
+        ),
+        (
+            "is checked",
+            1,
+            None,
+            "",
+            vec!["already-complete", "staged"],
+            1,
+            true,
+            false,
+        ),
+        (
+            "batch is checked",
+            2,
+            None,
+            "",
+            vec!["unsent", "staged"],
+            1,
+            true,
+            false,
+        ),
+    ] {
+        let behavior = match anchor {
+            Some(anchor) => interrupted(RECORD_AUDIT, anchor, ending),
+            None => RECORD_AUDIT.to_owned(),
+        };
+        let fixture = whole_audit_fixture(&behavior, batch);
+        install(&fixture, anchor.map_or("on-version", |_| "writer"), ASSESS);
+        let runs = batches(&fixture, 2);
+        assert_wrote(&fixture, case);
+        assert_eq!(steps(&runs), (outcomes, calls), "{case}: {runs:?}");
+        assert_eq!(
+            assessed(&fixture, "a"),
+            "Written by another writer.",
+            "{case}"
+        );
+        let read = assessed(&fixture, "b").starts_with("Read the exact");
+        assert_eq!(read, peer, "{case}: {runs:?}");
+        let halted = runs.iter().any(|run| run["halted"] == true);
+        assert_eq!(halted, halts, "{case}: {runs:?}");
+        let deferred = &runs[0]["audit_deferred_count"];
+        assert_eq!(
+            *deferred,
+            u64::from(case == "batch exits"),
+            "{case}: {runs:?}"
+        );
+        for store in ["audit-actions", "audit-preparation-attempts"] {
+            let held = std::fs::read_dir(fixture.root().join("vault/.lorekeeper").join(store))
+                .into_iter()
+                .flatten()
+                .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+                .any(|held| held.contains("wiki/concepts/a.md"));
+            assert!(!held, "{case}: {store}");
+        }
+    }
+}
+
+/// One batch whose request bound holds one of its two subjects. The writer assesses the subject
+/// named by `'b.md'` or `'a.md'`, whichever the first request reads.
+#[test]
+fn a_whole_subject_assessed_during_the_first_call_of_its_batch_is_not_sent_again() {
+    let call = "if '--output-last-message' in sys.argv:";
+    for (case, read, ending, calls) in [
+        ("its peer", 'b', "pass", 1),
+        ("itself, failed", 'a', EXITS, 2),
+    ] {
+        let fixture = whole_audit_fixture(&interrupted(RECORD_AUDIT, call, ending), 2);
+        let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
+            "  default_profile: primary\n",
+            "  default_profile: primary\n  work: {max_input_bytes: 24000, max_result_bytes: 1024}\n",
+        );
+        std::fs::write(&fixture.config, config).unwrap();
+        for name in ["a", "b"] {
+            let page = fixture
+                .root()
+                .join(format!("vault/wiki/concepts/{name}.md"));
+            let raw = std::fs::read_to_string(&page).unwrap();
+            std::fs::write(
+                &page,
+                raw + &"\nA scoped claim with its source.\n".repeat(400),
+            )
+            .unwrap();
+            record_discovery(&fixture, &format!("wiki/concepts/{name}.md"));
+        }
+        let chosen = ASSESS.replace(
+            "wiki/concepts/a.md",
+            &format!("wiki/concepts/'+('a' if '{read}.md' in (root/'maintain-command').read_text() else 'b')+'.md"),
+        );
+        install(&fixture, "writer", &chosen);
+        let (_, report) = fixture.run("knowledge");
+        assert_wrote(&fixture, case);
+        assert_unhalted(&report, case);
+        assert_eq!(sent(&report), vec!["finalizer"; calls], "{case}: {report}");
+        let reasons = [assessed(&fixture, "a"), assessed(&fixture, "b")];
+        assert!(
+            reasons
+                .iter()
+                .any(|reason| reason == "Written by another writer.")
+                && reasons
+                    .iter()
+                    .any(|reason| reason.starts_with("Read the exact")),
+            "{case}: {reasons:?}: {report}"
+        );
+    }
+}
+
+#[test]
+fn an_audit_packet_recorded_during_its_call_keeps_those_decisions() {
+    let fixture = audit_screening::fixture("codex", 3, "not-selected", false, RECORD_AUDIT);
+    let config = std::fs::read_to_string(&fixture.config)
+        .unwrap()
+        .replace("max_calls: 1", "max_calls: 4");
+    std::fs::write(&fixture.config, config).unwrap();
+    let agent = fixture.root().join("agent executable");
+    let script = std::fs::read_to_string(&agent).unwrap();
+    let anchor = "response={'status':'complete','reason':None,'decisions'";
+    std::fs::write(&agent, interrupted(&script, anchor, "pass")).unwrap();
+    install(&fixture, "writer", SCREEN_AUDIT);
+    let (_, report) = fixture.run("knowledge");
+    assert_wrote(&fixture, "screening");
+    assert_unhalted(&report, "screening");
+    assert_eq!(report["audit_deferred_count"], 0, "{report}");
+    assert_eq!(
+        steps(std::slice::from_ref(&report)),
+        (vec!["already-complete", "staged"], 2),
+        "{report}"
+    );
+}
+
+/// The steps of `report` whose host was called.
+fn sent(report: &serde_json::Value) -> Vec<&str> {
+    let steps = report["work_steps"].as_array().unwrap();
+    steps
+        .iter()
+        .filter(|step| !step["agent_duration_ms"].is_null())
+        .map(|step| step["role"].as_str().unwrap())
+        .collect()
+}
+
+/// One short extraction, whose selected request is answered with `results`.
+fn selected_fixture(results: &str) -> Fixture {
+    let behavior = build_extraction_behavior(&format!(
+        "    if match is None:
+        value={{'results':{results}}}
+        Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(value))
+        raise SystemExit(0)",
+    ));
+    let source = "Transactional outbox commits an event with its state change.";
+    extraction_fixture(&["source"], source, &behavior).0
+}
+
+/// Records every observation of the only Work, so that its finalizer is called next.
+const COMPLETE: &str = "
+work=works()[0]
+while cli('work','status',work)['ready']: observe(work, cli('work','status',work)['ready'][0])
+";
+
+const PLAN_AUDIT: &str = "
+wrote(cli('work','plan','--path','wiki/concepts/large.md')['work_id'])
+";
+
+/// Runs `body` as another writer before the run, which then starts with a fresh one.
+fn written_before(fixture: &Fixture, body: &str) {
+    install(fixture, "writer", body);
+    let status = std::process::Command::new(fixture.root().join("writer"))
+        .env("TEST_EXECUTION_ROOT", fixture.root())
+        .status()
+        .unwrap();
+    let error = std::fs::read_to_string(fixture.root().join("writer-error")).unwrap_or_default();
+    assert!(status.success(), "{error}");
+    for marker in ["writer-claim", "writer-ran"] {
+        std::fs::remove_file(fixture.root().join(marker)).unwrap();
+    }
+}
+
+/// Decides every candidate of the audit subject being screened.
+const SCREEN_AUDIT: &str = r#"
+subject='wiki/concepts/a-subject.md'
+while True:
+    packet=cli('wiki','audit-candidates',subject)
+    output=packet.get('refresh')
+    if output is None:
+        request=packet.get('request')
+        if request is None: break
+        output={'action':'record','path':subject,'purpose_revision':request['purpose_revision'],
+                'packet_revision':packet['request_revision'],'reassess':False,
+                'decisions':[{'candidate_key':card['candidate_key'],'decision':'not-selected',
+                              'reason':'Written by another writer.'} for card in request['candidates']]}
+    cli('wiki','audit-select','--file',saved(output))
+wrote(None)
+"#;
+
+#[test]
+fn a_request_settled_while_its_host_is_checked_is_not_sent() {
+    let section = |reps| {
+        queue_quantum_fixture(
+            &format!("{WHOLE_SECTION}\n{RECORD_BOUNDED_AUDIT}"),
+            8,
+            1,
+            None,
+            1,
+            reps,
+        )
+    };
+    let completed = |fixture: &Fixture, plan: &str| {
+        written_before(fixture, &format!("{plan}{COMPLETE}"));
+    };
+    // (request, operation, fixture, writer, the calls the run still makes)
+    let bounded_section = section(3000);
+    completed(&bounded_section, PLAN);
+    let bounded_audit = bounded_audit_fixture("codex", 64, RECORD_BOUNDED_AUDIT);
+    completed(&bounded_audit, PLAN_AUDIT);
+    let (discovery, _) = oversized_extraction_fixture(&["source"]);
+    let audit_discovery = Fixture::new("codex", 30, RECORD_AUDIT);
+    write_audit_concept(&audit_discovery, "a");
+    let page = audit_discovery.root().join("vault/wiki/concepts/a.md");
+    let raw = std::fs::read_to_string(&page).unwrap();
+    std::fs::write(&page, raw + "\nAn edit its discovery did not read.\n").unwrap();
+    let screening = audit_screening::fixture("codex", 3, "forbid", false, RECORD_AUDIT);
+    // A recorded recipe, even one that names no query, starts a progressive extraction's screening.
+    let progressive =
+        selected_fixture("[{'status':'complete','value':{'concepts':[]},'reason':None}]");
+    let config = std::fs::read_to_string(&progressive.config)
+        .unwrap()
+        .replace("full-context", "progressive");
+    std::fs::write(&progressive.config, config).unwrap();
+    let screened = DISCOVER.replace(
+        "[{'query':'transactional outbox','phrase':True,'spacing':False}]",
+        "[]",
+    );
+    for (case, operation, fixture, writer, outcome, calls) in [
+        (
+            "whole section",
+            "process",
+            section(20),
+            RETIRE,
+            "unsent",
+            vec![],
+        ),
+        (
+            "selected",
+            "process",
+            selected_fixture("[]"),
+            RETIRE,
+            "unsent",
+            vec![],
+        ),
+        (
+            "unscreened selected",
+            "process",
+            progressive,
+            &screened,
+            "unsent",
+            vec!["finalizer"],
+        ),
+        (
+            "bounded section",
+            "process",
+            bounded_section,
+            FINISH_SECTION,
+            "already-complete",
+            vec![],
+        ),
+        (
+            "bounded assessment",
+            "knowledge",
+            bounded_audit,
+            FINISH_AUDIT,
+            "already-complete",
+            vec![],
+        ),
+        (
+            "extraction discovery",
+            "process",
+            discovery,
+            DISCOVER,
+            "already-complete",
+            vec!["evidence", "evidence", "evidence", "finalizer"],
+        ),
+        (
+            "audit discovery",
+            "knowledge",
+            audit_discovery,
+            DISCOVER_AUDIT,
+            "already-complete",
+            vec!["finalizer"],
+        ),
+        (
+            "audit screening",
+            "knowledge",
+            screening,
+            SCREEN_AUDIT,
+            "already-complete",
+            vec!["finalizer"],
+        ),
+    ] {
+        install(&fixture, "on-version", writer);
+        let (_, report) = fixture.run(operation);
+        assert_wrote(&fixture, case);
+        assert_unhalted(&report, case);
+        assert_eq!(
+            (&report["work_steps"][0]["outcome"], sent(&report)),
+            (&outcome.into(), calls),
+            "{case}: {report}"
+        );
+    }
+}
+
+#[test]
+fn an_unreadable_reply_halts_the_run_only_while_its_request_needs_it() {
+    let keeps = "wrote(None)\n";
+    let publish = format!("{FINISH_AUDIT}{PUBLISH_AUDIT}");
+    let frontier_exits = "    subject=request['context']['subject']\n    if request['kind']=='finalize-frontier': raise SystemExit(7)\n";
+    let section = |reps| {
+        let behavior = interrupted(
+            WHOLE_SECTION,
+            "if '--output-last-message' in sys.argv:",
+            "response=[]",
+        );
+        queue_quantum_fixture(
+            &format!("{behavior}\n{RECORD_BOUNDED_AUDIT}"),
+            8,
+            1,
+            None,
+            1,
+            reps,
+        )
+    };
+    let audit = || {
+        let behavior = interrupted(
+            RECORD_BOUNDED_AUDIT,
+            "    assessment={key:subject[key]",
+            "respond({'results':[]}); raise SystemExit(0)",
+        )
+        .replace(
+            "    subject=request['context']['subject']\n",
+            frontier_exits,
+        );
+        let fixture = bounded_audit_fixture("codex", 64, &behavior);
+        fixture.run("knowledge");
+        fixture
+    };
+    let selected = || {
+        let fixture = selected_fixture("[]");
+        let agent = fixture.root().join("agent executable");
+        let script = std::fs::read_to_string(&agent).unwrap();
+        std::fs::write(
+            &agent,
+            interrupted(&script, "        value={'results':[]}", "pass"),
+        )
+        .unwrap();
+        fixture
+    };
+    for (case, operation, fixture, writer, outcome) in [
+        ("section kept", "process", section(3000), keeps, None),
+        (
+            "section finished",
+            "process",
+            section(3000),
+            FINISH_SECTION,
+            Some("already-complete"),
+        ),
+        ("assessment kept", "knowledge", audit(), keeps, None),
+        (
+            "assessment finished",
+            "knowledge",
+            audit(),
+            FINISH_AUDIT,
+            Some("already-complete"),
+        ),
+        (
+            "assessment published",
+            "knowledge",
+            audit(),
+            &publish,
+            Some("already-complete"),
+        ),
+        ("selected kept", "process", selected(), keeps, None),
+        (
+            "selected retired",
+            "process",
+            selected(),
+            RETIRE,
+            Some("inputs-changed"),
+        ),
+    ] {
+        install(&fixture, "writer", writer);
+        let (_, report) = fixture.run(operation);
+        assert_wrote(&fixture, case);
+        assert_eq!(
+            report["halt_kind"],
+            if outcome.is_some() {
+                serde_json::Value::Null
+            } else {
+                "fault".into()
+            },
+            "{case}: {report}"
+        );
+        let steps = report["work_steps"].as_array().unwrap();
+        if let Some(outcome) = outcome {
+            assert!(
+                steps.iter().any(|step| step["outcome"] == outcome
+                    && step["role"] == "finalizer"
+                    && !step["agent_duration_ms"].is_null()),
+                "{case}: {report}"
+            );
+        }
+        // Only a Work's own publication, which the writer's made needless, records this stage.
+        let published = report["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|stage| stage["name"] == "bounded audit publication");
+        assert_eq!(published, case == "assessment finished", "{case}: {report}");
+        let error = fixture.root().join("writer-error");
+        assert!(
+            !error.exists(),
+            "{case}: every command of the writer succeeds"
+        );
+    }
+}
+
+/// The first subject of the request is answered with an action while the second, whatever its
+/// answer, is edited beneath it.
+#[test]
+fn a_held_discovery_is_reported_though_its_peer_changed_meanwhile() {
+    for rows in ["rows[:1]", "rows"] {
+        let action = format!(
+            "[row.update(status='needs-action',queries=None,reason='An operator decision is needed.') for row in {rows}]"
+        );
+        let behavior = interrupted(RECORD_AUDIT, "    value={'subjects':rows}", &action);
+        let fixture = whole_audit_fixture(&behavior, 2);
+        one_call(&fixture);
+        for name in ["a", "b"] {
+            let page = fixture
+                .root()
+                .join(format!("vault/wiki/concepts/{name}.md"));
+            let raw = std::fs::read_to_string(&page).unwrap();
+            std::fs::write(&page, raw + "\nAn edit its discovery did not read.\n").unwrap();
+        }
+        let edit = r#"
+asked=json.loads((root/'interactive-request.txt').read_text().split('\nNative request:\n',1)[1])
+page=root/'vault'/asked['subjects'][1]['path']
+page.write_text(page.read_text()+'\nAn edit made during its discovery.\n')
+wrote(None)
+"#;
+        install(&fixture, "writer", edit);
+        let (_, report) = fixture.run("knowledge");
+        assert_wrote(&fixture, "mixed");
+        assert_unhalted(&report, "mixed");
+        assert_eq!(
+            report["work_steps"][0]["outcome"], "needs-action",
+            "{report}"
+        );
+    }
 }

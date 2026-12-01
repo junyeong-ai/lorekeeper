@@ -5,6 +5,7 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 use super::action::{Action, GENERATION, REVIEW_REFUSAL, digest};
+use super::state::{RequestHold, Standing};
 use super::{Prepared, Subject};
 mod owners;
 pub(super) mod rejection;
@@ -566,7 +567,8 @@ pub(super) fn current_selected(
     };
     if task.kind == TaskKind::ExtractConcepts {
         let queries = input_queries(input)?;
-        if super::discovery::current(root, &task)?.is_some_and(|current| current != queries) {
+        if super::discovery::is_request_replaced(root, config, &task, &input["context"], &queries)?
+        {
             return Ok(None);
         }
     }
@@ -598,8 +600,19 @@ pub(super) fn current_selected(
     Ok((current == *input).then_some((task, prepared, work)))
 }
 
-/// Holds one task of a selected request whose tool-enabled host failed and returns the task's
-/// hold; `None` when its inputs changed, so a fresh request replaces the failed one.
+/// How one task's part of a selected request stands now.
+pub(in crate::commands) fn selected_standing(
+    session: &lk_vault::MutationSession,
+    config: &lk_core::config::Config,
+    config_revision: &str,
+    input: &Value,
+    read: &lk_vault::ReadControl,
+) -> miette::Result<Standing> {
+    let current = current_selected(session.root(), config, config_revision, input, read)?;
+    Ok(current.map_or(Standing::Changed, |_| Standing::Open(())))
+}
+
+/// Holds one task of a selected request whose tool-enabled host failed.
 pub(in crate::commands) fn hold_selected_controlled(
     session: &lk_vault::MutationSession,
     config: &lk_core::config::Config,
@@ -608,12 +621,12 @@ pub(in crate::commands) fn hold_selected_controlled(
     input: &Value,
     failure: super::state::InvocationFailure,
     read: &lk_vault::ReadControl,
-) -> miette::Result<Option<String>> {
+) -> miette::Result<RequestHold> {
     let root = session.root();
     let Some((task, prepared, work)) =
         current_selected(root, config, config_revision, input, read)?
     else {
-        return Ok(None);
+        return Ok(RequestHold::Changed);
     };
     let mut plan = lk_vault::MutationPlan::default();
     prepared.guard_pages(&mut plan);
@@ -629,7 +642,7 @@ pub(in crate::commands) fn hold_selected_controlled(
         &mut plan,
     )?;
     session.apply(plan).map_err(crate::commands::typed_error)?;
-    Ok(Some(format!("{}: {reason}", task.task_id)))
+    Ok(RequestHold::Held(format!("{}: {reason}", task.task_id)))
 }
 
 #[allow(clippy::too_many_arguments)]

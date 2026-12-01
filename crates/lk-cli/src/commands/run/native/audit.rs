@@ -1,7 +1,9 @@
 use super::*;
+use crate::commands::drift::is_input_drift;
+use crate::commands::work::audit::WholeSubject;
 
 impl Runner<'_> {
-    pub(super) fn current_audit_subjects(
+    fn current_audit_subjects(
         &mut self,
         batch: &[lk_graph::audit::AuditCandidate],
     ) -> miette::Result<Vec<lk_graph::audit::AuditCandidate>> {
@@ -30,42 +32,190 @@ impl Runner<'_> {
         Ok(current)
     }
 
-    /// Resolves `originals` to their current subjects, leaving out each one a writer removed
-    /// from the vault (`AuditSubjectRemoved`), which is deferred and counted: the positions of
-    /// `originals` kept, and their current subjects in that order.
-    fn current_audit_subjects_kept(
+    /// The current subject of each of `originals`, or none for one a writer removed from the
+    /// vault (`AuditSubjectRemoved`), whose peers are resolved without it.
+    fn resolve_audit_subjects(
         &mut self,
         originals: &[lk_graph::audit::AuditCandidate],
-    ) -> miette::Result<(Vec<usize>, Vec<lk_graph::audit::AuditCandidate>)> {
+    ) -> miette::Result<Vec<Option<lk_graph::audit::AuditCandidate>>> {
         let mut kept = (0..originals.len()).collect::<Vec<_>>();
-        loop {
+        let mut resolved = vec![None; originals.len()];
+        while !kept.is_empty() {
             let batch = kept
                 .iter()
                 .map(|position| originals[*position].clone())
                 .collect::<Vec<_>>();
             let error = match self.current_audit_subjects(&batch) {
-                Ok(current) => return Ok((kept, current)),
+                Ok(current) => {
+                    for (position, candidate) in kept.into_iter().zip(current) {
+                        resolved[position] = Some(candidate);
+                    }
+                    break;
+                }
                 Err(error) => error,
             };
-            let Some(lk_graph::GraphError::AuditSubjectRemoved(path)) =
-                error.downcast_ref::<lk_graph::GraphError>()
-            else {
+            let removed = match error.downcast_ref::<lk_graph::GraphError>() {
+                Some(lk_graph::GraphError::AuditSubjectRemoved(path)) => kept
+                    .iter()
+                    .position(|position| originals[*position].path == *path),
+                _ => None,
+            };
+            let Some(removed) = removed else {
                 return Err(error);
             };
-            let Some(position) = kept
-                .iter()
-                .position(|position| originals[*position].path == *path)
-            else {
-                return Err(error);
+            kept.remove(removed);
+        }
+        Ok(resolved)
+    }
+
+    /// The current subject of each of `originals` that still needs its assessment. One a writer
+    /// removed is deferred and one a writer assessed is recorded settled.
+    pub(super) fn resolve_due_subjects(
+        &mut self,
+        originals: &[lk_graph::audit::AuditCandidate],
+    ) -> miette::Result<Vec<Option<lk_graph::audit::AuditCandidate>>> {
+        let resolved = self.resolve_audit_subjects(originals)?;
+        Ok(originals
+            .iter()
+            .zip(resolved)
+            .map(|(original, candidate)| match candidate {
+                Some(candidate) if is_settled(&candidate) => {
+                    self.record_settled_audit_subject(candidate.path);
+                    None
+                }
+                Some(candidate) => Some(candidate),
+                None => {
+                    self.defer_removed_audit_subject(&original.path, Some(original));
+                    None
+                }
+            })
+            .collect())
+    }
+
+    /// Leaves the `slots` of `batch`, whose request no longer stands, to what their subjects read
+    /// now: one that is still due spends its replan, and one a writer removed or assessed, or
+    /// whose inputs outgrew their bounds, leaves the batch. Returns whether the run goes on.
+    fn settle_slots(
+        &mut self,
+        batch: &[lk_graph::audit::AuditCandidate],
+        bindings: &[replans::Slot],
+        slots: &[usize],
+        pending: &mut std::collections::BTreeSet<usize>,
+    ) -> bool {
+        let originals = slots
+            .iter()
+            .map(|index| batch[*index].clone())
+            .collect::<Vec<_>>();
+        let current = match self.resolve_due_subjects(&originals) {
+            Ok(current) => current,
+            Err(error) => return self.failure("audit fresh scope", error),
+        };
+        for (index, candidate) in slots.iter().zip(current) {
+            let Some(candidate) = candidate else {
+                pending.remove(index);
+                continue;
             };
-            let removed = &originals[kept.remove(position)];
-            self.defer_removed_audit_subject(&removed.path.clone(), Some(&removed.clone()));
+            match self.capture_subject(&candidate) {
+                Err(error) if is_audit_capacity(&error) => {
+                    self.defer_audit_capacity(&candidate, &error);
+                }
+                Err(error) => return self.failure("audit input capture", error),
+                Ok(_) if self.audit_replans.try_spend(&bindings[*index]) => continue,
+                Ok(_) => self.defer_audit_inputs(&batch[*index], AUDIT_UNSTABLE.into()),
+            }
+            pending.remove(index);
+        }
+        true
+    }
+
+    /// `candidate` as a whole subject, or none while its screening is open again or a page its
+    /// inputs read changed beneath the capture.
+    fn capture_subject(
+        &self,
+        candidate: &lk_graph::audit::AuditCandidate,
+    ) -> miette::Result<Option<WholeSubject>> {
+        if screening_reopened(candidate) {
+            return Ok(None);
+        }
+        match crate::commands::work::audit::capture_controlled(
+            &self.root,
+            &self.config,
+            &self.config_revision,
+            candidate,
+            self.supervisor.read_control(),
+        ) {
+            Ok(subject) => Ok(Some(subject)),
+            Err(error) if is_input_drift(&error) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// How each of `subjects`, captured from the one of `originals` at its place, stands now, with
+    /// its fresh capture while its request is open.
+    pub(super) fn assessment_standings(
+        &mut self,
+        originals: &[lk_graph::audit::AuditCandidate],
+        subjects: &[WholeSubject],
+    ) -> miette::Result<Vec<Standing<Box<WholeSubject>>>> {
+        let current = self.resolve_audit_subjects(originals)?;
+        subjects
+            .iter()
+            .zip(current)
+            .map(|(subject, candidate)| {
+                let Some(candidate) = candidate else {
+                    return Ok(Standing::Changed);
+                };
+                if is_settled(&candidate) {
+                    return Ok(Standing::Answered);
+                }
+                match self.capture_subject(&candidate) {
+                    Ok(Some(fresh)) if subject.same_input(&fresh) => {
+                        Ok(Standing::Open(Box::new(fresh)))
+                    }
+                    Ok(_) => Ok(Standing::Changed),
+                    Err(error) if is_audit_capacity(&error) => Ok(Standing::Changed),
+                    Err(error) => Err(error),
+                }
+            })
+            .collect()
+    }
+
+    /// Publishes the assessment a bounded Work staged, unless another writer assessed its subject
+    /// or changed its inputs while the claim was awaited: the step then replans.
+    pub(super) async fn publish_bounded_assessment(&mut self, work: &str) -> WorkStep {
+        let name = "bounded audit publication";
+        let Some((session, _)) = self.mutation_session(name).await else {
+            return WorkStep::Failed;
+        };
+        let recorded = crate::commands::work::record_audit_controlled(
+            &session,
+            &self.config,
+            &self.config_revision,
+            work,
+            self.supervisor.read_control(),
+        );
+        drop(session);
+        match recorded {
+            Ok(_) => {
+                self.record(name, StageState::Completed, None);
+                WorkStep::Staged
+            }
+            Err(error) if is_input_drift(&error) => {
+                self.work_inputs_changed(ExecutionStage::Audit, error)
+            }
+            Err(error) => match crate::commands::audit::assessment_blocker(&error) {
+                Some(reason) => WorkStep::Deferred(reason),
+                None => {
+                    self.failure(name, error);
+                    WorkStep::Failed
+                }
+            },
         }
     }
 
     /// Records that a writer assessed a selected subject's current input, which leaves the batch
     /// with that assessment kept.
-    pub(super) fn record_settled_audit_subject(&mut self, path: String) {
+    fn record_settled_audit_subject(&mut self, path: String) {
         self.record("audit subject settled", StageState::Skipped, Some(path));
     }
 
@@ -88,23 +238,12 @@ impl Runner<'_> {
                 .iter()
                 .map(|index| batch[*index].clone())
                 .collect::<Vec<_>>();
-            let current = match self.current_audit_subjects(&originals) {
+            let current = match self.resolve_due_subjects(&originals) {
                 Ok(current) => current,
-                Err(error) => match error.downcast_ref::<lk_graph::GraphError>() {
-                    // A subject a writer removed since it was planned leaves the batch; its
-                    // peers are resolved again without it.
-                    Some(lk_graph::GraphError::AuditSubjectRemoved(path)) => {
-                        let path = path.clone();
-                        let planned = originals.iter().find(|original| original.path == path);
-                        self.defer_removed_audit_subject(&path, planned);
-                        pending.retain(|index| batch[*index].path != path);
-                        continue;
-                    }
-                    _ => {
-                        self.failure("audit fresh scope", error);
-                        return;
-                    }
-                },
+                Err(error) => {
+                    self.failure("audit fresh scope", error);
+                    return;
+                }
             };
             let mut readiness = match InputAvailability::load_controlled(
                 &self.root,
@@ -126,6 +265,10 @@ impl Runner<'_> {
                 .into_iter()
                 .zip(current)
             {
+                let Some(candidate) = candidate else {
+                    pending.remove(&index);
+                    continue;
+                };
                 // A selected replan (`audit_plan`) that deferred or removed the subject left
                 // its discovery missing; the run already counted it, and it is not planned again.
                 if self.audit_deferrals.deferred.contains_key(&candidate.path)
@@ -329,47 +472,12 @@ impl Runner<'_> {
                     }
                     match self.bounded_step(work, ExecutionStage::Audit).await {
                         WorkStep::Pending => continue,
+                        WorkStep::Staged => break self.publish_bounded_assessment(work).await,
                         outcome => break outcome,
                     }
                 };
                 match outcome {
                     WorkStep::Staged => {
-                        let Some((session, _)) =
-                            self.mutation_session("bounded audit publication").await
-                        else {
-                            return;
-                        };
-                        let recorded = crate::commands::work::record_audit_controlled(
-                            &session,
-                            &self.config,
-                            &self.config_revision,
-                            work,
-                            self.supervisor.read_control(),
-                        );
-                        drop(session);
-                        match recorded {
-                            Ok(_) => {
-                                self.record(
-                                    "bounded audit publication",
-                                    StageState::Completed,
-                                    None,
-                                );
-                            }
-                            Err(error) => {
-                                let Some(reason) =
-                                    crate::commands::audit::assessment_blocker(&error)
-                                else {
-                                    self.failure("bounded audit publication", error);
-                                    return;
-                                };
-                                self.deferred("bounded audit assessment", reason);
-                                self.count_audit_deferral(&subjects[0].candidate.path, None);
-                                for index in &slots[0] {
-                                    pending.remove(index);
-                                }
-                                continue;
-                            }
-                        }
                         for index in &slots[0] {
                             self.audit_batch
                                 .get_or_insert_with(Vec::new)
@@ -378,37 +486,10 @@ impl Runner<'_> {
                         }
                     }
                     WorkStep::Replan => {
-                        for index in &slots[0] {
-                            if !self.audit_replans.try_spend(&bindings[*index]) {
-                                self.defer_audit_inputs(&batch[*index], AUDIT_UNSTABLE.into());
-                                pending.remove(index);
-                            }
-                        }
-                        // Carry a proven survivor's budget before a workflow checkpoint; a subject
-                        // a writer removed leaves the batch.
-                        let remaining = slots[0]
-                            .iter()
-                            .copied()
-                            .filter(|index| pending.contains(index))
-                            .collect::<Vec<_>>();
-                        let originals = remaining
-                            .iter()
-                            .map(|index| batch[*index].clone())
-                            .collect::<Vec<_>>();
-                        if !remaining.is_empty() {
-                            match self.current_audit_subjects_kept(&originals) {
-                                Ok((kept, _)) => {
-                                    for (position, index) in remaining.iter().enumerate() {
-                                        if !kept.contains(&position) {
-                                            pending.remove(index);
-                                        }
-                                    }
-                                }
-                                Err(error) => {
-                                    self.failure("audit fresh scope", error);
-                                    return;
-                                }
-                            }
+                        // Resolving carries a proven survivor's budget before a workflow
+                        // checkpoint.
+                        if !self.settle_slots(batch, &bindings, &slots[0], &mut pending) {
+                            return;
                         }
                     }
                     WorkStep::Deferred(reason) => {
@@ -471,11 +552,38 @@ impl Runner<'_> {
             slots.truncate(count);
             let mut metrics = WorkStepMetrics::new(WorkRole::Finalizer);
             metrics.stages = vec![ExecutionStage::Audit];
-            let response = match self
-                .request_result(&request, &execution::audit::schema(), &mut metrics)
+            let originals = slots
+                .iter()
+                .map(|indices| batch[indices[0]].clone())
+                .collect::<Vec<_>>();
+            let judgments = match self
+                .request_result(
+                    &PendingRequest::Assessments {
+                        originals: &originals,
+                        subjects: &subjects,
+                    },
+                    &request,
+                    &execution::audit::schema(),
+                    &mut metrics,
+                    |response| execution::audit::decode_batch(response, count),
+                )
                 .await
             {
-                Some(ResultReply::Complete(response)) => response,
+                Some(ResultReply::Complete(judgments)) => judgments,
+                // The subjects that still need their assessment are captured and sent again.
+                Some(ResultReply::Settled(standings)) => {
+                    self.record_work_step(metrics);
+                    let settled = slots
+                        .iter()
+                        .zip(standings)
+                        .filter(|(_, standing)| !standing.is_open())
+                        .flat_map(|(indices, _)| indices.iter().copied())
+                        .collect::<Vec<_>>();
+                    if !self.settle_slots(batch, &bindings, &settled, &mut pending) {
+                        return;
+                    }
+                    continue;
+                }
                 Some(ResultReply::HostUnavailable(reason)) => {
                     self.record_work_step(metrics);
                     self.defer_audit_for_host(
@@ -487,78 +595,64 @@ impl Runner<'_> {
                     return;
                 }
                 Some(ResultReply::InvocationFailed(failure)) => {
-                    let originals = slots
-                        .iter()
-                        .map(|indices| batch[indices[0]].clone())
-                        .collect::<Vec<_>>();
-                    self.hold_failed_request(&mut metrics, |runner, session| {
-                        // A subject removed or changed since the request holds nothing; its
-                        // peers' exact inputs are held.
-                        let (kept, fresh) = runner.current_audit_subjects_kept(&originals)?;
-                        let mut plan = lk_vault::MutationPlan::default();
-                        let mut held = Vec::new();
-                        for (position, candidate) in kept.into_iter().zip(fresh) {
-                            let subject = &subjects[position];
-                            // Reopened screening is changed input: it is prepared afresh. A
-                            // subject a writer assessed meanwhile is settled.
-                            if screening_reopened(&candidate) || is_settled(&candidate) {
-                                continue;
-                            }
-                            let current = match capture_controlled(
-                                session.root(),
-                                &runner.config,
-                                &runner.config_revision,
-                                &candidate,
-                                runner.supervisor.read_control(),
-                            ) {
-                                Ok(current) => current,
-                                // A changed input holds nothing; the next capture judges it
-                                // afresh.
-                                Err(error) if is_semantic_context_changed(&error) => continue,
-                                // An outgrown one holds nothing either, and leaves the run as
-                                // its capture would.
-                                Err(error) if is_audit_capacity(&error) => {
-                                    runner.defer_audit_capacity(&candidate, &error);
+                    let mut settled = Vec::new();
+                    let step = self
+                        .hold_failed_request(None, &mut metrics, |runner, session| {
+                            // Only a subject that still needs its assessment is held.
+                            let standings = runner.assessment_standings(&originals, &subjects)?;
+                            let is_answered = standings
+                                .iter()
+                                .all(|standing| matches!(standing, Standing::Answered));
+                            let mut plan = lk_vault::MutationPlan::default();
+                            let mut held = Vec::new();
+                            for (indices, standing) in slots.iter().zip(standings) {
+                                let Standing::Open(current) = standing else {
+                                    settled.extend(indices.iter().copied());
                                     continue;
-                                }
-                                Err(error) => return Err(error),
-                            };
-                            if subject.same_input(&current) {
+                                };
                                 let binding = current.plan_failure_hold(
                                     session.root(),
                                     &request,
                                     failure.clone(),
                                     &mut plan,
                                 )?;
-                                held.push((candidate.path, binding));
+                                held.push((current.candidate.path, binding));
                             }
-                        }
-                        session.apply(plan).map_err(typed_error)?;
-                        held.into_iter()
-                            .map(|(path, binding)| {
-                                let reason = binding.held(session.root())?.ok_or_else(|| {
-                                    miette::miette!("audit assessment hold changed after recording")
-                                })?;
-                                runner.count_audit_deferral(&path, None);
-                                Ok(format!("{path}: {reason}"))
-                            })
-                            .collect::<miette::Result<_>>()
-                            .map(FailedRequest::Held)
-                    })
-                    .await;
+                            if is_answered {
+                                return Ok(FailedRequest::Answered);
+                            }
+                            session.apply(plan).map_err(typed_error)?;
+                            held.into_iter()
+                                .map(|(path, binding)| {
+                                    let reason =
+                                        binding.held(session.root())?.ok_or_else(|| {
+                                            miette::miette!(
+                                                "audit assessment hold changed after recording"
+                                            )
+                                        })?;
+                                    runner.count_audit_deferral(&path, None);
+                                    Ok(format!("{path}: {reason}"))
+                                })
+                                .collect::<miette::Result<_>>()
+                                .map(FailedRequest::Held)
+                        })
+                        .await;
                     self.record_work_step(metrics);
-                    return;
+                    if matches!(step, WorkStep::Failed) {
+                        return;
+                    }
+                    // A held subject waits for its host or an operator.
+                    for index in slots.iter().flatten() {
+                        pending.remove(index);
+                    }
+                    pending.extend(&settled);
+                    if !self.settle_slots(batch, &bindings, &settled, &mut pending) {
+                        return;
+                    }
+                    continue;
                 }
                 None => {
                     self.record_work_step(metrics);
-                    return;
-                }
-            };
-            let judgments = match execution::audit::decode_batch(response, count) {
-                Ok(judgments) => judgments,
-                Err(error) => {
-                    self.record_work_step(metrics);
-                    self.failure("whole audit response", error);
                     return;
                 }
             };
@@ -567,28 +661,6 @@ impl Runner<'_> {
                 self.record_work_step(metrics);
                 return;
             };
-            let originals = slots
-                .iter()
-                .map(|indices| batch[indices[0]].clone())
-                .collect::<Vec<_>>();
-            // A subject a writer removed while the host ran leaves the batch; its peers'
-            // judgments are checked and recorded.
-            let (kept, fresh) = match self.current_audit_subjects_kept(&originals) {
-                Ok(resolved) => resolved,
-                Err(error) => {
-                    self.record_work_step(metrics);
-                    self.failure("audit fresh scope", error);
-                    return;
-                }
-            };
-            for (position, indices) in slots.iter().enumerate() {
-                if !kept.contains(&position) {
-                    for index in indices {
-                        pending.remove(index);
-                    }
-                }
-            }
-            let mut judgments = judgments.into_iter().map(Some).collect::<Vec<_>>();
             let queue_claim = match crate::commands::queue::claim_writer(
                 &self.root.join(".lorekeeper/queue"),
                 false,
@@ -622,68 +694,39 @@ impl Runner<'_> {
                     return;
                 }
             };
+            let standings = match self.assessment_standings(&originals, &subjects) {
+                Ok(standings) => standings,
+                Err(error) => {
+                    self.record_work_step(metrics);
+                    self.failure("audit input revalidation", error);
+                    return;
+                }
+            };
             let mut actions = lk_vault::MutationPlan::default();
             let mut held = 0;
             let mut action_holds = Vec::new();
             let mut reply_holds = Vec::new();
             let mut completed = Vec::new();
-            // Whether a judgment answered inputs that changed while its host ran.
+            // The slots whose judgment answered a subject that a writer assessed, or inputs that
+            // changed, while its host ran.
+            let mut settled = Vec::new();
+            let mut answered = false;
             let mut stale = false;
-            for (position, candidate) in kept.into_iter().zip(fresh) {
-                let (subject, indices) = (&subjects[position], &slots[position]);
-                let judgment = judgments[position]
-                    .take()
-                    .expect("one judgment per subject");
-                // A writer assessed the subject while the host ran: its assessment is kept.
-                if is_settled(&candidate) {
-                    for index in indices {
-                        pending.remove(index);
+            for ((indices, standing), judgment) in slots.iter().zip(standings).zip(judgments) {
+                let fresh = match standing {
+                    Standing::Open(fresh) => *fresh,
+                    Standing::Answered => {
+                        answered = true;
+                        settled.extend(indices.iter().copied());
+                        continue;
                     }
-                    self.record_settled_audit_subject(candidate.path);
-                    continue;
-                }
-                // A candidate edited while the host ran reopens screening: the judgment then
-                // answers reads that changed, like any other changed input.
-                let fresh = if screening_reopened(&candidate) {
-                    None
-                } else {
-                    match capture_controlled(
-                        &self.root,
-                        &self.config,
-                        &self.config_revision,
-                        &candidate,
-                        self.supervisor.read_control(),
-                    ) {
-                        Ok(fresh) => Some(fresh),
-                        // A page its inputs read changed after resolution: the judgment is stale.
-                        Err(error) if is_semantic_context_changed(&error) => None,
-                        // Inputs that outgrew their bounds while the host ran: the judgment is
-                        // discarded and the subject leaves the batch; its peers record.
-                        Err(error) if is_audit_capacity(&error) => {
-                            self.defer_audit_capacity(&candidate, &error);
-                            for index in indices {
-                                pending.remove(index);
-                            }
-                            continue;
-                        }
-                        Err(error) => {
-                            self.record_work_step(metrics);
-                            self.failure("audit input revalidation", error);
-                            return;
-                        }
+                    Standing::Changed => {
+                        stale = true;
+                        settled.extend(indices.iter().copied());
+                        continue;
                     }
                 };
-                let Some(fresh) = fresh.filter(|fresh| subject.same_input(fresh)) else {
-                    stale = true;
-                    for index in indices {
-                        if !self.audit_replans.try_spend(&bindings[*index]) {
-                            self.defer_audit_inputs(&batch[*index], AUDIT_UNSTABLE.into());
-                            pending.remove(index);
-                        }
-                    }
-                    self.record("whole audit replanning", StageState::Skipped, Some("selected inputs changed; discard the old judgment and reread current inputs within the same run budget".into()));
-                    continue;
-                };
+                let candidate = fresh.candidate.clone();
                 match readiness.check(&candidate) {
                     Ok(true) => {}
                     Ok(false) => {
@@ -807,6 +850,9 @@ impl Runner<'_> {
             }
             drop(queue_claim);
             self.result.work_telemetry.retained_progress.action_receipts += held;
+            if answered {
+                metrics.outcome = WorkOutcome::AlreadyComplete;
+            }
             if stale {
                 metrics.outcome = WorkOutcome::InputsChanged;
             }
@@ -857,6 +903,13 @@ impl Runner<'_> {
             }
             metrics.revalidation_record_duration_ms = Some(started.elapsed().as_millis() as u64);
             self.record_work_step(metrics);
+            drop(session);
+            if stale {
+                self.record("whole audit replanning", StageState::Skipped, Some("selected inputs changed; discard the old judgment and reread current inputs within the same run budget".into()));
+            }
+            if !self.settle_slots(batch, &bindings, &settled, &mut pending) {
+                return;
+            }
         }
         if self.audit_batch.as_ref().is_none_or(Vec::is_empty) {
             self.result.audit = Some(Vec::new());
@@ -866,7 +919,7 @@ impl Runner<'_> {
 
 /// Whether the subject's current input is assessed, so that no audit route sends it (`audit_plan`
 /// selects only subjects that are due).
-pub(super) fn is_settled(candidate: &lk_graph::audit::AuditCandidate) -> bool {
+fn is_settled(candidate: &lk_graph::audit::AuditCandidate) -> bool {
     candidate.reason == lk_graph::audit::AuditReason::Current
 }
 

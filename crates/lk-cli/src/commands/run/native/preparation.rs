@@ -1,16 +1,36 @@
 use super::*;
 use crate::commands::execution::preparation::Outcome;
 use crate::commands::work::preparation::{Binding, Disposition};
+use crate::commands::work::state::RequestHold;
 
-struct DiscoverySubject {
+pub(super) struct DiscoverySubject {
     path: String,
     revision: String,
 }
 
+/// The page at `path`, or none once a writer removed it.
+fn read_present(
+    root: &Path,
+    path: &str,
+    read: &lk_vault::ReadControl,
+) -> miette::Result<Option<String>> {
+    let absolute = lk_vault::page_path(root, Path::new(path)).map_err(typed_error)?;
+    match read.read_to_string(&absolute) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(lk_vault::VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(None)
+        }
+        Err(error) => Err(typed_error(error)),
+    }
+}
+
 impl DiscoverySubject {
     fn load(root: &Path, path: &str, read: &lk_vault::ReadControl) -> miette::Result<Self> {
-        let absolute = lk_vault::page_path(root, Path::new(path)).map_err(typed_error)?;
-        let raw = read.read_to_string(&absolute).map_err(typed_error)?;
+        let raw = read_present(root, path, read)?.ok_or_else(|| {
+            miette::Report::new(crate::commands::work::SourceChanged::new(format!(
+                "{path} was removed after its discovery was planned"
+            )))
+        })?;
         Ok(Self {
             path: path.into(),
             revision: lk_core::concept::file_revision(&raw),
@@ -28,21 +48,67 @@ impl DiscoverySubject {
         root: &Path,
         read: &lk_vault::ReadControl,
     ) -> miette::Result<Option<String>> {
-        let absolute = lk_vault::page_path(root, Path::new(&self.path)).map_err(typed_error)?;
-        match read.read_to_string(&absolute) {
-            Ok(raw) => Ok((lk_core::concept::file_revision(&raw) == self.revision).then_some(raw)),
-            Err(lk_vault::VaultError::Io(error))
-                if error.kind() == std::io::ErrorKind::NotFound =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(typed_error(error)),
-        }
+        let raw = read_present(root, &self.path, read)?;
+        Ok(raw.filter(|raw| lk_core::concept::file_revision(raw) == self.revision))
     }
 
     fn is_current(&self, root: &Path, read: &lk_vault::ReadControl) -> miette::Result<bool> {
         Ok(self.read_current(root, read)?.is_some())
     }
+
+    /// How the subject's discovery request stands, for its extraction `task` or its audit, with
+    /// the bytes it reads while it is open.
+    fn load_standing(
+        &self,
+        root: &Path,
+        task: Option<&lk_queue::QueueTask>,
+        read: &lk_vault::ReadControl,
+    ) -> miette::Result<Standing<String>> {
+        let Some(raw) = self.read_current(root, read)? else {
+            return Ok(Standing::Changed);
+        };
+        let is_answered = match task {
+            Some(task) => {
+                match crate::commands::queue::current_task_controlled(root, &task.task_id, read) {
+                    Ok(_) => {}
+                    Err(error) if is_work_input_changed(&error) => return Ok(Standing::Changed),
+                    Err(error) => return Err(error),
+                }
+                crate::commands::work::has_current_discovery(root, task)?
+            }
+            None => lk_graph::audit::has_current_discovery(root, &self.path, &raw, read)
+                .map_err(typed_error)?,
+        };
+        Ok(if is_answered {
+            Standing::Answered
+        } else {
+            Standing::Open(raw)
+        })
+    }
+
+    pub(super) fn standing(
+        &self,
+        root: &Path,
+        task: Option<&lk_queue::QueueTask>,
+        read: &lk_vault::ReadControl,
+    ) -> miette::Result<Standing> {
+        self.load_standing(root, task, read)
+            .map(|standing| standing.without_capture())
+    }
+}
+
+/// What a discovery step reports of its subjects: what it recorded, else what it holds, else what
+/// another writer settled.
+fn discovery_outcome(subjects: &[WorkOutcome]) -> WorkOutcome {
+    [
+        WorkOutcome::Recorded,
+        WorkOutcome::NeedsAction,
+        WorkOutcome::Failed,
+        WorkOutcome::InputsChanged,
+    ]
+    .into_iter()
+    .find(|outcome| subjects.contains(outcome))
+    .unwrap_or(WorkOutcome::AlreadyComplete)
 }
 
 /// The reason `binding` holds its request, read while the session that recorded the attempt
@@ -51,14 +117,6 @@ fn recorded_hold(root: &Path, binding: &Binding) -> miette::Result<String> {
     binding
         .held(root)?
         .ok_or_else(|| miette::miette!("recorded preparation attempt does not hold its request"))
-}
-
-/// What became of a discovery request its host did not answer.
-enum DiscoveryHold {
-    Held(String),
-    /// Another writer recorded the subject's discovery while the host ran: it is kept.
-    Answered,
-    Changed,
 }
 
 impl Runner<'_> {
@@ -86,9 +144,9 @@ impl Runner<'_> {
         }
     }
 
-    /// Holds `candidate`'s screening request for the reason its reply or host gave, or discards
-    /// that outcome once the packet changed. Either way the subject is deferred; returns whether
-    /// the run continues with its peers.
+    /// Holds `candidate`'s screening request for the reason its reply or host gave, unless another
+    /// writer recorded the packet, whose decisions are kept, or changed it. A held or changed
+    /// subject is deferred. Returns whether the run goes on.
     pub(super) async fn hold_audit_screening(
         &mut self,
         candidate: &lk_graph::audit::AuditCandidate,
@@ -102,39 +160,44 @@ impl Runner<'_> {
         let Some((session, _)) = self.mutation_session("audit screening attempt").await else {
             return false;
         };
-        let recorded = (|| -> miette::Result<Option<String>> {
-            let fresh = self.audit_plan(&[path.into()])?;
-            let Some(current) = fresh.candidates.iter().find(|current| current.path == path) else {
-                return Ok(None);
+        let recorded = (|| -> miette::Result<RequestHold> {
+            let Some(current) = self.load_audit_candidate(path)? else {
+                return Ok(RequestHold::Changed);
             };
             let mut plan = binding.plan_record(session.root(), disposition.clone())?;
             match lk_graph::audit::selection::guard_packet(
                 session.root(),
                 &self.config.vault.dirs,
-                current,
+                &current,
                 request,
                 &mut plan,
                 self.supervisor.read_control(),
-            ) {
+            )
+            .map_err(typed_error)
+            {
                 Ok(lk_graph::audit::selection::PacketStatus::Unrecorded) => {}
-                Ok(
-                    lk_graph::audit::selection::PacketStatus::Recorded
-                    | lk_graph::audit::selection::PacketStatus::Changed,
-                )
-                | Err(lk_graph::GraphError::AuditInputChanged(_)) => return Ok(None),
-                Err(error) => return Err(typed_error(error)),
+                Ok(lk_graph::audit::selection::PacketStatus::Recorded) => {
+                    return Ok(RequestHold::Answered);
+                }
+                Ok(lk_graph::audit::selection::PacketStatus::Changed) => {
+                    return Ok(RequestHold::Changed);
+                }
+                Err(error) if crate::commands::drift::is_input_drift(&error) => {
+                    return Ok(RequestHold::Changed);
+                }
+                Err(error) => return Err(error),
             }
             self.supervisor
                 .read_control()
                 .check()
                 .map_err(typed_error)?;
             session.apply(plan).map_err(typed_error)?;
-            recorded_hold(session.root(), binding).map(Some)
+            recorded_hold(session.root(), binding).map(RequestHold::Held)
         })();
         drop(session);
         metrics.revalidation_record_duration_ms = Some(started.elapsed().as_millis() as u64);
         match recorded {
-            Ok(Some(reason)) => {
+            Ok(RequestHold::Held(reason)) => {
                 metrics.outcome = if matches!(disposition, Disposition::NeedsAction { .. }) {
                     WorkOutcome::NeedsAction
                 } else {
@@ -146,7 +209,11 @@ impl Runner<'_> {
                 self.deferred("audit screening input held", reason);
                 true
             }
-            Ok(None) => {
+            Ok(RequestHold::Answered) => {
+                metrics.outcome = WorkOutcome::AlreadyComplete;
+                true
+            }
+            Ok(RequestHold::Changed) => {
                 metrics.outcome = WorkOutcome::InputsChanged;
                 self.defer_audit_inputs(
                     candidate,
@@ -204,7 +271,8 @@ impl Runner<'_> {
     }
 
     /// Holds `subject`'s discovery request for the reason its reply or host gave, unless another
-    /// writer recorded its discovery or changed it meanwhile. Returns whether the run goes on.
+    /// writer recorded its discovery or changed it meanwhile. Returns the subject's outcome, or
+    /// none when the run stops.
     async fn hold_discovery(
         &mut self,
         subject: &DiscoverySubject,
@@ -212,12 +280,10 @@ impl Runner<'_> {
         task: Option<&lk_queue::QueueTask>,
         disposition: Disposition,
         metrics: &mut WorkStepMetrics,
-    ) -> bool {
+    ) -> Option<WorkOutcome> {
         let started = Instant::now();
-        let Some((session, _)) = self.mutation_session("discovery attempt recording").await else {
-            return false;
-        };
-        let recorded = (|| -> miette::Result<DiscoveryHold> {
+        let (session, _) = self.mutation_session("discovery attempt recording").await?;
+        let recorded = (|| -> miette::Result<RequestHold> {
             let _queue = task
                 .map(|_| {
                     crate::commands::queue::claim_writer(
@@ -227,22 +293,11 @@ impl Runner<'_> {
                 })
                 .transpose()?;
             let read = self.supervisor.read_control();
-            let Some(raw) = subject.read_current(session.root(), read)? else {
-                return Ok(DiscoveryHold::Changed);
+            let raw = match subject.load_standing(session.root(), task, read)? {
+                Standing::Open(raw) => raw,
+                Standing::Answered => return Ok(RequestHold::Answered),
+                Standing::Changed => return Ok(RequestHold::Changed),
             };
-            let is_answered = match task {
-                Some(task) => crate::commands::work::has_current_discovery(session.root(), task)?,
-                None => lk_graph::audit::has_current_discovery(
-                    session.root(),
-                    &subject.path,
-                    &raw,
-                    read,
-                )
-                .map_err(typed_error)?,
-            };
-            if is_answered {
-                return Ok(DiscoveryHold::Answered);
-            }
             let mut plan = binding.plan_record(session.root(), disposition.clone())?;
             plan.require(Path::new(&subject.path), raw, lk_vault::Pin::Editable);
             if let Some(task) = task {
@@ -253,7 +308,7 @@ impl Runner<'_> {
                 .check()
                 .map_err(typed_error)?;
             session.apply(plan).map_err(typed_error)?;
-            recorded_hold(session.root(), binding).map(DiscoveryHold::Held)
+            recorded_hold(session.root(), binding).map(RequestHold::Held)
         })();
         drop(session);
         metrics.revalidation_record_duration_ms = Some(
@@ -261,14 +316,10 @@ impl Runner<'_> {
                 + started.elapsed().as_millis() as u64,
         );
         match recorded {
-            Ok(DiscoveryHold::Held(reason)) => {
-                metrics.outcome = if matches!(disposition, Disposition::NeedsAction { .. }) {
-                    WorkOutcome::NeedsAction
-                } else {
-                    WorkOutcome::Failed
-                };
+            Ok(RequestHold::Held(reason)) => {
+                let is_action = matches!(disposition, Disposition::NeedsAction { .. });
                 self.result.work_telemetry.retained_progress.action_receipts +=
-                    usize::from(matches!(disposition, Disposition::NeedsAction { .. }));
+                    usize::from(is_action);
                 if task.is_none() {
                     self.defer_audit_subject(&subject.path, reason.clone(), None);
                 }
@@ -276,28 +327,30 @@ impl Runner<'_> {
                     "discovery input held",
                     format!("{}: {reason}", subject.path),
                 );
-                true
+                Some(if is_action {
+                    WorkOutcome::NeedsAction
+                } else {
+                    WorkOutcome::Failed
+                })
             }
-            Ok(DiscoveryHold::Answered) => {
-                metrics.outcome = WorkOutcome::AlreadyComplete;
-                true
-            }
-            Ok(DiscoveryHold::Changed) => {
-                metrics.outcome = WorkOutcome::InputsChanged;
+            Ok(RequestHold::Answered) => Some(WorkOutcome::AlreadyComplete),
+            Ok(RequestHold::Changed) => {
                 match task {
                     Some(_) => {
                         self.defer_for_drift("discovery input changed", &subject.path);
                     }
                     None => self.defer_discovery_drift(&subject.path),
                 }
-                true
+                Some(WorkOutcome::InputsChanged)
             }
             Err(error) if task.is_some() && is_work_input_changed(&error) => {
-                metrics.outcome = WorkOutcome::InputsChanged;
                 self.defer_for_drift("discovery input changed", &subject.path);
-                true
+                Some(WorkOutcome::InputsChanged)
             }
-            Err(error) => self.failure("discovery attempt recording", error),
+            Err(error) => {
+                self.failure("discovery attempt recording", error);
+                None
+            }
         }
     }
 
@@ -344,11 +397,21 @@ impl Runner<'_> {
         }
         let mut metrics = WorkStepMetrics::new(WorkRole::Discovery);
         metrics.stages.push(ExecutionStage::Discovery);
-        let response = self.request_result(&request, &schema, &mut metrics).await;
+        let pending = PendingRequest::ExtractionDiscovery {
+            task,
+            subject: &subject,
+        };
+        let response = self
+            .request_result(&pending, &request, &schema, &mut metrics, Ok)
+            .await;
         let outcome = match response {
             Some(ResultReply::HostUnavailable(reason)) => {
                 self.record_work_step(metrics);
                 self.defer_turn_for_host(&reason);
+                return true;
+            }
+            Some(ResultReply::Settled(_)) => {
+                self.record_work_step(metrics);
                 return true;
             }
             Some(ResultReply::InvocationFailed(failure)) => {
@@ -380,10 +443,11 @@ impl Runner<'_> {
         let queries = match outcome {
             Ok(queries) => queries,
             Err(disposition) => {
-                if self
+                let held = self
                     .hold_discovery(&subject, &binding, Some(task), disposition, &mut metrics)
-                    .await
-                {
+                    .await;
+                if let Some(outcome) = held {
+                    metrics.outcome = outcome;
                     self.replan_after_hold();
                 }
                 self.record_work_step(metrics);
@@ -525,7 +589,15 @@ impl Runner<'_> {
         };
         let mut metrics = WorkStepMetrics::new(WorkRole::Discovery);
         metrics.stages.push(ExecutionStage::Discovery);
-        let response = self.request_result(&request, &schema, &mut metrics).await;
+        let response = self
+            .request_result(
+                &PendingRequest::AuditDiscovery(&subjects),
+                &request,
+                &schema,
+                &mut metrics,
+                Ok,
+            )
+            .await;
         let outcomes = match response {
             Some(ResultReply::Complete(response)) => {
                 match execution::preparation::discovery_outcomes(
@@ -564,6 +636,15 @@ impl Runner<'_> {
                 );
                 return true;
             }
+            Some(ResultReply::Settled(standings)) => {
+                self.record_work_step(metrics);
+                for (subject, standing) in subjects.iter().zip(standings) {
+                    if standing == Standing::Changed {
+                        self.defer_discovery_drift(&subject.path);
+                    }
+                }
+                return true;
+            }
             None => {
                 self.record_work_step(metrics);
                 return false;
@@ -571,21 +652,25 @@ impl Runner<'_> {
         };
         // Every subject of the request either records its recipe or leaves this run's plans
         // (held, or changed while its host ran), so replanning goes on with the rest.
+        let mut settled = Vec::new();
         let mut complete = Vec::new();
         for ((subject, binding), outcome) in subjects.into_iter().zip(bindings).zip(outcomes) {
             match outcome {
                 Ok(queries) => complete.push((subject, queries)),
                 Err(disposition) => {
-                    self.hold_discovery(&subject, &binding, None, disposition, &mut metrics)
+                    let held = self
+                        .hold_discovery(&subject, &binding, None, disposition, &mut metrics)
                         .await;
-                    if self.result.is_halted() || self.result.cancelled {
+                    let Some(outcome) = held else {
                         self.record_work_step(metrics);
                         return false;
-                    }
+                    };
+                    settled.push(outcome);
                 }
             }
         }
         if complete.is_empty() {
+            metrics.outcome = discovery_outcome(&settled);
             self.record_work_step(metrics);
             return true;
         }
@@ -605,12 +690,12 @@ impl Runner<'_> {
                 return self.failure("audit discovery recording", typed_error(error));
             }
         };
-        let (mut recorded, mut standing) = (0, 0);
         for (subject, queries) in complete {
             match subject.is_current(session.root(), self.supervisor.read_control()) {
                 Ok(true) => {}
                 Ok(false) => {
                     self.defer_discovery_drift(&subject.path);
+                    settled.push(WorkOutcome::InputsChanged);
                     continue;
                 }
                 Err(error) => {
@@ -618,41 +703,45 @@ impl Runner<'_> {
                     return self.failure("audit discovery input", error);
                 }
             }
+            let path = subject.path.clone();
             let output = lk_graph::audit::AuditDiscoveryRequest {
                 path: subject.path,
                 file_revision: subject.revision,
                 queries,
             };
-            match crate::commands::audit::record_discovery_controlled(
+            let recorded = crate::commands::audit::record_discovery_controlled(
                 &session,
                 &self.config.vault.dirs,
                 &pages,
                 output,
                 lk_graph::audit::DiscoveryWrite::IfMissing,
                 self.supervisor.read_control(),
-            ) {
+            )
+            .map_err(typed_error);
+            match recorded {
                 // Counted as it is recorded, so a later subject's failure keeps the count.
                 Ok(changed) => {
-                    recorded += usize::from(changed);
-                    standing += usize::from(!changed);
                     self.result
                         .work_telemetry
                         .retained_progress
                         .discovery_recipes += usize::from(changed);
+                    settled.push(if changed {
+                        WorkOutcome::Recorded
+                    } else {
+                        WorkOutcome::AlreadyComplete
+                    });
+                }
+                Err(error) if crate::commands::drift::is_input_drift(&error) => {
+                    self.defer_discovery_drift(&path);
+                    settled.push(WorkOutcome::InputsChanged);
                 }
                 Err(error) => {
                     self.record_work_step(metrics);
-                    return self.failure("audit discovery recording", typed_error(error));
+                    return self.failure("audit discovery recording", error);
                 }
             }
         }
-        metrics.outcome = match (recorded, standing) {
-            // A held peer's outcome stands while no recipe was recorded or kept.
-            (0, 0) if !matches!(metrics.outcome, WorkOutcome::Unsettled) => metrics.outcome,
-            (0, 0) => WorkOutcome::InputsChanged,
-            (0, _) => WorkOutcome::AlreadyComplete,
-            _ => WorkOutcome::Recorded,
-        };
+        metrics.outcome = discovery_outcome(&settled);
         metrics.revalidation_record_duration_ms = Some(
             metrics.revalidation_record_duration_ms.unwrap_or(0)
                 + started.elapsed().as_millis() as u64,

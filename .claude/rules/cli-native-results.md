@@ -38,7 +38,8 @@ paths:
   all remaining subjects. This wire feasibility bound supplies no lexical queries.
   Confirmed timeouts/numeric exits and invalid remote responses from read-only hosts
   retain input-bound operational attempts; local transport I/O/kind, signal/cleanup,
-  unknown errors and tool-enabled replies the run cannot attribute stay fatal. Five closed
+  unknown errors and tool-enabled replies the run cannot attribute, while their request still
+  needs one (cli-native-runs.md), stay fatal. Five closed
   preparation owners are extraction discovery, audit discovery, audit screening, whole
   sections and audit assessments; the last holds a tool-enabled whole or bounded
   assessment's confirmed timeout/numeric exit after completed process-group cleanup, and a
@@ -217,7 +218,8 @@ paths:
   task breaks its result contract (`invalid-reply`: a missing or malformed field, an
   unknown state, an invalid recovery or review proposal, a result over `max_result_bytes`).
   A reply the run cannot attribute to a task (a wrong result count, output that is not the
-  result JSON, output over the request's allowance) stays a fault. A proposal cause keeps the
+  result JSON, output over the request's allowance) stays a fault while its request still needs
+  that reply (cli-native-runs.md). A proposal cause keeps the
   reply itself while it fits 16 KiB and null beyond that bound; `reply_bytes` tells which, so
   a reply that was itself null reads back as that reply. A writer checks a receipt's bytes as
   every reader does before storing them. `work retry-generation` requires the exact current
@@ -280,7 +282,8 @@ paths:
   request-bound actions, which earn no action progress. A bounded section finalizer's result
   object that breaks its contract (a missing or unknown field, conflicting states) is that
   task's `invalid-reply` generation rejection, since its one reply answers the task; output
-  that is no result object remains a failure. Native workers do not run
+  that is no result object remains a failure while its request is open (cli-native-runs.md).
+  Native workers do not run
   work finish/apply. Standalone record/result contracts, inherited prepared finish pins
   and saved Work remain unchanged. Exact request-bound action receipts suppress
   unchanged native calls; unknown/corrupt state refuses and pending identities protect

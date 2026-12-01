@@ -164,6 +164,24 @@ pub(super) fn current(
     parse_record(&raw)?.current_queries(task, &lk_core::concept::file_revision(&target))
 }
 
+/// Whether the recipe recorded for the extraction `task` asks for another request than one that
+/// reads `context` under `queries`: other queries, or the candidate screening a progressive
+/// extraction's recipe starts.
+#[cfg(unix)]
+pub(super) fn is_request_replaced(
+    root: &Path,
+    config: &lk_core::config::Config,
+    task: &lk_queue::QueueTask,
+    context: &serde_json::Value,
+    queries: &[DiscoveryQuery],
+) -> miette::Result<bool> {
+    let Some(recipe) = current(root, task)? else {
+        return Ok(false);
+    };
+    Ok(recipe != queries
+        || super::is_progressive(config)? && !super::resources::is_screened(context))
+}
+
 fn load_record(root: &Path, task_id: &str) -> miette::Result<Option<String>> {
     match std::fs::read_to_string(lk_vault::page_path(root, &path(task_id)).into_diagnostic()?) {
         Ok(raw) => Ok(Some(raw)),

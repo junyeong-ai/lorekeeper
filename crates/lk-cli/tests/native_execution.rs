@@ -3351,7 +3351,12 @@ fn oversized_extraction_records_discovery_before_planning() {
 }
 
 fn oversized_extraction_fixture(names: &[&str]) -> (Fixture, PathBuf) {
-    let fixture = Fixture::new("codex", 30, &build_extraction_behavior(""));
+    let source = "Transactional outbox commits an event with its state change.\n\n".repeat(2000);
+    extraction_fixture(names, &source, &build_extraction_behavior(""))
+}
+
+fn extraction_fixture(names: &[&str], source: &str, behavior: &str) -> (Fixture, PathBuf) {
+    let fixture = Fixture::new("codex", 30, behavior);
     let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
         "  default_profile: primary\n",
         "  default_profile: primary\n  work: {max_input_bytes: 65536, max_result_bytes: 1024, max_calls: 64}\n",
@@ -3361,14 +3366,13 @@ fn oversized_extraction_fixture(names: &[&str]) -> (Fixture, PathBuf) {
     let queue = root.join(".lorekeeper/queue");
     std::fs::create_dir_all(root.join("wiki/documents")).unwrap();
     std::fs::create_dir_all(&queue).unwrap();
-    let source = "Transactional outbox commits an event with its state change.\n\n".repeat(2000);
     let mut lines = String::new();
     for name in names {
         let path = format!("wiki/documents/{name}.md");
         let request = lk_queue::ExtractConceptsRequest {
             concept_policy: lk_core::config::ConceptPolicy::SupportedNew,
             rss_original: None,
-            text: source.clone(),
+            text: source.to_owned(),
             source_id: "notes".into(),
             source_type: lk_core::config::SourceType::Manual,
             date: jiff::civil::date(2026, 10, 20),

@@ -343,15 +343,43 @@ struct Evaluation<'a> {
     refinements: Option<refinement::Refinements>,
 }
 
-/// How an evidence request prepared earlier stands against its Work now.
+/// How a request prepared earlier stands now, judged under a claim that keeps every other writer
+/// out: one may have settled it before its call was reserved or while its host ran.
 #[cfg(unix)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RequestStanding {
-    /// Its node is ready and reads exactly this request.
-    Ready,
-    /// A valid observation of exactly this request is recorded.
+pub enum Standing<T = ()> {
+    /// It still needs its answer, which is recorded against what this carries.
+    Open(T),
+    /// Another writer recorded its answer, which no reply replaces or holds.
     Answered,
-    /// Its node, what it reads or the Work it belongs to moved on.
+    /// What it asks about moved on.
+    Changed,
+}
+
+#[cfg(unix)]
+impl<T> Standing<T> {
+    pub fn is_open(&self) -> bool {
+        matches!(self, Self::Open(_))
+    }
+
+    pub fn without_capture(&self) -> Standing {
+        match self {
+            Self::Open(_) => Standing::Open(()),
+            Self::Answered => Standing::Answered,
+            Self::Changed => Standing::Changed,
+        }
+    }
+}
+
+/// What became of a request that completed nothing: its host failed, or its reply breaks the
+/// request's contract.
+#[cfg(unix)]
+pub enum RequestHold {
+    /// Held for its exact current input, for this reason.
+    Held(String),
+    /// Another writer answered it meanwhile (`Standing`); nothing is held.
+    Answered,
+    /// Its inputs moved on; nothing is held.
     Changed,
 }
 
@@ -1649,33 +1677,33 @@ impl Work {
         root: &Path,
         resources: &[SemanticResource],
         request: &Value,
-    ) -> miette::Result<RequestStanding> {
+    ) -> miette::Result<Standing> {
         let evaluated = self.evaluate(root, resources)?;
         let Some(node) = evaluated
             .nodes
             .iter()
             .find(|node| request["node_id"].as_str() == Some(node.id.as_str()))
         else {
-            return Ok(RequestStanding::Changed);
+            return Ok(Standing::Changed);
         };
         let answered = evaluated.current.contains_key(&node.id);
         if !answered && !evaluated.ready.contains(&node.id) {
-            return Ok(RequestStanding::Changed);
+            return Ok(Standing::Changed);
         }
         match self.node_input(node, &evaluated.inputs, &evaluated.current) {
             Ok(input) if input == *request => {}
-            Ok(_) | Err(NodeInputError::Bound(_)) => return Ok(RequestStanding::Changed),
+            Ok(_) | Err(NodeInputError::Bound(_)) => return Ok(Standing::Changed),
             Err(error) => return Err(error.report()),
         }
         if answered {
-            return Ok(RequestStanding::Answered);
+            return Ok(Standing::Answered);
         }
         let closed =
             self.guard_closed_observations(root, &evaluated, &mut MutationPlan::default())?;
         Ok(if closed {
-            RequestStanding::Changed
+            Standing::Changed
         } else {
-            RequestStanding::Ready
+            Standing::Open(())
         })
     }
 

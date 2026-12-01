@@ -345,14 +345,7 @@ paths:
   finds a Work's inputs changed before any call spends the same allowance for each target
   reading that Work, so repeated edits defer those targets while their peers proceed.
   Replies to one Work share its fresh validation, which spends the allowance once, not once
-  per reply. A writer can also settle one request while its host is checked, its claim awaited or
-  its call made, so every evidence request, serial or in a wave, a probe's or not, is judged
-  twice by `Work::request_standing`: under the claim that reserves its call, where one that is
-  not ready, carries a hold or no longer retries its drain's probe is not sent and its Work is
-  prepared again; and before its reply is recorded, whatever the host answered or how it failed.
-  A valid observation of exactly that request recorded first is kept and the reply adds nothing
-  (`already-complete`); a node or input that moved on is changed input as above. A hold placed
-  during a call that then fails stands as it is. A bounded audit reply whose
+  per reply. A bounded audit reply whose
   Work's inputs changed replans its subject through the bounded route (`audit_wave_replans`), spending that subject's slot once; the route
   takes that replan before its call budget can end the batch, and the replan it takes charges
   every wave replan still pending before its own discovery or screening can end the batch, so
@@ -362,24 +355,41 @@ paths:
   allows one replan per target per run and then defers the target. A publication guard
   that refuses a selected result whose captured input is still current holds that exact
   input in its generation receipt instead.
-- Every other request is judged against what another writer settled while its host ran, before
-  its reply is recorded or its failure held: the settled result is kept, and the reply neither
-  replaces nor holds it. A bounded finalizer stands as `FinalizationStanding`: a completion that
-  writer sealed is adopted as preparation adopts a seal, while observations recorded beneath the
-  completion, a blocked seal, a recipe an unscreened extraction did not read and a task no longer
-  current are changed inputs. A whole section whose task's Work was planned is prepared again as
-  that Work. A queue screening request, also judged under the claim that reserves its wave, stands
-  while every candidate awaits its decision (`selection::is_awaiting_decisions`); an audit packet
-  one of whose rows was decided elsewhere has changed, and its subject leaves the run. A recorded
-  discovery is kept. An audit subject whose current input was assessed, by its Work or any other
-  way, leaves its batch on either route (`audit subject settled`): no Work of it is loaded for
-  another request (`load_unsettled`).
+- A writer can settle a request while its host is checked, its claim awaited or its call made.
+  So every request, whatever its stage, route or drain, is judged by how each part of it stands
+  (`Standing`; `PendingRequest` names the parts): open, answered by that writer, or changed. One
+  judgment serves three points:
+  - Under the claim that reserves its call (`reserve_turn` and the waves' reservations), a request
+    is sent only while every part is open. Otherwise nothing is reserved, and the parts still
+    open are prepared again: a whole audit drops the subjects a writer assessed and sends the
+    rest. Every settled part leaves its drain or spends its replan, so no request is prepared and
+    refused without end.
+  - Before its reply is recorded or its failure held, an answered part keeps that answer
+    (`already-complete`), which the reply neither replaces nor holds, a changed part is changed
+    input, and only an open part records or holds.
+  - A reply the run cannot read as the request's answer (a wrong result count, an unknown
+    reference, output that is not the result JSON or exceeds its allowance) is a fault only while
+    some part is open. With none open the reply is discarded unread (`settle_unread_reply`).
+- An evidence request stands as `Work::request_standing`, and is changed while a hold stands on it;
+  a hold placed during a call that then fails stands as it is. A bounded finalizer whose completion
+  that writer sealed is answered and adopted as preparation adopts a seal, while observations
+  recorded beneath the completion, a blocked seal, a recipe that asks its extraction for other
+  queries or for the screening it lacks (`discovery::is_request_replaced`, as for a selected
+  extraction) and a task no longer current change it. A whole section or selected task whose
+  Work was planned is prepared again as that Work. A queue screening request is open while every
+  candidate awaits its decision (`selection::is_awaiting_decisions`); an audit packet is answered
+  by its own record, whatever a later reply decides, and changed by any other that decided one of
+  its rows, which defers its subject. A discovery is answered by a recorded one. An audit subject
+  whose current input was assessed, by its Work or any other way, is answered on either route and
+  leaves its batch (`audit subject settled`) without spending its replan: no Work of it is loaded
+  for another request, nor published (`load_unsettled`).
 - A new completion of a Work replaces the staged copy of the result its previous seal named, in
   the same mutation, so a Work never stages two results its apply would refuse as conflicting.
   Results two configurations' Works stage for one task stay for the operator to reconcile.
 - Whole-input audit judgments carry unique complete subject references, which attribute
   each reply (`execution::audit::decode_batch`): a reply set they cannot attribute (a wrong
-  count, a missing, unknown, repeated or omitted reference) is a fault, while a reply
+  count, a missing, unknown, repeated or omitted reference) is a fault while any of its subjects
+  still needs its assessment, and a reply
   attributed to its subject that breaks the assessment contract (a blank reason,
   conflicting or unknown states) holds only that subject's exact input as an invalid
   response in its assessment preparation attempt, and its peers record. A bounded
@@ -391,7 +401,7 @@ paths:
   retain exact addresses. A slot whose subject a writer removed outside the workflow
   (`GraphError::AuditSubjectRemoved`, the planned path) leaves the batch, also while the
   host ran: its peers' judgments are checked and recorded, and a failed invocation holds
-  only its peers' exact inputs (`current_audit_subjects_kept`). A capture that finds a page
+  only its peers' exact inputs (`assessment_standings`). A capture that finds a page
   changed after resolution makes that judgment stale like any changed input. A publication
   guard that refuses the batch's recording is input drift: the batch ends without a pause,
   and the next run records the peers. A subject

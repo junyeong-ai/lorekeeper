@@ -97,13 +97,16 @@ mod native {
     mod audit;
     mod preparation;
     mod replans;
+    mod requests;
     use replans::{AuditDeferrals, AuditReplans, FinalizationReplans};
+    use requests::{PendingRequest, unsent_outcome};
 
     use super::*;
     use super::{automation, scheduler};
     use crate::commands::audit::{DeferredAudit, InputAvailability};
     use crate::commands::drift::FailureKind;
     use crate::commands::queue::application::{is_semantic_context_changed, is_work_input_changed};
+    use crate::commands::work::state::{RequestHold, Standing};
     use crate::commands::{
         CONFIG_REVISION_ENV, EXECUTION_PROFILE_ENV, GlobalOptions, execution, typed_error, workflow,
     };
@@ -128,7 +131,7 @@ mod native {
         Reduce,
     }
 
-    #[derive(Clone, Copy, Serialize)]
+    #[derive(Clone, Copy, PartialEq, Serialize)]
     #[serde(rename_all = "kebab-case")]
     enum WorkOutcome {
         /// The step ended before deciding an outcome: a stage record names the failure or
@@ -144,8 +147,8 @@ mod native {
         /// The reply was unusable for its request and was not adopted.
         Rejected,
         /// The request was prepared but never sent: its host was unavailable, the run's calls
-        /// were spent, or a halt or writer wait discarded its capture, as a stage record names.
-        /// Its work is unchanged and still pending.
+        /// were spent, or a halt, a writer wait or a writer that settled part of it discarded its
+        /// capture, as a stage record names. What it still owes is planned again.
         Unsent,
         /// The step's inputs changed before its reply or preparation could be used, and the
         /// reply was discarded: the work is replanned against current inputs, in the next run
@@ -318,32 +321,35 @@ mod native {
         InvocationFailed(crate::commands::work::state::InvocationFailure),
         /// Not sent: its host tripped `HOST_FAILURE_LIMIT` in this run.
         HostUnavailable(String),
-        /// Not sent: the Work moved on before the call was reserved, and is prepared again.
-        Moved,
+        /// Not sent: another writer settled the request before its call was reserved.
+        Settled(Vec<Standing>),
     }
 
-    enum ResultReply {
-        Complete(serde_json::Value),
+    enum ResultReply<T> {
+        Complete(T),
         InvocationFailed(crate::commands::work::state::InvocationFailure),
         /// Not sent: its host tripped `HOST_FAILURE_LIMIT` in this run.
         HostUnavailable(String),
+        /// Another writer settled the request, as each part of it stands: some part before its
+        /// call was reserved, so nothing was sent, or every part before its unreadable reply was
+        /// judged. Nothing was adopted.
+        Settled(Vec<Standing>),
     }
 
     /// What became of a tool-enabled request whose host failed.
     enum FailedRequest {
-        /// One reason per target held; none is held once its inputs changed.
+        /// One reason per part held; none is held once its inputs changed.
         Held(Vec<String>),
-        /// Another writer finished the Work meanwhile.
-        Answered(String),
+        /// Other writers answered every part of it, and nothing is held.
+        Answered,
     }
 
-    impl FailedRequest {
-        fn finalizer(id: &str, hold: crate::commands::work::FinalizerHold) -> Self {
-            use crate::commands::work::FinalizerHold;
+    impl From<RequestHold> for FailedRequest {
+        fn from(hold: RequestHold) -> Self {
             match hold {
-                FinalizerHold::Held(reason) => Self::Held(vec![reason]),
-                FinalizerHold::Answered => Self::Answered(id.into()),
-                FinalizerHold::Changed => Self::Held(Vec::new()),
+                RequestHold::Held(reason) => Self::Held(vec![reason]),
+                RequestHold::Answered => Self::Answered,
+                RequestHold::Changed => Self::Held(Vec::new()),
             }
         }
     }
@@ -351,16 +357,16 @@ mod native {
     /// What became of a prepared single turn at the claim that reserves its call.
     enum Reservation {
         Reserved,
-        /// Its Work moved on, so it is prepared again; nothing was reserved.
-        Moved,
+        /// Another writer settled a part of it, as each stands; nothing was reserved.
+        Settled(Vec<Standing>),
         Refused,
     }
 
     enum ObservationStep {
         Recorded,
         Refined,
-        /// Nothing was sent: the Work moved on and is prepared again.
-        Moved,
+        /// Nothing was sent: another writer settled the request, and the Work is prepared again.
+        Settled,
         Deferred(String),
         /// The Work's inputs changed while its host ran; the reply is discarded unrecorded.
         InputsChanged(miette::Report),
@@ -609,6 +615,12 @@ mod native {
 
     const FINALIZATION_CHANGED_AGAIN: &str =
         "finalizer inputs changed again after fresh replanning; retained for a later run";
+
+    const WRITER_WAITED: &str =
+        "writer access became available; preparing current inputs before invocation";
+
+    const WRITER_SETTLED: &str =
+        "another writer settled a prepared request; preparing current inputs before invocation";
 
     const EVIDENCE_CHANGED_AGAIN: &str =
         "evidence inputs changed again after fresh replanning; retained for a later run";
@@ -2837,11 +2849,12 @@ mod native {
 
         async fn request_observation(
             &mut self,
-            request: serde_json::Value,
+            pending: &PendingRequest<'_>,
+            request: &serde_json::Value,
             metrics: &mut WorkStepMetrics,
         ) -> Option<ObservationReply> {
             metrics.request_json_bytes = Some(
-                serde_json::to_vec(&request)
+                serde_json::to_vec(request)
                     .expect("JSON request serializes")
                     .len(),
             );
@@ -2891,7 +2904,7 @@ mod native {
                 return None;
             }
             let (invocation, limit, workload) =
-                match self.observation_invocation(&request, metrics.role, metrics, budget) {
+                match self.observation_invocation(request, metrics.role, metrics, budget) {
                     Ok(invocation) => invocation,
                     Err(error) => {
                         self.failure("bounded work receipt", error);
@@ -2942,10 +2955,11 @@ mod native {
                     return None;
                 }
             }
-            let node = (metrics.role == WorkRole::Evidence).then_some(&request);
-            match self.reserve_turn(metrics, node).await {
+            match self.reserve_turn(metrics, pending).await {
                 Reservation::Reserved => {}
-                Reservation::Moved => return Some(ObservationReply::Moved),
+                Reservation::Settled(standings) => {
+                    return Some(ObservationReply::Settled(standings));
+                }
                 Reservation::Refused => {
                     if self.result.cancelled {
                         metrics.outcome = WorkOutcome::Cancelled;
@@ -3049,7 +3063,10 @@ mod native {
             request: serde_json::Value,
             metrics: &mut WorkStepMetrics,
         ) -> ObservationStep {
-            let Some(reply) = self.request_observation(request.clone(), metrics).await else {
+            let Some(reply) = self
+                .request_observation(&PendingRequest::Evidence(&request), &request, metrics)
+                .await
+            else {
                 return ObservationStep::Failed;
             };
             if let ObservationReply::HostUnavailable(reason) = reply {
@@ -3058,8 +3075,8 @@ mod native {
                 self.deferred("host unavailable", format!("{node}: {reason}"));
                 return ObservationStep::Deferred(reason);
             }
-            if matches!(reply, ObservationReply::Moved) {
-                return ObservationStep::Moved;
+            if matches!(reply, ObservationReply::Settled(_)) {
+                return ObservationStep::Settled;
             }
             self.record_observation(id, node, &request, reply, metrics)
                 .await
@@ -3082,7 +3099,7 @@ mod native {
                         failure,
                     ));
                 }
-                ObservationReply::HostUnavailable(_) | ObservationReply::Moved => {
+                ObservationReply::HostUnavailable(_) | ObservationReply::Settled(_) => {
                     unreachable!("an unsent observation is settled before it is decoded")
                 }
             };
@@ -3502,36 +3519,53 @@ mod native {
             true
         }
 
-        /// Discards queue planning captures after the controller waited for another writer:
-        /// that writer may have changed the inputs they were derived from.
-        fn refresh_queue_inputs(&mut self) {
+        /// Discards queue planning captures after another writer had access, for `why`: the
+        /// inputs they were derived from may have changed.
+        fn refresh_queue_inputs(&mut self, why: &str) {
             self.queue_admitted.clear();
             self.queue_replan = QueueReplan::Invalidate;
-            self.record(
-                "queue input refresh",
-                StageState::Skipped,
-                Some(
-                    "writer access became available; preparing current inputs before invocation"
-                        .into(),
-                ),
-            );
+            self.record("queue input refresh", StageState::Skipped, Some(why.into()));
         }
 
-        /// Whether the evidence `requests` may still be sent, judged under the claim that reserves
-        /// their calls. A failure halts and admits none.
-        fn are_requests_ready<'r>(
+        /// How each request of a queue read wave stands, evidence and screening alike, judged
+        /// under the claim that reserves their calls. A failure halts.
+        fn wave_standings(
             &mut self,
             session: &lk_vault::MutationSession,
-            requests: impl Iterator<Item = (&'r str, &'r serde_json::Value)>,
-        ) -> Option<bool> {
-            match crate::commands::work::are_inspections_ready(
+            turns: &[(String, QueueReadTurn)],
+        ) -> Option<Vec<Standing>> {
+            let evidence = turns.iter().filter_map(|(_, turn)| match turn {
+                QueueReadTurn::Evidence(turn) => Some((turn.work_id.as_str(), &turn.request)),
+                QueueReadTurn::Screening(_) => None,
+            });
+            let judged = crate::commands::work::inspection_standings(
                 session,
                 &self.config,
                 &self.config_revision,
-                requests,
+                evidence,
                 self.supervisor.read_control(),
-            ) {
-                Ok(ready) => Some(ready),
+            )
+            .and_then(|inspections| {
+                let mut inspections = inspections.into_iter();
+                turns
+                    .iter()
+                    .map(|(_, turn)| match turn {
+                        QueueReadTurn::Evidence(_) => {
+                            Ok(inspections.next().expect("one standing per evidence turn"))
+                        }
+                        QueueReadTurn::Screening(turn) => {
+                            crate::commands::work::screening_standing(
+                                session,
+                                &turn.task_id,
+                                &turn.request,
+                                self.supervisor.read_control(),
+                            )
+                        }
+                    })
+                    .collect()
+            });
+            match judged {
+                Ok(standings) => Some(standings),
                 Err(error) => {
                     self.failure("call admission", error);
                     None
@@ -3539,51 +3573,16 @@ mod native {
             }
         }
 
-        /// Whether every request of a queue read wave may still be sent, evidence and screening
-        /// alike.
-        fn is_wave_ready(
-            &mut self,
-            session: &lk_vault::MutationSession,
-            turns: &[(String, QueueReadTurn)],
-        ) -> Option<bool> {
-            let evidence = turns.iter().filter_map(|(_, turn)| match turn {
-                QueueReadTurn::Evidence(turn) => Some((turn.work_id.as_str(), &turn.request)),
-                QueueReadTurn::Screening(_) => None,
-            });
-            if !self.are_requests_ready(session, evidence)? {
-                return Some(false);
-            }
-            for (_, turn) in turns {
-                let QueueReadTurn::Screening(turn) = turn else {
-                    continue;
-                };
-                match crate::commands::work::is_screening_ready(
-                    session,
-                    &turn.task_id,
-                    &turn.request,
-                    self.supervisor.read_control(),
-                ) {
-                    Ok(true) => {}
-                    Ok(false) => return Some(false),
-                    Err(error) => {
-                        self.failure("call admission", error);
-                        return None;
-                    }
-                }
-            }
-            Some(true)
-        }
-
         /// Reserves the pending single turn's call and then its place, a queue turn or an audit
         /// subject. Preparing the host and waiting for the claim let another writer in, so the
         /// request is judged again under the claim that reserves the call: whether it still
-        /// retries the drain's probe, and whether `node`, an evidence request, may still be sent.
+        /// retries the drain's probe, and whether every part of `request` still needs its answer.
         /// The cursor is written only once the call was reserved, so a turn the budget, duration
         /// or cancellation refuses keeps its place.
         async fn reserve_turn(
             &mut self,
             metrics: &mut WorkStepMetrics,
-            node: Option<&serde_json::Value>,
+            request: &PendingRequest<'_>,
         ) -> Reservation {
             if !self.admits_calls(1) {
                 return Reservation::Refused;
@@ -3602,23 +3601,25 @@ mod native {
                 return Reservation::Refused;
             };
             if waited && audit.is_none() && turn.is_some() {
-                self.refresh_queue_inputs();
+                self.refresh_queue_inputs(WRITER_WAITED);
                 return Reservation::Refused;
             }
             if self.passes_probe_turn(metrics) {
                 return Reservation::Refused;
             }
-            if let Some(request) = node {
-                let id = request["work_id"].as_str().expect("prepared work identity");
-                match self.are_requests_ready(&session, std::iter::once((id, request))) {
-                    Some(true) => {}
-                    Some(false) => {
-                        metrics.outcome = WorkOutcome::Unsent;
-                        self.refresh_queue_inputs();
-                        return Reservation::Moved;
-                    }
-                    None => return Reservation::Refused,
+            let standings = match self.standings(&session, request) {
+                Ok(standings) => standings,
+                Err(error) => {
+                    self.failure("call admission", error);
+                    return Reservation::Refused;
                 }
+            };
+            if !standings.iter().all(Standing::is_open) {
+                metrics.outcome = unsent_outcome(&standings);
+                if self.drain == Some(crate::commands::work::host::ProbeScope::Queue) {
+                    self.refresh_queue_inputs(WRITER_SETTLED);
+                }
+                return Reservation::Settled(standings);
             }
             if !self.reserve_calls(1) {
                 return Reservation::Refused;
@@ -3903,15 +3904,26 @@ mod native {
                 let pending = turns
                     .iter()
                     .map(|turn| (turn.work_id.as_str(), &turn.request));
-                match self.are_requests_ready(&session, pending) {
-                    Some(true) => {}
-                    ready => {
-                        for mut turn in turns {
-                            turn.metrics.outcome = WorkOutcome::Unsent;
-                            self.record_work_step(turn.metrics);
-                        }
-                        return Some(ready.is_some());
+                let standings = crate::commands::work::inspection_standings(
+                    &session,
+                    &self.config,
+                    &self.config_revision,
+                    pending,
+                    self.supervisor.read_control(),
+                );
+                let standings = match standings {
+                    Ok(standings) => standings,
+                    Err(error) => {
+                        self.record_uninvoked_observations(turns);
+                        return Some(self.failure("call admission", error));
                     }
+                };
+                if !standings.iter().all(Standing::is_open) {
+                    for (mut turn, standing) in turns.into_iter().zip(&standings) {
+                        turn.metrics.outcome = unsent_outcome(std::slice::from_ref(standing));
+                        self.record_work_step(turn.metrics);
+                    }
+                    return Some(true);
                 }
                 // The calls are reserved before the cursor passes their subjects, so a wave
                 // refused after waiting for the claim keeps its place.
@@ -4268,15 +4280,19 @@ mod native {
             result
         }
 
-        /// Confirmed timeouts and numeric exits return `InvocationFailed` for the caller to hold
-        /// its exact request; unusable remote replies do so only for read-only roles. Every other
-        /// host failure halts.
-        async fn request_result(
+        /// Sends `request` unless another writer settled a part of it, and decodes its reply as
+        /// the answer to `pending`. Confirmed timeouts and numeric exits return `InvocationFailed`
+        /// for the caller to hold its exact request; unusable remote replies do so only for
+        /// read-only roles, and any other reply that cannot be read halts the run only while a
+        /// part of the request still needs it. Every other host failure halts.
+        async fn request_result<T>(
             &mut self,
+            pending: &PendingRequest<'_>,
             request: &serde_json::Value,
             schema: &serde_json::Value,
             metrics: &mut WorkStepMetrics,
-        ) -> Option<ResultReply> {
+            decode: impl FnOnce(serde_json::Value) -> miette::Result<T>,
+        ) -> Option<ResultReply<T>> {
             metrics.request_json_bytes = Some(
                 serde_json::to_vec(request)
                     .expect("request serializes")
@@ -4352,11 +4368,10 @@ mod native {
             };
             self.configure_child(&mut agent.command);
             agent.command.current_dir(&self.root);
-            if !matches!(
-                self.reserve_turn(metrics, None).await,
-                Reservation::Reserved
-            ) {
-                return None;
+            match self.reserve_turn(metrics, pending).await {
+                Reservation::Reserved => {}
+                Reservation::Settled(standings) => return Some(ResultReply::Settled(standings)),
+                Reservation::Refused => return None,
             }
             let started = Instant::now();
             let child = self
@@ -4442,7 +4457,10 @@ mod native {
                             .expect("response serializes")
                             .len(),
                     );
-                    Some(ResultReply::Complete(value))
+                    match decode(value) {
+                        Ok(answer) => Some(ResultReply::Complete(answer)),
+                        Err(error) => self.settle_unread_reply(pending, error, metrics).await,
+                    }
                 }
                 Err(error) => {
                     metrics.outcome = WorkOutcome::Failed;
@@ -4461,8 +4479,15 @@ mod native {
                         metrics.unanswered = failure.is_unanswered();
                         return Some(ResultReply::InvocationFailed(failure.clone()));
                     }
-                    self.failure("native result response", typed_error(error));
-                    None
+                    match error {
+                        execution::result::ResponseError::Local(error) => {
+                            self.failure("native result response", error);
+                            None
+                        }
+                        execution::result::ResponseError::Remote { detail, .. } => {
+                            self.settle_unread_reply(pending, detail, metrics).await
+                        }
+                    }
                 }
             }
         }
@@ -4478,14 +4503,28 @@ mod native {
             } else {
                 crate::commands::work::generation::schema()
             };
-            let response = match self.request_result(&result.request, &schema, metrics).await {
-                Some(ResultReply::Complete(response)) => response,
+            let pending = PendingRequest::Result {
+                id,
+                result: &result,
+            };
+            let decode = |response| {
+                crate::commands::work::generation::replies(response, 1)
+                    .map(|mut replies| replies.remove(0))
+            };
+            let reply = match self
+                .request_result(&pending, &result.request, &schema, metrics, decode)
+                .await
+            {
+                Some(ResultReply::Complete(reply)) => reply,
+                Some(ResultReply::Settled(standings)) => {
+                    return self.settle_finalizer(id, &standings, metrics).await;
+                }
                 Some(ResultReply::HostUnavailable(reason)) => {
                     return self.defer_turn_for_host(&reason);
                 }
                 Some(ResultReply::InvocationFailed(failure)) => {
                     return self
-                        .hold_failed_request(metrics, |runner, session| {
+                        .hold_failed_request(Some(id), metrics, |runner, session| {
                             crate::commands::work::hold_result(
                                 session,
                                 &runner.config,
@@ -4495,18 +4534,11 @@ mod native {
                                 failure,
                                 runner.supervisor.read_control(),
                             )
-                            .map(|hold| FailedRequest::finalizer(id, hold))
+                            .map(FailedRequest::from)
                         })
                         .await;
                 }
                 None => return WorkStep::Failed,
-            };
-            let reply = match crate::commands::work::generation::replies(response, 1) {
-                Ok(mut replies) => replies.remove(0),
-                Err(error) => {
-                    self.failure("native finalization response", error);
-                    return WorkStep::Failed;
-                }
             };
             let started = Instant::now();
             let Some((session, _)) = self.mutation_session("native finalization").await else {
@@ -4551,10 +4583,8 @@ mod native {
                     metrics.revalidation_record_duration_ms =
                         Some(started.elapsed().as_millis() as u64);
                     match held {
-                        Ok(crate::commands::work::FinalizerHold::Answered) => {
-                            self.adopt_finished(&session, id, metrics)
-                        }
-                        Ok(crate::commands::work::FinalizerHold::Held(reason)) => {
+                        Ok(RequestHold::Answered) => self.adopt_finished(&session, id, metrics),
+                        Ok(RequestHold::Held(reason)) => {
                             metrics.outcome = WorkOutcome::Rejected;
                             self.record(
                                 "native finalization rejection",
@@ -4564,7 +4594,7 @@ mod native {
                             self.replan_after_hold();
                             WorkStep::Deferred(reason)
                         }
-                        Ok(crate::commands::work::FinalizerHold::Changed) => {
+                        Ok(RequestHold::Changed) => {
                             metrics.outcome = WorkOutcome::InputsChanged;
                             self.record(
                                 "bounded audit inputs changed",
@@ -4694,10 +4724,8 @@ mod native {
             );
             metrics.revalidation_record_duration_ms = Some(started.elapsed().as_millis() as u64);
             match held {
-                Ok(crate::commands::work::FinalizerHold::Answered) => {
-                    self.adopt_finished(&session, id, metrics)
-                }
-                Ok(crate::commands::work::FinalizerHold::Held(reason)) => {
+                Ok(RequestHold::Answered) => self.adopt_finished(&session, id, metrics),
+                Ok(RequestHold::Held(reason)) => {
                     self.record(
                         "bounded section rejection",
                         StageState::Skipped,
@@ -4706,7 +4734,7 @@ mod native {
                     self.replan_after_hold();
                     WorkStep::Deferred(reason)
                 }
-                Ok(crate::commands::work::FinalizerHold::Changed) => {
+                Ok(RequestHold::Changed) => {
                     metrics.outcome = WorkOutcome::InputsChanged;
                     self.finalization_inputs_changed(
                         "bounded section inputs changed",
@@ -4782,12 +4810,13 @@ mod native {
             }
         }
 
-        /// Records holds for a tool-enabled request whose host failed, then ends this run like a
-        /// read wave with only invocation failures. `hold` returns one reason per held target;
-        /// targets whose inputs changed are not held and get fresh preparation in a later run. A
-        /// Work another writer finished meanwhile is adopted instead.
+        /// Records holds for a tool-enabled request whose host failed, and the run goes on without
+        /// the held parts. `hold` returns one reason per held part; a part whose inputs changed is
+        /// not held and gets fresh preparation. A bounded finalizer's `work` that another writer
+        /// finished meanwhile is adopted instead.
         async fn hold_failed_request(
             &mut self,
+            work: Option<&str>,
             metrics: &mut WorkStepMetrics,
             hold: impl FnOnce(&mut Self, &lk_vault::MutationSession) -> miette::Result<FailedRequest>,
         ) -> WorkStep {
@@ -4799,9 +4828,13 @@ mod native {
             let held = hold(self, &session);
             metrics.revalidation_record_duration_ms = Some(started.elapsed().as_millis() as u64);
             let step = match held {
-                Ok(FailedRequest::Answered(id)) => {
-                    return self.adopt_finished(&session, &id, metrics);
-                }
+                Ok(FailedRequest::Answered) => match work {
+                    Some(id) => return self.adopt_finished(&session, id, metrics),
+                    None => {
+                        metrics.outcome = WorkOutcome::AlreadyComplete;
+                        WorkStep::Replan
+                    }
+                },
                 Ok(FailedRequest::Held(reasons)) if reasons.is_empty() => {
                     self.defer_for_drift(
                         "native result inputs changed",
@@ -4846,25 +4879,31 @@ mod native {
                     }
                 };
             metrics.preparation_duration_ms = Some(started.elapsed().as_millis() as u64);
-            let value = match self
+            let replies = match self
                 .request_result(
+                    &PendingRequest::Selected(inputs),
                     &request,
                     &crate::commands::work::generation::schema(),
                     &mut metrics,
+                    |value| crate::commands::work::generation::replies(value, inputs.len()),
                 )
                 .await
             {
-                Some(ResultReply::Complete(value)) => value,
+                Some(ResultReply::Complete(replies)) => replies,
+                Some(ResultReply::Settled(standings)) => {
+                    self.record_work_step(metrics);
+                    return self.replan_settled(&standings);
+                }
                 Some(ResultReply::HostUnavailable(reason)) => {
                     self.record_work_step(metrics);
                     return self.defer_turn_for_host(&reason);
                 }
                 Some(ResultReply::InvocationFailed(failure)) => {
                     let step = self
-                        .hold_failed_request(&mut metrics, |runner, session| {
+                        .hold_failed_request(None, &mut metrics, |runner, session| {
                             let mut held = Vec::new();
                             for input in inputs {
-                                held.extend(
+                                let hold =
                                     crate::commands::work::generation::hold_selected_controlled(
                                         session,
                                         &runner.config,
@@ -4873,8 +4912,10 @@ mod native {
                                         input,
                                         failure.clone(),
                                         runner.supervisor.read_control(),
-                                    )?,
-                                );
+                                    )?;
+                                if let RequestHold::Held(reason) = hold {
+                                    held.push(reason);
+                                }
                             }
                             Ok(FailedRequest::Held(held))
                         })
@@ -4884,14 +4925,6 @@ mod native {
                 }
                 None => {
                     self.record_work_step(metrics);
-                    return WorkStep::Failed;
-                }
-            };
-            let replies = match crate::commands::work::generation::replies(value, inputs.len()) {
-                Ok(replies) => replies,
-                Err(error) => {
-                    self.record_work_step(metrics);
-                    self.failure("native selected response", error);
                     return WorkStep::Failed;
                 }
             };
@@ -5041,7 +5074,7 @@ mod native {
                 return WorkStep::Failed;
             };
             if waited {
-                self.refresh_queue_inputs();
+                self.refresh_queue_inputs(WRITER_WAITED);
                 return WorkStep::Failed;
             }
             let started = Instant::now();
@@ -5092,13 +5125,19 @@ mod native {
             metrics: &mut WorkStepMetrics,
         ) -> WorkStep {
             let response = match self
-                .request_observation(section.request.clone(), metrics)
+                .request_observation(
+                    &PendingRequest::WholeSection(&section),
+                    &section.request,
+                    metrics,
+                )
                 .await
             {
                 Some(ObservationReply::HostUnavailable(reason)) => {
                     return self.defer_turn_for_host(&reason);
                 }
-                Some(ObservationReply::Moved) => unreachable!("a section request has no node"),
+                Some(ObservationReply::Settled(standings)) => {
+                    return self.replan_settled(&standings);
+                }
                 Some(ObservationReply::InvocationFailed(failure)) => Err(failure),
                 Some(ObservationReply::Output { engine, child, .. }) => {
                     let bytes = child.stdout.as_slice();
@@ -5162,12 +5201,12 @@ mod native {
                         Some(started.elapsed().as_millis() as u64);
                     metrics.outcome = WorkOutcome::Failed;
                     return match result {
-                        Ok(Some(reason)) => {
+                        Ok(RequestHold::Held(reason)) => {
                             self.deferred("whole-section invocation held", &reason);
                             self.replan_after_hold();
                             WorkStep::Deferred(reason)
                         }
-                        Ok(None) => {
+                        Ok(RequestHold::Answered | RequestHold::Changed) => {
                             self.defer_for_drift(
                                 "whole-section inputs changed",
                                 "inputs changed after the failed invocation; no hold was recorded and fresh preparation replaces the request",
@@ -5236,21 +5275,38 @@ mod native {
             section: crate::commands::work::SectionFinalization,
             metrics: &mut WorkStepMetrics,
         ) -> WorkStep {
-            let value = match self
+            // A result object that breaks its contract is this task's rejection; output that is
+            // no result object is not read as its reply.
+            let decode = |value: serde_json::Value| {
+                if value.is_object() {
+                    Ok(value)
+                } else {
+                    Err(miette::miette!("section reply is not a result object"))
+                }
+            };
+            let reply = match self
                 .request_result(
+                    &PendingRequest::Section {
+                        id,
+                        section: &section,
+                    },
                     &section.request,
                     &execution::finalization::schema(),
                     metrics,
+                    decode,
                 )
                 .await
             {
-                Some(ResultReply::Complete(value)) => value,
+                Some(ResultReply::Complete(reply)) => reply,
+                Some(ResultReply::Settled(standings)) => {
+                    return self.settle_finalizer(id, &standings, metrics).await;
+                }
                 Some(ResultReply::HostUnavailable(reason)) => {
                     return self.defer_turn_for_host(&reason);
                 }
                 Some(ResultReply::InvocationFailed(failure)) => {
                     return self
-                        .hold_failed_request(metrics, |runner, session| {
+                        .hold_failed_request(Some(id), metrics, |runner, session| {
                             crate::commands::work::hold_section(
                                 session,
                                 &runner.config,
@@ -5260,24 +5316,17 @@ mod native {
                                 failure,
                                 runner.supervisor.read_control(),
                             )
-                            .map(|hold| FailedRequest::finalizer(id, hold))
+                            .map(FailedRequest::from)
                         })
                         .await;
                 }
                 None => return WorkStep::Failed,
             };
-            // The one reply answers this task: a result object that breaks its contract is the
-            // task's rejection, while output that is no result object stops the run.
-            let reply = value.is_object().then(|| value.clone());
             let (response, bytes) =
-                match execution::finalization::decode_value(value, &section.request) {
+                match execution::finalization::decode_value(reply.clone(), &section.request) {
                     Ok(decoded) => decoded,
                     Err(error) => {
                         metrics.outcome = WorkOutcome::Rejected;
-                        let Some(reply) = reply else {
-                            self.failure("bounded section finalization", error);
-                            return WorkStep::Failed;
-                        };
                         return self
                             .reject_section(id, &section, reply, error, metrics)
                             .await;
@@ -5377,7 +5426,7 @@ mod native {
             };
             // Audit Work is revalidated against current inputs here; queue planning is not.
             if waited && stage != ExecutionStage::Audit {
-                self.refresh_queue_inputs();
+                self.refresh_queue_inputs(WRITER_WAITED);
                 return WorkStep::Failed;
             }
             let started_at = Instant::now();
@@ -5421,7 +5470,7 @@ mod native {
                 {
                     ObservationStep::Recorded
                     | ObservationStep::Refined
-                    | ObservationStep::Moved => WorkStep::Pending,
+                    | ObservationStep::Settled => WorkStep::Pending,
                     ObservationStep::Deferred(reason) => WorkStep::Deferred(reason),
                     ObservationStep::InputsChanged(error) => self.work_inputs_changed(stage, error),
                     ObservationStep::InvocationFailed => {
@@ -5454,7 +5503,7 @@ mod native {
                 return WorkStep::Failed;
             };
             if waited {
-                self.refresh_queue_inputs();
+                self.refresh_queue_inputs(WRITER_WAITED);
                 return WorkStep::Failed;
             }
             let started_at = Instant::now();
@@ -5522,13 +5571,20 @@ mod native {
                 metrics.revalidation_record_duration_ms.unwrap_or(0)
                     + started_at.elapsed().as_millis() as u64,
             );
-            let Err(error) = restaged else {
-                self.record(
-                    "bounded work completion",
-                    StageState::Skipped,
-                    Some("verified sealed result is staged".into()),
-                );
-                return WorkStep::Staged;
+            let error = match restaged {
+                Ok(crate::commands::work::Restaged::Staged) => {
+                    self.record(
+                        "bounded work completion",
+                        StageState::Skipped,
+                        Some("verified sealed result is staged".into()),
+                    );
+                    return WorkStep::Staged;
+                }
+                Ok(crate::commands::work::Restaged::Assessed) => {
+                    metrics.outcome = WorkOutcome::AlreadyComplete;
+                    return WorkStep::Replan;
+                }
+                Err(error) => error,
             };
             metrics.outcome = WorkOutcome::Unsettled;
             if let Some(reason) = crate::commands::audit::assessment_blocker(&error) {
@@ -5828,7 +5884,7 @@ mod native {
                 return false;
             };
             if waited {
-                self.refresh_queue_inputs();
+                self.refresh_queue_inputs(WRITER_WAITED);
                 return true;
             }
             let screenings = match self.prepare_queue_screenings(&session, &screen_targets, jobs) {
@@ -6137,26 +6193,32 @@ mod native {
                     return false;
                 };
                 if waited {
-                    self.refresh_queue_inputs();
+                    self.refresh_queue_inputs(WRITER_WAITED);
                     self.record_uninvoked_queue_reads(turns, WorkOutcome::Unsent);
                     return true;
                 }
                 // Preparing the hosts let another writer in: a wave holding a request that is no
-                // longer its probe's, or that the writer answered or changed, is prepared again.
-                let passed = turns
+                // longer its probe's, or that the writer settled, is prepared again.
+                if turns
                     .iter_mut()
-                    .any(|(_, turn)| self.passes_probe_turn(turn.metrics_mut()));
-                let ready = if passed {
-                    Some(false)
-                } else {
-                    self.is_wave_ready(&session, &turns)
-                };
-                if ready != Some(true) {
-                    if ready.is_some() && !passed {
-                        self.refresh_queue_inputs();
-                    }
+                    .any(|(_, turn)| self.passes_probe_turn(turn.metrics_mut()))
+                {
                     self.record_uninvoked_queue_reads(turns, WorkOutcome::Unsent);
-                    return ready.is_some();
+                    return true;
+                }
+                let Some(standings) = self.wave_standings(&session, &turns) else {
+                    self.record_uninvoked_queue_reads(turns, WorkOutcome::Unsent);
+                    return false;
+                };
+                if !standings.iter().all(Standing::is_open) {
+                    self.refresh_queue_inputs(WRITER_SETTLED);
+                    for (turn, standing) in turns.into_iter().zip(&standings) {
+                        self.record_uninvoked_queue_reads(
+                            vec![turn],
+                            unsent_outcome(std::slice::from_ref(standing)),
+                        );
+                    }
+                    return true;
                 }
                 // The calls are reserved before the cursor passes their targets, so a wave
                 // the budget refuses keeps its place.
@@ -8438,7 +8500,35 @@ mod native {
                     }
                 }
                 let mut metrics = WorkStepMetrics::new(WorkRole::Screening);
-                let response = self.request_result(&native, &schema, &mut metrics).await;
+                let pending = PendingRequest::AuditScreening {
+                    path: &candidate.path,
+                    packet: &request,
+                };
+                let response = self
+                    .request_result(&pending, &native, &schema, &mut metrics, Ok)
+                    .await;
+                if let Some(ResultReply::Settled(standings)) = &response {
+                    self.record_work_step(metrics);
+                    // A recorded packet leaves the next one to prepare. A changed one is read
+                    // again once, as before its call.
+                    if standings.contains(&Standing::Changed)
+                        && !drifted.insert(candidate.path.clone())
+                    {
+                        self.defer_audit_screening(
+                            &candidate,
+                            "candidate inputs changed repeatedly before screening".into(),
+                        );
+                    }
+                    refreshed = false;
+                    plan = match self.audit_plan(paths) {
+                        Ok(plan) => plan,
+                        Err(error) => {
+                            self.failure("audit screening replanning", error);
+                            return None;
+                        }
+                    };
+                    continue;
+                }
                 if let Some(ResultReply::HostUnavailable(reason)) = &response {
                     self.record_work_step(metrics);
                     self.defer_audit_for_host([candidate.path.as_str()], reason);
@@ -8471,8 +8561,8 @@ mod native {
                     Some(ResultReply::InvocationFailed(failure)) => Err(
                         crate::commands::work::preparation::Disposition::invocation_failed(failure),
                     ),
-                    Some(ResultReply::HostUnavailable(_)) => {
-                        unreachable!("an unsent screening is deferred before its outcome")
+                    Some(ResultReply::HostUnavailable(_) | ResultReply::Settled(_)) => {
+                        unreachable!("an unsent screening is replanned before its outcome")
                     }
                     None => {
                         self.record_work_step(metrics);
@@ -8529,19 +8619,33 @@ mod native {
                     Some(started.elapsed().as_millis() as u64);
                 let screened = match recorded {
                     Ok((changed, pages)) => {
-                        metrics.outcome = WorkOutcome::Recorded;
-                        self.result
-                            .work_telemetry
-                            .retained_progress
-                            .screening_packets += usize::from(changed);
+                        metrics.outcome = if changed {
+                            WorkOutcome::Recorded
+                        } else {
+                            WorkOutcome::AlreadyComplete
+                        };
                         Some(pages)
                     }
                     Err(lk_graph::GraphError::AuditScreeningChanged) => {
-                        metrics.outcome = WorkOutcome::InputsChanged;
-                        self.defer_audit_screening(
-                            &candidate,
-                            "assigned candidate inputs changed; discard the old judgment".into(),
-                        );
+                        match self.packet_standing(&candidate.path, &request) {
+                            // Another writer's decisions of the packet are kept.
+                            Ok(Standing::Answered) => {
+                                metrics.outcome = WorkOutcome::AlreadyComplete;
+                            }
+                            Ok(_) => {
+                                metrics.outcome = WorkOutcome::InputsChanged;
+                                self.defer_audit_screening(
+                                    &candidate,
+                                    "assigned candidate inputs changed; discard the old judgment"
+                                        .into(),
+                                );
+                            }
+                            Err(error) => {
+                                self.record_work_step(metrics);
+                                self.failure("audit screening recording", error);
+                                return None;
+                            }
+                        }
                         None
                     }
                     Err(lk_graph::GraphError::AuditInputChanged(path)) => {
@@ -9323,6 +9427,12 @@ mod native {
                             .bounded_step(&jobs[&selected], ExecutionStage::Audit)
                             .await;
                         self.audit_turn = None;
+                        let step = match step {
+                            WorkStep::Staged => {
+                                self.publish_bounded_assessment(&jobs[&selected]).await
+                            }
+                            step => step,
+                        };
                         (selected, step)
                     };
                     match step {
@@ -9347,75 +9457,63 @@ mod native {
                                         *subject != selected && jobs.contains_key(subject)
                                     }),
                             );
+                            // Only a subject that is still due spends its replan.
                             for subject in &replanned {
-                                let mut exhausted = Vec::new();
-                                originals
-                                    .get_mut(subject)
-                                    .expect("replanned audit has original slots")
-                                    .retain(|original| {
-                                        self.audit_replans.try_spend(&bindings[&original.path]) || {
-                                            exhausted.push(original.clone());
-                                            false
-                                        }
-                                    });
-                                for original in exhausted {
-                                    deferred_subjects.insert(original.path.clone());
-                                    self.defer_audit_inputs(&original, AUDIT_UNSTABLE.into());
+                                let slots = std::mem::take(
+                                    originals
+                                        .get_mut(subject)
+                                        .expect("replanned audit has original slots"),
+                                );
+                                let current = match self.resolve_due_subjects(&slots) {
+                                    Ok(current) => current,
+                                    Err(error) => {
+                                        self.failure("bounded audit fresh scope", error);
+                                        return false;
+                                    }
+                                };
+                                for (original, candidate) in slots.into_iter().zip(current) {
+                                    if candidate.is_none() {
+                                        continue;
+                                    }
+                                    if self.audit_replans.try_spend(&bindings[&original.path]) {
+                                        originals
+                                            .get_mut(subject)
+                                            .expect("replanned audit has original slots")
+                                            .push(original);
+                                    } else {
+                                        self.defer_audit_inputs(&original, AUDIT_UNSTABLE.into());
+                                        deferred_subjects.insert(original.path);
+                                    }
                                 }
                                 if originals[subject].is_empty() {
-                                    deferred_subjects.insert(subject.clone());
                                     jobs.remove(subject);
                                 }
                             }
                             if !replanned.iter().any(|subject| jobs.contains_key(subject)) {
                                 continue;
                             }
-                            let mut pending = jobs
+                            let pending = jobs
                                 .keys()
                                 .flat_map(|path| originals[path].iter().cloned())
                                 .collect::<Vec<_>>();
-                            // A subject a writer removed outside the workflow is deferred and
-                            // leaves the batch; its peers are resolved again without it.
-                            let current = loop {
-                                let error = match self.current_audit_subjects(&pending) {
-                                    Ok(current) => break current,
-                                    Err(error) => error,
-                                };
-                                let Some(lk_graph::GraphError::AuditSubjectRemoved(path)) =
-                                    error.downcast_ref::<lk_graph::GraphError>()
-                                else {
+                            let current = match self.resolve_due_subjects(&pending) {
+                                Ok(current) => current,
+                                Err(error) => {
                                     self.failure("bounded audit fresh scope", error);
                                     return false;
-                                };
-                                let Some(removed) = pending
-                                    .iter()
-                                    .find(|original| original.path == *path)
-                                    .cloned()
-                                else {
-                                    self.failure("bounded audit fresh scope", error);
-                                    return false;
-                                };
-                                self.defer_audit_inputs(&removed, error.to_string());
-                                deferred_subjects.insert(removed.path.clone());
-                                pending.retain(|original| original.path != removed.path);
+                                }
                             };
-                            if pending.is_empty() {
-                                jobs.clear();
-                                continue;
-                            }
                             let mut current_originals = std::collections::BTreeMap::<
                                 String,
                                 Vec<lk_graph::audit::AuditCandidate>,
                             >::new();
                             for (original, candidate) in pending.into_iter().zip(current) {
-                                if audit::is_settled(&candidate) {
-                                    self.record_settled_audit_subject(candidate.path);
-                                    continue;
+                                if let Some(candidate) = candidate {
+                                    current_originals
+                                        .entry(candidate.path)
+                                        .or_default()
+                                        .push(original);
                                 }
-                                current_originals
-                                    .entry(candidate.path)
-                                    .or_default()
-                                    .push(original);
                             }
                             if current_originals.is_empty() {
                                 jobs.clear();
@@ -9442,30 +9540,6 @@ mod native {
                             continue;
                         }
                         WorkStep::Staged => {}
-                    }
-                    let assessment = self
-                        .root
-                        .join(".lorekeeper/work")
-                        .join(&jobs[&selected])
-                        .join("assessment.json");
-                    let assessment = match assessment.to_str() {
-                        Some(path) => path.to_owned(),
-                        None => {
-                            self.failure(
-                                "bounded audit publication",
-                                miette::miette!("assessment path is not UTF-8"),
-                            );
-                            return false;
-                        }
-                    };
-                    if !self
-                        .native(
-                            "bounded audit publication",
-                            &["wiki", "audit-record", "--file", &assessment],
-                        )
-                        .await
-                    {
-                        return false;
                     }
                     self.audit_batch
                         .get_or_insert_with(Vec::new)

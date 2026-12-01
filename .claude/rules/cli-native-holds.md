@@ -40,8 +40,8 @@ paths:
   configuration that answered in the run remains untripped does its campaign stop
   (`host-fault`) instead of starting another batch, without pausing the scheduled operation
   or counting semantic progress. Signal exits, process cleanup failure, local I/O,
-  tool-enabled replies the run cannot attribute to a task or subject and unknown errors
-  remain fatal.
+  tool-enabled replies the run cannot attribute to a task or subject, while one still needs its
+  answer (cli-native-runs.md), and unknown errors remain fatal.
 - An unanswered failure cannot tell a host fault from a request the host cannot serve, so
   its hold (inspection attempt, generation receipt, screening operational hold or
   preparation attempt) records the host that served it, its execution profile, and when that

@@ -141,7 +141,7 @@ fn discover(fixture: &Fixture, subject: &str, queries: &[&str]) {
     );
 }
 
-fn fixture(
+pub(super) fn fixture(
     engine: &str,
     candidates: usize,
     mode: &str,
@@ -250,6 +250,10 @@ fn native_audit_screening_continues_its_packets_and_assessment_in_one_run() {
         let (_, report) = fixture.run("knowledge");
         assert_eq!(report["halted"], false, "{report}");
         assert_eq!(report["semantic_calls"], 3, "{report}");
+        assert_eq!(
+            report["retained_progress"]["screening_packets"], 2,
+            "{report}"
+        );
         assert_eq!(report["audit"][0]["assessed_path"], SUBJECT, "{report}");
         let complete = packet(&fixture);
         assert_eq!(complete["progress"]["not_selected"], 21);
