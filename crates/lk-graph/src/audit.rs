@@ -243,10 +243,7 @@ pub fn has_current_discovery(
 ) -> Result<bool, GraphError> {
     let revision = source_revision(&lk_vault::parse_page(raw).map_err(error)?);
     let (_, receipts) = load_controlled(root, read)?;
-    Ok(receipts
-        .discovery
-        .get(path)
-        .is_some_and(|plan| plan.subject_revision == revision))
+    Ok(receipts.current_discovery(path, &revision).is_some())
 }
 
 fn record_discovery_guarded(
@@ -293,9 +290,8 @@ fn record_discovery_guarded(
     }
     if matches!(mode, DiscoveryWrite::IfMissing)
         && receipts
-            .discovery
-            .get(&request.path)
-            .is_some_and(|plan| plan.subject_revision == revision)
+            .current_discovery(&request.path, &revision)
+            .is_some()
     {
         let mut plan = MutationPlan::default();
         if let Some(before) = before {
@@ -311,9 +307,7 @@ fn record_discovery_guarded(
     // Decisions bind the subject revision and each candidate's own matched queries, so a
     // recipe keeps its screening state when only the query list changes.
     let selection = receipts
-        .discovery
-        .get(&request.path)
-        .filter(|plan| plan.subject_revision == revision)
+        .current_discovery(&request.path, &revision)
         .map(|plan| plan.selection.clone())
         .unwrap_or_default();
     receipts.discovery.insert(
@@ -468,6 +462,13 @@ fn resolve_subject_path(
 }
 
 impl Receipts {
+    /// The recorded discovery of the subject at `path` as it reads at `revision`.
+    fn current_discovery(&self, path: &str, revision: &str) -> Option<&DiscoveryPlan> {
+        self.discovery
+            .get(path)
+            .filter(|plan| plan.subject_revision == revision)
+    }
+
     fn merges_of(&self, workflow_id: &lk_core::execution::WorkflowId) -> Option<&WorkflowMerges> {
         self.last_merges
             .as_ref()
@@ -2513,10 +2514,8 @@ fn inputs_from_evidence(
             .collect::<Vec<_>>();
         let mut context_cards = Vec::new();
         let mut screened = None;
-        let discovery = if let Some(plan) = receipts
-            .discovery
-            .get(&page_address(&page.path))
-            .filter(|plan| plan.subject_revision == revision)
+        let discovery = if let Some(plan) =
+            receipts.current_discovery(&page_address(&page.path), &revision)
         {
             let subject_owner = lk_vault::resolve_page_owner(root, &page.path).map_err(error)?;
             let ranked = discovered
