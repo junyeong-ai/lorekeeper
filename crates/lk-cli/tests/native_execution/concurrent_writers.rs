@@ -1151,6 +1151,44 @@ fn selected_fixture(results: &str) -> Fixture {
     extraction_fixture(&["source"], source, &behavior).0
 }
 
+#[test]
+fn a_page_a_synthesis_cites_removed_during_its_call_halts_nothing() {
+    let reply = "        value={'results':[{'status':'complete','value':{'synthesis':'A claim.','related':None},'reason':None}]}";
+    let whole = build_extraction_behavior(&format!(
+        "    if match is None:
+{reply}
+        Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(value))
+        raise SystemExit(0)",
+    ));
+    let bound = "  work: {max_input_bytes: 65536, max_result_bytes: 4096, max_calls: 4}\n";
+    for (case, behavior, work, repetitions) in [
+        ("whole", interrupted(&whole, reply, "pass"), "", 1),
+        (
+            "bounded",
+            during_call(INSPECT, "request['node_id']", "pass"),
+            bound,
+            1500,
+        ),
+    ] {
+        let fixture = Fixture::new("codex", 30, &behavior);
+        let config = std::fs::read_to_string(&fixture.config).unwrap();
+        let profile = "  default_profile: primary\n";
+        let config = config.replace(profile, &format!("{profile}{work}"));
+        std::fs::write(&fixture.config, config).unwrap();
+        write_synthesis_pair(&fixture, "cited", None, repetitions);
+        let remove = "(root/'vault/wiki/documents/cited-source.md').unlink()\nwrote(None)\n";
+        install(&fixture, "writer", remove);
+        let (_, report) = fixture.run("process");
+        assert_wrote(&fixture, case);
+        assert_unhalted(&report, case);
+        assert_eq!(
+            steps(std::slice::from_ref(&report)),
+            (vec!["inputs-changed"], 1),
+            "{case}: {report}"
+        );
+    }
+}
+
 /// Records every observation of the only Work, so that its finalizer is called next.
 const COMPLETE: &str = "
 work=works()[0]

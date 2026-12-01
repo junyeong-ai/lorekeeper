@@ -147,7 +147,8 @@ pub enum TaskStatus {
     /// Per task rather than per run, because the likeliest author of unparseable frontmatter is
     /// the drain itself stamping a marker — and one mangled page must not make `count`,
     /// `status` and `prune` all fail, which leaves the scheduled drain skipping every night
-    /// with no janitor able to clear it.
+    /// with no janitor able to clear it. Semantic selection passes over it; a native run's
+    /// queue check refuses one still unreadable when the run ends.
     Unreadable,
     /// There is nowhere to land: the target page is gone, OR it no longer carries the
     /// section this task names.
@@ -201,11 +202,16 @@ enum Artifact {
 
 impl TaskStatus {
     /// Whether a task that has this status, after it was selected as current, means its
-    /// inputs moved on. An unreadable or unresolvable target is a fault, never input drift.
+    /// inputs moved on, as those of one left unreadable do: an editor is writing its page, or a
+    /// page it cites left. A row still unreadable when the run ends is the queue check's fault.
+    /// An unresolvable target is a fault at once.
     pub(in crate::commands) fn is_input_change(self) -> bool {
         match self {
-            TaskStatus::Done | TaskStatus::Stale | TaskStatus::MissingTarget => true,
-            TaskStatus::Current | TaskStatus::Unreadable | TaskStatus::InvalidTarget => false,
+            TaskStatus::Done
+            | TaskStatus::Stale
+            | TaskStatus::MissingTarget
+            | TaskStatus::Unreadable => true,
+            TaskStatus::Current | TaskStatus::InvalidTarget => false,
         }
     }
 
@@ -331,9 +337,9 @@ pub(in crate::commands) struct TaskNotCurrent {
 }
 
 impl TaskNotCurrent {
-    /// Whether the task's inputs moved on (answered, re-rendered, its target removed, or the
-    /// task left the queue), rather than its target being unreadable or unresolvable, which is
-    /// a fault to repair.
+    /// Whether the task's inputs moved on (answered, re-rendered, removed or left unreadable, or
+    /// the task left the queue), rather than its target being unresolvable, which is a fault to
+    /// repair.
     pub(in crate::commands) fn is_input_change(&self) -> bool {
         self.status.is_none_or(TaskStatus::is_input_change)
     }
@@ -478,19 +484,16 @@ pub(super) fn current_tasks_controlled(
         .status
         {
             TaskStatus::Current => selected.push(task),
-            TaskStatus::Unreadable => {
-                return Err(miette::miette!(
-                    "unreadable pending task prevents selecting semantic work: {}",
-                    task.task_id
-                ));
-            }
             TaskStatus::InvalidTarget => {
                 return Err(miette::miette!(
                     "pending task {} names a target that resolves to no page; repair or retire it",
                     task.task_id
                 ));
             }
-            TaskStatus::Done | TaskStatus::Stale | TaskStatus::MissingTarget => {}
+            TaskStatus::Done
+            | TaskStatus::Stale
+            | TaskStatus::MissingTarget
+            | TaskStatus::Unreadable => {}
         }
     }
     read.check().into_diagnostic()?;
@@ -3616,7 +3619,7 @@ mod tests {
             (TaskStatus::Done, true),
             (TaskStatus::Stale, true),
             (TaskStatus::MissingTarget, true),
-            (TaskStatus::Unreadable, false),
+            (TaskStatus::Unreadable, true),
             (TaskStatus::InvalidTarget, false),
         ] {
             let gone = TaskNotCurrent {
@@ -3627,7 +3630,7 @@ mod tests {
             assert_eq!(
                 application::is_work_input_changed(&miette::Report::new(gone)),
                 moved,
-                "an unreadable or unresolvable target is a fault, never replanned: {status:?}"
+                "an unresolvable target is a fault, never replanned: {status:?}"
             );
         }
         assert!(

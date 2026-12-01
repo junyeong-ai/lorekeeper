@@ -143,9 +143,9 @@ paths:
   readiness. Changed scope/proposals require revalidation before host admission.
   Unknown/fatal state and abnormal child termination stop; never classify error text.
   Classify retained rejected tasks before capturing current semantic scope. Done,
-  stale and missing-target tasks receive no new host admission; deterministic apply
-  still owns reapplication or retirement. Unreadable, ambiguous and corrupt state
-  remains fatal. A task whose target resolves to no page (`InvalidTarget`: an address
+  stale, missing-target and unreadable tasks receive no new host admission; deterministic
+  apply still owns reapplication or retirement, an unreadable row keeps its rejection, and
+  a native run's queue check refuses one still unreadable when the run ends. Ambiguous and corrupt state remains fatal. A task whose target resolves to no page (`InvalidTarget`: an address
   outside the vault, or a link at the address or at one of its ancestors whose destination
   is gone, which is not a removed page) is kept by pruning and refused by semantic selection and a native run's
   queue check, so a scheduled operation pauses for its repair. A readable result whose exact request is absent from a fully parsed

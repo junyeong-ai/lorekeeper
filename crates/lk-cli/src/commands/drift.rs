@@ -174,6 +174,10 @@ mod tests {
                 status: Some(crate::commands::queue::TaskStatus::Stale),
                 detail: path(),
             }),
+            miette::Report::new(crate::commands::queue::TaskNotCurrent {
+                status: Some(crate::commands::queue::TaskStatus::Unreadable),
+                detail: path(),
+            }),
             crate::commands::typed_error(GraphError::AuditInputChanged(path())),
             crate::commands::typed_error(GraphError::AuditScreeningChanged),
             crate::commands::typed_error(GraphError::AuditSubjectRemoved(path())),
@@ -195,10 +199,6 @@ mod tests {
         for fault in [
             rejection(RejectionKind::InvalidSection, "invalid"),
             rejection(RejectionKind::RetainedWorkInvalid, "unsealed"),
-            miette::Report::new(crate::commands::queue::TaskNotCurrent {
-                status: Some(crate::commands::queue::TaskStatus::Unreadable),
-                detail: path(),
-            }),
             miette::Report::new(crate::commands::queue::TaskNotCurrent {
                 status: Some(crate::commands::queue::TaskStatus::InvalidTarget),
                 detail: path(),

@@ -559,11 +559,17 @@ pub(in crate::commands) fn blocked_tasks_controlled(
             | super::TaskStatus::Stale
             | super::TaskStatus::MissingTarget
             | super::TaskStatus::InvalidTarget => continue,
+            // Its scope cannot be compared, so the rejection stands.
             super::TaskStatus::Unreadable => {
-                return Err(miette::miette!(
-                    "unreadable rejected task prevents rejection inspection: {}",
-                    task.task_id
-                ));
+                blocked.insert(
+                    key,
+                    BlockedTask {
+                        owner: receipt.identity.owner,
+                        reason: receipt.reason,
+                        needs_revalidation: false,
+                    },
+                );
+                continue;
             }
         }
         let current = TaskIdentity::capture(&root, task);
@@ -1102,10 +1108,11 @@ mod tests {
                 "done" | "stale" | "missing" | "invalid-path" => {
                     assert!(blocked.unwrap().is_empty(), "{state}")
                 }
-                "current" => assert!(
+                "current" | "unreadable" | "invalid-input" => assert!(
                     blocked
                         .unwrap()
-                        .contains_key(&(task.task_id.clone(), task.cache_hash.clone(),))
+                        .contains_key(&(task.task_id.clone(), task.cache_hash.clone(),)),
+                    "{state}"
                 ),
                 _ => assert!(blocked.is_err(), "{state}"),
             }

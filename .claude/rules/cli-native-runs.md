@@ -211,7 +211,8 @@ paths:
   result, an observation a frontier seal names, or one beneath a reduction it names, that is gone and a
   lost sealed roster are `RetainedWorkInvalid`, while an observation recorded again after
   its seal is `EvidenceScopeChanged`; a result invalid in itself is `InvalidProposal`), a `TaskNotCurrent` whose status means its inputs moved on
-  (`TaskStatus::is_input_change`; an unreadable or unresolvable target is a fault), the audit drift variants of
+  (`TaskStatus::is_input_change`; one left unreadable during its call is drift, and a row still unreadable when
+  the run ends is its queue check's fault, while an unresolvable target is a fault at once), the audit drift variants of
   `GraphError`, `VaultError::{MutationConflict, PageRemoved, RssOriginChanged}`. Such a failure records
   its failed stage and ends the batch with unfinished work retained (`halt_kind:
   inputs-changed`, campaign stop `inputs-changed`) without pausing; the next run plans
