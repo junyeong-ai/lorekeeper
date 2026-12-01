@@ -447,11 +447,12 @@ impl<'a> CitationGraph<'a> {
         let target_owners = pages
             .iter()
             .map(|page| {
-                lk_vault::resolve_page_owner(root, &page.path)
-                    .map(|owner| (page.id.as_str(), owner))
-                    .map_err(|error| GraphError::Io(error.to_string()))
+                let owner = existence
+                    .owner(&page.id)
+                    .expect("existence names every page");
+                (page.id.as_str(), owner.to_path_buf())
             })
-            .collect::<Result<BTreeMap<_, _>, _>>()?;
+            .collect::<BTreeMap<_, _>>();
         Ok(Self {
             incoming: incoming_citations(&sources, &existence, &target_owners),
             rss: rss_evidence(pages, &sources, root, dirs, &target_owners, read)?,

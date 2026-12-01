@@ -7,8 +7,49 @@ use crate::VaultError;
 /// Resolve a vault-relative page address, including existing symlink ancestors.
 /// Missing descendants are allowed; unreadable and dangling ancestors are errors.
 pub fn page_path(root: &Path, relative: &Path) -> std::io::Result<PathBuf> {
-    page_destination(root, relative)?;
-    Ok(root.join(relative))
+    VaultRoot::new(root)?.page_path(relative)
+}
+
+/// A vault root resolved once, for the many addresses one walk or derivation validates below it.
+pub struct VaultRoot {
+    root: PathBuf,
+    canonical: PathBuf,
+}
+
+impl VaultRoot {
+    pub fn new(root: &Path) -> std::io::Result<Self> {
+        Ok(Self {
+            root: root.to_path_buf(),
+            canonical: destination(root)?,
+        })
+    }
+
+    /// [`page_path`] below this root.
+    pub fn page_path(&self, relative: &Path) -> std::io::Result<PathBuf> {
+        self.destination(relative)?;
+        Ok(self.root.join(relative))
+    }
+
+    /// The file `relative` reaches, with any missing descendants appended, refused when it
+    /// leaves the vault.
+    pub fn destination(&self, relative: &Path) -> std::io::Result<PathBuf> {
+        use std::path::Component;
+        if relative.as_os_str().is_empty()
+            || relative
+                .components()
+                .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            return Err(std::io::Error::other("page address must be vault-relative"));
+        }
+        let resolved = destination(&self.root.join(relative))?;
+        if !resolved.starts_with(&self.canonical) {
+            return Err(std::io::Error::other(format!(
+                "page address escapes vault: {}",
+                relative.display()
+            )));
+        }
+        Ok(resolved)
+    }
 }
 
 /// Whether a link at `relative` or at one of its ancestors names an entry whose destination is
@@ -54,23 +95,9 @@ pub fn canonical_page(root: &Path, relative: &Path) -> Result<PathBuf, VaultErro
 
 /// The canonical root and the address's destination beneath it.
 fn page_destination(root: &Path, relative: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
-    use std::path::Component;
-    if relative.as_os_str().is_empty()
-        || relative
-            .components()
-            .any(|c| !matches!(c, Component::Normal(_)))
-    {
-        return Err(std::io::Error::other("page address must be vault-relative"));
-    }
-    let canonical_root = destination(root)?;
-    let resolved = destination(&root.join(relative))?;
-    if !resolved.starts_with(&canonical_root) {
-        return Err(std::io::Error::other(format!(
-            "page address escapes vault: {}",
-            relative.display()
-        )));
-    }
-    Ok((canonical_root, resolved))
+    let root = VaultRoot::new(root)?;
+    let resolved = root.destination(relative)?;
+    Ok((root.canonical, resolved))
 }
 
 /// Page publication must not replace a symlink with a different directory entry.
@@ -257,7 +284,8 @@ impl PlannedAddressResolver {
 pub struct ExistingPageResolver {
     root: PathBuf,
     canonical_root: PathBuf,
-    exact: BTreeSet<PathBuf>,
+    /// Each known page's address and the file it reaches.
+    entries: BTreeMap<PathBuf, PathBuf>,
     canonical: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     cached: BTreeMap<PathBuf, Option<PathBuf>>,
 }
@@ -267,7 +295,7 @@ impl ExistingPageResolver {
         let mut resolver = Self {
             root: root.to_path_buf(),
             canonical_root: std::fs::canonicalize(root)?,
-            exact: BTreeSet::new(),
+            entries: BTreeMap::new(),
             canonical: BTreeMap::new(),
             cached: BTreeMap::new(),
         };
@@ -276,19 +304,42 @@ impl ExistingPageResolver {
             // not retain its exact address while silently omitting its identity.
             let canonical = std::fs::canonicalize(root.join(&path))
                 .map_err(|failure| page_read_failure(root, &path, failure))?;
-            resolver
-                .canonical
-                .entry(canonical)
-                .or_default()
-                .insert(path.clone());
-            resolver.exact.insert(path);
+            resolver.insert(path, canonical);
         }
         Ok(resolver)
     }
 
+    fn insert(&mut self, path: PathBuf, canonical: PathBuf) {
+        self.canonical
+            .entry(canonical.clone())
+            .or_default()
+            .insert(path.clone());
+        self.entries.insert(path, canonical);
+    }
+
+    /// The file the known page at `path` reaches.
+    pub fn entry(&self, path: &Path) -> Option<&Path> {
+        self.entries.get(path).map(PathBuf::as_path)
+    }
+
+    /// The known page at `path`'s owner, as `resolve_page_owner` answers it, from the file its
+    /// address reached when this resolver was built.
+    pub fn owner(&self, path: &Path) -> Result<PathBuf, VaultError> {
+        let entry = self.entry(path).ok_or_else(|| {
+            std::io::Error::other(format!("not a known page: {}", path.display()))
+        })?;
+        entry
+            .strip_prefix(&self.canonical_root)
+            .map(Path::to_path_buf)
+            .map_err(|_| {
+                std::io::Error::other(format!("page address escapes vault: {}", path.display()))
+                    .into()
+            })
+    }
+
     /// Return the known page's actual address, not the requested alias spelling.
     pub fn resolve(&mut self, path: &Path) -> Result<Option<PathBuf>, VaultError> {
-        if self.exact.contains(path) {
+        if self.entries.contains_key(path) {
             return Ok(Some(path.to_path_buf()));
         }
         if let Some(result) = self.cached.get(path) {

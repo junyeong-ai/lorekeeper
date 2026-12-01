@@ -169,6 +169,8 @@ fn scan_pages<T: std::ops::Deref<Target = str>>(
                     .is_some_and(|name| name.starts_with('.'))
         });
 
+    let vault = lk_vault::VaultRoot::new(root)
+        .map_err(|e| GraphError::Io(format!("invalid vault root {}: {e}", root.display())))?;
     let mut file_paths: Vec<PathBuf> = Vec::new();
     for entry in walker {
         read.check().map_err(GraphError::from)?;
@@ -180,9 +182,11 @@ fn scan_pages<T: std::ops::Deref<Target = str>>(
         if entry.depth() > 0
             && (entry.file_type().is_dir() || path.extension().is_some_and(|ext| ext == "md"))
         {
-            lk_vault::page_path(root, path.strip_prefix(root).unwrap_or(path)).map_err(|e| {
-                GraphError::Io(format!("invalid vault address {}: {e}", path.display()))
-            })?;
+            vault
+                .page_path(path.strip_prefix(root).unwrap_or(path))
+                .map_err(|e| {
+                    GraphError::Io(format!("invalid vault address {}: {e}", path.display()))
+                })?;
         }
         // `is_file` FOLLOWS the link, so a symlinked page is a page: it is readable at exactly
         // this address, and a link to it resolves in every editor. `follow_links` decides
@@ -532,6 +536,9 @@ fn extract_first_heading(body: &str) -> Option<String> {
 #[derive(Debug, Clone)]
 pub struct VaultExistence {
     exact_ids: HashMap<String, String>,
+    /// Each page's owner: the address of the file it reaches, shared by its symlink spellings
+    /// but not by distinct hard-link entries.
+    owners: HashMap<String, PathBuf>,
     archives: HashSet<String>,
     /// Requested alias -> actual scanned address, verified on this filesystem.
     aliases: HashMap<String, String>,
@@ -551,6 +558,10 @@ impl VaultExistence {
             exact_ids: pages
                 .iter()
                 .map(|page| (address(&page.path), page.id.clone()))
+                .collect(),
+            owners: pages
+                .iter()
+                .map(|page| (page.id.clone(), page.path.clone()))
                 .collect(),
             aliases: HashMap::new(),
             archives: HashSet::new(),
@@ -577,6 +588,10 @@ impl VaultExistence {
         let mut resolver =
             lk_vault::ExistingPageResolver::new(root, pages.iter().map(|page| page.path.clone()))
                 .map_err(GraphError::from)?;
+        for page in pages {
+            let owner = resolver.owner(&page.path).map_err(GraphError::from)?;
+            existence.owners.insert(page.id.clone(), owner);
+        }
         // Guide names are addresses, not slugs. A differently named scanned page
         // is reserved only when it actually reaches the configured guide file.
         let mut guide_files = HashSet::new();
@@ -594,9 +609,10 @@ impl VaultExistence {
         }
         if !guide_files.is_empty() {
             for page in pages {
-                let actual =
-                    lk_vault::canonical_page(root, &page.path).map_err(GraphError::from)?;
-                if guide_files.contains(&actual) {
+                if resolver
+                    .entry(&page.path)
+                    .is_some_and(|actual| guide_files.contains(actual))
+                {
                     existence.reserved.insert(page.id.clone());
                 }
             }
@@ -644,6 +660,11 @@ impl VaultExistence {
                 })
             })
             .collect();
+    }
+
+    /// The owner of the page `id`, from the file its address reached when this was built.
+    pub fn owner(&self, id: &str) -> Option<&Path> {
+        self.owners.get(id).map(PathBuf::as_path)
     }
 
     pub fn is_reserved(&self, id: &str) -> bool {
