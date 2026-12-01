@@ -11,6 +11,47 @@ pub fn page_path(root: &Path, relative: &Path) -> std::io::Result<PathBuf> {
     Ok(root.join(relative))
 }
 
+/// Whether a link at `relative` or at one of its ancestors names an entry whose destination is
+/// gone: the address then resolves nowhere, which is not the same as holding nothing.
+pub fn is_dangling(root: &Path, relative: &Path) -> bool {
+    relative
+        .ancestors()
+        .filter(|prefix| !prefix.as_os_str().is_empty())
+        .any(|prefix| {
+            let path = root.join(prefix);
+            std::fs::symlink_metadata(&path).is_ok_and(|entry| entry.file_type().is_symlink())
+                && std::fs::metadata(&path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+}
+
+/// What a failure to read the page at `relative` says of it: that a writer removed it, unless the
+/// address dangles, or the failure itself.
+pub fn page_read_failure(
+    root: &Path,
+    relative: &Path,
+    failure: impl Into<VaultError>,
+) -> VaultError {
+    match failure.into() {
+        VaultError::Io(failure)
+            if failure.kind() == std::io::ErrorKind::NotFound && !is_dangling(root, relative) =>
+        {
+            VaultError::PageRemoved(relative.to_path_buf())
+        }
+        failure => failure,
+    }
+}
+
+/// The file an existing page's address reaches.
+pub fn canonical_page(root: &Path, relative: &Path) -> Result<PathBuf, VaultError> {
+    page_path(root, relative)?
+        .canonicalize()
+        .map_err(|failure| {
+            let named = format!("{}: {failure}", relative.display());
+            page_read_failure(root, relative, std::io::Error::new(failure.kind(), named))
+        })
+}
+
 /// The canonical root and the address's destination beneath it.
 fn page_destination(root: &Path, relative: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
     use std::path::Component;
@@ -233,7 +274,8 @@ impl ExistingPageResolver {
         for path in paths {
             // A page disappearing after enumeration invalidates this scan. Do
             // not retain its exact address while silently omitting its identity.
-            let canonical = std::fs::canonicalize(root.join(&path))?;
+            let canonical = std::fs::canonicalize(root.join(&path))
+                .map_err(|failure| page_read_failure(root, &path, failure))?;
             resolver
                 .canonical
                 .entry(canonical)

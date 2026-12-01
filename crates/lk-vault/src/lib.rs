@@ -36,8 +36,8 @@ mod writer;
 pub use lk_core::frontmatter::{Frontmatter, VaultPage, parse_page};
 
 pub use self::address::{
-    ExistingEntryResolver, ExistingPageResolver, find_page_owner, page_path, resolve_page_owner,
-    same_existing_entry, writable_page_path,
+    ExistingEntryResolver, ExistingPageResolver, canonical_page, find_page_owner, is_dangling,
+    page_path, page_read_failure, resolve_page_owner, same_existing_entry, writable_page_path,
 };
 pub use self::body_search::{
     BodyContextLine, BodySearchHit, BodySearchOptions, BodySearchResult, search_body,
@@ -172,6 +172,9 @@ pub enum VaultError {
     /// originals that are missing are I/O failures, never this.
     #[error("RSS citation origin changed after the citation was derived: {0}")]
     RssOriginChanged(String),
+    /// A page a writer removed after it was enumerated or named.
+    #[error("page is no longer in the vault: {}", .0.display())]
+    PageRemoved(std::path::PathBuf),
     #[error("original: {0}")]
     Original(String),
     #[error("search index: {0}")]

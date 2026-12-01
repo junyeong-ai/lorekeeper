@@ -212,7 +212,7 @@ paths:
   lost sealed roster are `RetainedWorkInvalid`, while an observation recorded again after
   its seal is `EvidenceScopeChanged`; a result invalid in itself is `InvalidProposal`), a `TaskNotCurrent` whose status means its inputs moved on
   (`TaskStatus::is_input_change`; an unreadable or unresolvable target is a fault), the audit drift variants of
-  `GraphError`, `VaultError::{MutationConflict, RssOriginChanged}`. Such a failure records
+  `GraphError`, `VaultError::{MutationConflict, PageRemoved, RssOriginChanged}`. Such a failure records
   its failed stage and ends the batch with unfinished work retained (`halt_kind:
   inputs-changed`, campaign stop `inputs-changed`) without pausing; the next run plans
   from the current vault. A later fault in the same job still pauses it: after a drift

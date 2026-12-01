@@ -317,15 +317,13 @@ impl InputReadiness {
                 .ok_or_else(|| miette::miette!("synthesis input has no citations"))?,
         )
         .map_err(|error| miette::miette!("synthesis citations: {error}"))?;
-        let target = lk_vault::page_path(root, Path::new(&task.target.vault_path))
-            .and_then(|path| path.canonicalize())
-            .map_err(|error| miette::miette!("synthesis target: {error}"))?;
+        let target = lk_vault::canonical_page(root, Path::new(&task.target.vault_path))
+            .map_err(crate::commands::typed_error)?;
         let mut reasons = BTreeSet::new();
         for citation in citations {
             self.read.check().into_diagnostic()?;
-            let owner = lk_vault::page_path(root, Path::new(&citation.path))
-                .and_then(|path| path.canonicalize())
-                .map_err(|error| miette::miette!("{}: {error}", citation.path))?;
+            let owner = lk_vault::canonical_page(root, Path::new(&citation.path))
+                .map_err(crate::commands::typed_error)?;
             if owner != target {
                 reasons.extend(self.page(root, &citation.path)?);
             }

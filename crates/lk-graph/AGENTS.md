@@ -15,8 +15,10 @@ and CLI discovery, not a second graph authority.
 - Keep three views distinct: scanned existence, configured link sources, and
   analysis pages. Excluded pages can still resolve and be repointed. Scope prefixes
   are folded consistently; do not let an analysis filter hide broken source links.
-- A failed content read retains its address and an explicit `PageReadError`, never
-  an empty-success interpretation. Require readable inputs for each claim: topology
+- A page removed beneath or after its scan invalidates it (`VaultError::PageRemoved`): a write
+  derived without that page would miss what it holds once it is back. A page that is there and
+  cannot be read retains its address and an explicit `PageReadError`, never an empty-success
+  interpretation. Require readable inputs for each claim: topology
   uses analysis pages, checked links use their source scope, and orphan exemptions
   use incoming links from all scanned nonreserved pages. Lint includes that full
   orphan observation. Filename-only normalization previews need no content verdict.

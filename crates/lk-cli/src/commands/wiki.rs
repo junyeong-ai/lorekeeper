@@ -1324,7 +1324,8 @@ pub async fn run_refresh_with_wait(
     ) {
         Ok(snapshot) => snapshot,
         Err(error)
-            if matches!(error, lk_vault::VaultError::CitationCapture(_))
+            if super::drift::is_vault_drift(&error)
+                || matches!(error, lk_vault::VaultError::CitationCapture(_))
                 || error.is_search_index_busy() =>
         {
             drop(session);
@@ -1340,7 +1341,7 @@ pub async fn run_refresh_with_wait(
         Ok(()) => {}
         // The entry guide was edited after the plan read it: the edit stays, and a later
         // refresh replaces the guide against its current bytes.
-        Err(error @ lk_vault::VaultError::MutationConflict(_)) => {
+        Err(error) if super::drift::is_vault_drift(&error) => {
             eprintln!("Error: refresh navigation entry: {error}");
             std::process::exit(REFRESH_CAPTURE_CHANGED_EXIT);
         }

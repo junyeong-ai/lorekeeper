@@ -6824,9 +6824,9 @@ mod native {
                     .read_control()
                     .check()
                     .map_err(typed_error)?;
-                let owner = lk_vault::page_path(session.root(), Path::new(&task.target.vault_path))
-                    .and_then(|path| path.canonicalize())
-                    .map_err(|error| miette::miette!("queue target: {error}"))?;
+                let owner =
+                    lk_vault::canonical_page(session.root(), Path::new(&task.target.vault_path))
+                        .map_err(typed_error)?;
                 owners.entry(owner).or_insert(task);
             }
             let mut readiness = owners

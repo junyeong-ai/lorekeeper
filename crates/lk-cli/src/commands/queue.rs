@@ -173,17 +173,7 @@ pub enum TaskStatus {
 /// when a link at the address or at one of its ancestors still names an entry whose
 /// destination is gone.
 fn missing_or_dangling(root: &Path, target: &Path) -> TaskStatus {
-    let dangling = |prefix: &Path| {
-        let path = root.join(prefix);
-        std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink())
-            && std::fs::metadata(&path)
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-    };
-    if target
-        .ancestors()
-        .filter(|prefix| !prefix.as_os_str().is_empty())
-        .any(dangling)
-    {
+    if lk_vault::is_dangling(root, target) {
         TaskStatus::InvalidTarget
     } else {
         TaskStatus::MissingTarget

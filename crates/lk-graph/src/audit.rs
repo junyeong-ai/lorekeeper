@@ -274,8 +274,7 @@ fn record_discovery_guarded(
     let mut queries = request.queries;
     queries.sort();
     queries.dedup();
-    let path = lk_vault::page_path(root, Path::new(&request.path)).map_err(error)?;
-    let raw = read.read_to_string(&path).map_err(GraphError::from)?;
+    let raw = read_subject(root, &request.path, read)?;
     let revision = source_revision(&lk_vault::parse_page(&raw).map_err(error)?);
     // A subject a writer edited after its discovery was requested is that subject's drift.
     if file_revision(&raw) != request.file_revision
@@ -2378,6 +2377,26 @@ fn inputs_controlled(
     )
 }
 
+/// The subject at `path`, which the scan holds.
+fn read_subject(
+    root: &Path,
+    path: &str,
+    read: &lk_vault::ReadControl,
+) -> Result<String, GraphError> {
+    match lk_vault::page_path(root, Path::new(path))
+        .map_err(lk_vault::VaultError::Io)
+        .and_then(|full| read.read_to_string(&full))
+    {
+        Ok(raw) => Ok(raw),
+        Err(lk_vault::VaultError::Io(failure))
+            if failure.kind() == std::io::ErrorKind::NotFound =>
+        {
+            Err(GraphError::AuditSubjectRemoved(path.to_owned()))
+        }
+        Err(failure) => Err(failure.into()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn inputs_from_evidence(
     root: &Path,
@@ -2426,18 +2445,7 @@ fn inputs_from_evidence(
         let kind = kinds[&page.path];
         read.check().map_err(GraphError::from)?;
         let subject = page.path.to_string_lossy().into_owned();
-        let raw = match lk_vault::page_path(root, &page.path)
-            .map_err(lk_vault::VaultError::Io)
-            .and_then(|path| read.read_to_string(&path))
-        {
-            Ok(raw) => raw,
-            Err(lk_vault::VaultError::Io(failure))
-                if failure.kind() == std::io::ErrorKind::NotFound =>
-            {
-                return Err(GraphError::AuditSubjectRemoved(subject));
-            }
-            Err(failure) => return Err(failure.into()),
-        };
+        let raw = read_subject(root, &subject, read)?;
         let parsed = lk_vault::parse_page(&raw).map_err(error)?;
         let revision = source_revision(&parsed);
         if page.revision.as_deref() != Some(&revision) {
@@ -5821,6 +5829,7 @@ mod tests {
                 plan_selected(root.path(), &dirs, *ALL, pages, 1, &[path.into()], u64::MAX)
             };
             let planned = select(&scan(root.path())).unwrap().candidates;
+            let stale = scan(root.path());
             write_over();
             let pages = scan(root.path());
             let session = MutationSession::acquire(root.path()).unwrap();
@@ -5833,20 +5842,27 @@ mod tests {
             )
             .unwrap();
             assert!(synthesis.candidates.is_empty() && synthesis.unavailable.contains_key(path));
+            let discover = |pages: &[ScannedPage]| {
+                let request = AuditDiscoveryRequest {
+                    path: path.into(),
+                    file_revision: planned[0].file_revision.clone(),
+                    queries: vec![lk_vault::DiscoveryQuery {
+                        query: "scoped claim".into(),
+                        phrase: true,
+                        spacing: false,
+                    }],
+                };
+                record_discovery(&session, &dirs, pages, request).err()
+            };
+            if !absolute.exists() {
+                assert!(
+                    matches!(discover(&stale), Some(GraphError::AuditSubjectRemoved(removed)) if removed == path)
+                );
+            }
             for failure in [
                 resolve_batch_subjects(root.path(), &dirs, &pages, &planned, &workflow).err(),
                 select(&pages).err(),
-                record_discovery(
-                    &session,
-                    &dirs,
-                    &pages,
-                    AuditDiscoveryRequest {
-                        path: path.into(),
-                        file_revision: planned[0].file_revision.clone(),
-                        queries: Vec::new(),
-                    },
-                )
-                .err(),
+                discover(&pages),
                 record(
                     &session,
                     &dirs,

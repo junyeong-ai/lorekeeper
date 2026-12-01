@@ -34,12 +34,6 @@ impl FailureKind {
 /// configuration or root drift are not drift.
 pub(crate) fn is_input_drift(error: &miette::Report) -> bool {
     use lk_graph::GraphError;
-    let vault_drift = |error: &lk_vault::VaultError| {
-        matches!(
-            error,
-            lk_vault::VaultError::MutationConflict(_) | lk_vault::VaultError::RssOriginChanged(_)
-        )
-    };
     if let Some(rejection) =
         error.downcast_ref::<crate::commands::queue::application::PublicationRejection>()
     {
@@ -53,7 +47,7 @@ pub(crate) fn is_input_drift(error: &miette::Report) -> bool {
             .is_some_and(crate::commands::queue::TaskNotCurrent::is_input_change)
         || error
             .downcast_ref::<lk_vault::VaultError>()
-            .is_some_and(vault_drift)
+            .is_some_and(is_vault_drift)
         || error
             .downcast_ref::<GraphError>()
             .is_some_and(|error| match error {
@@ -61,9 +55,19 @@ pub(crate) fn is_input_drift(error: &miette::Report) -> bool {
                 | GraphError::AuditScreeningChanged
                 | GraphError::AuditSubjectRemoved(_)
                 | GraphError::AuditSubjectInputChanged { .. } => true,
-                GraphError::Vault(error) => vault_drift(error),
+                GraphError::Vault(error) => is_vault_drift(error),
                 _ => false,
             })
+}
+
+/// [`is_input_drift`] for a vault read or publication.
+pub(crate) fn is_vault_drift(error: &lk_vault::VaultError) -> bool {
+    matches!(
+        error,
+        lk_vault::VaultError::MutationConflict(_)
+            | lk_vault::VaultError::PageRemoved(_)
+            | lk_vault::VaultError::RssOriginChanged(_)
+    )
 }
 
 /// The environment variable naming the report a native run created for one child command.
@@ -173,6 +177,9 @@ mod tests {
             crate::commands::typed_error(GraphError::AuditInputChanged(path())),
             crate::commands::typed_error(GraphError::AuditScreeningChanged),
             crate::commands::typed_error(GraphError::AuditSubjectRemoved(path())),
+            crate::commands::typed_error(GraphError::Vault(lk_vault::VaultError::PageRemoved(
+                path().into(),
+            ))),
             crate::commands::typed_error(GraphError::AuditSubjectInputChanged {
                 subject: path(),
                 input: path(),

@@ -1436,7 +1436,7 @@ fn load_synthesis_input_controlled(
     read: &lk_vault::ReadControl,
 ) -> miette::Result<lk_graph::audit::AuditCandidate> {
     let pages = lk_graph::scan::scan_vault_controlled(root, config.graph.scope.follow_links, read)
-        .into_diagnostic()?;
+        .map_err(subject_error)?;
     let mut inputs = lk_graph::audit::load_synthesis_inputs_controlled(
         root,
         &config.vault.dirs,
@@ -1464,7 +1464,7 @@ fn load_audit_candidate_controlled(
     read: &lk_vault::ReadControl,
 ) -> miette::Result<lk_graph::audit::AuditCandidate> {
     let pages = lk_graph::scan::scan_vault_controlled(root, config.graph.scope.follow_links, read)
-        .into_diagnostic()?;
+        .map_err(subject_error)?;
     let plan = lk_graph::audit::plan_selected_controlled(
         root,
         &config.vault.dirs,

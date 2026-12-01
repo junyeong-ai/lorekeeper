@@ -127,6 +127,23 @@ pub fn scan_vault_controlled(
     Ok(scan_pages(root, follow_links, read, |path| read.read_to_string(path))?.pages)
 }
 
+/// A walk's failure: an entry a writer removed while the vault was enumerated, or a traversal that
+/// cannot be completed.
+fn walk_failure(root: &Path, failure: &walkdir::Error) -> GraphError {
+    let removed = failure
+        .path()
+        .and_then(|path| path.strip_prefix(root).ok())
+        .filter(|relative| !relative.as_os_str().is_empty())
+        .zip(failure.io_error())
+        .map(|(relative, error)| {
+            lk_vault::page_read_failure(root, relative, std::io::Error::from(error.kind()))
+        });
+    match removed {
+        Some(removed @ lk_vault::VaultError::PageRemoved(_)) => GraphError::from(removed),
+        _ => GraphError::Io(format!("incomplete vault traversal: {failure}")),
+    }
+}
+
 fn scan_pages<T: std::ops::Deref<Target = str>>(
     root: &Path,
     follow_links: bool,
@@ -157,7 +174,7 @@ fn scan_pages<T: std::ops::Deref<Target = str>>(
         read.check().map_err(GraphError::from)?;
         let entry = match entry {
             Ok(e) => e,
-            Err(e) => return Err(GraphError::Io(format!("incomplete vault traversal: {e}"))),
+            Err(e) => return Err(walk_failure(root, &e)),
         };
         let path = entry.path();
         if entry.depth() > 0
@@ -197,26 +214,34 @@ fn scan_pages<T: std::ops::Deref<Target = str>>(
                     Some(lk_core::concept::file_revision(&raw)),
                 ),
                 Err(lk_vault::VaultError::Cancelled) => return Err(GraphError::Cancelled),
-                Err(lk_vault::VaultError::Io(error)) => (
-                    ScannedPage {
-                        read_error: Some(PageReadError {
-                            kind: error.kind(),
-                            message: error.to_string(),
-                        }),
-                        rss_evidence: false,
-                        revision: None,
-                        id: page_id(rel),
-                        path: rel.to_path_buf(),
-                        format: None,
-                        title: path
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("untitled")
-                            .to_owned(),
-                        outgoing: Vec::new(),
-                    },
-                    None,
-                ),
+                Err(lk_vault::VaultError::Io(error)) => {
+                    // A page removed since it was enumerated invalidates this scan: a write derived
+                    // without it would miss what it holds once it is back.
+                    let error = match lk_vault::page_read_failure(root, rel, error) {
+                        lk_vault::VaultError::Io(error) => error,
+                        removed => return Err(GraphError::from(removed)),
+                    };
+                    (
+                        ScannedPage {
+                            read_error: Some(PageReadError {
+                                kind: error.kind(),
+                                message: error.to_string(),
+                            }),
+                            rss_evidence: false,
+                            revision: None,
+                            id: page_id(rel),
+                            path: rel.to_path_buf(),
+                            format: None,
+                            title: path
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("untitled")
+                                .to_owned(),
+                            outgoing: Vec::new(),
+                        },
+                        None,
+                    )
+                }
                 Err(error) => return Err(GraphError::from(error)),
             };
             Ok((page, (rel.to_path_buf(), revision)))
@@ -551,7 +576,7 @@ impl VaultExistence {
         let mut existence = Self::build(pages, dirs);
         let mut resolver =
             lk_vault::ExistingPageResolver::new(root, pages.iter().map(|page| page.path.clone()))
-                .map_err(|error| GraphError::Io(error.to_string()))?;
+                .map_err(GraphError::from)?;
         // Guide names are addresses, not slugs. A differently named scanned page
         // is reserved only when it actually reaches the configured guide file.
         let mut guide_files = HashSet::new();
@@ -569,10 +594,8 @@ impl VaultExistence {
         }
         if !guide_files.is_empty() {
             for page in pages {
-                let actual = root
-                    .join(&page.path)
-                    .canonicalize()
-                    .map_err(|error| GraphError::Io(error.to_string()))?;
+                let actual =
+                    lk_vault::canonical_page(root, &page.path).map_err(GraphError::from)?;
                 if guide_files.contains(&actual) {
                     existence.reserved.insert(page.id.clone());
                 }
@@ -1684,5 +1707,47 @@ mod tests {
             collisions[0].paths,
             vec!["wiki/documents/A B.md", "wiki/documents/a-b.md"]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_page_removed_beneath_a_scan_invalidates_it_and_a_dangling_address_stays_a_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let concepts = root.path().join("wiki/concepts");
+        std::fs::create_dir_all(&concepts).unwrap();
+        for name in ["kept.md", "removed.md"] {
+            std::fs::write(concepts.join(name), "---\ntype: concept\n---\nA claim.\n").unwrap();
+        }
+        let removed = |failure: GraphError, page: &str| {
+            assert!(
+                matches!(
+                    &failure,
+                    GraphError::Vault(lk_vault::VaultError::PageRemoved(removed))
+                        if removed == Path::new(page)
+                ),
+                "{failure}"
+            );
+        };
+        let read = lk_vault::ReadControl::default();
+        let pages = scan_vault(root.path(), false).unwrap();
+        let scanned = scan_pages(root.path(), false, &read, |page| {
+            let _ = std::fs::remove_file(concepts.join("removed.md"));
+            read.read_to_string(page)
+        });
+        removed(scanned.err().unwrap(), "wiki/concepts/removed.md");
+        let existence = VaultExistence::build_at(root.path(), &pages, &VaultDirs::default());
+        removed(existence.err().unwrap(), "wiki/concepts/removed.md");
+        // Enumerated after its directory was listed, and beneath a link whose destination left.
+        let walked = |name: &str| {
+            let failure = WalkDir::new(concepts.join(name))
+                .into_iter()
+                .next()
+                .unwrap()
+                .unwrap_err();
+            walk_failure(root.path(), &failure)
+        };
+        removed(walked("removed.md"), "wiki/concepts/removed.md");
+        std::os::unix::fs::symlink(root.path().join("gone"), concepts.join("alias")).unwrap();
+        assert!(matches!(walked("alias/page.md"), GraphError::Io(_)));
     }
 }
