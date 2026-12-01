@@ -968,6 +968,9 @@ mod native {
         mutation_access: MutationAccessMetrics,
         queue_application: QueueApplicationMetrics,
         audit: Option<Vec<lk_graph::audit::AuditCompletion>>,
+        /// The run's audit is not admitted: no semantic host is configured.
+        #[serde(skip)]
+        audit_skipped: bool,
         audit_progress: Option<AuditProgress>,
         audit_blocked: Vec<lk_graph::audit::AuditBlockedInput>,
         audit_blocked_count: usize,
@@ -1018,6 +1021,7 @@ mod native {
                 mutation_access: MutationAccessMetrics::default(),
                 queue_application: QueueApplicationMetrics::default(),
                 audit: None,
+                audit_skipped: false,
                 audit_progress: None,
                 audit_blocked: Vec::new(),
                 audit_blocked_count: 0,
@@ -1134,6 +1138,9 @@ mod native {
                 } else {
                     CampaignStop::Deferred
                 }
+            } else if self.audit_skipped {
+                // No later batch audits either.
+                CampaignStop::NoProgress
             } else if self.audit.as_ref().is_some_and(Vec::is_empty)
                 && self
                     .audit_progress
@@ -9076,6 +9083,7 @@ mod native {
             if self.config.invokes_semantic_hosts() {
                 while self.audit().await {}
             } else {
+                self.result.audit_skipped = true;
                 self.record(
                     "audit",
                     StageState::Skipped,

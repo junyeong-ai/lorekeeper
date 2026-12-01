@@ -450,6 +450,7 @@ fn a_scheduled_knowledge_run_without_semantic_hosts_skips_its_audit_without_paus
     .unwrap();
     let report = run(&fixture, "knowledge", false);
     assert_eq!(calls(&report), 0, "{report}");
+    assert_eq!(report["stop_reason"], "no-progress", "{report}");
     let run = &report["runs"][0];
     assert_eq!(run["halted"], false, "{report}");
     let audit = run["stages"]
