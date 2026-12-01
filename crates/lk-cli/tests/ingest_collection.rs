@@ -179,9 +179,11 @@ fn assert_config_drift_while_waiting(filtered: bool) {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    std::fs::write(
+    // Replaced whole, so the waiting child reads either configuration, never a truncated one.
+    lk_core::fs::write_atomic(
         &config,
-        format!("{original}ingest: {{source_timeout_seconds: 90}}\n"),
+        format!("{original}ingest: {{source_timeout_seconds: 90}}\n").as_bytes(),
+        None,
     )
     .unwrap();
     drop(held);

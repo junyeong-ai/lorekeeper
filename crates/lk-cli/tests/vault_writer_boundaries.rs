@@ -209,9 +209,11 @@ fn maintenance_retires_unconfigured_intent_only_under_the_configuration_it_read(
         assert!(child.try_wait().unwrap().is_none());
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    std::fs::write(
+    // Replaced whole, so the running job reads either configuration, never a truncated one.
+    lk_core::fs::write_atomic(
         &config,
-        format!("{base}  mail: {{type: gmail, params: {{include_queries: ['from:test@example.invalid']}}}}\n"),
+        format!("{base}  mail: {{type: gmail, params: {{include_queries: ['from:test@example.invalid']}}}}\n").as_bytes(),
+        None,
     )
     .unwrap();
     drop(plane);
