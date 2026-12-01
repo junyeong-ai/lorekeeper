@@ -3347,7 +3347,7 @@ pub(super) struct InspectionReply {
 #[cfg(unix)]
 pub(super) enum InspectionRecordOutcome {
     InvocationFailed(String),
-    Recorded(state::WorkProgress),
+    Recorded,
     /// Another writer recorded a valid observation of this exact request first. It is kept, and
     /// the reply adds nothing.
     Answered,
@@ -3650,8 +3650,7 @@ fn record_prepared_inspections(
                                 session
                                     .apply(mutation)
                                     .map_err(crate::commands::typed_error)?;
-                                work.progress(root, &prepared.resources)
-                                    .map(InspectionRecordOutcome::Recorded)
+                                Ok(InspectionRecordOutcome::Recorded)
                             }
                             state::ObservationRecordPlan::Rejected {
                                 mut mutation,

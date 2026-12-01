@@ -352,8 +352,7 @@ paths:
   prepared again; and before its reply is recorded, whatever the host answered or how it failed.
   A valid observation of exactly that request recorded first is kept and the reply adds nothing
   (`already-complete`); a node or input that moved on is changed input as above. A hold placed
-  during a call that then fails stands as it is. Recording one node never depends on how many
-  the Work completes, which another writer's amendment lowers. A bounded audit reply whose
+  during a call that then fails stands as it is. A bounded audit reply whose
   Work's inputs changed replans its subject through the bounded route (`audit_wave_replans`), spending that subject's slot once; the route
   takes that replan before its call budget can end the batch, and the replan it takes charges
   every wave replan still pending before its own discovery or screening can end the batch, so

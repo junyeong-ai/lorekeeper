@@ -186,51 +186,6 @@ fn a_reduction_whose_child_is_amended_during_its_call_is_prepared_again() {
     );
 }
 
-/// The writer amends an observation beneath a reduction already made, which is stale again when
-/// the call's own reduction is recorded: the Work completes no more nodes than before the call.
-#[test]
-fn an_observation_is_recorded_though_another_writer_left_as_few_nodes_complete() {
-    let calls =
-        "[json.loads(line) for line in (root/'bounded-calls.jsonl').read_text().splitlines()]";
-    let behavior = during_call(
-        &format!(
-            "{REDUCE} and any(call['kind']=='reduce' for call in {calls} if call['action']=='inspect')"
-        ),
-        &format!("next(call['node_id'] for call in {calls} if call.get('kind')=='inspect')"),
-        "pass",
-    );
-    let fixture = reducing_audit_fixture("codex", 64, &behavior);
-    let page = fixture.root().join("vault/wiki/concepts/large.md");
-    let body = std::fs::read_to_string(&page).unwrap()
-        + &"\nEvidence clause with Unicode 한🙂 remains source scoped.\n".repeat(700);
-    std::fs::write(page, body).unwrap();
-    record_discovery(&fixture, "wiki/concepts/large.md");
-    // Every frontier's assessment fails, so the Work goes on reducing.
-    std::fs::write(fixture.root().join("audit-response-mode"), "exit").unwrap();
-    install(&fixture, "writer", OBSERVE);
-    let (_, report) = fixture.run("knowledge");
-    assert_eq!(
-        written(&fixture, "earlier reduction").1,
-        "Recorded by another writer."
-    );
-    assert_unhalted(&report, "earlier reduction");
-    let reductions = bounded_calls(&fixture)
-        .into_iter()
-        .filter(|call| call["kind"] == "reduce")
-        .collect::<Vec<_>>();
-    let node = |call: &serde_json::Value| {
-        format!(
-            ".lorekeeper/work/{}/nodes/{}.json",
-            call["work_id"].as_str().unwrap(),
-            call["node_id"].as_str().unwrap()
-        )
-    };
-    assert!(
-        stored(&fixture, &node(&reductions[1])).contains("Fixture observation"),
-        "the reduction its call made is recorded: {report}"
-    );
-}
-
 /// The recorded observation is the one a released probe holds: its turn passes on, as for any
 /// hold that settled without its call.
 #[test]

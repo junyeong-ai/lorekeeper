@@ -3251,11 +3251,7 @@ mod native {
                         Some(format!("{node}: retained native refinement request and added {added_nodes} observation nodes; no observation recorded")));
                     ObservationStep::Refined
                 }
-                Ok(InspectionRecordOutcome::Recorded(progress)) => {
-                    if progress.ready.iter().any(|ready| ready == node) {
-                        self.failure("bounded work receipt", miette::miette!("worker exited without completing its selected node; unfinished work retained"));
-                        return ObservationStep::Failed;
-                    }
+                Ok(InspectionRecordOutcome::Recorded) => {
                     metrics.outcome = WorkOutcome::Recorded;
                     self.record(
                         "bounded work receipt",
@@ -3293,7 +3289,7 @@ mod native {
                             metrics.outcome = WorkOutcome::Rejected;
                             ("bounded observation evidence", reason)
                         }
-                        InspectionRecordOutcome::Recorded(_)
+                        InspectionRecordOutcome::Recorded
                         | InspectionRecordOutcome::Answered
                         | InspectionRecordOutcome::InvocationFailed(_)
                         | InspectionRecordOutcome::Refined { .. } => unreachable!(),
