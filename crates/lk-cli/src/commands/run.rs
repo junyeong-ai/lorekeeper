@@ -138,6 +138,8 @@ mod native {
         Refined,
         Staged,
         Restaged,
+        /// What the step would record already stands: no call was needed, or another writer
+        /// settled the request while its host ran and its result is kept.
         AlreadyComplete,
         /// The reply was unusable for its request and was not adopted.
         Rejected,
@@ -3506,6 +3508,41 @@ mod native {
             }
         }
 
+        /// Whether every request of a queue read wave may still be sent, evidence and screening
+        /// alike.
+        fn is_wave_ready(
+            &mut self,
+            session: &lk_vault::MutationSession,
+            turns: &[(String, QueueReadTurn)],
+        ) -> Option<bool> {
+            let evidence = turns.iter().filter_map(|(_, turn)| match turn {
+                QueueReadTurn::Evidence(turn) => Some((turn.work_id.as_str(), &turn.request)),
+                QueueReadTurn::Screening(_) => None,
+            });
+            if !self.are_requests_ready(session, evidence)? {
+                return Some(false);
+            }
+            for (_, turn) in turns {
+                let QueueReadTurn::Screening(turn) = turn else {
+                    continue;
+                };
+                match crate::commands::work::is_screening_ready(
+                    session,
+                    &turn.task_id,
+                    &turn.request,
+                    self.supervisor.read_control(),
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => return Some(false),
+                    Err(error) => {
+                        self.failure("call admission", error);
+                        return None;
+                    }
+                }
+            }
+            Some(true)
+        }
+
         /// Reserves the pending single turn's call and then its place, a queue turn or an audit
         /// subject. Preparing the host and waiting for the claim let another writer in, so the
         /// request is judged again under the claim that reserves the call: whether it still
@@ -4570,7 +4607,7 @@ mod native {
                     self.queue_replan = QueueReplan::Invalidate;
                     WorkStep::Replan
                 }
-                Err(error) if is_semantic_context_changed(&error) => {
+                Err(error) if is_work_input_changed(&error) => {
                     metrics.outcome = WorkOutcome::InputsChanged;
                     if metrics.stages == [ExecutionStage::Audit] {
                         self.record(
@@ -4991,6 +5028,11 @@ mod native {
                         "complete section request needs {request_bytes} bytes, above max_input_bytes {max_input_bytes}; retained for explicit capacity adjustment"
                     ));
                 }
+                Err(error) if is_work_input_changed(&error) => {
+                    metrics.outcome = WorkOutcome::InputsChanged;
+                    self.record_work_step(metrics);
+                    return self.finalization_inputs_changed("whole-section inputs changed", error);
+                }
                 Err(error) => {
                     self.record_work_step(metrics);
                     self.failure("whole-section preparation", error);
@@ -5135,6 +5177,10 @@ mod native {
                     );
                     WorkStep::Staged
                 }
+                Err(error) if is_work_input_changed(&error) => {
+                    metrics.outcome = WorkOutcome::InputsChanged;
+                    self.finalization_inputs_changed("whole-section inputs changed", error)
+                }
                 Err(error) => {
                     self.failure("whole-section publication", error);
                     WorkStep::Failed
@@ -5266,7 +5312,7 @@ mod native {
                         WorkStep::Staged
                     }
                 },
-                Err(error) if is_semantic_context_changed(&error) => {
+                Err(error) if is_work_input_changed(&error) => {
                     metrics.outcome = WorkOutcome::InputsChanged;
                     self.finalization_inputs_changed("bounded section inputs changed", error)
                 }
@@ -6039,14 +6085,10 @@ mod native {
                 let passed = turns
                     .iter_mut()
                     .any(|(_, turn)| self.passes_probe_turn(turn.metrics_mut()));
-                let pending = turns.iter().filter_map(|(_, turn)| match turn {
-                    QueueReadTurn::Evidence(turn) => Some((turn.work_id.as_str(), &turn.request)),
-                    QueueReadTurn::Screening(_) => None,
-                });
                 let ready = if passed {
                     Some(false)
                 } else {
-                    self.are_requests_ready(&session, pending)
+                    self.is_wave_ready(&session, &turns)
                 };
                 if ready != Some(true) {
                     if ready.is_some() && !passed {
@@ -6434,6 +6476,18 @@ mod native {
                                         Some(reason),
                                     );
                                 }
+                                Ok(crate::commands::work::ScreeningRecordOutcome::Answered) => {
+                                    step.outcome = WorkOutcome::AlreadyComplete;
+                                    usable = true;
+                                    self.discard_screening_preparation(
+                                        "another writer's candidate decisions are kept",
+                                    );
+                                }
+                                Err(error) if is_work_input_changed(&error) => {
+                                    step.outcome = WorkOutcome::InputsChanged;
+                                    usable = true;
+                                    self.discard_screening_preparation(&error.to_string());
+                                }
                                 Ok(crate::commands::work::ScreeningRecordOutcome::Recorded(
                                     recorded,
                                 )) => {
@@ -6474,6 +6528,19 @@ mod native {
             }
             accepted && (usable || failed || unstarted)
         }
+
+        /// Plans the queue again after another writer settled a screening request while its host
+        /// ran.
+        fn discard_screening_preparation(&mut self, detail: &str) {
+            self.queue_replan = QueueReplan::Invalidate;
+            self.queue_admitted.clear();
+            self.record(
+                "candidate screening inputs changed",
+                StageState::Skipped,
+                Some(detail.into()),
+            );
+        }
+
         async fn record_screening_batch(
             &mut self,
             replies: &[ScreeningReply],
@@ -9262,10 +9329,18 @@ mod native {
                                 Vec<lk_graph::audit::AuditCandidate>,
                             >::new();
                             for (original, candidate) in pending.into_iter().zip(current) {
+                                if audit::is_settled(&candidate) {
+                                    self.record_settled_audit_subject(candidate.path);
+                                    continue;
+                                }
                                 current_originals
                                     .entry(candidate.path)
                                     .or_default()
                                     .push(original);
+                            }
+                            if current_originals.is_empty() {
+                                jobs.clear();
+                                continue;
                             }
                             let paths = current_originals.keys().cloned().collect::<Vec<_>>();
                             let Some(fresh) = self.replan_audit(&paths).await else {

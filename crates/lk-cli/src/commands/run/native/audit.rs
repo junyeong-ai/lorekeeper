@@ -63,6 +63,12 @@ impl Runner<'_> {
         }
     }
 
+    /// Records that a writer assessed a selected subject's current input, which leaves the batch
+    /// with that assessment kept.
+    pub(super) fn record_settled_audit_subject(&mut self, path: String) {
+        self.record("audit subject settled", StageState::Skipped, Some(path));
+    }
+
     pub(super) async fn whole_audit(&mut self, batch: &[lk_graph::audit::AuditCandidate]) {
         use crate::commands::work::AuditRoute;
         use crate::commands::work::audit::{capture_controlled, whole_request};
@@ -493,8 +499,9 @@ impl Runner<'_> {
                         let mut held = Vec::new();
                         for (position, candidate) in kept.into_iter().zip(fresh) {
                             let subject = &subjects[position];
-                            // Reopened screening is changed input: it is prepared afresh.
-                            if screening_reopened(&candidate) {
+                            // Reopened screening is changed input: it is prepared afresh. A
+                            // subject a writer assessed meanwhile is settled.
+                            if screening_reopened(&candidate) || is_settled(&candidate) {
                                 continue;
                             }
                             let current = match capture_controlled(
@@ -626,6 +633,14 @@ impl Runner<'_> {
                 let judgment = judgments[position]
                     .take()
                     .expect("one judgment per subject");
+                // A writer assessed the subject while the host ran: its assessment is kept.
+                if is_settled(&candidate) {
+                    for index in indices {
+                        pending.remove(index);
+                    }
+                    self.record_settled_audit_subject(candidate.path);
+                    continue;
+                }
                 // A candidate edited while the host ran reopens screening: the judgment then
                 // answers reads that changed, like any other changed input.
                 let fresh = if screening_reopened(&candidate) {
@@ -846,6 +861,12 @@ impl Runner<'_> {
             self.result.audit = Some(Vec::new());
         }
     }
+}
+
+/// Whether the subject's current input is assessed, so that no audit route sends it (`audit_plan`
+/// selects only subjects that are due).
+pub(super) fn is_settled(candidate: &lk_graph::audit::AuditCandidate) -> bool {
+    candidate.reason == lk_graph::audit::AuditReason::Current
 }
 
 /// Whether a candidate's screened discovery has undecided rows again, as after an edit to a

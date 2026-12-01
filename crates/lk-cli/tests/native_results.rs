@@ -31,9 +31,9 @@ if mode=='host-exit' and (request.get('kind')=='finalize-section' or request.get
 if mode=='host-empty' and request.get('schema') in ['native-selected-results-v4','native-finalize-results-v5','native-finalize-frontier-v5']:
     Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text('')
     raise SystemExit()
-if mode=='host-exit-retired' and request.get('schema') in ['native-selected-results-v4','native-finalize-results-v5','native-finalize-frontier-v5']:
+if mode in ['host-exit-retired','retired'] and request.get('schema') in ['native-selected-results-v4','native-finalize-results-v5','native-finalize-frontier-v5']:
     for queued in (root/'vault/.lorekeeper/queue').glob('*.jsonl'): queued.unlink()
-    raise SystemExit(7)
+    if mode=='host-exit-retired': raise SystemExit(7)
 if mode=='frontier-exit' and request.get('schema')=='native-finalize-frontier-v5':
     raise SystemExit(7)
 if mode=='host-exit-synthesizer' and '--model=stage-synthesis' in sys.argv:
@@ -101,6 +101,10 @@ if request.get('schema') in ['native-selected-results-v4','native-finalize-resul
                 value={'queries':[{'query':query,'phrase':True,'spacing':False}]}
                 if mode=='discovery-empty': value={'queries':[]}
                 if mode=='discovery-identity': value['task_id']='forged'
+                if mode=='discovery-recipe-drift':
+                    subject=context['subject']; recipe=root/'recipe.json'
+                    recipe.write_text(json.dumps({'target_revision':subject['target_revision'],'queries':[{'query':'another writer','phrase':True,'spacing':False}]}))
+                    __import__('subprocess').run([os.environ['LORE_BIN'],'work','discover','--task-id',subject['task_id'],'--file',str(recipe)],check=True,stdout=sys.stderr)
                 if mode=='discovery-target-drift':
                     path=root/'vault'/target; path.write_text(path.read_text()+'\nExternal change.\n')
                 results.append({'status':'needs-discovery','value':value,'reason':'Explicit fresh owner discovery is required.'}); continue
@@ -477,23 +481,28 @@ fn a_recovery_turn_passes_over_a_hold_whose_work_was_planned_anew_to_one_it_can_
 }
 
 #[test]
-fn a_task_retired_while_its_finalizer_failed_is_prepared_afresh_not_fatal() {
-    let fixture = Fixture::new("codex");
-    let (task, _) = fixture.add("retired", lk_queue::TaskKind::SynthesizeConcept, false);
-    std::fs::write(fixture.root().join("mode"), "host-exit-retired").unwrap();
-    let report = fixture.run();
-    let stages = |name: &str| {
-        report["stages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|stage| stage["name"] == name)
-            .count()
-    };
-    assert_eq!(report["halted"], false, "{report}");
-    assert!(!fixture.done(&task), "{report}");
-    assert_eq!(stages("native result invocation hold"), 0, "{report}");
-    assert!(stages("native result inputs changed") >= 1, "{report}");
+fn a_task_retired_while_its_finalizer_ran_is_prepared_afresh_not_fatal() {
+    for (mode, planned, stage) in [
+        ("host-exit-retired", false, "native result inputs changed"),
+        ("retired", false, "expanded extraction work"),
+        ("retired", true, "bounded finalization inputs changed"),
+    ] {
+        let fixture = Fixture::new("codex");
+        let (task, _) = fixture.add("retired", lk_queue::TaskKind::SynthesizeConcept, planned);
+        std::fs::write(fixture.root().join("mode"), mode).unwrap();
+        let report = fixture.run();
+        assert_eq!(report["halted"], false, "{mode}: {report}");
+        assert!(report["halt_kind"].is_null(), "{mode}: {report}");
+        assert!(!fixture.done(&task), "{mode}: {report}");
+        let stages = report["stages"].as_array().unwrap();
+        let count = |name: &str| stages.iter().filter(|stage| stage["name"] == name).count();
+        assert_eq!(
+            count("native result invocation hold"),
+            0,
+            "{mode}: {report}"
+        );
+        assert!(count(stage) >= 1, "{mode}: {report}");
+    }
 }
 
 #[test]
@@ -2286,26 +2295,35 @@ fn unchanged_discovery_and_cycles_defer_without_repeating_calls_and_keep_indepen
 }
 
 #[test]
-fn discovery_recovery_refuses_invalid_queries_non_extraction_and_changed_target() {
+fn discovery_recovery_refuses_invalid_queries_non_extraction_and_changed_inputs() {
     let engine = "codex";
-    for (mode, kind) in [
-        ("discovery-empty", lk_queue::TaskKind::ExtractConcepts),
-        ("discovery-identity", lk_queue::TaskKind::ExtractConcepts),
+    let extraction = lk_queue::TaskKind::ExtractConcepts;
+    for (mode, kind, planned) in [
+        ("discovery-empty", extraction, false),
+        ("discovery-identity", extraction, false),
+        ("discovery-target-drift", extraction, false),
+        ("discovery-recipe-drift", extraction, false),
+        ("discovery-recipe-drift", extraction, true),
         (
-            "discovery-target-drift",
-            lk_queue::TaskKind::ExtractConcepts,
+            "discovery-same",
+            lk_queue::TaskKind::SynthesizeConcept,
+            false,
         ),
-        ("discovery-same", lk_queue::TaskKind::SynthesizeConcept),
     ] {
         let fixture = Fixture::new(engine);
-        let (task, _) = fixture.add("recover", kind, false);
+        let (task, _) = fixture.add("recover", kind, planned);
         std::fs::write(fixture.root().join("mode"), mode).unwrap();
         let report = fixture.run();
         // Each reply is attributed to its task: an invalid recovery is that task's
-        // rejection and a drifted target its replan; neither stops the run.
+        // rejection and a drifted target or recipe its replan; none stops the run.
         assert_eq!(report["halted"], false, "{engine}/{mode}: {report}");
         assert!(!fixture.done(&task));
-        assert!(!fixture.recovery(&task).exists());
+        // The replanned request reads the other writer's recipe, so its own recovery is recorded.
+        assert_eq!(
+            fixture.recovery(&task).exists(),
+            mode == "discovery-recipe-drift",
+            "{engine}/{mode}: {report}"
+        );
     }
 }
 

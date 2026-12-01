@@ -1630,9 +1630,22 @@ pub(super) enum ScreeningResponse {
     },
 }
 
+impl ScreeningResponse {
+    fn request(&self) -> &Value {
+        match self {
+            Self::Decisions { request, .. }
+            | Self::InvocationFailed { request, .. }
+            | Self::Rejected { request, .. } => request,
+        }
+    }
+}
+
 pub(super) enum ScreeningRecordOutcome {
     /// The number of candidate decisions this reply recorded.
     Recorded(usize),
+    /// Another writer decided candidates of this request while its host ran. Its decisions are
+    /// kept, whatever the host answered.
+    Answered,
     /// The reply did not cover its candidates or gave unusable reasons; it was not adopted and
     /// is held as the packet's semantic rejection.
     Rejected(String),
@@ -1642,6 +1655,23 @@ pub(super) enum ScreeningRecordOutcome {
 pub(super) struct ScreeningRecord {
     pub result: miette::Result<ScreeningRecordOutcome>,
     pub duration_ms: u64,
+}
+
+/// Whether this prepared screening request may still be sent: its task is pending and every
+/// candidate awaits its decision, the judgment recording makes of its reply.
+#[cfg(unix)]
+pub(super) fn is_screening_ready(
+    session: &lk_vault::MutationSession,
+    task_id: &str,
+    request: &Value,
+    read: &lk_vault::ReadControl,
+) -> miette::Result<bool> {
+    let root = session.root();
+    match work_task_controlled(root, task_id, read) {
+        Ok(_) => selection::is_awaiting_decisions(root, &selection::Request::from_value(request)?),
+        Err(error) if is_work_input_changed(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 /// Record each reply against the exact request it answered. A decision binds its candidate
@@ -1660,19 +1690,17 @@ pub(super) fn record_screenings(
             let result = (|| {
                 read.check().into_diagnostic()?;
                 let task = work_task_controlled(root, task_id, read)?;
-                let issued = |request: &Value| {
-                    let request = selection::Request::from_value(request)?;
-                    if request.task_id() != task.task_id || request.cache_hash() != task.cache_hash
-                    {
-                        return Err(miette::miette!(
-                            "selected screening task changed during execution"
-                        ));
-                    }
-                    Ok(request)
-                };
+                let request = selection::Request::from_value(response.request())?;
+                if request.task_id() != task.task_id || request.cache_hash() != task.cache_hash {
+                    return Err(miette::miette!(
+                        "selected screening task changed during execution"
+                    ));
+                }
+                if !selection::is_awaiting_decisions(root, &request)? {
+                    return Ok(ScreeningRecordOutcome::Answered);
+                }
                 match response {
-                    ScreeningResponse::Decisions { request, output } => {
-                        let request = issued(&request)?;
+                    ScreeningResponse::Decisions { output, .. } => {
                         let plan = selection::plan_record(
                             root,
                             &request,
@@ -1681,16 +1709,15 @@ pub(super) fn record_screenings(
                         session.apply(plan).map_err(crate::commands::typed_error)?;
                         Ok(ScreeningRecordOutcome::Recorded(request.candidates()))
                     }
-                    ScreeningResponse::InvocationFailed { request, failure } => {
+                    ScreeningResponse::InvocationFailed { failure, .. } => {
                         let reason = failure.to_string();
-                        let plan =
-                            selection::plan_failed_attempt(root, &issued(&request)?, failure)?;
+                        let plan = selection::plan_failed_attempt(root, &request, failure)?;
                         session.apply(plan).map_err(crate::commands::typed_error)?;
                         Ok(ScreeningRecordOutcome::InvocationFailed(reason))
                     }
-                    ScreeningResponse::Rejected { request, rejection } => {
+                    ScreeningResponse::Rejected { rejection, .. } => {
                         let reason = rejection.to_string();
-                        let plan = selection::plan_rejection(root, &issued(&request)?, rejection)?;
+                        let plan = selection::plan_rejection(root, &request, rejection)?;
                         session.apply(plan).map_err(crate::commands::typed_error)?;
                         Ok(ScreeningRecordOutcome::Rejected(reason))
                     }
@@ -2203,33 +2230,42 @@ fn validate_native_finalization(
     prepared: &Prepared,
     request: &Value,
 ) -> miette::Result<Value> {
-    validate_result_finalization(
+    current_result_finalization(
         root,
         config,
         work,
         prepared,
         request,
         state::CompletionKind::Root,
-    )
+    )?
+    .map(|snapshot| snapshot.result().clone())
+    .ok_or_else(finalization_changed)
 }
 
 #[cfg(unix)]
-fn validate_result_finalization(
+fn finalization_changed() -> miette::Report {
+    publication_rejection(
+        RejectionKind::SemanticContextChanged,
+        "native finalization scope or completed observations changed, or the work was finished; reread and regenerate",
+    )
+}
+
+/// The completed Work that `result` may still complete: its current finalizer request is
+/// `result`'s and no writer sealed its completion since the request was prepared. Preparation
+/// adopts a sealed one, so the reply to this request neither replaces nor holds it.
+#[cfg(unix)]
+fn unanswered_result_finalization(
     root: &Path,
     config: &lk_core::config::Config,
+    config_revision: &str,
     work: &Work,
     prepared: &Prepared,
-    request: &Value,
-    kind: state::CompletionKind,
-) -> miette::Result<Value> {
-    current_result_finalization(root, config, work, prepared, request, kind)?
-        .map(|snapshot| snapshot.result().clone())
-        .ok_or_else(|| {
-            publication_rejection(
-                RejectionKind::SemanticContextChanged,
-                "native finalization scope or completed observations changed; reread and regenerate",
-            )
-        })
+    result: &ResultFinalization,
+) -> miette::Result<Option<state::CompletedWork>> {
+    if sealed_finalization(root, config, config_revision, work, prepared)?.is_some() {
+        return Ok(None);
+    }
+    current_result_finalization(root, config, work, prepared, &result.request, result.kind)
 }
 
 /// The completed Work whose current finalizer request is still `request`, or `None` when its
@@ -3186,10 +3222,10 @@ pub(super) fn prepare_native_step(
     })
 }
 
-#[cfg(unix)]
 /// Whether every one of these prepared evidence requests may still be sent: the judgment its
 /// recording makes of its reply (`Work::request_standing`), made under the claim that reserves
 /// its call, and that no hold stands on it. A Work whose inputs moved on may not.
+#[cfg(unix)]
 pub(super) fn are_inspections_ready<'a>(
     session: &lk_vault::MutationSession,
     config: &lk_core::config::Config,
@@ -4403,7 +4439,9 @@ pub(super) fn finish_result(
     let (work, prepared) = load_controlled(root, config, config_revision, id, read)?;
     let prepared = require_current_roster(root, config, config_revision, &prepared, read)?;
     let completed =
-        validate_result_finalization(root, config, &work, &prepared, &result.request, result.kind)?;
+        unanswered_result_finalization(root, config, config_revision, &work, &prepared, result)?
+            .map(|snapshot| snapshot.result().clone())
+            .ok_or_else(finalization_changed)?;
     if completed != result.completed {
         return Err(publication_rejection(
             RejectionKind::SemanticContextChanged,
@@ -4608,19 +4646,19 @@ fn revalidate_section_finalization(
     read: &lk_vault::ReadControl,
 ) -> miette::Result<(Work, Prepared)> {
     let (work, prepared) = load_controlled(root, config, config_revision, id, read)?;
-    current_section_finalization(root, config, config_revision, work, prepared, section)?
+    unanswered_section_finalization(root, config, config_revision, work, prepared, section)?
         .ok_or_else(|| {
             publication_rejection(
                 RejectionKind::SemanticContextChanged,
-                "section finalization scope changed during generation; retained work requires a fresh request",
+                "section finalization scope or completed observations changed, or the work was finished; retained work requires a fresh request",
             )
         })
 }
 
-/// The loaded Work while its current section finalizer is still `section`, or `None` when the
-/// scope or completed observations changed after the request was prepared.
+/// The loaded Work while `section` may still complete it, as `unanswered_result_finalization`
+/// judges other finalizers.
 #[cfg(unix)]
-fn current_section_finalization(
+fn unanswered_section_finalization(
     root: &Path,
     config: &lk_core::config::Config,
     config_revision: &str,
@@ -4628,15 +4666,27 @@ fn current_section_finalization(
     prepared: Prepared,
     section: &SectionFinalization,
 ) -> miette::Result<Option<(Work, Prepared)>> {
-    let FinalizationPreparation::Ready(current) =
-        prepare_finalization_from_capture(root, config, config_revision, &work, &prepared)?
-    else {
+    if sealed_finalization(root, config, config_revision, &work, &prepared)?.is_some() {
         return Ok(None);
-    };
-    Ok(
-        (current.request == section.request && current.completed == section.completed)
-            .then_some((work, prepared)),
-    )
+    }
+    match prepare_finalization_from_capture(root, config, config_revision, &work, &prepared) {
+        Ok(FinalizationPreparation::Ready(current))
+            if current.request == section.request && current.completed == section.completed =>
+        {
+            Ok(Some((work, prepared)))
+        }
+        Ok(_) => Ok(None),
+        // An observation beneath the root was recorded again, so the Work reduces again.
+        Err(error)
+            if matches!(
+                error.downcast_ref::<state::CompletionRefusal>(),
+                Some(state::CompletionRefusal::IncompleteReduction)
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// Holds a bounded finalizer whose tool-enabled host failed, for its exact current input, and
@@ -4663,7 +4713,7 @@ pub(super) fn hold_result(
         RosterAdmission::Changed(_) => return Ok(None),
     };
     let Some(completed) =
-        current_result_finalization(root, config, &work, &prepared, &result.request, result.kind)?
+        unanswered_result_finalization(root, config, config_revision, &work, &prepared, result)?
     else {
         return Ok(None);
     };
@@ -4779,7 +4829,7 @@ fn record_section_hold(
         Err(error) => return Err(error),
     };
     let Some((work, prepared)) =
-        current_section_finalization(root, config, config_revision, work, prepared, section)?
+        unanswered_section_finalization(root, config, config_revision, work, prepared, section)?
     else {
         return Ok(None);
     };

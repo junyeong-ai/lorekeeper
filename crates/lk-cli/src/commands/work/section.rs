@@ -86,9 +86,9 @@ pub(in crate::commands) fn prepare_controlled(
     let mut original = super::resources::task_controlled(root, config, task_id, read)?;
     let work = super::expected(root, &mut original, config, config_revision)?;
     if work.plan.parts.len() != 1 || work.is_planned(root)? {
-        return Err(miette::miette!(
-            "existing or partitioned work requires its guarded Work protocol"
-        ));
+        return Err(miette::Report::new(super::SourceChanged::new(
+            "existing or partitioned work requires its guarded Work protocol",
+        )));
     }
     let prepared = super::resources::section_task_controlled(root, config, task_id, read)?;
     let result = lk_queue::SectionResult {
@@ -225,9 +225,9 @@ pub(in crate::commands) fn finish(
         &read,
     )?;
     let Preparation::Ready(current) = current else {
-        return Err(miette::miette!(
-            "section requires a fresh action before publication"
-        ));
+        return Err(miette::Report::new(super::SourceChanged::new(
+            "section requires a fresh action before publication",
+        )));
     };
     if current.request != section.request {
         return Err(miette::Report::new(super::SourceChanged::new(

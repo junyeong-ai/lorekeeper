@@ -282,7 +282,9 @@ fn plan_record(
         Vec::new()
     };
     if current_queries != old_queries {
-        return Err(miette::miette!("discovery recipe changed before recovery"));
+        return Err(miette::Report::new(super::super::SourceChanged::new(
+            "discovery recipe changed before recovery",
+        )));
     }
     let receipt_path = path(&task.task_id);
     let before = read(root, task)?;

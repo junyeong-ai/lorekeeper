@@ -1313,6 +1313,18 @@ fn decisions_revision<'a>(
     digest(&(POLICY, roster_revision, decisions.collect::<Vec<_>>()))
 }
 
+/// Whether every candidate of an issued request still awaits its decision: the ledger holds the
+/// deferral the request reassesses, or nothing. Another writer's decision of any candidate
+/// answers the request.
+pub(super) fn is_awaiting_decisions(root: &Path, request: &Request) -> miette::Result<bool> {
+    request.validate()?;
+    let directory = directory(&request.task_id, &request.cache_hash)?;
+    let ledger = CapturedLedger::load(root, &directory, &request.task_id, &request.cache_hash)?;
+    Ok(request.candidates.iter().all(|candidate| {
+        ledger.references.get(&candidate.candidate_key) == candidate.previous.as_ref()
+    }))
+}
+
 /// Record the decisions for one issued request. Decisions bind their candidate keys, so
 /// the plan guards the ledger it read and nothing about candidate pages.
 pub(super) fn plan_record(

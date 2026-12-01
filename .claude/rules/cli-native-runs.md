@@ -363,6 +363,15 @@ paths:
   allows one replan per target per run and then defers the target. A publication guard
   that refuses a selected result whose captured input is still current holds that exact
   input in its generation receipt instead.
+- Every other request is judged against what another writer settled while its host ran, before
+  its reply is recorded or its failure held: the settled result is kept, and the reply neither
+  replaces nor holds it. A bounded finalizer whose Work that writer sealed is prepared again, and
+  preparation adopts the seal; observations recorded beneath its completion, and a task that is
+  no longer current, are changed inputs. A whole section whose task's Work was planned is
+  prepared again as that Work. A screening request, also judged under the claim that reserves its
+  wave, stands while every candidate awaits its decision (`selection::is_awaiting_decisions`): a
+  candidate that writer decided answers it. An audit subject whose current input was assessed
+  leaves its batch (`audit subject settled`) on either route.
 - Whole-input audit judgments carry unique complete subject references, which attribute
   each reply (`execution::audit::decode_batch`): a reply set they cannot attribute (a wrong
   count, a missing, unknown, repeated or omitted reference) is a fault, while a reply

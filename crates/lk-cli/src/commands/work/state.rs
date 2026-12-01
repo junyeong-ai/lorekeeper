@@ -1864,7 +1864,7 @@ impl Work {
         let output = evaluated
             .current
             .get(&node.id)
-            .ok_or_else(|| fail("work reduction is incomplete"))?;
+            .ok_or_else(|| miette::Report::new(CompletionRefusal::IncompleteReduction))?;
         let result = self.root_transport(&node.id, &output.output_revision, &output.output)?;
         let actual_bytes = encoded(&result)?.len();
         if actual_bytes > self.max_input_bytes {

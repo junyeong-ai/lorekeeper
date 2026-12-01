@@ -844,7 +844,9 @@ fn whole_sections_reject_malformed_forged_changed_and_oversized_results() {
         fixture.mode(mode);
         let (output, report) = fixture.run();
         assert!(!output.status.success(), "{engine}/{mode}: {report}");
-        assert_eq!(report["semantic_calls"], 1);
+        // A changed target is prepared again, once per run.
+        let calls = if mode == "changed-target" { 2 } else { 1 };
+        assert_eq!(report["semantic_calls"], calls, "{engine}/{mode}: {report}");
         let status = fixture.json(&["queue", "status", "--json"]);
         assert!(
             !status["data"]["tasks"]
