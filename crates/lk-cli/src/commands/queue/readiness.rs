@@ -122,7 +122,16 @@ impl InputReadiness {
             if !section && !name.ends_with(lk_queue::SYNTHESIS_RESULT_SUFFIX) {
                 continue;
             }
-            let raw = read.read_to_string(&path).into_diagnostic()?;
+            let raw = match read.read_to_string(&path) {
+                Ok(raw) => raw,
+                Err(_) if lk_queue::is_retired(&path) => continue,
+                Err(error) => {
+                    return Err(miette::miette!(
+                        "read staged result {}: {error}",
+                        path.display()
+                    ));
+                }
+            };
             let identity = if section {
                 serde_json::from_str::<lk_queue::SectionResult>(&raw)
                     .map(|result| (result.task_id, result.cache_hash))

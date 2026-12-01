@@ -702,14 +702,8 @@ fn read_pending_tasks_controlled(
         control.check().into_diagnostic()?;
         let read = match captured {
             Ok(read) => read,
-            Err(error) => {
-                let metadata = std::fs::metadata(&file);
-                control.check().into_diagnostic()?;
-                match metadata {
-                    Err(io_error) if io_error.kind() == std::io::ErrorKind::NotFound => continue,
-                    _ => return Err(error),
-                }
-            }
+            Err(_) if lk_queue::is_retired(&file) => continue,
+            Err(error) => return Err(error),
         };
         pending.unparseable += read.unparseable;
         for task in read.tasks {
@@ -1786,9 +1780,13 @@ pub(crate) fn queue_load_controlled(
     };
     for file in pending_queue_files_controlled(&queue_dir, control)? {
         control.check().into_diagnostic()?;
-        let captured = read_tasks(&file);
+        let captured = lk_queue::read_tasks(&file);
         control.check().into_diagnostic()?;
-        let read = captured?;
+        let read = match captured {
+            Ok(read) => read,
+            Err(_) if lk_queue::is_retired(&file) => continue,
+            Err(error) => return Err(miette::miette!("read {}: {error}", file.display())),
+        };
         load.unparseable += read.unparseable;
         for task in read.tasks {
             match classify_task_controlled(vault_root, &task, &mut revisions, control)? {
@@ -4189,6 +4187,35 @@ mod tests {
         assert_eq!(summary.kept_invalid_target, 2);
         assert_eq!(summary.pruned_missing_target, 0);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+    }
+
+    /// A listed link whose destination is missing is an entry still there, not one another
+    /// command retired: reading past it would report the queue settled.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_queue_entry_is_a_failure_rather_than_a_retired_one() {
+        let dir = TempDir::new().unwrap();
+        let queue_dir = dir.path().join(".lorekeeper/queue");
+        let results = queue_dir.join(lk_queue::RESULTS_SUBDIR);
+        std::fs::create_dir_all(&results).unwrap();
+        let read = lk_vault::ReadControl::default();
+        let pending = queue_dir.join("pending.jsonl");
+        std::os::unix::fs::symlink(queue_dir.join("gone.jsonl"), &pending).unwrap();
+        for refused in [
+            queue_load_controlled(dir.path(), &read).err(),
+            current_tasks_controlled(dir.path(), &read).err(),
+        ] {
+            assert!(refused.unwrap().to_string().contains("pending.jsonl"));
+        }
+        std::fs::remove_file(&pending).unwrap();
+        let suffixes = [".json", lk_queue::SYNTHESIS_RESULT_SUFFIX];
+        for name in suffixes.map(|suffix| format!("result{suffix}")) {
+            let result = results.join(&name);
+            std::os::unix::fs::symlink(results.join("gone.json"), &result).unwrap();
+            let refused = readiness::InputReadiness::load_controlled(dir.path(), &read).err();
+            assert!(refused.unwrap().to_string().contains(&name), "{name}");
+            std::fs::remove_file(&result).unwrap();
+        }
     }
 
     /// A drain retiring a file between the listing and the read must not abandon every

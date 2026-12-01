@@ -466,7 +466,14 @@ pub fn read_results(queue_dir: &Path) -> std::io::Result<ResultBatch> {
     for path in paths {
         // An I/O failure is NOT a malformed file: the bytes may be perfectly good and
         // unreadable for a reason retrying fixes, so it still fails the read.
-        let raw = std::fs::read(&path)?;
+        let raw = match std::fs::read(&path) {
+            Ok(raw) => raw,
+            Err(_) if is_retired(&path) => continue,
+            Err(error) => {
+                let named = format!("{}: {error}", path.display());
+                return Err(std::io::Error::new(error.kind(), named));
+            }
+        };
         // Encoding errors are permanent payload corruption, not filesystem failures.
         match serde_json::from_slice::<TaskResult>(&raw) {
             Ok(result) => batch.ready.push((path, result)),
@@ -474,6 +481,12 @@ pub fn read_results(queue_dir: &Path) -> std::io::Result<ResultBatch> {
         }
     }
     Ok(batch)
+}
+
+/// Whether another command retired the listed queue file `path`, so that its failed read is no
+/// failure. A link whose destination is missing is an entry still there.
+pub fn is_retired(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// `EnumIter` exists for the skill-contract tests — see [`crate::TargetKind`].
