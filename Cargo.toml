@@ -84,3 +84,8 @@ insta = "1.49.0"
 assert_cmd = "2"
 proptest = "1"
 unicode-width = "0.2"
+
+# Integration tests run the built `lore` thousands of times.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
