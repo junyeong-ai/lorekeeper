@@ -286,7 +286,7 @@ fn readiness_uses_verified_alias_owners_but_keeps_hard_link_task_ownership_disti
         blocked["readiness"]["deferred"][0]["reasons"][0]
             .as_str()
             .unwrap()
-            .contains("unreadable task")
+            .contains("invalid-request task")
     );
     assert_eq!(fixture.bytes(), before);
 }

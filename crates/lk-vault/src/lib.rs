@@ -152,11 +152,12 @@ pub enum VaultError {
         .0.display()
     )]
     MutationConflict(std::path::PathBuf),
-    /// An immutable capture a plan pins (`Pin::Retained`) differs from its
-    /// pinned bytes or is gone. No writer edits a capture, so this is an integrity failure to
-    /// repair, never a conflict with a writer.
+    /// An immutable capture is gone or differs from the bytes it was captured with: a read of
+    /// it found it so, or a plan that pins it (`Pin::Retained`) found it so at preflight and
+    /// wrote nothing. No writer edits a capture, so this is an integrity failure to repair,
+    /// never a conflict with a writer.
     #[error(
-        "retained capture {} differs from its pinned bytes or is gone; nothing was written",
+        "retained capture {} is gone or differs from the bytes it was captured with",
         .0.display()
     )]
     RetainedCaptureChanged(std::path::PathBuf),

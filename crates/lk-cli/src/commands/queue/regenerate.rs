@@ -188,6 +188,7 @@ pub(super) fn run(
                 TaskStatus::Stale
                 | TaskStatus::MissingTarget
                 | TaskStatus::InvalidTarget
+                | TaskStatus::InvalidRequest
                 | TaskStatus::Unreadable => {}
             }
         }

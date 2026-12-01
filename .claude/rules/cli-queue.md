@@ -143,9 +143,17 @@ paths:
   readiness. Changed scope/proposals require revalidation before host admission.
   Unknown/fatal state and abnormal child termination stop; never classify error text.
   Classify retained rejected tasks before capturing current semantic scope. Done,
-  stale, missing-target and unreadable tasks receive no new host admission; deterministic
-  apply still owns reapplication or retirement, an unreadable row keeps its rejection, and
-  a native run's queue check refuses one still unreadable when the run ends. Ambiguous and corrupt state remains fatal. A task whose target resolves to no page (`InvalidTarget`: an address
+  stale, missing-target, unreadable and invalid-request tasks receive no new host admission;
+  deterministic apply still owns reapplication or retirement, and an unreadable or
+  invalid-request row keeps its rejection. A native run's queue check reports a row whose page
+  cannot be read as held without pausing, while an `invalid-request` row stays a fault: its
+  retained request fails its own validation (generation policy, retained input, or synthesis
+  citations, each judged as an address and selector before any cited page is read), or the
+  immutable RSS payload a citation itself selects is gone or altered (`RetainedCaptureChanged`,
+  also judged before any cited page, so neither a lost origin, a stale citation nor another
+  payload that merely cannot be read hides it).
+  A manifest only an origin page declares is that page's to repair, so its failure reads as
+  unreadable. Pruning keeps an `invalid-request` row and semantic selection passes over it. Ambiguous and corrupt state remains fatal. A task whose target resolves to no page (`InvalidTarget`: an address
   outside the vault, or a link at the address or at one of its ancestors whose destination
   is gone, which is not a removed page) is kept by pruning and refused by semantic selection and a native run's
   queue check, so a scheduled operation pauses for its repair. A readable result whose exact request is absent from a fully parsed

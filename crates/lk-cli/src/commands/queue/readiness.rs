@@ -26,6 +26,8 @@ pub(crate) enum Unfinished {
     Unanswered,
     /// The page records the input but no longer carries the section its answer goes in.
     MissingSection,
+    /// A marker of the input is not a string, so the queue cannot tell whether it was answered.
+    Unreadable,
 }
 
 impl Unfinished {
@@ -33,6 +35,7 @@ impl Unfinished {
         match self {
             Self::Unanswered => format!("unfinished {key}"),
             Self::MissingSection => format!("{key} section missing"),
+            Self::Unreadable => format!("{key} markers cannot be read"),
         }
     }
 }
@@ -59,13 +62,20 @@ pub(crate) fn unfinished_inputs(
         .collect::<BTreeSet<_>>();
     Ok(keys
         .into_iter()
-        .filter(|key| {
-            inputs.get(*key).is_some_and(|input| !input.is_null())
-                && !lk_queue::TargetKind::iter()
-                    .filter(|kind| kind.llm_inputs_key() == *key)
-                    .any(|kind| lk_pipeline::completed_input(page, kind).is_some())
-        })
-        .map(|key| {
+        .filter_map(|key| {
+            let mut kinds =
+                lk_queue::TargetKind::iter().filter(|kind| kind.llm_inputs_key() == key);
+            if kinds
+                .clone()
+                .any(|kind| super::llm_input_markers(page, kind).is_err())
+            {
+                return Some((key, Unfinished::Unreadable));
+            }
+            if inputs.get(key).is_none_or(serde_json::Value::is_null)
+                || kinds.any(|kind| lk_pipeline::completed_input(page, kind).is_some())
+            {
+                return None;
+            }
             let missing = lk_queue::TargetKind::iter()
                 .find(|kind| kind.llm_inputs_key() == key && Some(kind.page_format()) == format)
                 .is_some_and(|kind| lk_pipeline::owned_section(page, kind).is_none());
@@ -74,7 +84,7 @@ pub(crate) fn unfinished_inputs(
             } else {
                 Unfinished::Unanswered
             };
-            (key, reason)
+            Some((key, reason))
         })
         .collect())
 }
@@ -248,13 +258,18 @@ impl InputReadiness {
             if self
                 .staged
                 .contains(&(task.task_id.clone(), task.cache_hash.clone()))
-                && (matches!(status, TaskStatus::Current | TaskStatus::Unreadable)
-                    || status == TaskStatus::Done
-                        && task.kind == lk_queue::TaskKind::ExtractConcepts)
+                && (matches!(
+                    status,
+                    TaskStatus::Current | TaskStatus::Unreadable | TaskStatus::InvalidRequest
+                ) || status == TaskStatus::Done
+                    && task.kind == lk_queue::TaskKind::ExtractConcepts)
             {
                 reasons.insert(format!("{path}: unpublished result {}", task.task_id));
             }
-            if matches!(status, TaskStatus::Current | TaskStatus::Unreadable) {
+            if matches!(
+                status,
+                TaskStatus::Current | TaskStatus::Unreadable | TaskStatus::InvalidRequest
+            ) {
                 reasons.insert(format!("{path}: {} task {}", status.as_str(), task.task_id));
             }
         }

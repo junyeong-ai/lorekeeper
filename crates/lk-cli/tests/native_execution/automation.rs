@@ -138,6 +138,45 @@ fn an_unrecordable_concept_defers_graph_stages_and_unreadable_pages_remain_fatal
 }
 
 #[test]
+fn an_unreadable_task_keeps_back_only_itself_until_its_page_is_repaired() {
+    let behavior = format!("{WHOLE_SECTION}\n{RECORD_BOUNDED_AUDIT}");
+    let fixture = queue_quantum_fixture(&behavior, 8, 1, None, 2, 3);
+    configure(&fixture, Some(20), 60);
+    let page = fixture.root().join("vault/wiki/documents/source-1.md");
+    let original = std::fs::read_to_string(&page).unwrap();
+    let marker = original
+        .lines()
+        .find(|line| line.starts_with("  summary: "))
+        .unwrap();
+    let malformed = format!("  summary: [{}]", &marker["  summary: ".len()..]);
+    std::fs::write(&page, original.replace(marker, &malformed)).unwrap();
+    let summarized = |name: &str| {
+        let raw = std::fs::read_to_string(fixture.root().join("vault/wiki/documents").join(name));
+        raw.unwrap().contains("summary_done")
+    };
+
+    let report = run(&fixture, "process", false);
+    let held = &report["runs"][0];
+    assert_eq!(held["halted"], false, "{report}");
+    assert!(held["automation"]["stop"].is_null(), "{report}");
+    let completion = held["stages"].as_array().unwrap().iter();
+    let mut completion = completion.filter(|stage| stage["name"] == "queue completion");
+    assert!(
+        completion
+            .next_back()
+            .is_some_and(|stage| stage["state"] == "failed"
+                && stage["detail"].as_str().unwrap().contains("1 unreadable")),
+        "{report}"
+    );
+    assert!(summarized("source-0.md") && !summarized("source-1.md"));
+
+    std::fs::write(&page, original).unwrap();
+    let repaired = run(&fixture, "process", false);
+    assert_eq!(repaired["runs"][0]["halted"], false, "{repaired}");
+    assert!(summarized("source-1.md"), "{repaired}");
+}
+
+#[test]
 fn inspection_timeouts_hold_until_the_host_answers_and_an_exact_explicit_retry_clears_them() {
     let fixture = bounded_audit_fixture("codex", 1, "exec sleep 30");
     let config = std::fs::read_to_string(&fixture.config).unwrap().replace(

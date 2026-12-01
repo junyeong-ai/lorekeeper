@@ -297,6 +297,20 @@ impl RssOriginalCapture {
         Ok(())
     }
 }
+/// The payload whose canonical bytes `revision` names, judged by that identity alone: the
+/// digest, a valid event and canonical bytes. What a selector or manifest claims about it is
+/// compared separately (`verify_event_payload`, `verify_payload`).
+pub fn decode_event_payload(bytes: &[u8], revision: &str) -> Result<RssEventPayload, String> {
+    if bytes.len() > MAX_RSS_EVENT_BYTES || digest(bytes) != revision {
+        return Err("RSS event digest/length mismatch".into());
+    }
+    let p: RssEventPayload = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    p.validate()?;
+    if canonical_bytes(&p)? != bytes {
+        return Err("RSS event is not in canonical form".into());
+    }
+    Ok(p)
+}
 /// The payload of event `event_id` whose canonical bytes `revision` names, verified without its
 /// manifest: a retained payload stands alone once its origin page is gone.
 pub fn verify_event_payload(
@@ -304,12 +318,8 @@ pub fn verify_event_payload(
     revision: &str,
     event_id: &str,
 ) -> Result<RssEventPayload, String> {
-    if bytes.len() > MAX_RSS_EVENT_BYTES || digest(bytes) != revision {
-        return Err("RSS event digest/length mismatch".into());
-    }
-    let p: RssEventPayload = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    p.validate()?;
-    if canonical_bytes(&p)? != bytes || p.event_id != event_id {
+    let p = decode_event_payload(bytes, revision)?;
+    if p.event_id != event_id {
         return Err("RSS event differs from its selector".into());
     }
     Ok(p)

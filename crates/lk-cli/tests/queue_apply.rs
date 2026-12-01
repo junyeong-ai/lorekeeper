@@ -2873,7 +2873,7 @@ fn shortened_synthesis_citations_cannot_bypass_source_validation_or_be_pruned() 
         ws.write(".lorekeeper/queue/tasks.jsonl", &task.to_string());
         let status: serde_json::Value =
             serde_json::from_slice(&ws.run(&["queue", "status", "--json"]).stdout).unwrap();
-        assert_eq!(status["data"]["unreadable"], 1);
+        assert_eq!(status["data"]["invalid_request"], 1);
         let result = serde_json::json!({"task_id":"bad-input","cache_hash":task["cache_hash"],"context_revision":"unreadable","target_revision":status["data"]["tasks"][0]["target_revision"],"synthesis":"Unsupported.","related":""});
         ws.write(
             ".lorekeeper/queue/results/bad-input.synthesis.json",
@@ -2999,7 +2999,7 @@ fn invalid_section_bodies_are_retained_while_independent_results_publish() {
 }
 
 #[test]
-fn escaping_synthesis_evidence_remains_unreadable_and_preserves_pending_bytes() {
+fn escaping_synthesis_evidence_is_an_invalid_request_and_preserves_pending_bytes() {
     let ws = Workspace::new();
     let citation =
         lk_core::concept::Citation::at_revision(Path::new("../outside.md"), "a".repeat(64));
@@ -3013,7 +3013,7 @@ fn escaping_synthesis_evidence_remains_unreadable_and_preserves_pending_bytes() 
     ws.write(".lorekeeper/queue/tasks.jsonl", &task);
     let status: serde_json::Value =
         serde_json::from_slice(&ws.run(&["queue", "status", "--json"]).stdout).unwrap();
-    assert_eq!(status["data"]["unreadable"], 1);
+    assert_eq!(status["data"]["invalid_request"], 1);
     ws.run(&["queue", "prune"]);
     assert_eq!(ws.read(".lorekeeper/queue/tasks.jsonl"), task);
     assert_eq!(ws.read("wiki/concepts/example.md"), concept);
@@ -3145,7 +3145,7 @@ fn staged_sections_are_snapshot_guarded_and_only_the_applier_stamps_completion()
             !accepted && !dropped
         );
         if matches!(scenario, "mutated-input" | "missing-input") {
-            assert_eq!(status["data"]["tasks"][0]["status"], "unreadable");
+            assert_eq!(status["data"]["tasks"][0]["status"], "invalid-request");
             assert!(!ws.run(&["queue", "prune"]).status.success());
             assert!(ws.vault().join(".lorekeeper/queue/tasks.jsonl").exists());
         }

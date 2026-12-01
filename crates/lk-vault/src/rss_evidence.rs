@@ -225,10 +225,16 @@ pub fn load_rss_selected_payload_controlled(
         .iter()
         .find(|e| e.event_id == selection.event_id && e.revision == selection.revision)
         .ok_or_else(|| err("RSS selection not in provided manifest"))?;
-    let relative = format!("{RSS_ORIGINAL_STORE}/events/{}.json", entry.revision);
-    let path =
-        crate::original_io::store_path(root, Path::new(&relative), RSS_ORIGINAL_STORE, false)?;
-    let bytes = crate::original_io::read_bytes_controlled(&path, MAX_RSS_EVENT_BYTES, read)?;
+    let bytes = crate::rss_original::read_capture_controlled(
+        root,
+        &lk_core::rss_original::event_payload_path(&entry.revision),
+        MAX_RSS_EVENT_BYTES,
+        read,
+        |bytes| {
+            lk_core::rss_original::decode_event_payload(&bytes, &entry.revision)?;
+            Ok(bytes)
+        },
+    )?;
     let payload = verify_payload(manifest, entry, &bytes).map_err(err)?;
     read.check()?;
     Ok(payload)

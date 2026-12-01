@@ -128,17 +128,51 @@ pub(crate) fn read_manifest_controlled(
 ) -> Result<RssOriginalManifest, VaultError> {
     read.check()?;
     reference.validate().map_err(err)?;
-    let bytes = read_bytes_controlled(
-        &path(root, &reference.manifest_path, false)?,
+    let m = read_capture_controlled(
+        root,
+        &reference.manifest_path,
         MAX_RSS_MANIFEST_BYTES,
         read,
+        |bytes| {
+            let m: RssOriginalManifest =
+                serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            if m.reference()? != *reference || canonical_bytes(&m)? != bytes {
+                return Err("RSS manifest digest/address mismatch".into());
+            }
+            Ok(m)
+        },
     )?;
-    let m: RssOriginalManifest = serde_json::from_slice(&bytes).map_err(err)?;
-    if m.reference().map_err(err)? != *reference || canonical_bytes(&m).map_err(err)? != bytes {
-        return Err(err("RSS manifest digest/address mismatch"));
-    }
     read.check()?;
     Ok(m)
+}
+/// Reads the immutable capture at the store address `relative` and returns what `verify` makes
+/// of its own bytes. A capture that is gone, that the store cannot hold at that address (a
+/// link, or an entry that is not a regular file), or whose bytes `verify` refuses is an
+/// integrity failure (`VaultError::RetainedCaptureChanged`); other I/O, which proves neither,
+/// and cancellation pass as they are. `verify` judges the capture against the identity that
+/// names it; comparing it with anything a caller supplies is the caller's.
+pub(crate) fn read_capture_controlled<T>(
+    root: &Path,
+    relative: &str,
+    limit: usize,
+    read: &crate::ReadControl,
+    verify: impl FnOnce(Vec<u8>) -> Result<T, String>,
+) -> Result<T, VaultError> {
+    let captured = path(root, relative, false)
+        .and_then(|path| match std::fs::symlink_metadata(&path) {
+            Ok(metadata) if !metadata.is_file() => Err(err("capture is not a regular file")),
+            _ => read_bytes_controlled(&path, limit, read),
+        })
+        .and_then(|bytes| verify(bytes).map_err(err));
+    captured.map_err(|error| match error {
+        VaultError::Io(failure) if failure.kind() != std::io::ErrorKind::NotFound => {
+            VaultError::Io(failure)
+        }
+        VaultError::Io(_) | VaultError::Original(_) => {
+            VaultError::RetainedCaptureChanged(relative.into())
+        }
+        error => error,
+    })
 }
 /// Metadata-first: validates the manifest, not all unselected payloads. A selected
 /// payload is length/digest/identity checked. Never fetches a URL or repairs a log.

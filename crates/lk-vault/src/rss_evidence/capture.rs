@@ -85,32 +85,33 @@ impl Originals {
         Ok(Arc::clone(&manifest.value))
     }
 
-    /// Verifies the retained payload `selection` names against its own revision. The payload
-    /// is an immutable capture: one that is missing or changed is an integrity failure, whatever
-    /// its origin page declares now.
+    /// Verifies the retained payload `selection` names against its own revision, then its event
+    /// against the selection's. The payload is an immutable capture: one that is missing or
+    /// changed is an integrity failure (`VaultError::RetainedCaptureChanged`), whatever its origin
+    /// page declares now, while an intact payload of another event is the selection's error.
     pub(super) fn verify_selected_payload(
         &mut self,
         selection: &RssEventSelection,
     ) -> Result<(), VaultError> {
         self.read.check()?;
-        if self.payloads.contains_key(&selection.revision) {
-            return Ok(());
+        let event_id = match self.payloads.get(&selection.revision) {
+            Some(payload) => payload.entry.event_id.clone(),
+            None => {
+                crate::rss_original::read_capture_controlled(
+                    &self.root,
+                    &lk_core::rss_original::event_payload_path(&selection.revision),
+                    MAX_RSS_EVENT_BYTES,
+                    &self.read,
+                    |bytes| {
+                        lk_core::rss_original::decode_event_payload(&bytes, &selection.revision)
+                    },
+                )?
+                .event_id
+            }
+        };
+        if event_id != selection.event_id {
+            return Err(err("RSS event differs from its selector"));
         }
-        let relative = format!("{RSS_ORIGINAL_STORE}/events/{}.json", selection.revision);
-        let path = crate::original_io::store_path(
-            &self.root,
-            Path::new(&relative),
-            RSS_ORIGINAL_STORE,
-            false,
-        )?;
-        let bytes =
-            crate::original_io::read_bytes_controlled(&path, MAX_RSS_EVENT_BYTES, &self.read)?;
-        lk_core::rss_original::verify_event_payload(
-            &bytes,
-            &selection.revision,
-            &selection.event_id,
-        )
-        .map_err(err)?;
         self.read.check()
     }
 
@@ -136,15 +137,16 @@ impl Originals {
         let manifest = self.manifest(reference)?;
         let entry = self.entry(reference, selection)?;
         if !self.payloads.contains_key(&selection.revision) {
-            let relative = format!("{RSS_ORIGINAL_STORE}/events/{}.json", selection.revision);
-            let path = crate::original_io::store_path(
+            let bytes = crate::rss_original::read_capture_controlled(
                 &self.root,
-                Path::new(&relative),
-                RSS_ORIGINAL_STORE,
-                false,
+                &lk_core::rss_original::event_payload_path(&selection.revision),
+                MAX_RSS_EVENT_BYTES,
+                &self.read,
+                |bytes| {
+                    lk_core::rss_original::decode_event_payload(&bytes, &selection.revision)?;
+                    Ok(bytes)
+                },
             )?;
-            let bytes =
-                crate::original_io::read_bytes_controlled(&path, MAX_RSS_EVENT_BYTES, &self.read)?;
             verify_payload(&manifest, &entry, &bytes).map_err(err)?;
             let raw = Arc::new(String::from_utf8(bytes).map_err(err)?);
             self.read.check()?;
@@ -285,6 +287,21 @@ impl RssEvidenceCapture {
             }),
         );
         Ok(())
+    }
+
+    /// Verifies the immutable payload `citation` selects against the revision and event the
+    /// citation itself retains, whatever any page declares now: one that is gone or altered is
+    /// `VaultError::RetainedCaptureChanged`.
+    pub fn verify_selected_payload(&mut self, citation: &Citation) -> Result<(), VaultError> {
+        let selector = citation
+            .rss_event
+            .as_ref()
+            .ok_or_else(|| err("expected RSS citation"))?;
+        selector.validate(&citation.revision).map_err(err)?;
+        self.originals.verify_selected_payload(&RssEventSelection {
+            event_id: selector.event_id.clone(),
+            revision: citation.revision.clone(),
+        })
     }
 
     /// Reuse an exact authored origin snapshot across selectors in one read phase.
@@ -716,6 +733,28 @@ mod tests {
         );
     }
 
+    /// A selection that pairs an intact payload with another event is the selection's error,
+    /// never lost evidence, whether or not the capture already holds that payload.
+    #[test]
+    fn an_intact_payload_selected_for_another_event_is_not_lost_evidence() {
+        let (root, _, citations, _) = fixture();
+        let concept = Path::new("wiki/concepts/topic.md");
+        let read = crate::ReadControl::default();
+        let mut mismatched = citations[0].clone();
+        mismatched.rss_event.as_mut().unwrap().event_id =
+            citations[1].rss_event.as_ref().unwrap().event_id.clone();
+        let mut capture = RssEvidenceCapture::build(root.path(), &read).unwrap();
+        for _ in 0..2 {
+            let refused = capture.verify_selected_payload(&mismatched);
+            assert!(
+                matches!(refused, Err(VaultError::Original(_))),
+                "an intact payload is not lost evidence: {refused:?}"
+            );
+            capture.load_citation(concept, &citations[0]).unwrap();
+        }
+        capture.verify_selected_payload(&citations[0]).unwrap();
+    }
+
     #[test]
     fn a_removed_or_unbound_origin_is_a_changed_origin_and_a_missing_payload_is_not() {
         let (root, _, citations, reference) = fixture();
@@ -736,9 +775,16 @@ mod tests {
         std::fs::remove_file(&payload).unwrap();
         let lost = load();
         assert!(
-            lost.is_err() && !matches!(lost, Err(VaultError::RssOriginChanged(_))),
+            matches!(&lost, Err(VaultError::RetainedCaptureChanged(path)) if root.path().join(path) == payload),
             "a missing immutable payload is lost evidence: {lost:?}"
         );
+        std::fs::create_dir(&payload).unwrap();
+        let occupied = load();
+        assert!(
+            matches!(&occupied, Err(VaultError::RetainedCaptureChanged(path)) if root.path().join(path) == payload),
+            "a payload address the store cannot hold is lost evidence: {occupied:?}"
+        );
+        std::fs::remove_dir(&payload).unwrap();
         std::fs::write(&payload, &bytes).unwrap();
         let origin = root.path().join(&citations[0].path);
         let raw = std::fs::read_to_string(&origin).unwrap();
@@ -754,7 +800,7 @@ mod tests {
             std::fs::remove_file(lost).unwrap();
             let unbound = load();
             assert!(
-                unbound.is_err() && !matches!(unbound, Err(VaultError::RssOriginChanged(_))),
+                matches!(&unbound, Err(VaultError::RetainedCaptureChanged(path)) if root.path().join(path) == *lost),
                 "an unbound origin does not mask a lost capture: {unbound:?}"
             );
             std::fs::write(lost, kept).unwrap();
@@ -767,7 +813,7 @@ mod tests {
         std::fs::remove_file(&payload).unwrap();
         let removed = load();
         assert!(
-            removed.is_err() && !matches!(removed, Err(VaultError::RssOriginChanged(_))),
+            matches!(&removed, Err(VaultError::RetainedCaptureChanged(path)) if root.path().join(path) == payload),
             "a removed origin does not mask a lost payload: {removed:?}"
         );
         std::fs::write(&payload, bytes).unwrap();

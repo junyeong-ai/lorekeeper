@@ -47,7 +47,11 @@ lives in `lk-vault`/`lk-pipeline`.
   before classification, packet export, regeneration or apply. Matching markers
   cannot excuse malformed inputs or an unsupported policy.
 - CLI status is authoritative: only `current` is work. Stale/missing targets are
-  distinct from `done`; unreadable tasks remain for diagnosis. A target address that
+  distinct from `done`; unreadable tasks remain for diagnosis. A retained request that is
+  invalid, or whose citation selects an immutable payload that is gone or altered, is
+  `invalid-request`:
+  never work, never dropped, and unsettled for `queue check` until its line or capture is
+  repaired or a regeneration replaces it. A target address that
   does not resolve is `invalid-target`: never work, never dropped, and unsettled for
   `queue check` until its line is repaired. An unparseable line
   blocks its file rather than licensing partial destructive pruning. Prune retires

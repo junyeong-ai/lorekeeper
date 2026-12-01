@@ -211,16 +211,22 @@ paths:
   result, an observation a frontier seal names, or one beneath a reduction it names, that is gone and a
   lost sealed roster are `RetainedWorkInvalid`, while an observation recorded again after
   its seal is `EvidenceScopeChanged`; a result invalid in itself is `InvalidProposal`), a `TaskNotCurrent` whose status means its inputs moved on
-  (`TaskStatus::is_input_change`; one left unreadable during its call is drift, and a row still unreadable when
-  the run ends is its queue check's fault, while an unresolvable target is a fault at once), the audit drift variants of
+  (`TaskStatus::is_input_change`; one left unreadable during its call is drift, while an unresolvable target or
+  an invalid request is a fault at once), the audit drift variants of
   `GraphError`, `VaultError::{MutationConflict, PageRemoved, RssOriginChanged}`. Such a failure records
   its failed stage and ends the batch with unfinished work retained (`halt_kind:
   inputs-changed`, campaign stop `inputs-changed`) without pausing; the next run plans
   from the current vault. A later fault in the same job still pauses it: after a drift
   halt the final read-only checks run in process and classify what they find (lint, review
   health and the queue check as a normal run does), so an unreadable page, a lint error, an
-  invalid review, an interrupted mutation journal or an unreadable queue row replaces the
-  drift as the pause cause. Drift that recurs
+  invalid review, an interrupted mutation journal or queue data no page repair answers (an
+  unparseable line, a retained request that is invalid or selects an immutable payload that
+  is gone or altered (`TaskStatus::InvalidRequest`), or a target that resolves to no page)
+  replaces the drift as the pause cause. A row whose target page cannot be read
+  names its task: planning passes over it, and the queue check reports it held (`queue
+  completion` failed, `ok: false`) without pausing, so the repaired page is the only step it
+  waits on. Readiness treats a page whose input markers are not strings as an unfinished input
+  (`Unfinished::Unreadable`), so neither a period nor an audit reads it as settled. Drift that recurs
   is bounded: the ledger counts per operation, in the defaulted `drift_runs` field,
   consecutive scheduled invocations that a drift halt ended before semantic progress in any
   of their batches (retained progress, a recorded assessment or a committed section-proposal

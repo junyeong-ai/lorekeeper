@@ -620,7 +620,7 @@ fn packet_and_sqlite_links_expose_selected_evidence_and_corruption_is_not_empty_
             .as_array()
             .unwrap()
             .iter()
-            .any(|t| t["task_id"] == task["task_id"] && t["status"] == "unreadable")
+            .any(|t| t["task_id"] == task["task_id"] && t["status"] == "invalid-request")
     );
     assert!(
         !f.run(&[

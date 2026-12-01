@@ -2358,12 +2358,14 @@ mod native {
                 Ok(state) => state,
                 Err(error) => return self.failure(name, error),
             };
+            // A task whose page cannot be read keeps back only itself until the page is repaired;
+            // queue data that no page repair answers, and an interrupted publication, are faults.
             if state.pending_mutation
-                || state.unreadable != 0
                 || state.unparseable_lines != 0
+                || state.invalid_request != 0
                 || state.invalid_target != 0
             {
-                return self.failure(name, miette::miette!("queue contains an interrupted mutation, unknown inputs or a target that resolves to no page; inspect `lore queue check`"));
+                return self.failure(name, miette::miette!("queue contains an interrupted mutation, unparseable lines, a retained request that is invalid or cites a lost capture, or a target that resolves to no page; inspect `lore queue check`"));
             }
             if !state.staged_results.is_empty()
                 && let Err(error) =
@@ -2380,8 +2382,9 @@ mod native {
             self.deferred(
                 name,
                 format!(
-                    "{} current tasks and {} staged results remain; inspect `lore queue check`",
+                    "{} current tasks, {} unreadable task(s) awaiting the repair of their page or the evidence it cites and {} staged results remain; inspect `lore queue check`",
                     state.current,
+                    state.unreadable,
                     state.staged_results.len()
                 ),
             )
@@ -7769,9 +7772,9 @@ mod native {
                 return;
             }
             // After input drift the read-only checks still classify what they find: an
-            // unreadable page, a lint error, an invalid review, an interrupted mutation or an
-            // unreadable queue row is a fault, which replaces the drift as the cause a scheduled
-            // operation pauses on.
+            // unreadable page, a lint error, an invalid review, an interrupted mutation or a
+            // queue row the queue cannot attribute is a fault, which replaces the drift as the
+            // cause a scheduled operation pauses on.
             if self
                 .result
                 .halt

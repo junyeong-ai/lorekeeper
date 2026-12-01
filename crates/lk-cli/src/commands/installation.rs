@@ -636,13 +636,15 @@ fn refuse_while_work_is_queued(opts: &GlobalOptions, force: bool) -> miette::Res
         return Ok(());
     }
     Err(miette::miette!(
-        "queue is not settled: {} current task(s), {} unreadable task(s), {} invalid target(s), \
+        "queue is not settled: {} current task(s), {} unreadable task(s), {} invalid request(s), \
+         {} invalid target(s), \
          {} unparseable line(s), \
          {} staged result(s), pending mutation: {} \
          — inspect with `lore queue check` and drain with `/lore-process` first, \
          or pass `--force` to update anyway",
         state.current,
         state.unreadable,
+        state.invalid_request,
         state.invalid_target,
         state.unparseable_lines,
         state.staged_results.len(),
@@ -799,7 +801,7 @@ mod update_boundary_tests {
             std::fs::write(queue.join("pending.jsonl"), format!("{body}\n")).unwrap();
             let load = super::super::queue::queue_load(&dir.path().join("vault")).unwrap();
             assert_eq!(load.work, 0);
-            assert_eq!(load.unreadable + load.unparseable, 1);
+            assert_eq!(load.invalid_request + load.unparseable, 1);
             assert!(refuse_while_work_is_queued(&opts, false).is_err());
             assert!(refuse_while_work_is_queued(&opts, true).is_ok());
         }

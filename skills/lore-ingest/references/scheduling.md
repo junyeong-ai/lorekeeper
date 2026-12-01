@@ -125,7 +125,11 @@ never takes the workflow lease leave it unchanged. The count settles batch by ba
 batch of a run makes progress, that reset stands even when a later batch of the same run is
 cancelled. An immutable capture that is missing or changed is an integrity failure and
 still pauses: a `queue apply` that finds one holds that result for repair, still publishes
-the independent valid results it reaches, and the operation pauses once that apply ends. Daily source
+the independent valid results it reaches, and the operation pauses once that apply ends. A queue
+task whose target page cannot be read (malformed frontmatter or `llm_inputs`) is held instead:
+runs pass over it and report it in `queue completion` without pausing, and repairing the page
+releases it. A task whose own retained request is invalid, or whose cited immutable RSS payload
+is gone, still pauses, since no page repair answers it. Daily source
 collection still runs before this pause check; process and knowledge report a known
 pause before waiting for the workflow lease. Reviews needing reassessment keep
 completion nonzero without pausing automation; invalid reviews and failed reads remain

@@ -560,7 +560,7 @@ pub(in crate::commands) fn blocked_tasks_controlled(
             | super::TaskStatus::MissingTarget
             | super::TaskStatus::InvalidTarget => continue,
             // Its scope cannot be compared, so the rejection stands.
-            super::TaskStatus::Unreadable => {
+            super::TaskStatus::Unreadable | super::TaskStatus::InvalidRequest => {
                 blocked.insert(
                     key,
                     BlockedTask {
@@ -1389,7 +1389,7 @@ mod tests {
         write(&root, pending, &history);
         assert_eq!(
             super::super::classify_task(&root, &task, &mut BTreeMap::new()).unwrap(),
-            super::super::TaskStatus::Unreadable
+            super::super::TaskStatus::InvalidRequest
         );
         assert!(
             super::super::prune_queue(

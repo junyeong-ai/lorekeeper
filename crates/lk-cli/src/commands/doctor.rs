@@ -54,6 +54,9 @@ pub async fn run(opts: &super::GlobalOptions) -> miette::Result<()> {
                 Unfinished::MissingSection => eprintln!(
                     "    `{section}` records an input, but the page carries no section for its answer"
                 ),
+                Unfinished::Unreadable => {
+                    eprintln!("    `{section}` has a marker that is not a string");
+                }
             }
         }
         for (line, credential) in &page.credentials {
@@ -456,7 +459,7 @@ mod tests {
 
     #[test]
     fn audit_distinguishes_untracked_completed_and_invalid_semantic_inputs() {
-        use Unfinished::{MissingSection, Unanswered};
+        use Unfinished::{MissingSection, Unanswered, Unreadable};
         for (inputs, body, outstanding, errors) in [
             ("", "Source.", None, 0),
             ("llm_inputs: null\n", "Source.", None, 0),
@@ -490,6 +493,12 @@ mod tests {
                 "llm_inputs: {summary: '', summary_done: ''}\n",
                 "## Summary\n",
                 Some(Unanswered),
+                0,
+            ),
+            (
+                "llm_inputs: {summary_done: []}\n",
+                "## Summary\n",
+                Some(Unreadable),
                 0,
             ),
         ] {

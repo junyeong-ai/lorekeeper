@@ -64,7 +64,11 @@ canonical; SQLite navigation is derived.
   rewrites while the plan depends on it (an archive, an RSS manifest or payload, a retained
   input, a screening packet or sealed roster, an audit screening state or packet, a Work's
   manifest, observations, seal and publication receipts), whose difference or absence in
-  preflight or recovery is the integrity failure `RetainedCaptureChanged`. A capture that
+  preflight or recovery is the integrity failure `RetainedCaptureChanged`. A read of an RSS
+  manifest or payload reports one that is gone, not a regular file, or whose bytes fail the
+  identity naming it as the same failure (`rss_original::read_capture_controlled`), so a
+  reader tells lost evidence from an unreadable page by type; comparing a capture with
+  metadata a caller supplies stays the caller's error. A capture that
   collects bytes for later guards keeps each entry's pin with it (`Pinned`), so whoever
   guards them cannot choose another; the file a plan itself writes stays editable, while an
   exact retry that keeps a retained artifact's bytes (an observation, a seal, a final result)

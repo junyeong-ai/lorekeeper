@@ -147,8 +147,8 @@ pub enum TaskStatus {
     /// Per task rather than per run, because the likeliest author of unparseable frontmatter is
     /// the drain itself stamping a marker — and one mangled page must not make `count`,
     /// `status` and `prune` all fail, which leaves the scheduled drain skipping every night
-    /// with no janitor able to clear it. Semantic selection passes over it; a native run's
-    /// queue check refuses one still unreadable when the run ends.
+    /// with no janitor able to clear it. Semantic selection passes over it, and a native run
+    /// reports it held without pausing, so a repair is the only step it waits on.
     Unreadable,
     /// There is nowhere to land: the target page is gone, OR it no longer carries the
     /// section this task names.
@@ -168,6 +168,14 @@ pub enum TaskStatus {
     /// and a native run's queue check refuse it, so a scheduled operation pauses for that
     /// repair.
     InvalidTarget,
+    /// The task's retained request cannot be answered as recorded: its generation policy or
+    /// retained input fails validation, its synthesis citations are missing, unparseable, not
+    /// the set its cache identity names or invalid as addresses or selectors, or the immutable
+    /// RSS payload a citation itself selects is gone or altered. No repair of a page answers
+    /// it, so it is neither work nor dead: reported and retained until its queue line or the
+    /// capture is repaired, or a regeneration replaces it. Semantic selection passes over it, and a native
+    /// run's queue check refuses it, so a scheduled operation pauses for that repair.
+    InvalidRequest,
 }
 
 /// A target that reads as not found: `MissingTarget` when nothing is there, `InvalidTarget`
@@ -203,15 +211,14 @@ enum Artifact {
 impl TaskStatus {
     /// Whether a task that has this status, after it was selected as current, means its
     /// inputs moved on, as those of one left unreadable do: an editor is writing its page, or a
-    /// page it cites left. A row still unreadable when the run ends is the queue check's fault.
-    /// An unresolvable target is a fault at once.
+    /// page it cites left. An unresolvable target or an invalid request is a fault at once.
     pub(in crate::commands) fn is_input_change(self) -> bool {
         match self {
             TaskStatus::Done
             | TaskStatus::Stale
             | TaskStatus::MissingTarget
             | TaskStatus::Unreadable => true,
-            TaskStatus::Current | TaskStatus::InvalidTarget => false,
+            TaskStatus::Current | TaskStatus::InvalidTarget | TaskStatus::InvalidRequest => false,
         }
     }
 
@@ -223,6 +230,7 @@ impl TaskStatus {
             TaskStatus::MissingTarget => "missing-target",
             TaskStatus::Unreadable => "unreadable",
             TaskStatus::InvalidTarget => "invalid-target",
+            TaskStatus::InvalidRequest => "invalid-request",
         }
     }
 
@@ -244,6 +252,7 @@ impl clap::ValueEnum for TaskStatus {
             Self::MissingTarget,
             Self::Unreadable,
             Self::InvalidTarget,
+            Self::InvalidRequest,
         ]
     }
 
@@ -493,7 +502,8 @@ pub(super) fn current_tasks_controlled(
             TaskStatus::Done
             | TaskStatus::Stale
             | TaskStatus::MissingTarget
-            | TaskStatus::Unreadable => {}
+            | TaskStatus::Unreadable
+            | TaskStatus::InvalidRequest => {}
         }
     }
     read.check().into_diagnostic()?;
@@ -768,6 +778,7 @@ pub(super) fn require_citation_origin_quiescent(root: &Path, origin: &Path) -> m
                 | TaskStatus::Unreadable
                 | TaskStatus::MissingTarget
                 | TaskStatus::InvalidTarget
+                | TaskStatus::InvalidRequest
         ) {
             return Err(miette::miette!(
                 "pending task {} touches citation origin; finish or repair it first",
@@ -1194,6 +1205,14 @@ async fn apply_into(
             TaskStatus::Unreadable => {
                 return Err(miette::miette!(
                     "target page will not parse; repair it and this result applies"
+                ));
+            }
+            // The answer in flight is kept for the same reason: restoring the capture or the
+            // queue line its request names brings the task back.
+            TaskStatus::InvalidRequest => {
+                return Err(miette::miette!(
+                    "the retained request is invalid or names a capture that is gone; repair it \
+                     and this result applies"
                 ));
             }
             status @ (TaskStatus::Done
@@ -1753,8 +1772,12 @@ fn free_path_avoiding(
 /// under another build's skills is the one genuinely lossy moment in an upgrade.
 pub(crate) struct QueueLoad {
     pub work: usize,
-    /// The target is unreadable or the synthesis input is inconsistent, so work is blocked.
+    /// The target page or the evidence it cites cannot be read, so the task waits for a repair
+    /// of the input that failed.
     pub unreadable: usize,
+    /// The task's retained request is invalid or names a capture that is gone, so its queue
+    /// line or the capture needs repair.
+    pub invalid_request: usize,
     /// The task names a target address outside the vault, so its queue line needs repair.
     pub invalid_target: usize,
     /// The queue LINE decoded no target at all, so the work it names is unknown.
@@ -1775,6 +1798,7 @@ pub(crate) fn queue_load_controlled(
     let mut load = QueueLoad {
         work: 0,
         unreadable: 0,
+        invalid_request: 0,
         invalid_target: 0,
         unparseable: 0,
     };
@@ -1793,6 +1817,7 @@ pub(crate) fn queue_load_controlled(
                 s if s.is_work() => load.work += 1,
                 TaskStatus::Unreadable => load.unreadable += 1,
                 TaskStatus::InvalidTarget => load.invalid_target += 1,
+                TaskStatus::InvalidRequest => load.invalid_request += 1,
                 _ => {}
             }
         }
@@ -1806,6 +1831,7 @@ async fn count(opts: &super::GlobalOptions, root: Option<PathBuf>) -> miette::Re
     let QueueLoad {
         work: current,
         unreadable,
+        invalid_request,
         invalid_target,
         unparseable,
     } = queue_load(&vault_root)?;
@@ -1818,8 +1844,15 @@ async fn count(opts: &super::GlobalOptions, root: Option<PathBuf>) -> miette::Re
     // nothing to look the page up by, and only the queue file itself can be repaired.
     if unreadable > 0 {
         eprintln!(
-            "warning: {unreadable} task(s) have unreadable targets or inconsistent synthesis inputs — \
-             `lore queue status` names them; repair the page or task before retrying."
+            "warning: {unreadable} task(s) cannot read their target page or the evidence it \
+             cites — `lore queue status` names them; repair it and the task runs."
+        );
+    }
+    if invalid_request > 0 {
+        eprintln!(
+            "warning: {invalid_request} task(s) retain an invalid request (policy, input or \
+             synthesis citations) or cite a capture that is gone — `lore queue status` names \
+             them; repair their queue lines or the capture, or regenerate them."
         );
     }
     if invalid_target > 0 {
@@ -1887,13 +1920,14 @@ fn queue_status(vault_root: &Path, selected: Option<TaskStatus>) -> miette::Resu
 
 fn print_status(report: &QueueStatus, json: bool) {
     let count = |status: TaskStatus| report.classified.iter().filter(|&&c| c == status).count();
-    let (current, done, stale, missing, unreadable, invalid) = (
+    let (current, done, stale, missing, unreadable, invalid, invalid_request) = (
         count(TaskStatus::Current),
         count(TaskStatus::Done),
         count(TaskStatus::Stale),
         count(TaskStatus::MissingTarget),
         count(TaskStatus::Unreadable),
         count(TaskStatus::InvalidTarget),
+        count(TaskStatus::InvalidRequest),
     );
     if json {
         let tasks: Vec<serde_json::Value> = report
@@ -1922,6 +1956,7 @@ fn print_status(report: &QueueStatus, json: bool) {
                 "missing_target": missing,
                 "unreadable": unreadable,
                 "invalid_target": invalid,
+                "invalid_request": invalid_request,
                 "unparseable_lines": report.unparseable,
                 "tasks": tasks,
             }
@@ -1939,7 +1974,8 @@ fn print_status(report: &QueueStatus, json: bool) {
         }
         eprintln!(
             "queue: {current} current, {done} done, {stale} stale, {missing} missing-target, \
-             {unreadable} unreadable, {invalid} invalid-target across {} task(s){}",
+             {unreadable} unreadable, {invalid} invalid-target, {invalid_request} invalid-request \
+             across {} task(s){}",
             report.classified.len(),
             if report.unparseable > 0 {
                 format!("; {} line(s) could not be parsed", report.unparseable)
@@ -1955,10 +1991,14 @@ struct PruneSummary {
     pruned_stale: usize,
     pruned_missing_target: usize,
     kept_current: usize,
-    /// Tasks whose target page could not be read. Retained: a repair of the page restores them.
+    /// Tasks whose target page or the evidence it cites could not be read. Retained: a repair of
+    /// the input that failed restores them.
     kept_unreadable: usize,
     /// Tasks whose target address does not resolve. Retained for repair of their queue line.
     kept_invalid_target: usize,
+    /// Tasks whose retained request is invalid or names a capture that is gone. Retained for
+    /// repair of their queue line or capture.
+    kept_invalid_request: usize,
     /// Lines nobody could parse. Their file is left whole — see [`QueueFile::is_rewritable`].
     kept_unparseable: usize,
     /// Tasks held only because they share a file with such a line. Not classified: nothing here
@@ -2101,6 +2141,7 @@ fn report_prune(summary: PruneSummary, json: bool, dry_run: bool) -> miette::Res
     // described as blocked.
     let blocked = summary.kept_unreadable > 0
         || summary.kept_invalid_target > 0
+        || summary.kept_invalid_request > 0
         || summary.kept_unparseable > 0;
 
     if json {
@@ -2115,6 +2156,7 @@ fn report_prune(summary: PruneSummary, json: bool, dry_run: bool) -> miette::Res
                 "kept_current": summary.kept_current,
                 "kept_unreadable": summary.kept_unreadable,
                 "kept_invalid_target": summary.kept_invalid_target,
+                "kept_invalid_request": summary.kept_invalid_request,
                 "kept_unparseable": summary.kept_unparseable,
                 "kept_blocked": summary.kept_blocked,
                 "kept_staged": summary.kept_staged,
@@ -2134,13 +2176,15 @@ fn report_prune(summary: PruneSummary, json: bool, dry_run: bool) -> miette::Res
         };
         eprintln!(
             "{label}: dropped {} stale + {} missing-target, kept {} current + {} unreadable \
-             + {} invalid-target + {} unparseable + {} blocked + {} answered by a staged result + {} answered \
-             awaiting proof, {} done retired; {} file(s) rewritten, {} archived, {} deleted",
+             + {} invalid-target + {} invalid-request + {} unparseable + {} blocked + {} answered \
+             by a staged result + {} answered awaiting proof, {} done retired; {} file(s) \
+             rewritten, {} archived, {} deleted",
             summary.pruned_stale,
             summary.pruned_missing_target,
             summary.kept_current,
             summary.kept_unreadable,
             summary.kept_invalid_target,
+            summary.kept_invalid_request,
             summary.kept_unparseable,
             summary.kept_blocked,
             summary.kept_staged,
@@ -2155,9 +2199,17 @@ fn report_prune(summary: PruneSummary, json: bool, dry_run: bool) -> miette::Res
     if blocked {
         if summary.kept_unreadable > 0 {
             eprintln!(
-                "{} task(s) kept because their target or synthesis input cannot be validated — \
-                 repair the page or task; `lore queue status` names them.",
+                "{} task(s) kept because their target page or the evidence it cites cannot be \
+                 read — repair it; `lore queue status` names them.",
                 summary.kept_unreadable
+            );
+        }
+        if summary.kept_invalid_request > 0 {
+            eprintln!(
+                "{} task(s) kept because their retained request is invalid or names a capture \
+                 that is gone — repair their queue lines or the capture, or regenerate them; \
+                 `lore queue status` names them.",
+                summary.kept_invalid_request
             );
         }
         if summary.kept_invalid_target > 0 {
@@ -2216,9 +2268,10 @@ pub(super) fn current_synthesis_request(
                 && task.cache_hash == hash
             {
                 let state = classify_task(root, &task, &mut revisions)?;
-                if state == TaskStatus::Unreadable {
+                if matches!(state, TaskStatus::Unreadable | TaskStatus::InvalidRequest) {
                     return Err(miette::miette!(
-                        "matching synthesis request is unreadable: {}",
+                        "matching synthesis request is {}: {}",
+                        state.as_str(),
                         task.task_id
                     ));
                 }
@@ -2385,6 +2438,31 @@ fn classify_with_reader(
     )
 }
 
+/// The citations a synthesis request retains, each with the vault address it names, or none
+/// when they are missing, unparseable, not the set its cache identity names, or one is invalid
+/// as an address or an RSS selector. Every citation is judged before any page is read, so a
+/// verdict on one page never hides an invalid request.
+fn retained_citations(task: &QueueTask) -> Option<Vec<(PathBuf, lk_core::concept::Citation)>> {
+    let citations = serde_json::from_value::<Vec<lk_core::concept::Citation>>(
+        task.input.get("citations")?.clone(),
+    )
+    .ok()?;
+    if lk_core::concept::citation_digest(&citations) != task.cache_hash {
+        return None;
+    }
+    citations
+        .into_iter()
+        .map(|citation| {
+            let path = resolve_target_path(&citation.path)?;
+            let selects = citation
+                .rss_event
+                .as_ref()
+                .is_none_or(|selector| selector.validate(&citation.revision).is_ok());
+            selects.then_some((path, citation))
+        })
+        .collect()
+}
+
 fn classify_with_reader_controlled(
     root: &Path,
     task: &QueueTask,
@@ -2401,7 +2479,7 @@ fn classify_with_reader_controlled(
             return Ok(TaskStatus::InvalidTarget);
         };
         if task.generation_policy().is_err() || task.validate_retained_input().is_err() {
-            return Ok(TaskStatus::Unreadable);
+            return Ok(TaskStatus::InvalidRequest);
         }
         dependencies.push(target.clone());
         let captured = read(&target);
@@ -2453,37 +2531,55 @@ fn classify_with_reader_controlled(
         {
             return Ok(status);
         }
-        let Some(value) = task.input.get("citations") else {
-            return Ok(TaskStatus::Unreadable);
+        let Some(citations) = retained_citations(task) else {
+            tracing::warn!(task_id = %task.task_id, "synthesis citations are invalid or do not match cache identity");
+            return Ok(TaskStatus::InvalidRequest);
         };
-        let Ok(citations) =
-            serde_json::from_value::<Vec<lk_core::concept::Citation>>(value.clone())
-        else {
-            return Ok(TaskStatus::Unreadable);
-        };
-        if lk_core::concept::citation_digest(&citations) != task.cache_hash {
-            tracing::warn!(task_id = %task.task_id, "synthesis citations do not match cache identity");
-            return Ok(TaskStatus::Unreadable);
-        }
         let mut rss = None;
-        for citation in citations {
+        if citations
+            .iter()
+            .any(|(_, citation)| citation.rss_event.is_some())
+        {
+            let captured = lk_vault::RssEvidenceCapture::build(root, control);
             control.check().into_diagnostic()?;
-            let Some(path) = resolve_target_path(&citation.path) else {
-                return Ok(TaskStatus::Unreadable);
+            let capture = match captured {
+                Ok(capture) => rss.insert(capture),
+                Err(lk_vault::VaultError::Cancelled) => {
+                    return Err(lk_vault::VaultError::Cancelled).into_diagnostic();
+                }
+                Err(_) => return Ok(TaskStatus::Unreadable),
             };
+            // The payloads the request's own citations select are immutable captures: one that is
+            // gone or altered leaves the request invalid whatever its pages say now, so every one
+            // is judged before any cited page is read, and a payload that merely could not be read
+            // never hides another that is lost. A manifest only an origin page declares is that
+            // page's to repair, so its failures below read as the page's.
+            let mut undecided = false;
+            for (_, citation) in citations
+                .iter()
+                .filter(|(_, citation)| citation.rss_event.is_some())
+            {
+                let verified = capture.verify_selected_payload(citation);
+                control.check().into_diagnostic()?;
+                match verified {
+                    Ok(()) => {}
+                    Err(lk_vault::VaultError::Cancelled) => {
+                        return Err(lk_vault::VaultError::Cancelled).into_diagnostic();
+                    }
+                    Err(lk_vault::VaultError::RetainedCaptureChanged(_)) => {
+                        return Ok(TaskStatus::InvalidRequest);
+                    }
+                    Err(_) => undecided = true,
+                }
+            }
+            if undecided {
+                return Ok(TaskStatus::Unreadable);
+            }
+        }
+        for (path, citation) in citations {
+            control.check().into_diagnostic()?;
             dependencies.push(path.clone());
             if citation.rss_event.is_some() {
-                if rss.is_none() {
-                    let captured = lk_vault::RssEvidenceCapture::build(root, control);
-                    control.check().into_diagnostic()?;
-                    rss = Some(match captured {
-                        Ok(capture) => capture,
-                        Err(lk_vault::VaultError::Cancelled) => {
-                            return Err(lk_vault::VaultError::Cancelled).into_diagnostic();
-                        }
-                        Err(_) => return Ok(TaskStatus::Unreadable),
-                    });
-                }
                 let selected = rss
                     .as_mut()
                     .expect("selected RSS citation has a capture")
@@ -2494,6 +2590,15 @@ fn classify_with_reader_controlled(
                     Ok(false) => return Ok(TaskStatus::Stale),
                     Err(lk_vault::VaultError::Cancelled) => {
                         return Err(lk_vault::VaultError::Cancelled).into_diagnostic();
+                    }
+                    // The citation's own payload, lost after it was judged above.
+                    Err(lk_vault::VaultError::RetainedCaptureChanged(lost))
+                        if lost
+                            == Path::new(&lk_core::rss_original::event_payload_path(
+                                &citation.revision,
+                            )) =>
+                    {
+                        return Ok(TaskStatus::InvalidRequest);
                     }
                     Err(_) => return Ok(TaskStatus::Unreadable),
                 }
@@ -2640,7 +2745,7 @@ fn classify_against_page_controlled(
     classify_parsed_page(&page, kind, cache_hash, anchors, artifact)
 }
 
-fn llm_input_markers(
+pub(super) fn llm_input_markers(
     page: &lk_vault::VaultPage,
     kind: lk_queue::TargetKind,
 ) -> Result<Option<&serde_json::Map<String, serde_json::Value>>, TaskStatus> {
@@ -3120,17 +3225,13 @@ mod tests {
         }
     }
 
-    #[test]
-    fn rss_classification_reuses_each_authored_origin_and_propagates_cancellation() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicBool, Ordering},
-        };
+    const RSS_ORIGIN: &str = "daily/rss.md";
+    const RSS_CONCEPT: &str = "wiki/concepts/topic.md";
 
-        let directory = TempDir::new().unwrap();
-        let root = directory.path();
-        let origin = "daily/rss.md";
-        let concept = "wiki/concepts/topic.md";
+    /// A current synthesis request citing two events of one bound RSS original, and the origin
+    /// page's bytes.
+    fn rss_synthesis_task(root: &Path) -> (QueueTask, String) {
+        let (origin, concept) = (RSS_ORIGIN, RSS_CONCEPT);
         let date = jiff::civil::date(2026, 10, 18);
         let events = (0..2)
             .map(|index| lk_core::event::Event {
@@ -3199,6 +3300,20 @@ mod tests {
             format!("---\ntype: concept\nllm_inputs: {{synthesis: {}}}\n---\n## Synthesis\n\n## Related Concepts\n", task.cache_hash),
         )
         .unwrap();
+        (task, raw)
+    }
+
+    #[test]
+    fn rss_classification_reuses_each_authored_origin_and_propagates_cancellation() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+
+        let directory = TempDir::new().unwrap();
+        let root = directory.path();
+        let (origin, concept) = (RSS_ORIGIN, RSS_CONCEPT);
+        let (task, raw) = rss_synthesis_task(root);
         let mut reads = BTreeMap::<PathBuf, usize>::new();
         let classified = classify_with_reader_controlled(
             root,
@@ -3234,6 +3349,75 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(std::fs::read_to_string(root.join(origin)).unwrap(), raw);
+    }
+
+    /// A payload the request's own citation selects that is gone answers to no page repair,
+    /// whatever its origin page says, while an origin page that will not parse, or the manifest
+    /// only that page declares, is the page's to repair.
+    #[test]
+    fn a_lost_rss_capture_is_an_invalid_request_and_a_broken_origin_is_unreadable() {
+        let directory = TempDir::new().unwrap();
+        let root = directory.path();
+        let (task, raw) = rss_synthesis_task(root);
+        let classify = || classify_task(root, &task).unwrap();
+        assert_eq!(classify(), TaskStatus::Current);
+
+        let citations: Vec<lk_core::concept::Citation> =
+            serde_json::from_value(task.input["citations"].clone()).unwrap();
+        let payload = root.join(lk_core::rss_original::event_payload_path(
+            &citations[0].revision,
+        ));
+        let bytes = std::fs::read(&payload).unwrap();
+        std::fs::remove_file(&payload).unwrap();
+        assert_eq!(classify(), TaskStatus::InvalidRequest);
+        std::fs::remove_file(root.join(RSS_ORIGIN)).unwrap();
+        assert_eq!(
+            classify(),
+            TaskStatus::InvalidRequest,
+            "a lost origin does not hide the lost payload"
+        );
+        std::fs::write(root.join(RSS_ORIGIN), &raw).unwrap();
+        std::fs::write(&payload, &bytes).unwrap();
+        assert_eq!(classify(), TaskStatus::Current);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let second = root.join(lk_core::rss_original::event_payload_path(
+                &citations[1].revision,
+            ));
+            let second_bytes = std::fs::read(&second).unwrap();
+            std::fs::set_permissions(&payload, std::fs::Permissions::from_mode(0o000)).unwrap();
+            if std::fs::File::open(&payload).is_err() {
+                assert_eq!(classify(), TaskStatus::Unreadable);
+            }
+            std::fs::remove_file(&second).unwrap();
+            assert_eq!(
+                classify(),
+                TaskStatus::InvalidRequest,
+                "a payload that cannot be read does not hide one that is lost"
+            );
+            std::fs::set_permissions(&payload, std::fs::Permissions::from_mode(0o600)).unwrap();
+            std::fs::write(&second, second_bytes).unwrap();
+            assert_eq!(classify(), TaskStatus::Current);
+        }
+
+        let manifests = root
+            .join(lk_core::rss_original::RSS_ORIGINAL_STORE)
+            .join("manifests");
+        let manifest = std::fs::read_dir(&manifests)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let manifest_bytes = std::fs::read(&manifest).unwrap();
+        std::fs::remove_file(&manifest).unwrap();
+        assert_eq!(classify(), TaskStatus::Unreadable);
+        std::fs::write(&manifest, manifest_bytes).unwrap();
+
+        std::fs::write(root.join(RSS_ORIGIN), format!("---\n: [\n{raw}")).unwrap();
+        assert_eq!(classify(), TaskStatus::Unreadable);
     }
 
     #[test]
@@ -3721,6 +3905,34 @@ mod tests {
         path
     }
 
+    /// A page repair answers a task whose target cannot be read; nothing but the queue line
+    /// answers one whose retained request is invalid.
+    #[test]
+    fn an_unreadable_page_and_an_invalid_request_are_counted_apart() {
+        let dir = TempDir::new().unwrap();
+        let queue_dir = dir.path().join(".lorekeeper").join("queue");
+        write_page(
+            dir.path(),
+            "daily/s/2026-05-23.md",
+            &format!("llm_inputs:\n  summary: [{}]\n", summary_hash("live")),
+        );
+        write_page(
+            dir.path(),
+            "daily/s/2026-05-24.md",
+            &format!("llm_inputs:\n  summary: {}\n", summary_hash("live")),
+        );
+        let mut corrupt = task("daily/s/2026-05-24.md", "live");
+        corrupt.task_id = "sum-2".into();
+        corrupt.input["text"] = "Another observation.".into();
+        write_queue_file(
+            &queue_dir,
+            "pending.jsonl",
+            &[task("daily/s/2026-05-23.md", "live"), corrupt],
+        );
+        let load = queue_load(dir.path()).unwrap();
+        assert_eq!((load.unreadable, load.invalid_request), (1, 1));
+    }
+
     /// A drain reads only its work, while the counts still describe the whole queue.
     #[test]
     fn a_status_filter_narrows_the_listing_and_keeps_the_whole_tally() {
@@ -3787,6 +3999,7 @@ mod tests {
                 kept_current: 1,
                 kept_unreadable: 0,
                 kept_invalid_target: 0,
+                kept_invalid_request: 0,
                 kept_unparseable: 0,
                 kept_blocked: 0,
                 kept_staged: 0,

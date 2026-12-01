@@ -156,9 +156,10 @@ fn prepare_with_classifier(
             let classification = classify(&task, &mut revisions)?;
             let status = classification.status();
             let captured_pages = classification.into_pages();
-            if status != TaskStatus::Current
-                && status != TaskStatus::Unreadable
-                && staged.contains(&(task.task_id.clone(), task.cache_hash.clone()))
+            if !matches!(
+                status,
+                TaskStatus::Current | TaskStatus::Unreadable | TaskStatus::InvalidRequest
+            ) && staged.contains(&(task.task_id.clone(), task.cache_hash.clone()))
             {
                 work_left += 1;
                 summary.kept_staged += 1;
@@ -202,6 +203,11 @@ fn prepare_with_classifier(
                 TaskStatus::InvalidTarget => {
                     work_left += 1;
                     summary.kept_invalid_target += 1;
+                    rows.push((task, line, false));
+                }
+                TaskStatus::InvalidRequest => {
+                    work_left += 1;
+                    summary.kept_invalid_request += 1;
                     rows.push((task, line, false));
                 }
             }

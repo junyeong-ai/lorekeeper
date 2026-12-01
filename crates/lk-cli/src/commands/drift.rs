@@ -203,6 +203,10 @@ mod tests {
                 status: Some(crate::commands::queue::TaskStatus::InvalidTarget),
                 detail: path(),
             }),
+            miette::Report::new(crate::commands::queue::TaskNotCurrent {
+                status: Some(crate::commands::queue::TaskStatus::InvalidRequest),
+                detail: path(),
+            }),
             crate::commands::typed_error(GraphError::Io("unreadable".into())),
             crate::commands::typed_error(lk_vault::VaultError::Original("missing payload".into())),
             crate::commands::typed_error(lk_vault::VaultError::RetainedCaptureChanged(
