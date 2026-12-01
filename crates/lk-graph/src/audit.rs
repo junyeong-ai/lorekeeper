@@ -294,6 +294,7 @@ fn record_discovery_guarded(
             .is_some()
     {
         let mut plan = MutationPlan::default();
+        plan.require(&request.path, raw, lk_vault::Pin::Editable);
         if let Some(before) = before {
             plan.require(STATE, before, lk_vault::Pin::Editable);
         }
@@ -5025,7 +5026,28 @@ mod tests {
         );
         assert_eq!(std::fs::read(root.path().join(STATE)).unwrap(), before);
         let changed = original.replace("authored", "changed");
-        write(root.path(), path, &changed);
+        // An editor that saves the subject after its recipe was found current keeps the step out.
+        let retired = record_discovery_with_guard_controlled(
+            &session,
+            &dirs,
+            &scan(root.path()),
+            request(original, "another scope"),
+            DiscoveryWrite::IfMissing,
+            |plan| {
+                write(root.path(), path, &changed);
+                plan.create("retired.md", "retired".into());
+                Ok(())
+            },
+            &lk_vault::ReadControl::default(),
+        );
+        assert!(
+            matches!(
+                &retired,
+                Err(GraphError::Vault(lk_vault::VaultError::MutationConflict(guarded)))
+                    if guarded == Path::new(path)
+            ),
+            "{retired:?}"
+        );
         assert!(
             record_discovery_with_guard_controlled(
                 &session,
