@@ -272,8 +272,8 @@ pub(in crate::commands) enum PublishedState {
     /// No `llm_inputs.synthesis_reviews` record: published before references were recorded,
     /// or never synthesized. Nothing establishes that a callout on the page is Rust's.
     Unrecorded,
-    /// A record Rust cannot read. Nothing establishes what the synthesis answered, so it is
-    /// reported for repair and its synthesis is kept.
+    /// A page or record Rust cannot read. Nothing establishes what the synthesis answered, so
+    /// it is reported for repair and its synthesis is kept.
     Invalid,
     /// The open reviews naming the concept are those the synthesis read, unchanged.
     Current,
@@ -285,12 +285,14 @@ pub(in crate::commands) enum PublishedState {
 /// The state of a concept's published synthesis (page `raw`) against `open`, the open reviews
 /// naming it now as a synthesis capture of it would list them (`open_reviews`).
 pub(in crate::commands) fn published_state(raw: &str, open: &[OpenReview]) -> PublishedState {
-    let Some(recorded) = lk_core::frontmatter::parse_page(raw).ok().and_then(|page| {
-        page.frontmatter
-            .get(lk_core::frontmatter::field::LLM_INPUTS)
-            .and_then(|inputs| inputs.get(lk_core::frontmatter::field::SYNTHESIS_REVIEWS))
-            .cloned()
-    }) else {
+    let Ok(page) = lk_core::frontmatter::parse_page(raw) else {
+        return PublishedState::Invalid;
+    };
+    let Some(recorded) = page
+        .frontmatter
+        .get(lk_core::frontmatter::field::LLM_INPUTS)
+        .and_then(|inputs| inputs.get(lk_core::frontmatter::field::SYNTHESIS_REVIEWS))
+    else {
         return PublishedState::Unrecorded;
     };
     let Some(Ok(recorded)) = recorded.as_str().map(|text| {
@@ -323,6 +325,79 @@ pub(in crate::commands) fn published_state(raw: &str, open: &[OpenReview]) -> Pu
         PublishedState::Current
     } else {
         PublishedState::Owed
+    }
+}
+
+/// The concepts open reviews name, by how their published synthesis stands against them: a
+/// recorded review and a synthesis redone for it are separate events, and a concept without a
+/// publication record is never redone by automation.
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+pub(in crate::commands) struct ReviewedSyntheses {
+    pub current: usize,
+    pub owed: usize,
+    pub unrecorded: usize,
+    /// Concepts whose page or publication record cannot be read.
+    pub invalid: usize,
+}
+
+impl ReviewedSyntheses {
+    pub fn capture(
+        root: &Path,
+        dirs: &lk_core::config::VaultDirs,
+        reports: &[lk_vault::ReviewReport],
+        read: &lk_vault::ReadControl,
+    ) -> miette::Result<Self> {
+        let text = |path: &Path| match read.page_text(&root.join(path)) {
+            Ok((text, _)) => Ok(Some(text)),
+            Err(lk_vault::VaultError::Io(_)) => Ok(None),
+            Err(error) => Err(crate::commands::typed_error(error)),
+        };
+        let mut named = BTreeMap::<std::path::PathBuf, Vec<String>>::new();
+        let mut reviews = BTreeMap::new();
+        for report in reports {
+            if !report
+                .review
+                .as_ref()
+                .is_some_and(|review| review.status == lk_vault::ReviewStatus::Open)
+            {
+                continue;
+            }
+            let Ok(owner) = lk_vault::resolve_page_owner(root, Path::new(&report.path)) else {
+                continue;
+            };
+            if let Some(text) = text(&owner)? {
+                reviews.insert(owner, text);
+            }
+            for subject in report.subjects() {
+                if let Ok(concept) = lk_vault::resolve_page_owner(root, Path::new(subject))
+                    && lk_core::vault_path::is_concept_page(&concept, dirs)
+                {
+                    named.entry(concept).or_default().push(report.path.clone());
+                }
+            }
+        }
+        let mut syntheses = Self::default();
+        for (concept, paths) in named {
+            let Some(raw) = text(&concept)? else {
+                syntheses.invalid += 1;
+                continue;
+            };
+            let address = lk_core::vault_path::address(&concept);
+            let open = open_reviews(root, &address, "", &paths, |path| {
+                reviews.get(path).map(|text| &**text)
+            })?;
+            // Its reviews closed since they were listed.
+            if open.is_empty() {
+                continue;
+            }
+            match published_state(&raw, &open) {
+                PublishedState::Current => syntheses.current += 1,
+                PublishedState::Owed => syntheses.owed += 1,
+                PublishedState::Unrecorded => syntheses.unrecorded += 1,
+                PublishedState::Invalid => syntheses.invalid += 1,
+            }
+        }
+        Ok(syntheses)
     }
 }
 
@@ -470,6 +545,81 @@ mod tests {
             published_state(quoted, std::slice::from_ref(&gap)),
             PublishedState::Unrecorded,
             "a quote nothing establishes as Lore's never owes a rewrite"
+        );
+    }
+
+    #[test]
+    fn concepts_open_reviews_name_count_by_their_published_synthesis() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        for directory in ["wiki/concepts", "wiki/explorations", "wiki/documents"] {
+            std::fs::create_dir_all(root.join(directory)).unwrap();
+        }
+        let write = |path: &str, raw: &str| std::fs::write(root.join(path), raw).unwrap();
+        let published = |record: &str| {
+            format!(
+                "---\ntype: concept\nllm_inputs:\n  synthesis_reviews: {}\n---\n",
+                serde_json::to_string(record).unwrap()
+            )
+        };
+        for (name, status) in [
+            ("read", "open"),
+            ("unread", "open"),
+            ("authored", "open"),
+            ("damaged", "open"),
+            ("unparsed", "open"),
+            ("settled", "resolved"),
+        ] {
+            let subject = format!("wiki/concepts/{name}.md");
+            let path = format!("wiki/explorations/{name}.md");
+            let raw = review("conflict", status, &subject);
+            let record = match name {
+                "read" => {
+                    let page = lk_core::frontmatter::parse_page(&raw).unwrap();
+                    let revision = lk_core::concept::source_revision(&page);
+                    published(&format!(
+                        "{{\"{path}\":{{\"kind\":\"conflict\",\"revision\":\"{revision}\"}}}}"
+                    ))
+                }
+                "unread" | "settled" => published("{}"),
+                "damaged" => published("{"),
+                "unparsed" => "---\ntype: [concept\n---\n".into(),
+                _ => "---\ntype: concept\n---\n".into(),
+            };
+            write(&subject, &record);
+            write(&path, &raw);
+        }
+        write("wiki/documents/source.md", "---\ntype: document\n---\n");
+        write(
+            "wiki/explorations/document.md",
+            &review("conflict", "open", "wiki/documents/source.md"),
+        );
+        let dirs = lk_core::config::VaultDirs::default();
+        let read = lk_vault::ReadControl::default();
+        let reports = lk_vault::list_reviews_controlled(&root, &dirs, &read).unwrap();
+        assert_eq!(reports.len(), 7);
+        assert_eq!(
+            ReviewedSyntheses::capture(&root, &dirs, &reports, &read).unwrap(),
+            ReviewedSyntheses {
+                current: 1,
+                owed: 1,
+                unrecorded: 1,
+                invalid: 2,
+            }
+        );
+        write(
+            "wiki/explorations/unread.md",
+            &review("conflict", "resolved", "wiki/concepts/unread.md"),
+        );
+        assert_eq!(
+            ReviewedSyntheses::capture(&root, &dirs, &reports, &read).unwrap(),
+            ReviewedSyntheses {
+                current: 1,
+                owed: 0,
+                unrecorded: 1,
+                invalid: 2,
+            },
+            "a synthesis answers no review that closed since it was listed"
         );
     }
 

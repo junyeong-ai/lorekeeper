@@ -1127,6 +1127,10 @@ fn a_proposed_synthesis_review_is_published_and_the_synthesis_completes_against_
             "{report}"
         );
         assert_eq!(
+            report["queue_application"]["applied_syntheses"], 1,
+            "{report}"
+        );
+        assert_eq!(
             std::fs::read_to_string(fixture.root().join("review-proposals")).unwrap(),
             "1"
         );

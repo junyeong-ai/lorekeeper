@@ -76,12 +76,21 @@ Staged requests can contain several task results; actions and discovery remain
 incomplete, and cached or already-complete steps add no progress.
 `queue_publication_observed` is a boolean from an applied report or an exact
 selected-task completion check, not a publication count. `queue_application`
-accumulates controller application `attempts`, `duration_ms`, `applied`, `dropped` and
-`rejected` counts and retains the `latest` typed report, whose `fatal` carries `kind` and
+accumulates controller application `attempts`, `duration_ms`, `applied`,
+`applied_syntheses` (the concept syntheses among them), `dropped` and `rejected` counts
+and retains the `latest` typed report, whose `fatal` carries `kind` and
 `detail` as the [queue format](queue-format.md) describes; repeated rejection counts are
 attempts, not distinct tasks. These counters do not enumerate writes an interactive
 child CLI performed; use the exact native receipt or a guarded task-identity comparison
 when complete publication accounting is needed.
+
+A recorded review is not a redone synthesis. `audit` lists each assessment this run recorded
+with its `disposition`, `applied_syntheses` counts the syntheses it published, and
+`reviewed_syntheses`, taken with `review_health`, counts the concepts open reviews name by how
+the publication record of their synthesis stands against them: `current` records every one of
+them, `owed` awaits its resynthesis for one opened, retyped or revised since, `unrecorded`
+carries no record (authored directly, or published before records), so no review requests its
+resynthesis, and the page or record of an `invalid` one cannot be read.
 
 ## Work steps
 

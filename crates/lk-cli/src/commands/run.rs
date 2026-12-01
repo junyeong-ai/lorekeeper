@@ -805,6 +805,8 @@ mod native {
         attempts: usize,
         duration_ms: u64,
         applied: usize,
+        /// Concept syntheses among `applied`.
+        applied_syntheses: usize,
         dropped: usize,
         rejected: usize,
         orphaned: usize,
@@ -941,6 +943,7 @@ mod native {
         audit_deferred: Vec<DeferredAudit>,
         audit_deferred_count: usize,
         review_health: Option<lk_vault::ReviewHealth>,
+        reviewed_syntheses: Option<crate::commands::work::ReviewedSyntheses>,
         stages: Vec<StageResult>,
     }
 
@@ -990,6 +993,7 @@ mod native {
                 audit_deferred: Vec::new(),
                 audit_deferred_count: 0,
                 review_health: None,
+                reviewed_syntheses: None,
                 stages: Vec::new(),
             }
         }
@@ -2398,6 +2402,18 @@ mod native {
             }
             let can_continue = report.can_continue();
             self.result.queue_application.applied += report.applied;
+            self.result.queue_application.applied_syntheses += report
+                .groups
+                .iter()
+                .filter(|group| {
+                    matches!(
+                        group.outcome,
+                        crate::commands::queue::application::Outcome::Applied
+                    ) && group.identity.as_ref().is_some_and(|identity| {
+                        identity.target.kind == lk_queue::TargetKind::ConceptSynthesis
+                    })
+                })
+                .count();
             self.result
                 .work_telemetry
                 .retained_progress
@@ -8803,6 +8819,7 @@ mod native {
                 return false;
             }
             self.result.review_health = None;
+            self.result.reviewed_syntheses = None;
             let reports = match lk_vault::list_reviews_controlled(
                 &self.root,
                 &self.config.vault.dirs,
@@ -8811,16 +8828,33 @@ mod native {
                 Ok(reports) => reports,
                 Err(error) => return self.failure("knowledge review health", typed_error(error)),
             };
+            let syntheses = match crate::commands::work::ReviewedSyntheses::capture(
+                &self.root,
+                &self.config.vault.dirs,
+                &reports,
+                self.supervisor.read_control(),
+            ) {
+                Ok(syntheses) => syntheses,
+                Err(error) => return self.failure("knowledge review health", error),
+            };
             if !self.configuration_is_current() {
                 return false;
             }
             let health = lk_vault::ReviewHealth::from_reports(&reports);
             let detail = format!(
-                "open={}, resolved={}, needs_reassessment={}, invalid={}; inspect `lore wiki reviews` for details",
-                health.open, health.resolved, health.needs_reassessment, health.invalid,
+                "open={}, resolved={}, needs_reassessment={}, invalid={}; syntheses of the concepts open reviews name: current={}, owed={}, unrecorded={}, invalid={}; inspect `lore wiki reviews` for details",
+                health.open,
+                health.resolved,
+                health.needs_reassessment,
+                health.invalid,
+                syntheses.current,
+                syntheses.owed,
+                syntheses.unrecorded,
+                syntheses.invalid,
             );
             let valid = health.invalid == 0;
             self.result.review_health = Some(health);
+            self.result.reviewed_syntheses = Some(syntheses);
             if valid {
                 self.record(
                     "knowledge review health",

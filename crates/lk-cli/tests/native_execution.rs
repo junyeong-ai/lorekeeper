@@ -1269,6 +1269,11 @@ fn unrelated_review_drift_remains_visible_while_knowledge_campaign_progresses() 
                 "open":0,"resolved":0,"needs_reassessment":1,"invalid":0,
             })
         );
+        assert_eq!(
+            run["reviewed_syntheses"],
+            serde_json::json!({"current":0,"owed":0,"unrecorded":0,"invalid":0}),
+            "its review names a document, which has no synthesis"
+        );
         assert_eq!(run["audit"].as_array().unwrap().len(), 1);
     }
     assert_ne!(
