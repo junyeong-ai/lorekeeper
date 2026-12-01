@@ -932,6 +932,145 @@ fn a_knowledge_hold_of_a_profile_no_longer_used_gets_a_turn_beside_new_subjects(
     );
 }
 
+/// Amending an observation beneath a held reduction leaves the hold and its Work standing while
+/// another reduction of that Work becomes the ready one. A recovery turn released for the held
+/// reduction is not spent on that other node: it passes to the next held request.
+#[test]
+fn a_recovery_turn_passes_over_a_held_reduction_its_work_no_longer_readies() {
+    let behavior = format!(
+        "if [ -f \"$TEST_EXECUTION_ROOT/fail\" ]; then exit 7; fi\n{}",
+        RECORD_BOUNDED_AUDIT.replace(
+            "        row['child_count']=len(request['children'])\n",
+            "        row['child_count']=len(request['children'])\n        if (root/'fail-root').exists() and node_id==cli('work','status',work_id)['root_node']: raise SystemExit(7)\n",
+        )
+    );
+    let fixture = reducing_audit_fixture("codex", 64, &behavior);
+    configure(&fixture, Some(200), 120);
+    let json = |args: &[&str]| -> serde_json::Value {
+        let output = fixture.command().args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let recovery_due = |drains: &[&str]| {
+        let ledger = fixture
+            .root()
+            .join("vault/.lorekeeper/queue/host-answers.json");
+        let mut answers: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&ledger).unwrap()).unwrap();
+        answers["recovery_due"] = serde_json::json!(drains);
+        answers.as_object_mut().unwrap().remove("probe");
+        std::fs::write(&ledger, serde_json::to_vec(&answers).unwrap()).unwrap();
+    };
+    std::fs::write(fixture.root().join("fail-root"), "").unwrap();
+    // The assessment of the frontier its first reduction leaves fails too, so the root is sent.
+    std::fs::write(fixture.root().join("audit-response-mode"), "exit").unwrap();
+    run(&fixture, "knowledge", false);
+    std::fs::remove_file(fixture.root().join("audit-response-mode")).unwrap();
+    std::fs::remove_file(fixture.root().join("fail-root")).unwrap();
+    let held = || {
+        walkdir::WalkDir::new(fixture.root().join("vault/.lorekeeper/work"))
+            .into_iter()
+            .map(Result::unwrap)
+            .filter(|entry| entry.file_name() == "inspection-timeouts.json")
+            .map(|entry| entry.into_path())
+            .collect::<Vec<_>>()
+    };
+    let large = held().remove(0);
+    let work = large
+        .parent()
+        .and_then(|path| path.file_name())
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let root = json(&["work", "status", &work])["root_node"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Another subject's inspection is held by the same host.
+    write_audit_concept(&fixture, "other");
+    let page = fixture.root().join("vault/wiki/concepts/other.md");
+    let body = std::fs::read_to_string(&page).unwrap()
+        + &"\nEvidence clause with Unicode 한🙂 remains source scoped.\n".repeat(180);
+    std::fs::write(page, body).unwrap();
+    record_discovery(&fixture, "wiki/concepts/other.md");
+    recovery_due(&[]);
+    std::fs::write(fixture.root().join("fail"), "").unwrap();
+    run(&fixture, "knowledge", false);
+    std::fs::remove_file(fixture.root().join("fail")).unwrap();
+    // Only a probe retries either, and the reduction's is the older one.
+    let mut other = None;
+    for path in held() {
+        let mut attempts: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let reduction = attempts["work_id"] == work.as_str();
+        let entries = attempts["entries"].as_object_mut().unwrap();
+        for (node, entry) in entries.iter_mut() {
+            let host = entry["failure"]["host"].as_object_mut().unwrap();
+            host.insert("profile".into(), "retired".into());
+            let at = if reduction {
+                "2026-01-01T00:00:00Z"
+            } else {
+                other.get_or_insert_with(|| node.clone());
+                "2026-01-02T00:00:00Z"
+            };
+            host.insert("at".into(), at.into());
+            host.remove("probe_failures");
+        }
+        if reduction {
+            assert!(entries.contains_key(&root), "{entries:?}");
+        }
+        std::fs::write(&path, serde_json::to_vec(&attempts).unwrap()).unwrap();
+    }
+    let other = other.expect("the other subject's inspection is held");
+    // Amend an observation beneath a completed child reduction of the held root.
+    let rows = bounded_calls(&fixture);
+    let leaf = rows
+        .iter()
+        .find(|row| row["work_id"] == work.as_str() && row["kind"] == "inspect")
+        .unwrap()["node_id"]
+        .as_str()
+        .unwrap();
+    let request = json(&["work", "read", &work, leaf]);
+    let observation = fixture.root().join("amended.json");
+    std::fs::write(
+        &observation,
+        serde_json::to_vec(&serde_json::json!({
+            "work_id": work, "node_id": leaf, "input_revision": request["input_revision"],
+            "summary": format!("An amended observation of this exact request. {}", "q".repeat(550)),
+            "findings": [], "source_questions": [], "unresolved": [], "resolutions": [],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    json(&["work", "record", "--file", observation.to_str().unwrap()]);
+    let ready = json(&["work", "status", &work, "--limit", "100"])["ready"].clone();
+    assert!(
+        ready.as_array().is_some_and(|ready| !ready.is_empty())
+            && !ready.as_array().unwrap().contains(&root.clone().into()),
+        "another reduction is ready in place of the held one: {ready}"
+    );
+    recovery_due(&["audit"]);
+    let config = std::fs::read_to_string(&fixture.config).unwrap();
+    std::fs::write(
+        &fixture.config,
+        config.replace("max_calls: 64", "max_calls: 1"),
+    )
+    .unwrap();
+    let sent = bounded_calls(&fixture).len();
+    let report = run(&fixture, "knowledge", false);
+    let sent = bounded_calls(&fixture).split_off(sent);
+    assert_eq!(calls(&report), 1, "{report}");
+    assert!(
+        sent.len() == 1 && sent[0]["node_id"] == other.as_str(),
+        "the turn retries the next held request, not {ready}: {sent:?}"
+    );
+}
+
 /// A serial turn sends a released probe's node alone wherever it stands among the ready nodes,
 /// and records the reply under that node rather than the first ready one.
 #[test]

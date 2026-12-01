@@ -320,13 +320,13 @@ pub(in crate::commands) struct PendingHold {
     pub request: HeldRequest,
 }
 
-/// The request a pending hold keeps back, as its drain plans requests: a probe's turn is
-/// spent only when the plan sends this request.
+/// The request a pending hold keeps back, as its drain prepares requests: a probe's turn is
+/// spent only on this request.
 #[cfg(unix)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::commands) enum HeldRequest {
     /// An inspection or reduction of a Work.
-    Node { work_id: String },
+    Node { work_id: String, node_id: String },
     /// A Work's bounded finalizer: a queue result or an audit assessment. Every changed
     /// observation of that Work supersedes its hold (`plan_supersede`), so a standing hold read
     /// the Work's current completion and the Work names the request.
@@ -963,6 +963,7 @@ mod tests {
             host: host(profile, seconds),
             request: HeldRequest::Node {
                 work_id: "w".repeat(64),
+                node_id: "n".repeat(64),
             },
         };
         let candidates = |answers: &HostAnswers, scope, invoked: &InvokedHosts| {

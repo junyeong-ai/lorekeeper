@@ -684,32 +684,59 @@ mod native {
         }
     }
 
-    /// Whether `job`, planned for a released probe's target, sends the exact request `hold`
-    /// keeps back.
-    fn sends_held_request(
+    /// Whether `job` is planned for the queue task `hold` belongs to. Which request of that task
+    /// it sends is judged from the request once prepared (`is_held_request`).
+    fn plans_held_task(
         job: &QueueDispatch,
         hold: &crate::commands::work::host::PendingHold,
     ) -> bool {
-        use crate::commands::work::host::{HeldRequest, HoldScope};
-        let HoldScope::Queue { task_id, .. } = &hold.scope else {
+        let crate::commands::work::host::HoldScope::Queue { task_id, .. } = &hold.scope else {
             return false;
         };
-        match (&hold.request, job) {
-            (
-                HeldRequest::Node { work_id },
-                QueueDispatch::Partitioned { id, .. } | QueueDispatch::Source { id },
-            )
-            | (
-                HeldRequest::Finalization { work_id },
-                QueueDispatch::Finalization { id, .. } | QueueDispatch::RootFinalization { id, .. },
-            ) => id == work_id,
-            (HeldRequest::Selected, QueueDispatch::WholeInput { tasks, .. }) => {
+        match job {
+            QueueDispatch::WholeInput { tasks, .. } => {
                 tasks.iter().any(|task| &task.task_id == task_id)
             }
-            (HeldRequest::Screening, QueueDispatch::Screening { task, .. })
-            | (HeldRequest::Discovery, QueueDispatch::Discovery { task })
-            | (HeldRequest::Section, QueueDispatch::Section { task }) => &task.task_id == task_id,
-            _ => false,
+            QueueDispatch::Partitioned { task, .. }
+            | QueueDispatch::Finalization { task, .. }
+            | QueueDispatch::RootFinalization { task, .. }
+            | QueueDispatch::Screening { task, .. }
+            | QueueDispatch::Discovery { task }
+            | QueueDispatch::Section { task } => &task.task_id == task_id,
+            // Source work belongs to every task that extracts from it.
+            QueueDispatch::Source { .. } => true,
+        }
+    }
+
+    /// Whether the prepared request `sent` describes is the one `held` keeps back.
+    fn is_held_request(
+        held: &crate::commands::work::host::HeldRequest,
+        sent: &WorkStepMetrics,
+    ) -> bool {
+        use crate::commands::work::host::HeldRequest;
+        match held {
+            HeldRequest::Node { work_id, node_id } => {
+                sent.role == WorkRole::Evidence
+                    && sent.work_id.as_ref() == Some(work_id)
+                    && sent.node_id.as_ref() == Some(node_id)
+            }
+            HeldRequest::Finalization { work_id } => {
+                sent.role == WorkRole::Finalizer && sent.work_id.as_ref() == Some(work_id)
+            }
+            HeldRequest::Selected
+            | HeldRequest::Section
+            | HeldRequest::Subject {
+                stage: ExecutionStage::Audit,
+            } => sent.role == WorkRole::Finalizer && sent.work_id.is_none(),
+            HeldRequest::Discovery
+            | HeldRequest::Subject {
+                stage: ExecutionStage::Discovery,
+            } => sent.role == WorkRole::Discovery,
+            HeldRequest::Screening
+            | HeldRequest::Subject {
+                stage: ExecutionStage::Screening,
+            } => sent.role == WorkRole::Screening,
+            HeldRequest::Subject { .. } => false,
         }
     }
 
@@ -1105,6 +1132,9 @@ mod native {
         recovery_turns: std::collections::BTreeSet<crate::commands::work::host::ProbeScope>,
         /// The drain whose work the run is planning or sending.
         drain: Option<crate::commands::work::host::ProbeScope>,
+        /// A request prepared in the drain was not the one its unsent probe holds, so nothing was
+        /// sent and the probe is withdrawn before the drain plans again.
+        probe_passed: bool,
         audit_deferred_paths: std::collections::BTreeSet<String>,
         audit_batch: Option<Vec<lk_graph::audit::AuditCandidate>>,
         /// Bounded audit subjects whose wave replies found their Work's inputs changed; the
@@ -1500,11 +1530,10 @@ mod native {
 
         /// Whether `scope`'s released probe, while its host has given no outcome in this run,
         /// is missing from the work just planned: its target is no longer current, waits on an
-        /// unfinished dependency or falls outside the drain's admission, or the plan for it sends
-        /// another request in its place (another Work's, once a changed configuration planned
-        /// the target anew). `sends` answers whether the plan for the target sends the hold's
-        /// request. Such a probe is withdrawn for the next candidate rather than spending its turn
-        /// on a call that does not retry its request.
+        /// unfinished dependency or falls outside the drain's admission, or the request prepared
+        /// for it was another (`passes_probe_turn`). `sends` answers whether the plan for the
+        /// target still holds the hold's work. Such a probe is withdrawn for the next candidate
+        /// rather than spending its turn on a call that does not retry its request.
         fn is_probe_unplanned(
             &mut self,
             scope: crate::commands::work::host::ProbeScope,
@@ -1521,6 +1550,26 @@ mod native {
             })
         }
 
+        /// Whether the request `metrics` describes, prepared but not sent, is not the one the
+        /// drain's unsent probe holds. Planning chose only the probe's target; the request itself
+        /// can still be another (a node its Work readied instead, another Work's, another
+        /// stage's). It is not sent, so that the probe's turn is spent on no call that does not
+        /// retry its request, and the drain plans again without that probe.
+        fn passes_probe_turn(&mut self, metrics: &mut WorkStepMetrics) -> bool {
+            let passed = self
+                .drain
+                .and_then(|drain| self.unsent_probe(drain))
+                .and_then(|probe| probe.released.as_ref())
+                .is_some_and(|hold| !is_held_request(&hold.request, metrics));
+            if passed {
+                metrics.outcome = WorkOutcome::Unsent;
+                self.probe_passed = true;
+                self.queue_admitted.clear();
+                self.queue_replan = QueueReplan::Invalidate;
+            }
+            passed
+        }
+
         /// Withdraws the audit's released probe when the plan does not send its request
         /// (`is_probe_unplanned`), releasing the next candidate in its place. Returns whether it
         /// was: the batch then ends for that candidate, or with none left the ordinary subjects,
@@ -1533,6 +1582,7 @@ mod native {
             if !self.is_probe_unplanned(scope, sends) {
                 return false;
             }
+            self.probe_passed = false;
             self.release_host_probe(scope, ProbeRelease::Unplannable);
             true
         }
@@ -2712,6 +2762,9 @@ mod native {
                 if self.result.cancelled {
                     metrics.outcome = WorkOutcome::Cancelled;
                 }
+                return None;
+            }
+            if self.passes_probe_turn(metrics) {
                 return None;
             }
             if self.config.llm.provider == lk_core::config::LlmProvider::Noop {
@@ -4060,6 +4113,7 @@ mod native {
             if self.result.is_halted()
                 || self.result.cancelled
                 || !self.configuration_is_current()
+                || self.passes_probe_turn(metrics)
                 || !self.call_budget_available()
             {
                 return None;
@@ -5782,6 +5836,13 @@ mod native {
                     miette::miette!("semantic execution is disabled by llm.provider"),
                 );
             }
+            if turns
+                .iter_mut()
+                .any(|(_, turn)| self.passes_probe_turn(turn.metrics_mut()))
+            {
+                self.record_uninvoked_queue_reads(turns, WorkOutcome::Unsent);
+                return true;
+            }
             let mut requests = Vec::new();
             let mut directories = Vec::new();
             let mut engines = Vec::new();
@@ -6965,11 +7026,14 @@ mod native {
                     continue;
                 }
                 let mut jobs = plan.jobs;
+                let passed = std::mem::take(&mut self.probe_passed);
                 if self.is_probe_unplanned(
                     crate::commands::work::host::ProbeScope::Queue,
                     |hold, target| {
-                        jobs.get(target)
-                            .is_some_and(|job| sends_held_request(job, hold))
+                        !passed
+                            && jobs
+                                .get(target)
+                                .is_some_and(|job| plans_held_task(job, hold))
                     },
                 ) && self.release_host_probe(
                     crate::commands::work::host::ProbeScope::Queue,
@@ -8671,9 +8735,20 @@ mod native {
             }
         }
 
+        /// Plans and runs one audit batch. Returns whether the audit plans again: a released
+        /// probe asks for it, or its turn passed on.
+        async fn audit(&mut self) -> bool {
+            let again = self.plan_audit().await;
+            if std::mem::take(&mut self.probe_passed) {
+                self.withdraw_audit_probe(|_, _| false);
+                return !self.result.is_halted() && !self.result.cancelled;
+            }
+            again
+        }
+
         /// Plans and runs one audit batch. Returns whether a released probe asks for planning
         /// again.
-        async fn audit(&mut self) -> bool {
+        async fn plan_audit(&mut self) -> bool {
             use crate::commands::work::AuditRoute;
             if !self.inspect_review_health() {
                 return false;
@@ -8692,44 +8767,11 @@ mod native {
             };
             // Admission focuses on a released probe's subject; one the current audit scope,
             // filters or inputs do not admit is withdrawn, and admission runs again for the
-            // next candidate or, with none left, for ordinary subjects. So is one whose subject
-            // sends another stage first: its discovery, or candidates left to screen.
-            if self.withdraw_audit_probe(|hold, target| {
-                use crate::commands::work::host::HeldRequest;
-                let Some(candidate) = plan
-                    .candidates
+            // next candidate or, with none left, for ordinary subjects.
+            if self.withdraw_audit_probe(|_, target| {
+                plan.candidates
                     .iter()
-                    .find(|candidate| candidate.path == target)
-                else {
-                    return false;
-                };
-                let first = match &candidate.discovery {
-                    None => Some(ExecutionStage::Discovery),
-                    Some(discovery)
-                        if discovery
-                            .selection
-                            .as_ref()
-                            .is_some_and(|progress| !progress.is_ready()) =>
-                    {
-                        Some(ExecutionStage::Screening)
-                    }
-                    Some(_) => None,
-                };
-                let held = match &hold.request {
-                    HeldRequest::Subject { stage }
-                        if matches!(
-                            stage,
-                            ExecutionStage::Discovery | ExecutionStage::Screening
-                        ) =>
-                    {
-                        Some(*stage)
-                    }
-                    HeldRequest::Subject { .. }
-                    | HeldRequest::Node { .. }
-                    | HeldRequest::Finalization { .. } => None,
-                    _ => return false,
-                };
-                first == held
+                    .any(|candidate| candidate.path == target)
             }) {
                 return !self.result.is_halted();
             }
@@ -8920,26 +8962,6 @@ mod native {
                     return self.is_emptied_audit_replanned(focused);
                 }
             };
-            // A released probe of a Work's node or bounded assessment is sent through that Work's
-            // bounded route, and a whole assessment's through the whole route: a subject routed
-            // otherwise, or planned under another Work since its hold was recorded (a changed
-            // configuration plans anew), cannot send it. A discovery or screening that its
-            // subject no longer needed (an inventory refresh left nothing to screen) was not
-            // sent either.
-            if self.withdraw_audit_probe(|hold, target| {
-                use crate::commands::work::host::HeldRequest;
-                match &hold.request {
-                    HeldRequest::Node { work_id } | HeldRequest::Finalization { work_id } => {
-                        prepared.as_ref().and_then(|jobs| jobs.get(target)) == Some(work_id)
-                    }
-                    HeldRequest::Subject {
-                        stage: ExecutionStage::Audit,
-                    } => !bounded,
-                    _ => false,
-                }
-            }) {
-                return !self.result.is_halted();
-            }
             let mut deferred_subjects = std::collections::BTreeSet::new();
             if bounded {
                 let bindings = plan
@@ -9392,6 +9414,7 @@ mod native {
             host_probes: HostProbes::default(),
             recovery_turns: std::collections::BTreeSet::new(),
             drain: None,
+            probe_passed: false,
             audit_deferred_paths: std::collections::BTreeSet::new(),
             audit_batch: None,
             audit_wave_replans: std::collections::BTreeSet::new(),

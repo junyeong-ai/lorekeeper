@@ -70,21 +70,23 @@ paths:
   candidates wait, the ledger records that recovery is owed (`recovery_due`), and the next
   run of that drain releases a probe first, plans its target first and alone (never batched
   with another target) and sends it before other work; any release pays the debt. A released
-  probe whose plan does not send its held request is withdrawn and the next oldest released in
-  the same run: its target is no longer current work, waits on an unfinished dependency or
-  falls outside the drain's admission scope, or the plan sends another request in its place
-  (another Work's, once a changed configuration planned the target anew, an audit subject's
-  discovery or screening that must come first, or its assessment, once an inventory refresh
-  left a held screening nothing to screen). Each audit batch is judged at admission and once its
-  route is decided, so an external edit after either that puts another stage first (a changed
-  subject's discovery or screening) still spends the turn on that stage. An audit batch admitted for a probe
-  alone that its planning emptied plans again in the same run, since it never reached the
+  probe the drain does not send is withdrawn and the next oldest released in the same run.
+  Planning withdraws it when its target is no longer current work, waits on an unfinished
+  dependency or falls outside the drain's admission scope. Each hold names the request it keeps
+  back (`host::HeldRequest`: a Work's node by Work and node, a Work's bounded finalizer by Work,
+  a task's selected, screening, discovery or section request, an audit subject's stage), and
+  while the probe is unsent every request its drain prepares is compared with it before the
+  request's host is prepared or its call reserved (`passes_probe_turn`). Any other request is
+  not sent and spends neither a call nor a cursor turn, and the drain plans again without that
+  probe: a sibling node the Work readied while the held node is not ready, another Work's once
+  a changed configuration planned the target anew, the Work's finalizer, an audit subject's
+  discovery or screening that must come first, whatever external edit put it there, or its
+  assessment once an inventory refresh left a held screening nothing to screen. So a recovery
+  turn is never spent on a call that does not retry its hold. An audit batch admitted for a
+  probe alone that its planning emptied plans again in the same run, since it never reached the
   ordinary subjects. So does one that ended with its probe unsent (its host cannot start in the
-  run), which is withdrawn, unless a limit ended it. Each hold names the request it keeps back
-  (`host::HeldRequest`: a Work's node, a Work's bounded finalizer, a task's selected,
-  screening, discovery or section request, an audit subject's stage), so a recovery turn is
-  never spent on a call that does not retry it. The plan sends that request at the input it
-  reads now, as an operator's retry would: an input that moved on within the same request
+  run), which is withdrawn, unless a limit ended it. The drain sends the held request at the
+  input it reads now, as an operator's retry would: an input that moved on within the same request
   (a task's changed context, a packet's other rows) is still its retry, while another Work's
   request is not. The probe goes to whichever profile the run
   routes its request's stage to, so a hold of a profile no configuration uses any more is still

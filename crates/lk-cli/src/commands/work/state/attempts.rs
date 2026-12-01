@@ -462,13 +462,14 @@ pub(in crate::commands) fn pending_holds(root: &Path) -> miette::Result<Vec<Pend
             holds.push(PendingHold {
                 identity: HoldIdentity::Inspection {
                     work_id: work_id.into(),
-                    node_id,
+                    node_id: node_id.clone(),
                 },
                 engine,
                 scope: scope.clone(),
                 host,
                 request: HeldRequest::Node {
                     work_id: work_id.into(),
+                    node_id,
                 },
             });
         }
