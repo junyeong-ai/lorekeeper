@@ -1071,6 +1071,123 @@ fn a_recovery_turn_passes_over_a_held_reduction_its_work_no_longer_readies() {
     );
 }
 
+/// A released probe whose hold settles without its call still owes the recovery turn: here its
+/// subject publishes the assessment its Work already sealed, and the next held request takes the
+/// turn in the same run, ahead of ordinary work.
+#[test]
+fn a_probe_settled_without_its_call_passes_the_turn_to_the_next_hold() {
+    let behavior =
+        format!("if [ -f \"$TEST_EXECUTION_ROOT/fail\" ]; then exit 7; fi\n{RECORD_AUDIT}");
+    let fixture = Fixture::new("codex", 30, &behavior);
+    configure(&fixture, Some(64), 120);
+    let json = |args: &[&str]| -> serde_json::Value {
+        let output = fixture.command().args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let write = |name: &str, value: serde_json::Value| {
+        let path = fixture.root().join(name);
+        std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let (sealed, held) = ("wiki/concepts/sealed.md", "wiki/concepts/held.md");
+    write_audit_concept(&fixture, "sealed");
+    write_audit_concept(&fixture, "held");
+    std::fs::write(fixture.root().join("fail"), "").unwrap();
+    run(&fixture, "knowledge", false);
+    std::fs::remove_file(fixture.root().join("fail")).unwrap();
+    // Both assessments are held for a profile ordinary work no longer uses, the sealed
+    // subject's the older.
+    let attempts = fixture
+        .root()
+        .join("vault/.lorekeeper/audit-preparation-attempts");
+    let mut subjects = Vec::new();
+    for entry in std::fs::read_dir(&attempts).unwrap() {
+        let path = entry.unwrap().path();
+        let mut attempt: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(attempt["key"]["stage"], "audit-assessment", "{attempt}");
+        let subject = attempt["subject"].as_str().unwrap().to_owned();
+        let host = attempt["disposition"]["failure"]["host"]
+            .as_object_mut()
+            .unwrap();
+        host.insert("profile".into(), "retired".into());
+        let at = if subject == sealed {
+            "2026-01-01T00:00:00Z"
+        } else {
+            "2026-01-02T00:00:00Z"
+        };
+        host.insert("at".into(), at.into());
+        host.remove("probe_failures");
+        std::fs::write(&path, serde_json::to_vec(&attempt).unwrap()).unwrap();
+        subjects.push(subject);
+    }
+    subjects.sort();
+    assert_eq!(subjects, [held, sealed]);
+    // The older hold's subject is completed by hand through its Work, sealed but unpublished.
+    let plan = json(&["work", "plan", "--path", sealed]);
+    let work = plan["work_id"].as_str().unwrap();
+    loop {
+        let status = json(&["work", "status", work]);
+        if status["complete"] == true {
+            break;
+        }
+        let node = status["ready"][0].as_str().unwrap();
+        let request = json(&["work", "read", work, node]);
+        let observation = write(
+            "observation.json",
+            serde_json::json!({
+                "work_id": work, "node_id": node, "input_revision": request["input_revision"],
+                "summary": "Read every exact assigned observation by hand.",
+                "findings": [], "source_questions": [], "unresolved": [], "resolutions": [],
+            }),
+        );
+        json(&["work", "record", "--file", &observation]);
+    }
+    let candidate = json(&["wiki", "audit-plan", "--path", sealed])["candidates"][0].clone();
+    let assessment = write(
+        "assessment.json",
+        serde_json::json!({"assessments": [{
+            "path": sealed, "file_revision": candidate["file_revision"],
+            "input_revision": candidate["input_revision"], "disposition": "reviewed",
+            "reason": "The Work's exact reads were completed by hand.", "reviews": [],
+        }]}),
+    );
+    json(&["work", "finish", work, "--file", &assessment]);
+    write_audit_concept(&fixture, "ordinary");
+    // No host has answered, so recovery is owed through a ledger written for that.
+    std::fs::write(
+        fixture
+            .root()
+            .join("vault/.lorekeeper/queue/host-answers.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "schema": "host-answers-v1", "answers": {}, "recovery_due": ["audit"],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
+        "  default_profile: primary\n",
+        "  default_profile: primary\n  work: {max_calls: 1}\n",
+    );
+    std::fs::write(&fixture.config, config).unwrap();
+    let report = run(&fixture, "knowledge", false);
+    assert_eq!(calls(&report), 1, "{report}");
+    let assessed: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixture.root().join("maintain-command")).unwrap())
+            .unwrap();
+    assert_eq!(
+        assessed,
+        serde_json::json!([held]),
+        "the turn the settled probe owed retries the next hold: {report}"
+    );
+    assert_eq!(std::fs::read_dir(&attempts).unwrap().count(), 0, "{report}");
+}
+
 /// A serial turn sends a released probe's node alone wherever it stands among the ready nodes,
 /// and records the reply under that node rather than the first ready one.
 #[test]

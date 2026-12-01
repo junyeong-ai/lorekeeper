@@ -70,13 +70,18 @@ paths:
   candidates wait, the ledger records that recovery is owed (`recovery_due`), and the next
   run of that drain releases a probe first, plans its target first and alone (never batched
   with another target) and sends it before other work; any release pays the debt. A released
-  probe the drain does not send is withdrawn and the next oldest released in the same run.
-  Planning withdraws it when its target is no longer current work, waits on an unfinished
-  dependency or falls outside the drain's admission scope. Each hold names the request it keeps
-  back (`host::HeldRequest`: a Work's node by Work and node, a Work's bounded finalizer by Work,
-  a task's selected, screening, discovery or section request, an audit subject's stage), and
-  while the probe is unsent every request its drain prepares is compared with it before the
-  request's host is prepared or its call reserved (`passes_probe_turn`). Any other request is
+  probe the drain does not send is withdrawn and the next oldest released in the same run, and
+  the drain plans afresh, since its plan put the probe's target first and alone. Planning
+  withdraws it when its target is no longer current work, waits on an unfinished dependency or
+  falls outside the drain's admission scope. A probe whose hold settled before the run reached
+  its host (a writer recorded or superseded its request, or its subject published the
+  assessment its Work had already sealed, which needs no call) is withdrawn the same way
+  wherever the drain checks it, since its recovery turn is still owed. Each hold names the
+  request it keeps back (`host::HeldRequest`: a Work's node by Work and node, a Work's bounded
+  finalizer by Work, a task's selected, screening, discovery or section request, an audit
+  subject's stage), and while the probe is unsent every request its drain prepares is compared
+  with it, and the hold confirmed pending, before the request's host is prepared or its call
+  reserved (`passes_probe_turn`). Any other request, or the same request of a settled hold, is
   not sent and spends neither a call nor a cursor turn, and the drain plans again without that
   probe: a sibling node the Work readied while the held node is not ready, another Work's once
   a changed configuration planned the target anew, the Work's finalizer, an audit subject's
@@ -85,8 +90,9 @@ paths:
   turn is never spent on a call that does not retry its hold. An audit batch admitted for a
   probe alone that its planning emptied plans again in the same run, since it never reached the
   ordinary subjects. So does one that ended with its probe unsent (its host cannot start in the
-  run), which is withdrawn, unless a limit ended it. The drain sends the held request at the
-  input it reads now, as an operator's retry would: an input that moved on within the same request
+  run, or its hold settled without a call), which is withdrawn, unless a limit ended it. The
+  drain sends the held request at the input it reads now, as an operator's retry would: an
+  input that moved on within the same request
   (a task's changed context, a packet's other rows) is still its retry, while another Work's
   request is not. The probe goes to whichever profile the run
   routes its request's stage to, so a hold of a profile no configuration uses any more is still
@@ -105,7 +111,8 @@ paths:
   settles when its result is recorded, whichever profile answered it: a settled node's
   retained attempt is no longer a pending hold, nor is any attempt of a published or
   consumed Work, which sends no further request (a frontier assessed in place of a held
-  reduction), and a drain retires a released probe whose hold is no longer pending.
+  reduction), and a drain retires a released probe whose hold settled after the run reached its
+  host.
   Publishing an audit discovery or assessment, or recording the screening decisions that
   answer the subject's next packet, removes that stage's retained attempt for the subject in
   the same mutation, whatever input or profile failed it and whether `wiki audit-discover`/

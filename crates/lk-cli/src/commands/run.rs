@@ -476,9 +476,24 @@ mod native {
         Idle,
         /// The previous run of this drain gave its turn to ordinary work while probes waited.
         RecoveryTurn,
-        /// The hold released before cannot be planned now: its target is no longer current
-        /// work, or it waits on unfinished dependencies.
+        /// The hold released before cannot be sent now: its target is no longer current work,
+        /// waits on unfinished dependencies, or the drain prepared another request for it.
         Unplannable,
+        /// The hold released before settled while its host was not reached in the run, so its
+        /// recovery turn is still owed.
+        Settled,
+    }
+
+    /// Whether a drain's released probe still holds its request.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ProbeStanding {
+        /// No probe is released, or one that settled after its host was reached is retired.
+        Absent,
+        /// Its hold still waits for the probe's call.
+        Pending,
+        /// The hold settled before the run reached its host: a writer recorded or superseded its
+        /// request, or its subject published a sealed assessment that needs no call.
+        Settled,
     }
 
     /// The probe each drain is choosing. A queue drain and a knowledge audit reach different
@@ -1403,7 +1418,8 @@ mod native {
                     match why {
                         ProbeRelease::Idle => "no work was admissible",
                         ProbeRelease::RecoveryTurn => "the previous run gave its turn to other work while this hold waited, so recovery goes first",
-                        ProbeRelease::Unplannable => "the hold released before cannot be planned now",
+                        ProbeRelease::Unplannable => "the hold released before cannot be sent now",
+                        ProbeRelease::Settled => "the hold released before settled without its call",
                     },
                     serde_json::to_string(&hold.identity).expect("hold identity serializes"),
                     hold.host
@@ -1464,10 +1480,13 @@ mod native {
             }
         }
 
-        /// Retires `scope`'s released probe once its request settled, by whichever profile
-        /// answered it: its hold is no longer pending, so it neither goes first nor holds waves
-        /// to one call. Returns whether a released probe remains.
-        fn retire_settled_probe(&mut self, scope: crate::commands::work::host::ProbeScope) -> bool {
+        /// Whether `scope`'s released probe still holds its request. A probe whose request
+        /// settled after the run reached its host, by whichever profile answered it, is retired:
+        /// it neither goes first nor holds waves to one call.
+        fn probe_standing(
+            &mut self,
+            scope: crate::commands::work::host::ProbeScope,
+        ) -> ProbeStanding {
             use crate::commands::work::host;
             let Some(released) = self
                 .host_probes
@@ -1475,18 +1494,24 @@ mod native {
                 .as_ref()
                 .and_then(|probe| probe.released.clone())
             else {
-                return false;
+                return ProbeStanding::Absent;
             };
             let root = self.root.clone();
-            let pending = match host::pending_holds(&root) {
-                Ok(holds) => holds.iter().any(|hold| hold.is_same_hold(&released)),
+            match host::pending_holds(&root) {
+                Ok(holds) if holds.iter().any(|hold| hold.is_same_hold(&released)) => {
+                    return ProbeStanding::Pending;
+                }
+                Ok(_) => {}
                 Err(error) => {
                     self.failure("host probe", error);
-                    return false;
+                    return ProbeStanding::Absent;
                 }
-            };
-            if pending {
-                return true;
+            }
+            if !self
+                .hosts_invoked
+                .reached(released.engine, released.host.as_ref())
+            {
+                return ProbeStanding::Settled;
             }
             if let Some(probe) = self.host_probes.scope(scope) {
                 probe.released = None;
@@ -1495,7 +1520,7 @@ mod native {
             if let Err(error) = host::record_probe(&root, None) {
                 self.failure("host probe", error);
             }
-            false
+            ProbeStanding::Absent
         }
 
         /// `scope`'s released probe while its host has given no outcome in this run.
@@ -1528,39 +1553,52 @@ mod native {
             }
         }
 
-        /// Whether `scope`'s released probe, while its host has given no outcome in this run,
-        /// is missing from the work just planned: its target is no longer current, waits on an
-        /// unfinished dependency or falls outside the drain's admission, or the request prepared
-        /// for it was another (`passes_probe_turn`). `sends` answers whether the plan for the
-        /// target still holds the hold's work. Such a probe is withdrawn for the next candidate
-        /// rather than spending its turn on a call that does not retry its request.
-        fn is_probe_unplanned(
+        /// Why `scope`'s released probe, while its host has given no outcome in this run, is
+        /// withdrawn for the next candidate rather than spending its turn on a call that does not
+        /// retry its request: its hold settled without that call, or it is missing from the work
+        /// just planned (its target is no longer current, waits on an unfinished dependency or
+        /// falls outside the drain's admission, or the request prepared for it was another,
+        /// `passes_probe_turn`). `sends` answers whether the plan for the target still holds the
+        /// hold's work.
+        fn find_probe_withdrawal(
             &mut self,
             scope: crate::commands::work::host::ProbeScope,
             sends: impl Fn(&crate::commands::work::host::PendingHold, &str) -> bool,
-        ) -> bool {
-            if !self.retire_settled_probe(scope) {
-                return false;
+        ) -> Option<ProbeRelease> {
+            match self.probe_standing(scope) {
+                ProbeStanding::Absent => None,
+                ProbeStanding::Settled => Some(ProbeRelease::Settled),
+                ProbeStanding::Pending => self
+                    .unsent_probe(scope)
+                    .is_some_and(
+                        |probe| match (probe.released.as_ref(), probe.target.as_deref()) {
+                            (Some(hold), Some(target)) => !sends(hold, target),
+                            _ => true,
+                        },
+                    )
+                    .then_some(ProbeRelease::Unplannable),
             }
-            self.unsent_probe(scope).is_some_and(|probe| {
-                match (probe.released.as_ref(), probe.target.as_deref()) {
-                    (Some(hold), Some(target)) => !sends(hold, target),
-                    _ => true,
-                }
-            })
         }
 
-        /// Whether the request `metrics` describes, prepared but not sent, is not the one the
-        /// drain's unsent probe holds. Planning chose only the probe's target; the request itself
-        /// can still be another (a node its Work readied instead, another Work's, another
-        /// stage's). It is not sent, so that the probe's turn is spent on no call that does not
-        /// retry its request, and the drain plans again without that probe.
+        /// Whether the request `metrics` describes, prepared but not sent, does not retry the
+        /// hold of the drain's unsent probe. Planning chose only the probe's target; the request
+        /// itself can still be another (a node its Work readied instead, another Work's, another
+        /// stage's), or the hold settled since its release (a writer superseded it), so the same
+        /// request is fresh work. It is not sent, so that the probe's turn is spent on no call
+        /// that does not retry its hold, and the drain plans again without that probe.
         fn passes_probe_turn(&mut self, metrics: &mut WorkStepMetrics) -> bool {
-            let passed = self
-                .drain
-                .and_then(|drain| self.unsent_probe(drain))
+            let Some(drain) = self.drain else {
+                return false;
+            };
+            let Some(held) = self
+                .unsent_probe(drain)
                 .and_then(|probe| probe.released.as_ref())
-                .is_some_and(|hold| !is_held_request(&hold.request, metrics));
+                .map(|hold| hold.request.clone())
+            else {
+                return false;
+            };
+            let passed = !is_held_request(&held, metrics)
+                || self.probe_standing(drain) != ProbeStanding::Pending;
             if passed {
                 metrics.outcome = WorkOutcome::Unsent;
                 self.probe_passed = true;
@@ -1570,8 +1608,8 @@ mod native {
             passed
         }
 
-        /// Withdraws the audit's released probe when the plan does not send its request
-        /// (`is_probe_unplanned`), releasing the next candidate in its place. Returns whether it
+        /// Withdraws the audit's released probe when the audit does not send its request
+        /// (`find_probe_withdrawal`), releasing the next candidate in its place. Returns whether it
         /// was: the batch then ends for that candidate, or with none left the ordinary subjects,
         /// to be planned.
         fn withdraw_audit_probe(
@@ -1579,26 +1617,26 @@ mod native {
             sends: impl Fn(&crate::commands::work::host::PendingHold, &str) -> bool,
         ) -> bool {
             let scope = crate::commands::work::host::ProbeScope::Audit;
-            if !self.is_probe_unplanned(scope, sends) {
+            let Some(why) = self.find_probe_withdrawal(scope, sends) else {
                 return false;
-            }
+            };
             self.probe_passed = false;
-            self.release_host_probe(scope, ProbeRelease::Unplannable);
+            self.release_host_probe(scope, why);
             true
         }
 
         /// Whether an audit batch whose planning left no subject has others to plan: its released
         /// probe was withdrawn for the next candidate, or its admission was `focused` on one that
-        /// sent its request or that a writer settled, and never reached the ordinary subjects.
+        /// sent its request, and never reached the ordinary subjects.
         fn is_emptied_audit_replanned(&mut self, focused: bool) -> bool {
             let withdrawn = self.withdraw_audit_probe(|_, _| false);
             (withdrawn || focused) && !self.result.is_halted()
         }
 
         /// Whether an audit batch that ended has others to plan: its released probe was never
-        /// sent (its host cannot start) and is withdrawn, or `alone`, the subject its peers were
-        /// set aside for, was deferred for the run. A batch its limits ended leaves both to the
-        /// next run.
+        /// sent (its host cannot start, or its hold settled without a call) and is withdrawn, or
+        /// `alone`, the subject its peers were set aside for, was deferred for the run. A batch
+        /// its limits ended leaves both to the next run.
         fn is_ended_audit_replanned(&mut self, alone: Option<&str>) -> bool {
             let limited = self.result.budget_exhausted
                 || self.result.yield_reason.is_some()
@@ -7027,7 +7065,9 @@ mod native {
                 }
                 let mut jobs = plan.jobs;
                 let passed = std::mem::take(&mut self.probe_passed);
-                if self.is_probe_unplanned(
+                // A withdrawn probe's plan put its target first and alone: the next candidate,
+                // or with none left the ordinary work, is planned afresh.
+                if let Some(why) = self.find_probe_withdrawal(
                     crate::commands::work::host::ProbeScope::Queue,
                     |hold, target| {
                         !passed
@@ -7035,10 +7075,8 @@ mod native {
                                 .get(target)
                                 .is_some_and(|job| plans_held_task(job, hold))
                     },
-                ) && self.release_host_probe(
-                    crate::commands::work::host::ProbeScope::Queue,
-                    ProbeRelease::Unplannable,
                 ) {
+                    self.release_host_probe(crate::commands::work::host::ProbeScope::Queue, why);
                     continue 'planning;
                 }
                 if jobs.is_empty() {
@@ -8766,17 +8804,15 @@ mod native {
                 }
             };
             // Admission focuses on a released probe's subject; one the current audit scope,
-            // filters or inputs do not admit is withdrawn, and admission runs again for the
-            // next candidate or, with none left, for ordinary subjects.
+            // filters or inputs do not admit, or that a writer settled, is withdrawn, and
+            // admission runs again for the next candidate or, with none left, for ordinary
+            // subjects.
             if self.withdraw_audit_probe(|_, target| {
                 plan.candidates
                     .iter()
                     .any(|candidate| candidate.path == target)
-            }) {
-                return !self.result.is_halted();
-            }
-            // A writer settled the probe this admission was focused on, so it kept every peer out.
-            if focused && plan.candidates.is_empty() {
+            }) || self.result.is_halted()
+            {
                 return !self.result.is_halted();
             }
             self.result.audit_progress = Some(AuditProgress {
