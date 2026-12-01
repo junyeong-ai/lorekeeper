@@ -213,7 +213,9 @@ paths:
   its seal is `EvidenceScopeChanged`; a result invalid in itself is `InvalidProposal`), a `TaskNotCurrent` whose status means its inputs moved on
   (`TaskStatus::is_input_change`; one left unreadable during its call is drift, while an unresolvable target or
   an invalid request is a fault at once), the audit drift variants of
-  `GraphError`, `VaultError::{MutationConflict, PageRemoved, RssOriginChanged}`. Such a failure records
+  `GraphError`, an assessment recording that meets audit inputs left unfinished after planning
+  (`queue::readiness::UnfinishedAuditInputs`), `VaultError::{MutationConflict, PageRemoved,
+  RssOriginChanged}`. Such a failure records
   its failed stage and ends the batch with unfinished work retained (`halt_kind:
   inputs-changed`, campaign stop `inputs-changed`) without pausing; the next run plans
   from the current vault. A later fault in the same job still pauses it: after a drift

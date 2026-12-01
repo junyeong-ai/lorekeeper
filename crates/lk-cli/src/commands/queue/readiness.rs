@@ -398,13 +398,30 @@ impl InputReadiness {
         if unfinished.is_empty() {
             Ok(())
         } else {
-            Err(miette::miette!(
-                "audit inputs have unfinished semantic work: {}",
-                unfinished.join("; ")
-            ))
+            Err(miette::Report::new(UnfinishedAuditInputs(unfinished)))
         }
     }
 }
+
+/// Audit inputs with unfinished semantic work when an assessment is about to be recorded.
+/// Planning and admission leave such a subject out, so a recording that meets one follows a
+/// writer that changed an input's markers after the assessment was prepared: input drift
+/// (`drift::is_input_drift`), which a later run plans around.
+#[derive(Debug, Clone)]
+pub(in crate::commands) struct UnfinishedAuditInputs(pub(in crate::commands) Vec<String>);
+
+impl std::fmt::Display for UnfinishedAuditInputs {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "audit inputs have unfinished semantic work: {}",
+            self.0.join("; ")
+        )
+    }
+}
+
+impl std::error::Error for UnfinishedAuditInputs {}
+impl miette::Diagnostic for UnfinishedAuditInputs {}
 
 fn read_page(path: &Path, read: &lk_vault::ReadControl) -> Result<String, lk_vault::VaultError> {
     read.check()?;
@@ -727,6 +744,10 @@ mod tests {
         let mut readiness = InputReadiness::load(root.path()).unwrap();
         let error = readiness.require_ready(root.path(), &selected).unwrap_err();
         assert!(error.to_string().contains("context.md: unfinished summary"));
+        assert!(
+            crate::commands::drift::is_input_drift(&error),
+            "a recording that meets unfinished inputs follows a writer, never a fault"
+        );
         write(
             root.path(),
             "wiki/documents/context.md",

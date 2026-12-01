@@ -46,6 +46,9 @@ pub(crate) fn is_input_drift(error: &miette::Report) -> bool {
             .downcast_ref::<crate::commands::queue::TaskNotCurrent>()
             .is_some_and(crate::commands::queue::TaskNotCurrent::is_input_change)
         || error
+            .downcast_ref::<crate::commands::queue::readiness::UnfinishedAuditInputs>()
+            .is_some()
+        || error
             .downcast_ref::<lk_vault::VaultError>()
             .is_some_and(is_vault_drift)
         || error
@@ -189,6 +192,9 @@ mod tests {
                 input: path(),
             }),
             crate::commands::typed_error(lk_vault::VaultError::RssOriginChanged(path())),
+            miette::Report::new(crate::commands::queue::readiness::UnfinishedAuditInputs(
+                vec![path()],
+            )),
             crate::commands::typed_error(lk_vault::VaultError::MutationConflict(path().into())),
             crate::commands::typed_error(GraphError::from(lk_vault::VaultError::MutationConflict(
                 path().into(),
