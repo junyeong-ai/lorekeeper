@@ -299,9 +299,16 @@ is not semantic verification.
 Use `reviewed` after checking support and completing required repairs. `follow-up`
 requires a current durable open review naming this subject, its evidence, uncertainty
 and resolution conditions; unchanged current findings may remain follow-up. Missing
-support calls for recovery, an evidence-gap review or `needs-action`, never invented
-support, falsehood claims or automatic retirement. Unreadable evidence and failed
-steps cannot complete an assessment.
+support calls for recovery or an evidence-gap review, never invented support, falsehood
+claims or automatic retirement. A claim of the subject's synthesis or related prose that
+its cited evidence does not support, or that read evidence contradicts, is corrected by
+the concept's resynthesis, which this assessment does not publish: record it through
+`wiki curate` (curation reference, metadata and review corrections) in an open review
+naming the subject (`evidence-gap`, or `conflict` for contradicting evidence), extending
+the open review of that kind rather than adding another, with the claim, the evidence
+read and the correction that resolves it, and return `follow-up`; the concept's next
+resynthesis answers that review. Use `needs-action` only for what no review can record:
+unreadable evidence, a failed step or a required read this session cannot make.
 
 Targeted evidence reads and supported repairs remain available; read the repair procedure.
 Input-changing repairs require fresh guarded reads. Source collection, restarting paid
