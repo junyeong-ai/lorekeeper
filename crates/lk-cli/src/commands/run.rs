@@ -4683,8 +4683,6 @@ mod native {
             }
         }
 
-        /// Discards a queue finalizer step whose fresh guard found changed inputs; its answer, if
-        /// any, is never relabeled. Each target may replan once per run, then defers.
         /// Bounded Work whose inputs changed before or after its host: audit Work replans under
         /// the per-subject allowance its caller spends, queue Work under the per-target one.
         fn work_inputs_changed(
@@ -4703,7 +4701,6 @@ mod native {
             WorkStep::Replan
         }
 
-        /// The queue targets the bounded finalization in flight answers.
         /// A refused review proposal is reported, never written to the vault: the synthesis its
         /// reply carried was staged without it.
         fn record_refused_review(&mut self, refusal: Option<String>) {
@@ -4716,6 +4713,7 @@ mod native {
             }
         }
 
+        /// The queue targets the finalization in flight answers.
         fn finalization_targets(&self) -> Vec<String> {
             self.queue_turn.as_ref().map_or_else(
                 || self.reserved_targets.clone(),
@@ -4723,6 +4721,8 @@ mod native {
             )
         }
 
+        /// Discards a queue finalizer step whose fresh guard found changed inputs; its answer, if
+        /// any, is never relabeled. Each target may replan once per run, then defers.
         fn finalization_inputs_changed(&mut self, name: &str, error: miette::Report) -> WorkStep {
             self.record(name, StageState::Skipped, Some(error.to_string()));
             let targets = self.finalization_targets();
