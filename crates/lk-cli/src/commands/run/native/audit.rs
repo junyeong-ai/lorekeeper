@@ -384,13 +384,14 @@ impl Runner<'_> {
                 .map_err(typed_error)
             }) {
                 Ok(selected) => selected,
-                // A page a subject reads changed after its capture: that subject is deferred,
-                // and the rest are captured and measured again.
+                // A subject or a page it reads changed after its capture: that subject is
+                // deferred, and the rest are captured and measured again.
                 Err(error) => {
                     let changed = match error.downcast_ref::<lk_graph::GraphError>() {
-                        Some(lk_graph::GraphError::AuditSubjectInputChanged {
-                            subject, ..
-                        }) => subjects
+                        Some(
+                            lk_graph::GraphError::AuditSubjectInputChanged { subject, .. }
+                            | lk_graph::GraphError::AuditSubjectRemoved(subject),
+                        ) => subjects
                             .iter()
                             .position(|planned| planned.candidate.path == *subject),
                         _ => None,
@@ -592,7 +593,10 @@ impl Runner<'_> {
                             .map(|subject| subject.candidate.path.as_str()),
                         &reason,
                     );
-                    return;
+                    for index in slots.iter().flatten() {
+                        pending.remove(index);
+                    }
+                    continue;
                 }
                 Some(ResultReply::InvocationFailed(failure)) => {
                     let mut settled = Vec::new();

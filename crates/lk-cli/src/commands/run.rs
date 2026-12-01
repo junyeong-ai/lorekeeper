@@ -8063,8 +8063,8 @@ mod native {
         /// The plan after recording a screening of `path`, or after its candidates drifted. A
         /// recorded screening changes only that subject's selection state, so its candidate is
         /// read again from `screened`, the scan the recording checked against (or a fresh one
-        /// after drift), and the other planned subjects stand; a deferral (`screened` is `None`)
-        /// changes the batch, which is planned again.
+        /// after drift), and the other planned subjects stand; a deferral (`screened` is `None`),
+        /// or a subject changed since that scan, changes the batch, which is planned again.
         fn replan_screening(
             &mut self,
             paths: &[String],
@@ -8075,18 +8075,23 @@ mod native {
             let Some(pages) = screened else {
                 return self.audit_plan(paths);
             };
-            let candidate = lk_graph::audit::load_selected_inputs_controlled(
+            let loaded = lk_graph::audit::load_selected_inputs_controlled(
                 &self.root,
                 &self.config.vault.dirs,
                 &pages,
                 &[path.to_owned()],
                 self.supervisor.read_control(),
             )
-            .map_err(typed_error)?
-            .pop()
-            .ok_or_else(|| {
-                miette::miette!("screened audit subject is no longer selectable: {path}")
-            })?;
+            .map_err(typed_error);
+            let candidate = match loaded {
+                Ok(mut candidates) => candidates.pop().ok_or_else(|| {
+                    miette::miette!("screened audit subject is no longer selectable: {path}")
+                })?,
+                Err(error) if crate::commands::drift::is_input_drift(&error) => {
+                    return self.audit_plan(paths);
+                }
+                Err(error) => return Err(error),
+            };
             let slot = plan
                 .candidates
                 .iter_mut()
@@ -8289,7 +8294,7 @@ mod native {
                         | lk_graph::GraphError::AuditInputChanged(_),
                     ) => {
                         if !drifted.insert(candidate.path.clone()) {
-                            self.defer_audit_screening(
+                            self.defer_audit_inputs(
                                 &candidate,
                                 "candidate inputs changed repeatedly before screening".into(),
                             );
@@ -8358,7 +8363,7 @@ mod native {
                     if waited {
                         drop(session);
                         if !drifted.insert(candidate.path.clone()) {
-                            self.defer_audit_screening(
+                            self.defer_audit_inputs(
                                 &candidate,
                                 "writer contention repeated during candidate inventory refresh"
                                     .into(),
@@ -8401,7 +8406,7 @@ mod native {
                             | lk_graph::GraphError::AuditInputChanged(_),
                         ) => {
                             if !drifted.insert(candidate.path.clone()) {
-                                self.defer_audit_screening(
+                                self.defer_audit_inputs(
                                     &candidate,
                                     "candidate inputs changed repeatedly during inventory refresh"
                                         .into(),
@@ -8514,7 +8519,7 @@ mod native {
                     if standings.contains(&Standing::Changed)
                         && !drifted.insert(candidate.path.clone())
                     {
-                        self.defer_audit_screening(
+                        self.defer_audit_inputs(
                             &candidate,
                             "candidate inputs changed repeatedly before screening".into(),
                         );
@@ -8634,7 +8639,7 @@ mod native {
                             }
                             Ok(_) => {
                                 metrics.outcome = WorkOutcome::InputsChanged;
-                                self.defer_audit_screening(
+                                self.defer_audit_inputs(
                                     &candidate,
                                     "assigned candidate inputs changed; discard the old judgment"
                                         .into(),
@@ -8650,7 +8655,7 @@ mod native {
                     }
                     Err(lk_graph::GraphError::AuditInputChanged(path)) => {
                         metrics.outcome = WorkOutcome::InputsChanged;
-                        self.defer_audit_screening(
+                        self.defer_audit_inputs(
                             &candidate,
                             format!("its input {path} changed during its packet; discard the old judgment"),
                         );
@@ -8731,7 +8736,16 @@ mod native {
                     .map(|candidate| candidate.path.clone())
                     .collect::<Vec<_>>();
                 if missing.is_empty() {
-                    break;
+                    plan = self.screen_audit_inputs(paths, plan).await?;
+                    // An edit during a screening call can leave a peer without a current recipe.
+                    if plan
+                        .candidates
+                        .iter()
+                        .all(|candidate| candidate.discovery.is_some())
+                    {
+                        return Some(plan);
+                    }
+                    continue;
                 }
                 if !self.discover_audit(&missing).await {
                     return None;
@@ -8744,7 +8758,6 @@ mod native {
                     }
                 };
             }
-            self.screen_audit_inputs(paths, plan).await
         }
 
         async fn admit_audit(&mut self) -> miette::Result<lk_graph::audit::AuditPlan> {
@@ -8920,23 +8933,38 @@ mod native {
                 .lease
                 .as_ref()
                 .ok_or_else(|| miette::miette!("audit has no workflow lease"))?;
-            let mut readiness =
-                InputAvailability::load_controlled(&self.root, self.supervisor.read_control())?;
-            let mut checked = std::collections::BTreeMap::new();
-            let verified = lk_graph::audit::verify_batch_with_readiness_controlled(
-                &self.root,
-                &self.config.vault.dirs,
-                lk_graph::audit::AuditCorpus::from(&self.config.graph.audit),
-                &pages,
-                batch,
-                workflow.id(),
-                |candidate| {
-                    checked.insert(candidate.path.clone(), candidate.clone());
-                    readiness.check(candidate)
-                },
-                self.supervisor.read_control(),
-            )
-            .map_err(typed_error)?;
+            let workflow = workflow.id().clone();
+            let mut batch = batch.to_vec();
+            let (verified, mut readiness, checked) = loop {
+                let mut readiness =
+                    InputAvailability::load_controlled(&self.root, self.supervisor.read_control())?;
+                let mut checked = std::collections::BTreeMap::new();
+                let verified = lk_graph::audit::verify_batch_with_readiness_controlled(
+                    &self.root,
+                    &self.config.vault.dirs,
+                    lk_graph::audit::AuditCorpus::from(&self.config.graph.audit),
+                    &pages,
+                    &batch,
+                    &workflow,
+                    |candidate| {
+                        checked.insert(candidate.path.clone(), candidate.clone());
+                        readiness.check(candidate)
+                    },
+                    self.supervisor.read_control(),
+                );
+                // A subject a writer removed since its assessment leaves its peers verified.
+                let removed = match &verified {
+                    Err(lk_graph::GraphError::AuditSubjectRemoved(path)) => {
+                        batch.iter().position(|subject| subject.path == *path)
+                    }
+                    _ => None,
+                };
+                let Some(removed) = removed else {
+                    break (verified.map_err(typed_error)?, readiness, checked);
+                };
+                let removed = batch.remove(removed);
+                self.defer_removed_audit_subject(&removed.path, Some(&removed));
+            };
             for completed in &verified.completed {
                 for path in [&completed.requested_path, &completed.assessed_path] {
                     self.audit_deferred_paths.remove(path);

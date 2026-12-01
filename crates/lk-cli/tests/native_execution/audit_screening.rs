@@ -321,6 +321,43 @@ fn native_audit_screening_reads_again_a_subject_whose_candidates_changed_during_
 }
 
 #[test]
+fn native_audit_discovers_again_a_bounded_subject_edited_during_another_packet() {
+    let fixture = fixture("codex", 3, "edit-peer", false, RECORD_AUDIT);
+    let config = std::fs::read_to_string(&fixture.config)
+        .unwrap()
+        .replace("max_calls: 1", "max_calls: 2")
+        .replace("batch_size: 1", "batch_size: 2")
+        .replace("subjects: [concept, document]", "subjects: [concept]");
+    std::fs::write(&fixture.config, config).unwrap();
+    let peer = "wiki/concepts/a-peer.md";
+    for (path, title, claims) in [(peer, "peer-roof", 1), (SUBJECT, "Subject", 3000)] {
+        let page = format!(
+            "---\ntype: concept\ntitle: {title}\n---\n## Synthesis\n{}\n## Sources\n",
+            "Another scoped claim of this subject.\n".repeat(claims)
+        );
+        std::fs::write(fixture.root().join("vault").join(path), page).unwrap();
+    }
+    discover(&fixture, SUBJECT, &QUERIES);
+    discover(&fixture, peer, &[QUERIES[0]]);
+    std::fs::write(
+        fixture.root().join("peer-edits.json"),
+        serde_json::to_vec(&serde_json::json!({ peer: SUBJECT })).unwrap(),
+    )
+    .unwrap();
+
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["halted"], false, "{report}");
+    let sent = report["work_steps"].as_array().unwrap().iter();
+    let sent = sent.filter(|step| !step["agent_duration_ms"].is_null());
+    assert_eq!(
+        sent.map(|step| step["role"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["screening", "discovery"],
+        "{report}"
+    );
+}
+
+#[test]
 fn native_knowledge_screens_a_recipe_stored_without_screening_state() {
     let fixture = fixture("codex", 6, "inspect", false, RECORD_AUDIT);
     let config = std::fs::read_to_string(&fixture.config)
@@ -521,6 +558,14 @@ fn a_candidate_edited_during_its_own_packet_is_drift_not_a_halt() {
             .unwrap()
             .iter()
             .any(|step| step["role"] == "screening" && step["outcome"] == "inputs-changed"),
+        "{report}"
+    );
+    assert!(
+        report["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|stage| stage["name"] == "audit inputs changed"),
         "{report}"
     );
 }

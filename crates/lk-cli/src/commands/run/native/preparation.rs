@@ -512,14 +512,16 @@ impl Runner<'_> {
     }
 
     pub(super) async fn discover_audit(&mut self, paths: &[String]) -> bool {
-        let subjects = paths
-            .iter()
-            .map(|path| DiscoverySubject::load(&self.root, path, self.supervisor.read_control()))
-            .collect::<miette::Result<Vec<_>>>();
-        let subjects = match subjects {
-            Ok(subjects) => subjects,
-            Err(error) => return self.failure("audit discovery input", error),
-        };
+        let mut subjects = Vec::new();
+        for path in paths {
+            match DiscoverySubject::load(&self.root, path, self.supervisor.read_control()) {
+                Ok(subject) => subjects.push(subject),
+                Err(error) if crate::commands::drift::is_input_drift(&error) => {
+                    self.defer_discovery_drift(path);
+                }
+                Err(error) => return self.failure("audit discovery input", error),
+            }
+        }
         let schema = execution::preparation::discovery_schema();
         let limit = self
             .config
@@ -549,7 +551,7 @@ impl Runner<'_> {
         }
         let mut subjects = available;
         if subjects.is_empty() {
-            // Every subject was held and left this run's plans; replanning goes on with the rest.
+            // Every subject left this run's plans; replanning goes on with the rest.
             return true;
         }
         let inputs = subjects

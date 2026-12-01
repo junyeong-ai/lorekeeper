@@ -957,8 +957,32 @@ fn a_whole_subject_assessed_before_or_during_its_call_keeps_that_assessment() {
     }
 }
 
-/// One batch whose request bound holds one of its two subjects. The writer assesses the subject
-/// named by `'b.md'` or `'a.md'`, whichever the first request reads.
+/// A batch of `names`, whose request bound holds one subject.
+fn split_audit_fixture(behavior: &str, names: &[&str]) -> Fixture {
+    let fixture = whole_audit_fixture(behavior, names.len());
+    let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
+        "  default_profile: primary\n",
+        "  default_profile: primary\n  work: {max_input_bytes: 24000, max_result_bytes: 1024}\n",
+    );
+    std::fs::write(&fixture.config, config).unwrap();
+    for name in names {
+        write_audit_concept(&fixture, name);
+        let page = fixture
+            .root()
+            .join(format!("vault/wiki/concepts/{name}.md"));
+        let raw = std::fs::read_to_string(&page).unwrap();
+        std::fs::write(
+            &page,
+            raw + &"\nA scoped claim with its source.\n".repeat(400),
+        )
+        .unwrap();
+        record_discovery(&fixture, &format!("wiki/concepts/{name}.md"));
+    }
+    fixture
+}
+
+/// The writer assesses the subject named by `'b.md'` or `'a.md'`, whichever the first request
+/// reads.
 #[test]
 fn a_whole_subject_assessed_during_the_first_call_of_its_batch_is_not_sent_again() {
     let call = "if '--output-last-message' in sys.argv:";
@@ -966,24 +990,8 @@ fn a_whole_subject_assessed_during_the_first_call_of_its_batch_is_not_sent_again
         ("its peer", 'b', "pass", 1),
         ("itself, failed", 'a', EXITS, 2),
     ] {
-        let fixture = whole_audit_fixture(&interrupted(RECORD_AUDIT, call, ending), 2);
-        let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
-            "  default_profile: primary\n",
-            "  default_profile: primary\n  work: {max_input_bytes: 24000, max_result_bytes: 1024}\n",
-        );
-        std::fs::write(&fixture.config, config).unwrap();
-        for name in ["a", "b"] {
-            let page = fixture
-                .root()
-                .join(format!("vault/wiki/concepts/{name}.md"));
-            let raw = std::fs::read_to_string(&page).unwrap();
-            std::fs::write(
-                &page,
-                raw + &"\nA scoped claim with its source.\n".repeat(400),
-            )
-            .unwrap();
-            record_discovery(&fixture, &format!("wiki/concepts/{name}.md"));
-        }
+        let behavior = interrupted(RECORD_AUDIT, call, ending);
+        let fixture = split_audit_fixture(&behavior, &["a", "b"]);
         let chosen = ASSESS.replace(
             "wiki/concepts/a.md",
             &format!("wiki/concepts/'+('a' if '{read}.md' in (root/'maintain-command').read_text() else 'b')+'.md"),
@@ -1004,6 +1012,43 @@ fn a_whole_subject_assessed_during_the_first_call_of_its_batch_is_not_sent_again
             "{case}: {reasons:?}: {report}"
         );
     }
+}
+
+/// Removes the subject the first call assessed while the second call runs.
+const REMOVE_ASSESSED: &str = r#"
+store=json.loads((root/'vault/.lorekeeper/knowledge-audit.json').read_text())
+assessed=[path for path in store['entries'] if (root/'vault'/path).exists()]
+if not assessed:
+    (root/'writer-claim').unlink()
+    raise SystemExit(0)
+(root/'vault'/assessed[0]).unlink()
+wrote(assessed)
+"#;
+
+#[test]
+fn a_subject_removed_after_its_assessment_leaves_its_peer_verified() {
+    let call = "if '--output-last-message' in sys.argv:";
+    let behavior = interrupted(RECORD_AUDIT, call, "pass");
+    let fixture = split_audit_fixture(&behavior, &["a", "b"]);
+    install(&fixture, "writer", REMOVE_ASSESSED);
+    let (_, report) = fixture.run("knowledge");
+    assert_wrote(&fixture, "removed");
+    assert_unhalted(&report, "removed");
+    let verified = report["audit"].as_array().unwrap();
+    assert_eq!(verified.len(), 1, "{report}");
+    let removed = std::fs::read_to_string(fixture.root().join("writer-ran")).unwrap();
+    assert!(!removed.contains(verified[0]["assessed_path"].as_str().unwrap()));
+    assert_eq!(report["audit_deferred_count"], 1, "{report}");
+}
+
+#[test]
+fn a_host_that_stops_answering_leaves_every_subject_of_its_batch_counted() {
+    let names = ["a", "b", "c", "d"];
+    let fixture = split_audit_fixture("exit 7", &names);
+    let (_, report) = fixture.run("knowledge");
+    assert_unhalted(&report, "outage");
+    assert_eq!(report["semantic_calls"], 2, "{report}");
+    assert_eq!(report["audit_deferred_count"], names.len(), "{report}");
 }
 
 /// Turns the subject into a page no audit reads.
