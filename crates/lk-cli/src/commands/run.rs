@@ -1629,6 +1629,9 @@ mod native {
         /// probe was withdrawn for the next candidate, or its admission was `focused` on one that
         /// sent its request, and never reached the ordinary subjects.
         fn is_emptied_audit_replanned(&mut self, focused: bool) -> bool {
+            if self.result.is_halted() || self.result.cancelled {
+                return false;
+            }
             let withdrawn = self.withdraw_audit_probe(|_, _| false);
             (withdrawn || focused) && !self.result.is_halted()
         }
@@ -8777,11 +8780,14 @@ mod native {
         /// probe asks for it, or its turn passed on.
         async fn audit(&mut self) -> bool {
             let again = self.plan_audit().await;
-            if std::mem::take(&mut self.probe_passed) {
-                self.withdraw_audit_probe(|_, _| false);
-                return !self.result.is_halted() && !self.result.cancelled;
+            if !std::mem::take(&mut self.probe_passed) {
+                return again;
             }
-            again
+            if self.result.is_halted() || self.result.cancelled {
+                return false;
+            }
+            self.withdraw_audit_probe(|_, _| false);
+            !self.result.is_halted()
         }
 
         /// Plans and runs one audit batch. Returns whether a released probe asks for planning

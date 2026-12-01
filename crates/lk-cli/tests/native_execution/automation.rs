@@ -1176,7 +1176,17 @@ fn a_probe_settled_without_its_call_passes_the_turn_to_the_next_hold() {
     );
     std::fs::write(&fixture.config, config).unwrap();
     let report = run(&fixture, "knowledge", false);
-    assert_eq!(calls(&report), 1, "{report}");
+    let first = &report["runs"][0];
+    assert_eq!(first["semantic_calls"], 1, "{report}");
+    assert!(
+        first["stages"].as_array().unwrap().iter().any(|stage| {
+            stage["name"] == "host probe"
+                && stage["detail"]
+                    .as_str()
+                    .is_some_and(|detail| detail.contains("settled without its call"))
+        }),
+        "the settled probe is replaced in the run that published its subject: {report}"
+    );
     let assessed: serde_json::Value =
         serde_json::from_slice(&std::fs::read(fixture.root().join("maintain-command")).unwrap())
             .unwrap();
