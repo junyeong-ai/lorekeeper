@@ -263,7 +263,7 @@ fn record_discovery_guarded(
         &Scope::Selection(BTreeSet::from([request.path.as_str()])),
     )?;
     if !subject_kinds(pages, dirs).contains_key(Path::new(&request.path)) {
-        return Err(error("discovery requires an exact audit subject"));
+        return Err(GraphError::AuditSubjectRemoved(request.path));
     }
     if request.queries.is_empty() || request.queries.len() > 16 {
         return Err(error("discovery requires 1..16 explicit queries"));
@@ -413,8 +413,9 @@ pub fn verify_batch(
     )
 }
 
+/// The address `original` holds now: its own while the scan holds a subject of its kind there,
+/// else that of the concept this workflow merged it into.
 fn resolve_subject_path(
-    root: &Path,
     original: &AuditCandidate,
     mut current_kind: impl FnMut(&str) -> Result<Option<AuditSubjectKind>, GraphError>,
     merges: Option<&WorkflowMerges>,
@@ -427,38 +428,13 @@ fn resolve_subject_path(
         if !visited.insert(path.clone()) {
             return Err(error("audit merge chain contains a cycle"));
         }
-        if let Some(kind) = current_kind(&path)? {
-            if kind != original.kind {
-                return Err(error(format!("audit subject kind changed: {path}")));
-            }
+        if current_kind(&path)? == Some(original.kind) {
             return Ok(path);
         }
-        let present = match std::fs::symlink_metadata(
-            lk_vault::page_path(root, Path::new(&path)).map_err(error)?,
-        ) {
-            Ok(_) => true,
-            Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => false,
-            Err(failure) => return Err(error(failure)),
-        };
-        if original.kind != AuditSubjectKind::Concept {
-            if !present {
-                return Err(GraphError::AuditSubjectRemoved(original.path.clone()));
-            }
-            return Err(error(format!(
-                "audit document is no longer a current document: {path}"
-            )));
-        }
-        if present {
-            return Err(error(format!(
-                "audit concept is no longer a valid concept: {path}"
-            )));
-        }
-        // A concept this workflow merged continues as its successor; one a writer removed
-        // outside the workflow left the vault.
-        path = match merges.and_then(|merges| merges.concepts.get(&path)) {
-            Some(retirement) => retirement.into.clone(),
-            None => return Err(GraphError::AuditSubjectRemoved(original.path.clone())),
-        };
+        path = merges
+            .and_then(|merges| merges.concepts.get(&path))
+            .map(|retirement| retirement.into.clone())
+            .ok_or_else(|| GraphError::AuditSubjectRemoved(original.path.clone()))?;
     }
 }
 
@@ -479,7 +455,6 @@ impl Receipts {
 
 /// Current address of each original slot, aligned with `batch`.
 fn resolve_batch_paths(
-    root: &Path,
     dirs: &VaultDirs,
     pages: &[ScannedPage],
     kinds: &BTreeMap<PathBuf, AuditSubjectKind>,
@@ -495,7 +470,6 @@ fn resolve_batch_paths(
         .iter()
         .map(|original| {
             resolve_subject_path(
-                root,
                 original,
                 |path| {
                     let path = Path::new(path);
@@ -543,7 +517,6 @@ pub fn resolve_batch_subjects_controlled(
     let (_, receipts) = load_controlled(root, read)?;
     let kinds = subject_kinds(pages, dirs);
     let paths = resolve_batch_paths(
-        root,
         dirs,
         pages,
         &kinds,
@@ -606,7 +579,6 @@ pub fn verify_batch_with_readiness_controlled(
     let (_, receipts) = load_controlled(root, read)?;
     let kinds = subject_kinds(pages, dirs);
     let paths = resolve_batch_paths(
-        root,
         dirs,
         pages,
         &kinds,
@@ -2780,8 +2752,9 @@ pub fn load_selected_inputs_controlled(
     Ok(selected)
 }
 
-/// Inputs for synthesizing exact concepts, and the concepts whose own audit records could not be
-/// read, each with why; a synthesis of those is held while the others continue.
+/// Inputs for synthesizing exact concepts, and the concepts that the vault does not hold or whose
+/// own audit records could not be read, each with why; a synthesis of those is held while the
+/// others continue.
 pub struct SynthesisInputs {
     pub candidates: Vec<AuditCandidate>,
     pub unavailable: BTreeMap<String, String>,
@@ -2796,7 +2769,17 @@ pub fn load_synthesis_inputs_controlled(
     concepts: &[String],
     read: &lk_vault::ReadControl,
 ) -> Result<SynthesisInputs, GraphError> {
-    let (receipts, unavailable) = load_synthesis_receipts(root, pages, concepts, read)?;
+    let (receipts, mut unavailable) = load_synthesis_receipts(root, pages, concepts, read)?;
+    let scope = Scope::Selection(concepts.iter().map(String::as_str).collect());
+    require_readable_subjects(pages, dirs, &scope)?;
+    let kinds = subject_kinds(pages, dirs);
+    for concept in concepts {
+        if kinds.get(Path::new(concept)) != Some(&AuditSubjectKind::Concept) {
+            unavailable
+                .entry(concept.clone())
+                .or_insert_with(|| GraphError::AuditSubjectRemoved(concept.clone()).to_string());
+        }
+    }
     let available = concepts
         .iter()
         .filter(|concept| !unavailable.contains_key(*concept))
@@ -2953,20 +2936,14 @@ fn load_inputs(
         &Scope::Selection(unique),
         read,
     )?;
-    select_candidates(pages, &candidates, selection)
+    select_candidates(&candidates, selection)
 }
 
-/// The candidates of an exact `selection`, in its order. A selected address no scanned page
-/// holds is `GraphError::AuditSubjectRemoved`; one held by a page that is not an audit subject
-/// is an invalid selection.
+/// The candidates of an exact `selection`, in its order.
 fn select_candidates(
-    pages: &[ScannedPage],
     candidates: &[AuditCandidate],
     selection: &[String],
 ) -> Result<Vec<AuditCandidate>, GraphError> {
-    if selection.is_empty() {
-        return Ok(Vec::new());
-    }
     let by_path = candidates
         .iter()
         .map(|candidate| (candidate.path.as_str(), candidate))
@@ -2974,16 +2951,10 @@ fn select_candidates(
     selection
         .iter()
         .map(|path| {
-            if let Some(candidate) = by_path.get(path.as_str()) {
-                return Ok((*candidate).clone());
-            }
-            if pages.iter().any(|page| page.path == Path::new(path)) {
-                Err(error(
-                    "audit selection is not an exact concept or document address",
-                ))
-            } else {
-                Err(GraphError::AuditSubjectRemoved(path.clone()))
-            }
+            by_path
+                .get(path.as_str())
+                .map(|candidate| (*candidate).clone())
+                .ok_or_else(|| GraphError::AuditSubjectRemoved(path.clone()))
         })
         .collect()
 }
@@ -3438,7 +3409,7 @@ fn plan_selected_inner(
     }
     let below_min_sources = scope.below_min_sources(&candidates);
     let total = candidates.len() - below_min_sources.total;
-    let selected = select_candidates(pages, &candidates, selection)?;
+    let selected = select_candidates(&candidates, selection)?;
     let counts_by_kind = scope.counts(&candidates);
     let excluded_by_kind = scope.excluded(&subject_kinds(pages, dirs));
     let pending = pending(candidates, &receipts);
@@ -3885,7 +3856,7 @@ pub fn record_with_guard_controlled(
         .map(|assessment| {
             let candidate = candidates
                 .get(&assessment.path)
-                .ok_or_else(|| error("audit target is not an exact concept or document address"))?;
+                .ok_or_else(|| GraphError::AuditSubjectRemoved(assessment.path.clone()))?;
             // The subject or an input it reads changed since it was assessed: an input change.
             if candidate.file_revision != assessment.file_revision
                 || candidate.input_revision != assessment.input_revision
@@ -3903,15 +3874,16 @@ pub fn record_with_guard_controlled(
     let mut plan = MutationPlan::default();
     let mut whole_inputs = Vec::new();
     let mut recorded = BTreeSet::new();
-    for mut assessment in results.assessments {
+    for (mut assessment, candidate) in results
+        .assessments
+        .into_iter()
+        .zip(selected.iter().copied())
+    {
         if !recorded.insert(assessment.path.clone()) || assessment.reason.trim().is_empty() {
             return Err(error(
                 "audit assessments require distinct paths and a substantive reason",
             ));
         }
-        let candidate = candidates
-            .get(&assessment.path)
-            .ok_or_else(|| error("audit target is not an exact concept or document address"))?;
         validate_assessment_reviews(&candidate.reviews, &assessment)?;
         assessment.reviews = candidate
             .reviews
@@ -5817,43 +5789,82 @@ mod tests {
             )
             .err()
             .unwrap();
-            match replacement {
-                Some(_) => assert!(failure.to_string().contains("no longer a current document")),
-                None => assert!(
-                    matches!(&failure, GraphError::AuditSubjectRemoved(removed) if removed == path),
-                    "{failure}"
-                ),
-            }
+            assert!(
+                matches!(&failure, GraphError::AuditSubjectRemoved(removed) if removed == path),
+                "{failure}"
+            );
         }
     }
 
     #[test]
-    fn a_concept_removed_outside_the_workflow_resolves_as_a_removed_subject() {
+    fn a_concept_no_scan_holds_at_its_address_is_a_removed_subject_on_every_read() {
         let root = tempfile::tempdir().unwrap();
         let dirs = VaultDirs::default();
         let path = "wiki/concepts/a.md";
-        write(
-            root.path(),
-            path,
-            "---\ntype: concept\n---\nA scoped claim.\n",
-        );
-        let planned = plan_selected(
-            root.path(),
-            &dirs,
-            *ALL,
-            &scan(root.path()),
-            1,
-            &[path.into()],
-            u64::MAX,
-        )
-        .unwrap()
-        .candidates;
-        std::fs::remove_file(root.path().join(path)).unwrap();
+        let raw = "---\ntype: concept\n---\nA scoped claim.\n";
         let workflow = lk_core::execution::WorkflowId::from_bytes([5; 16]);
-        assert!(matches!(
-            resolve_batch_subjects(root.path(), &dirs, &scan(root.path()), &planned, &workflow),
-            Err(GraphError::AuditSubjectRemoved(removed)) if removed == path
-        ));
+        let absolute = root.path().join(path);
+        let retype = || std::fs::write(&absolute, raw.replace("concept", "note")).unwrap();
+        // Where names fold case the old spelling still opens the page.
+        let respell = || {
+            std::fs::rename(&absolute, root.path().join("wiki/concepts/A.md")).unwrap();
+        };
+        let remove = || std::fs::remove_file(&absolute).unwrap();
+        let writers: [&dyn Fn(); 3] = [&retype, &respell, &remove];
+        for write_over in writers {
+            let concepts = absolute.parent().unwrap();
+            if concepts.exists() {
+                std::fs::remove_dir_all(concepts).unwrap();
+            }
+            write(root.path(), path, raw);
+            let select = |pages: &[ScannedPage]| {
+                plan_selected(root.path(), &dirs, *ALL, pages, 1, &[path.into()], u64::MAX)
+            };
+            let planned = select(&scan(root.path())).unwrap().candidates;
+            write_over();
+            let pages = scan(root.path());
+            let session = MutationSession::acquire(root.path()).unwrap();
+            let synthesis = load_synthesis_inputs_controlled(
+                root.path(),
+                &dirs,
+                &pages,
+                &[path.into()],
+                &lk_vault::ReadControl::default(),
+            )
+            .unwrap();
+            assert!(synthesis.candidates.is_empty() && synthesis.unavailable.contains_key(path));
+            for failure in [
+                resolve_batch_subjects(root.path(), &dirs, &pages, &planned, &workflow).err(),
+                select(&pages).err(),
+                record_discovery(
+                    &session,
+                    &dirs,
+                    &pages,
+                    AuditDiscoveryRequest {
+                        path: path.into(),
+                        file_revision: planned[0].file_revision.clone(),
+                        queries: Vec::new(),
+                    },
+                )
+                .err(),
+                record(
+                    &session,
+                    &dirs,
+                    *ALL,
+                    &pages,
+                    AuditResults {
+                        assessments: vec![assessment(&planned[0])],
+                    },
+                    u64::MAX,
+                )
+                .err(),
+            ] {
+                assert!(
+                    matches!(&failure, Some(GraphError::AuditSubjectRemoved(removed)) if removed == path),
+                    "{failure:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -7037,12 +7048,11 @@ mod tests {
     }
 
     #[test]
-    fn a_selected_subject_removed_or_edited_after_the_scan_is_that_subjects_drift() {
+    fn a_selected_subject_edited_after_the_scan_is_that_subjects_drift() {
         let root = tempfile::tempdir().unwrap();
         let dirs = VaultDirs::default();
         let concept = "---\ntype: concept\ntitle: A\n---\n## Synthesis\nA claim.\n";
         write(root.path(), "wiki/concepts/a.md", concept);
-        write(root.path(), "notes/plain.md", "A plain note.\n");
         let selection = ["wiki/concepts/a.md".to_owned()];
         let pages = scan(root.path());
         write(
@@ -7054,24 +7064,6 @@ mod tests {
             plan_selected(root.path(), &dirs, *ALL, &pages, 1, &selection, u64::MAX),
             Err(GraphError::AuditSubjectInputChanged { subject, input })
                 if subject == selection[0] && input == selection[0]
-        ));
-        std::fs::remove_file(root.path().join(&selection[0])).unwrap();
-        let pages = scan(root.path());
-        assert!(matches!(
-            plan_selected(root.path(), &dirs, *ALL, &pages, 1, &selection, u64::MAX),
-            Err(GraphError::AuditSubjectRemoved(path)) if path == selection[0]
-        ));
-        assert!(matches!(
-            plan_selected(
-                root.path(),
-                &dirs,
-                *ALL,
-                &pages,
-                1,
-                &["notes/plain.md".into()],
-                u64::MAX
-            ),
-            Err(GraphError::Io(_))
         ));
         let empty = AuditPlan::empty_selection(3, u64::MAX).unwrap();
         assert!(empty.candidates.is_empty());

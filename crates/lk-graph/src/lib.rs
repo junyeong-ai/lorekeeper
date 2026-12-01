@@ -33,11 +33,10 @@ pub enum GraphError {
     /// edited or removed after the subject was derived: that subject's planning drift.
     #[error("audit subject {subject} changed while it was planned: {input}")]
     AuditSubjectInputChanged { subject: String, input: String },
-    /// An audit subject no page of the vault holds: a writer removed it after it was planned
-    /// (a screening reply's subject removed or retyped after its packet was issued, a batch
-    /// slot or an exact selection whose page is gone), or an explicit selection names no page.
-    /// The path is the subject as it was selected.
-    #[error("audit subject is not in the vault: {0}")]
+    /// The vault holds no audit subject at this address: a writer removed, renamed or retyped the
+    /// page after the subject was planned, or an explicit selection names no subject. The path is
+    /// the subject as it was selected.
+    #[error("the vault holds no audit subject at {0}")]
     AuditSubjectRemoved(String),
     #[error(
         "audit screening requires {required} {boundary} bytes, above the complete configured bound {maximum}"

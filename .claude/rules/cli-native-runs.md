@@ -398,11 +398,14 @@ paths:
   retry-preparation` or a changed input does. Rust supplies
   assessment metadata and records current inputs through the shared audit owner.
   Replan original slots through this workflow's guarded concept merges; documents
-  retain exact addresses. A slot whose subject a writer removed outside the workflow
-  (`GraphError::AuditSubjectRemoved`, the planned path) leaves the batch, also while the
-  host ran: its peers' judgments are checked and recorded, and a failed invocation holds
-  only its peers' exact inputs (`assessment_standings`). A capture that finds a page
-  changed after resolution makes that judgment stale like any changed input. A publication
+  retain exact addresses. The fresh scan alone decides whether an address holds a subject,
+  since a path lookup answers for another spelling where names fold. A slot whose subject a
+  writer removed, renamed or retyped outside the workflow (`GraphError::AuditSubjectRemoved`,
+  the planned path) leaves the batch, also while the host ran: its peers' judgments are checked
+  and recorded, a failed invocation holds only the exact inputs still open
+  (`assessment_standings`), and the batch goes on with the rest (`settle_slots`). A synthesis
+  whose concept the scan does not hold is deferred alone, while its peers are planned. A capture
+  that finds a page changed after resolution makes that judgment stale like any changed input. A publication
   guard that refuses the batch's recording is input drift: the batch ends without a pause,
   and the next run records the peers. A subject
   whose capture, current input bound or request planning drifted is deferred like any late

@@ -1418,6 +1418,17 @@ pub(in crate::commands) fn graph_citation_digest(
     Ok(lk_core::concept::citation_digest(&candidate.evidence))
 }
 
+/// A failure to read a subject's inputs: what a writer changed or removed beneath the read is
+/// that subject's drift.
+pub(super) fn subject_error(error: lk_graph::GraphError) -> miette::Report {
+    let error = crate::commands::typed_error(error);
+    if crate::commands::drift::is_input_drift(&error) {
+        miette::Report::new(SourceChanged::new(error.to_string()))
+    } else {
+        error
+    }
+}
+
 fn load_synthesis_input_controlled(
     root: &Path,
     config: &Config,
@@ -1433,7 +1444,7 @@ fn load_synthesis_input_controlled(
         &[concept.to_owned()],
         read,
     )
-    .into_diagnostic()?;
+    .map_err(subject_error)?;
     if let Some(reason) = inputs.unavailable.remove(concept) {
         return Err(miette::Report::new(super::super::queue::SynthesisHeld {
             concept: concept.to_owned(),
@@ -1454,7 +1465,7 @@ fn load_audit_candidate_controlled(
 ) -> miette::Result<lk_graph::audit::AuditCandidate> {
     let pages = lk_graph::scan::scan_vault_controlled(root, config.graph.scope.follow_links, read)
         .into_diagnostic()?;
-    let plan = match lk_graph::audit::plan_selected_controlled(
+    let plan = lk_graph::audit::plan_selected_controlled(
         root,
         &config.vault.dirs,
         lk_graph::audit::AuditCorpus::from(&config.graph.audit),
@@ -1463,13 +1474,8 @@ fn load_audit_candidate_controlled(
         &[path.to_owned()],
         u64::MAX,
         read,
-    ) {
-        Ok(plan) => plan,
-        Err(error @ lk_graph::GraphError::AuditSubjectInputChanged { .. }) => {
-            return Err(miette::Report::new(SourceChanged::new(error.to_string())));
-        }
-        Err(error) => return Err(error).into_diagnostic(),
-    };
+    )
+    .map_err(subject_error)?;
     let candidate = plan
         .candidates
         .into_iter()
@@ -1642,17 +1648,6 @@ pub(super) fn refresh_controlled(
             file_revision,
             input_revision,
         } => {
-            let target = lk_vault::page_path(root, Path::new(path)).into_diagnostic()?;
-            match std::fs::symlink_metadata(target) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    return Err(super::publication_rejection(
-                        super::RejectionKind::SemanticContextChanged,
-                        "audit subject no longer exists; replan and reread its current scope",
-                    ));
-                }
-                Err(error) => return Err(error).into_diagnostic(),
-                Ok(_) => {}
-            }
             let candidate = load_audit_candidate_controlled(root, config, path, read)?;
             if candidate.file_revision != *file_revision
                 || candidate.input_revision != *input_revision

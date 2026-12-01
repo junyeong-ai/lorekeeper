@@ -2974,18 +2974,14 @@ fn exceeds_audit_input(
     candidate: &lk_graph::audit::AuditCandidate,
     read: &lk_vault::ReadControl,
 ) -> miette::Result<bool> {
-    match lk_graph::audit::measure_selection_controlled(
+    lk_graph::audit::measure_selection_controlled(
         root,
         std::slice::from_ref(candidate),
         config.graph.audit.max_input_bytes,
         read,
-    ) {
-        Ok(input) => Ok(input.ensure_ready().is_err()),
-        Err(error @ lk_graph::GraphError::AuditSubjectInputChanged { .. }) => {
-            Err(miette::Report::new(SourceChanged::new(error.to_string())))
-        }
-        Err(error) => Err(super::typed_error(error)),
-    }
+    )
+    .map(|input| input.ensure_ready().is_err())
+    .map_err(resources::subject_error)
 }
 
 /// Whether only `work`, the Work `expected()` chose for `prepared`, can assess the subject: it
@@ -3141,15 +3137,7 @@ pub(super) fn audit_processing_hold_controlled(
                 Err(error @ lk_graph::GraphError::AuditScreeningCapacity { .. }) => {
                     return Ok(Some(AuditProcessingHold::Capacity(error.to_string())));
                 }
-                // A page edited since the candidate was derived: drift its callers can wait out.
-                Err(
-                    error @ (lk_graph::GraphError::AuditScreeningChanged
-                    | lk_graph::GraphError::AuditInputChanged(_)
-                    | lk_graph::GraphError::AuditSubjectRemoved(_)),
-                ) => {
-                    return Err(miette::Report::new(SourceChanged::new(error.to_string())));
-                }
-                Err(error) => return Err(miette::miette!("{error}")),
+                Err(error) => return Err(resources::subject_error(error)),
             };
             if let Some(admission) = packet.admission {
                 return Ok(Some(AuditProcessingHold::Capacity(format!(

@@ -1006,6 +1006,61 @@ fn a_whole_subject_assessed_during_the_first_call_of_its_batch_is_not_sent_again
     }
 }
 
+/// Turns the subject into a page no audit reads.
+const RETYPE: &str = r#"
+page=next(path for path in (root/'vault/wiki/concepts').glob('*.md') if path.stem in ('a','large','a-subject'))
+page.write_text(page.read_text().replace('type: concept','type: note',1))
+wrote(None)
+"#;
+
+#[test]
+fn a_subject_retyped_or_respelled_before_or_during_its_call_leaves_its_batch() {
+    let whole = |ending: Option<&str>| {
+        let call = "if '--output-last-message' in sys.argv:";
+        let behavior = ending.map_or(RECORD_AUDIT.to_owned(), |ending| {
+            interrupted(RECORD_AUDIT, call, ending)
+        });
+        let fixture = whole_audit_fixture(&behavior, 1);
+        one_call(&fixture);
+        fixture
+    };
+    let mismatched = "value['results'][0]['subject_ref']='s9'";
+    let screening = audit_screening::fixture("codex", 3, "forbid", false, RECORD_AUDIT);
+    let bounded = bounded_audit_fixture("codex", 64, RECORD_BOUNDED_AUDIT);
+    // Where names fold, the old spelling still opens the page its discovery read.
+    let respell = "(root/'vault/wiki/concepts/a.md').rename(root/'vault/wiki/concepts/A.md')";
+    let discovered = interrupted(RECORD_AUDIT, "    value={'subjects':rows}", respell);
+    let discovery = Fixture::new("codex", 30, &discovered);
+    write_audit_concept(&discovery, "a");
+    let page = discovery.root().join("vault/wiki/concepts/a.md");
+    let raw = std::fs::read_to_string(&page).unwrap();
+    std::fs::write(&page, raw + "\nAn edit its discovery did not read.\n").unwrap();
+    for (case, fixture, hook, writer, calls) in [
+        ("whole is checked", whole(None), "on-version", RETYPE, 0),
+        ("whole exits", whole(Some(EXITS)), "writer", RETYPE, 1),
+        (
+            "whole mismatched",
+            whole(Some(mismatched)),
+            "writer",
+            RETYPE,
+            1,
+        ),
+        ("bounded is checked", bounded, "on-version", RETYPE, 0),
+        ("screening is checked", screening, "on-version", RETYPE, 0),
+        ("discovered", discovery, "writer", "wrote(None)\n", 1),
+    ] {
+        install(&fixture, hook, writer);
+        let (_, report) = fixture.run("knowledge");
+        assert_wrote(&fixture, case);
+        assert_unhalted(&report, case);
+        assert_eq!(
+            (&report["semantic_calls"], &report["audit_deferred_count"]),
+            (&calls.into(), &1.into()),
+            "{case}: {report}"
+        );
+    }
+}
+
 #[test]
 fn an_audit_packet_recorded_during_its_call_keeps_those_decisions() {
     let fixture = audit_screening::fixture("codex", 3, "not-selected", false, RECORD_AUDIT);
