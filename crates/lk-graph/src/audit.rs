@@ -413,13 +413,13 @@ pub fn verify_batch(
 }
 
 /// The address `original` holds now: its own while the scan holds a subject of its kind there,
-/// else that of the concept this workflow merged it into.
+/// else that of the concept this workflow merged it into, or none once neither holds it.
 fn resolve_subject_path(
     original: &AuditCandidate,
     mut current_kind: impl FnMut(&str) -> Result<Option<AuditSubjectKind>, GraphError>,
     merges: Option<&WorkflowMerges>,
     read: &lk_vault::ReadControl,
-) -> Result<String, GraphError> {
+) -> Result<Option<String>, GraphError> {
     let mut path = original.path.clone();
     let mut visited = BTreeSet::new();
     loop {
@@ -428,12 +428,12 @@ fn resolve_subject_path(
             return Err(error("audit merge chain contains a cycle"));
         }
         if current_kind(&path)? == Some(original.kind) {
-            return Ok(path);
+            return Ok(Some(path));
         }
-        path = merges
-            .and_then(|merges| merges.concepts.get(&path))
-            .map(|retirement| retirement.into.clone())
-            .ok_or_else(|| GraphError::AuditSubjectRemoved(original.path.clone()))?;
+        let Some(retirement) = merges.and_then(|merges| merges.concepts.get(&path)) else {
+            return Ok(None);
+        };
+        path = retirement.into.clone();
     }
 }
 
@@ -452,7 +452,8 @@ impl Receipts {
     }
 }
 
-/// Current address of each original slot, aligned with `batch`.
+/// Current address of each original slot, aligned with `batch`; none where the slot's subject
+/// left the vault.
 fn resolve_batch_paths(
     dirs: &VaultDirs,
     pages: &[ScannedPage],
@@ -460,7 +461,7 @@ fn resolve_batch_paths(
     merges: Option<&WorkflowMerges>,
     batch: &[AuditCandidate],
     read: &lk_vault::ReadControl,
-) -> Result<Vec<String>, GraphError> {
+) -> Result<Vec<Option<String>>, GraphError> {
     let by_path = pages
         .iter()
         .map(|page| (page.path.as_path(), page))
@@ -486,14 +487,15 @@ fn resolve_batch_paths(
         .collect()
 }
 
-/// Resolve each original slot for fresh planning, without recording read coverage.
+/// Resolve each original slot for fresh planning, without recording read coverage: one
+/// derivation answers every slot, and a slot whose subject left the vault is none.
 pub fn resolve_batch_subjects(
     root: &Path,
     dirs: &VaultDirs,
     pages: &[ScannedPage],
     batch: &[AuditCandidate],
     workflow_id: &lk_core::execution::WorkflowId,
-) -> Result<Vec<AuditCandidate>, GraphError> {
+) -> Result<Vec<Option<AuditCandidate>>, GraphError> {
     resolve_batch_subjects_controlled(
         root,
         dirs,
@@ -511,7 +513,7 @@ pub fn resolve_batch_subjects_controlled(
     batch: &[AuditCandidate],
     workflow_id: &lk_core::execution::WorkflowId,
     read: &lk_vault::ReadControl,
-) -> Result<Vec<AuditCandidate>, GraphError> {
+) -> Result<Vec<Option<AuditCandidate>>, GraphError> {
     read.check().map_err(GraphError::from)?;
     let (_, receipts) = load_controlled(root, read)?;
     let kinds = subject_kinds(pages, dirs);
@@ -523,7 +525,11 @@ pub fn resolve_batch_subjects_controlled(
         batch,
         read,
     )?;
-    let scope = Scope::Selection(paths.iter().map(String::as_str).collect());
+    // An empty selection names the corpus, so slots that all left the vault derive nothing.
+    if paths.iter().all(Option::is_none) {
+        return Ok(paths.iter().map(|_| None).collect());
+    }
+    let scope = Scope::Selection(paths.iter().flatten().map(String::as_str).collect());
     let candidates =
         inputs_controlled(root, dirs, pages, &receipts, InputUse::Audit, &scope, read)?
             .into_iter()
@@ -532,10 +538,14 @@ pub fn resolve_batch_subjects_controlled(
     paths
         .iter()
         .map(|path| {
-            candidates
-                .get(path)
-                .cloned()
-                .ok_or_else(|| error(format!("audit subject is no longer current: {path}")))
+            path.as_ref()
+                .map(|path| {
+                    candidates
+                        .get(path)
+                        .cloned()
+                        .ok_or_else(|| error(format!("audit subject is no longer current: {path}")))
+                })
+                .transpose()
         })
         .collect()
 }
@@ -588,7 +598,7 @@ pub fn verify_batch_with_readiness_controlled(
     let scope = Scope::Corpus {
         kinds: corpus.kinds,
         min_sources: corpus.min_sources,
-        named: paths.iter().map(String::as_str).collect(),
+        named: paths.iter().flatten().map(String::as_str).collect(),
     };
     let candidates =
         inputs_controlled(root, dirs, pages, &receipts, InputUse::Audit, &scope, read)?
@@ -597,9 +607,14 @@ pub fn verify_batch_with_readiness_controlled(
             .collect::<BTreeMap<_, _>>();
     let mut verified = Vec::new();
     let mut pending = BTreeSet::new();
+    let mut removed = Vec::new();
     let mut currentness = BTreeMap::new();
     for (original, path) in batch.iter().zip(&paths) {
         read.check().map_err(GraphError::from)?;
+        let Some(path) = path else {
+            removed.push(original.path.clone());
+            continue;
+        };
         let candidate = &candidates[path];
         let current = match currentness.get(&candidate.path) {
             Some(current) => *current,
@@ -627,6 +642,7 @@ pub fn verify_batch_with_readiness_controlled(
     Ok(AuditVerification {
         completed: verified,
         pending: pending.into_iter().collect(),
+        removed,
         coverage: AuditCoverage::build(
             scope.counts(candidates.values()),
             scope.excluded(&kinds),
@@ -974,6 +990,8 @@ impl AuditPlan {
 pub struct AuditVerification {
     pub completed: Vec<AuditCompletion>,
     pub pending: Vec<String>,
+    /// The requested paths of slots whose subject left the vault.
+    pub removed: Vec<String>,
     pub coverage: AuditCoverage,
 }
 
@@ -4868,6 +4886,7 @@ mod tests {
         .unwrap();
         assert_eq!(resolved.len(), 2);
         for candidate in resolved {
+            let candidate = candidate.unwrap();
             assert_eq!(candidate.path, a);
             assert_eq!(
                 candidate.input_revision,
@@ -5787,7 +5806,7 @@ mod tests {
                 Some(replacement) => write(root.path(), path, replacement),
                 None => std::fs::remove_file(root.path().join(path)).unwrap(),
             }
-            let failure = verify_batch(
+            let verified = verify_batch(
                 root.path(),
                 &dirs,
                 *ALL,
@@ -5795,12 +5814,9 @@ mod tests {
                 &selected.candidates,
                 &workflow,
             )
-            .err()
             .unwrap();
-            assert!(
-                matches!(&failure, GraphError::AuditSubjectRemoved(removed) if removed == path),
-                "{failure}"
-            );
+            assert!(verified.completed.is_empty());
+            assert_eq!(verified.removed, [path]);
         }
     }
 
@@ -5859,8 +5875,11 @@ mod tests {
                     matches!(discover(&stale), Some(GraphError::AuditSubjectRemoved(removed)) if removed == path)
                 );
             }
+            let resolved = resolve_batch_subjects(root.path(), &dirs, &pages, &planned, &workflow);
+            assert!(matches!(resolved.as_deref(), Ok([None])));
+            let verified = verify_batch(root.path(), &dirs, *ALL, &pages, &planned, &workflow);
+            assert_eq!(verified.unwrap().removed, [path]);
             for failure in [
-                resolve_batch_subjects(root.path(), &dirs, &pages, &planned, &workflow).err(),
                 select(&pages).err(),
                 discover(&pages),
                 record(

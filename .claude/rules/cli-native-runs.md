@@ -406,9 +406,10 @@ paths:
   assessment metadata and records current inputs through the shared audit owner.
   Replan original slots through this workflow's guarded concept merges; documents
   retain exact addresses. The fresh scan alone decides whether an address holds a subject,
-  since a path lookup answers for another spelling where names fold. A slot whose subject a
-  writer removed, renamed or retyped outside the workflow (`GraphError::AuditSubjectRemoved`,
-  the planned path) leaves the batch, also while the host ran: its peers' judgments are checked
+  since a path lookup answers for another spelling where names fold. One scan and derivation
+  answer every slot of a batch. A slot whose subject a writer removed, renamed or retyped
+  outside the workflow (none from batch resolution, `AuditVerification::removed`) leaves the
+  batch, also while the host ran: its peers' judgments are checked
   and recorded, a failed invocation holds only the exact inputs still open
   (`assessment_standings`), and the batch goes on with the rest (`settle_slots`). A synthesis
   whose concept the scan does not hold is deferred alone, while its peers are planned. A capture

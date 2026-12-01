@@ -166,8 +166,9 @@ and CLI discovery, not a second graph authority.
   Work or current admission limits. Changed assessments remain pending while current peers
   retain completion; unreadable or invalid state remains an error.
   Exact selections retain their complete requested scope. An address at which the scan holds
-  no subject is `AuditSubjectRemoved` wherever a selection, batch slot, discovery, screening
-  or assessment names it, and a selected subject whose reread differs from the scan is
+  no subject is `AuditSubjectRemoved` wherever a selection, discovery, screening or assessment
+  names it; batch resolution and verification answer every slot from one derivation, a removed
+  one as none (`AuditVerification::removed`). A selected subject whose reread differs from the scan is
   `AuditSubjectInputChanged`. An empty selection names the corpus, so a caller whose
   selection emptied plans `AuditPlan::empty_selection`.
   Selected readiness planning preserves that coverage accounting while measuring only

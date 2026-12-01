@@ -3,10 +3,15 @@ use crate::commands::drift::is_input_drift;
 use crate::commands::work::audit::WholeSubject;
 
 impl Runner<'_> {
-    fn current_audit_subjects(
+    /// The current subject of each of `originals`, or none for one a writer removed from the
+    /// vault, all from one scan.
+    fn resolve_audit_subjects(
         &mut self,
-        batch: &[lk_graph::audit::AuditCandidate],
-    ) -> miette::Result<Vec<lk_graph::audit::AuditCandidate>> {
+        originals: &[lk_graph::audit::AuditCandidate],
+    ) -> miette::Result<Vec<Option<lk_graph::audit::AuditCandidate>>> {
+        if originals.is_empty() {
+            return Ok(Vec::new());
+        }
         let pages = lk_graph::scan::scan_vault_controlled(
             &self.root,
             self.config.graph.scope.follow_links,
@@ -21,51 +26,17 @@ impl Runner<'_> {
             &self.root,
             &self.config.vault.dirs,
             &pages,
-            batch,
+            originals,
             workflow.id(),
             self.supervisor.read_control(),
         )
         .map_err(typed_error)?;
-        for (original, subject) in batch.iter().zip(&current) {
-            self.audit_replans.inherit(&original.path, &subject.path);
+        for (original, subject) in originals.iter().zip(&current) {
+            if let Some(subject) = subject {
+                self.audit_replans.inherit(&original.path, &subject.path);
+            }
         }
         Ok(current)
-    }
-
-    /// The current subject of each of `originals`, or none for one a writer removed from the
-    /// vault (`AuditSubjectRemoved`), whose peers are resolved without it.
-    fn resolve_audit_subjects(
-        &mut self,
-        originals: &[lk_graph::audit::AuditCandidate],
-    ) -> miette::Result<Vec<Option<lk_graph::audit::AuditCandidate>>> {
-        let mut kept = (0..originals.len()).collect::<Vec<_>>();
-        let mut resolved = vec![None; originals.len()];
-        while !kept.is_empty() {
-            let batch = kept
-                .iter()
-                .map(|position| originals[*position].clone())
-                .collect::<Vec<_>>();
-            let error = match self.current_audit_subjects(&batch) {
-                Ok(current) => {
-                    for (position, candidate) in kept.into_iter().zip(current) {
-                        resolved[position] = Some(candidate);
-                    }
-                    break;
-                }
-                Err(error) => error,
-            };
-            let removed = match error.downcast_ref::<lk_graph::GraphError>() {
-                Some(lk_graph::GraphError::AuditSubjectRemoved(path)) => kept
-                    .iter()
-                    .position(|position| originals[*position].path == *path),
-                _ => None,
-            };
-            let Some(removed) = removed else {
-                return Err(error);
-            };
-            kept.remove(removed);
-        }
-        Ok(resolved)
     }
 
     /// The current subject of each of `originals` that still needs its assessment. One a writer

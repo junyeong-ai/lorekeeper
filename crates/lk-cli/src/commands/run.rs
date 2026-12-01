@@ -8942,38 +8942,28 @@ mod native {
                 .lease
                 .as_ref()
                 .ok_or_else(|| miette::miette!("audit has no workflow lease"))?;
-            let workflow = workflow.id().clone();
-            let mut batch = batch.to_vec();
-            let (verified, mut readiness, checked) = loop {
-                let mut readiness =
-                    InputAvailability::load_controlled(&self.root, self.supervisor.read_control())?;
-                let mut checked = std::collections::BTreeMap::new();
-                let verified = lk_graph::audit::verify_batch_with_readiness_controlled(
-                    &self.root,
-                    &self.config.vault.dirs,
-                    lk_graph::audit::AuditCorpus::from(&self.config.graph.audit),
-                    &pages,
-                    &batch,
-                    &workflow,
-                    |candidate| {
-                        checked.insert(candidate.path.clone(), candidate.clone());
-                        readiness.check(candidate)
-                    },
-                    self.supervisor.read_control(),
-                );
-                // A subject a writer removed since its assessment leaves its peers verified.
-                let removed = match &verified {
-                    Err(lk_graph::GraphError::AuditSubjectRemoved(path)) => {
-                        batch.iter().position(|subject| subject.path == *path)
-                    }
-                    _ => None,
-                };
-                let Some(removed) = removed else {
-                    break (verified.map_err(typed_error)?, readiness, checked);
-                };
-                let removed = batch.remove(removed);
-                self.defer_removed_audit_subject(&removed.path, Some(&removed));
-            };
+            let mut readiness =
+                InputAvailability::load_controlled(&self.root, self.supervisor.read_control())?;
+            let mut checked = std::collections::BTreeMap::new();
+            let verified = lk_graph::audit::verify_batch_with_readiness_controlled(
+                &self.root,
+                &self.config.vault.dirs,
+                lk_graph::audit::AuditCorpus::from(&self.config.graph.audit),
+                &pages,
+                batch,
+                workflow.id(),
+                |candidate| {
+                    checked.insert(candidate.path.clone(), candidate.clone());
+                    readiness.check(candidate)
+                },
+                self.supervisor.read_control(),
+            )
+            .map_err(typed_error)?;
+            // A subject a writer removed since its assessment leaves its peers verified.
+            for path in &verified.removed {
+                let original = batch.iter().find(|subject| subject.path == *path);
+                self.defer_removed_audit_subject(path, original);
+            }
             for completed in &verified.completed {
                 for path in [&completed.requested_path, &completed.assessed_path] {
                     self.audit_deferred_paths.remove(path);
