@@ -5879,6 +5879,11 @@ fn plan_finish_completion(
         }
     }
     let final_before = completed.plan_seal(work, &mut mutation, session.root(), &result)?;
+    if let Some(raw) = &final_before
+        && let Subject::Queue { task_id, .. } = &prepared.subject
+    {
+        plan_replaced_result(session.root(), task_id, raw, &path, &mut mutation)?;
+    }
     if let Some((_, value)) = &staged
         && value != &result
         && (!matches!(prepared.subject, Subject::Audit { .. })
@@ -5927,6 +5932,30 @@ fn plan_finish_completion(
         }
     }
     Ok((path, mutation))
+}
+
+/// Removes the staged copy of the sealed result a Work's new completion replaces, unless the
+/// new one is staged in its place: a Work stages one result, and two would conflict.
+fn plan_replaced_result(
+    root: &Path,
+    task_id: &str,
+    sealed: &str,
+    staged: &Path,
+    mutation: &mut lk_vault::MutationPlan,
+) -> miette::Result<()> {
+    let sealed = lk_core::json::decode_object(sealed.as_bytes())
+        .map_err(|error| miette::miette!("{error}"))?;
+    let task = super::queue::current_task(root, task_id)?;
+    let path = queue_result_path(task.kind, &sealed)?;
+    if sealed["task_id"] == task.task_id.as_str()
+        && sealed["cache_hash"] == task.cache_hash.as_str()
+        && path != staged
+        && let Some((raw, value)) = state::load_result(root, &path)?
+        && value == sealed
+    {
+        mutation.remove(path, raw);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
