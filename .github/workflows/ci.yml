@@ -37,6 +37,9 @@ env:
   CARGO_NET_RETRY: 10
   CARGO_PROFILE_TEST_DEBUG: 0
   RUST_BACKTRACE: 1
+  # A dependency cache's key covers the lockfile and this environment, not Cargo.toml's profiles:
+  # a profile that compiles dependencies differently changes this value with it.
+  RUST_CACHE_PROFILE: opt-level-1
   RUSTUP_MAX_RETRIES: 10
 
 jobs:
