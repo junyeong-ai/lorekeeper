@@ -117,7 +117,8 @@ paths:
   answer the subject's next packet, removes that stage's retained attempt for the subject in
   the same mutation, whatever input or profile failed it and whether `wiki audit-discover`/
   `wiki audit-select`/`wiki audit-record` or a native run publishes it (the shared
-  `commands::audit` recording owners retire it). Screening decisions that leave the first
+  `commands::audit` recording owners retire it). A recorded extraction discovery, whether
+  `work discover` or a native run records it, removes its task's attempt too. Screening decisions that leave the first
   undecided candidate as it was (an earlier packet's, a reassessment's) and an inventory
   refresh answer no packet a run sends and keep it. The attempt keeps no row of its packet, so
   deciding a reopened row that sorts before them retires it although its packet returns: that

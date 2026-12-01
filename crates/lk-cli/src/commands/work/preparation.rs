@@ -492,7 +492,6 @@ impl Binding {
 /// the subject's current input. Whatever input the attempt failed on (an older context,
 /// another profile's request), nothing of the stage is pending any more, so the failure
 /// neither holds the subject nor stays pending as a probe.
-#[cfg(unix)]
 pub(in crate::commands) fn plan_retire(
     root: &Path,
     key: &Key,

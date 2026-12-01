@@ -1044,6 +1044,15 @@ fn capture_packet_status(
     if recorded {
         return Ok(PacketStatus::Recorded);
     }
+    // A row another packet decided is settled: the assigned packet answers no row it assigned.
+    if expected.candidates.iter().any(|card| {
+        progress
+            .rows
+            .iter()
+            .any(|row| row.input == card.input && row.decision != card.previous)
+    }) {
+        return Ok(PacketStatus::Changed);
+    }
     let captured = match capture_cards(root, dirs, candidate, read) {
         Ok(captured) => captured,
         Err(GraphError::AuditScreeningChanged) => return Ok(PacketStatus::Changed),

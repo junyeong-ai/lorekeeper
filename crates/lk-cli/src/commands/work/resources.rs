@@ -142,6 +142,8 @@ pub(super) struct Prepared {
     /// assessment by address and title only. They are outside the Work's context, so they
     /// enter no inspection or Work identity.
     pub(super) audit_context_cards: Vec<lk_graph::audit::AuditContextCard>,
+    /// Whether an audit subject's current input is assessed (`AuditReason::Current`).
+    pub(super) is_assessed: bool,
     pub(super) selected_owners: Option<BTreeSet<String>>,
     /// The current candidate roster that admits this screened evidence. Result completion
     /// needs it; reading the evidence does not, so it is absent from a plain refresh.
@@ -743,6 +745,7 @@ impl<'a> Capture<'a> {
             snapshot: None,
             audit_reviews: None,
             audit_context_cards: Vec::new(),
+            is_assessed: false,
             selected_owners: None,
             roster: None,
             graph_citations: None,
@@ -1577,6 +1580,7 @@ fn capture_audit_scope_controlled(
     let mut prepared = captured.finish(subject, context, config);
     prepared.audit_reviews = Some(candidate.reviews.clone());
     prepared.audit_context_cards = candidate.context_cards.clone();
+    prepared.is_assessed = candidate.reason == lk_graph::audit::AuditReason::Current;
     Ok(prepared)
 }
 
@@ -2158,6 +2162,7 @@ mod tests {
             roster: None,
             graph_citations: None,
             audit_context_cards: Vec::new(),
+            is_assessed: false,
             audit_reviews: Some(vec![lk_graph::audit::AuditReviewDependency {
                 path: review.into(),
                 file_revision: None,

@@ -365,13 +365,19 @@ paths:
   input in its generation receipt instead.
 - Every other request is judged against what another writer settled while its host ran, before
   its reply is recorded or its failure held: the settled result is kept, and the reply neither
-  replaces nor holds it. A bounded finalizer whose Work that writer sealed is prepared again, and
-  preparation adopts the seal; observations recorded beneath its completion, and a task that is
-  no longer current, are changed inputs. A whole section whose task's Work was planned is
-  prepared again as that Work. A screening request, also judged under the claim that reserves its
-  wave, stands while every candidate awaits its decision (`selection::is_awaiting_decisions`): a
-  candidate that writer decided answers it. An audit subject whose current input was assessed
-  leaves its batch (`audit subject settled`) on either route.
+  replaces nor holds it. A bounded finalizer stands as `FinalizationStanding`: a completion that
+  writer sealed is adopted as preparation adopts a seal, while observations recorded beneath the
+  completion, a blocked seal, a recipe an unscreened extraction did not read and a task no longer
+  current are changed inputs. A whole section whose task's Work was planned is prepared again as
+  that Work. A queue screening request, also judged under the claim that reserves its wave, stands
+  while every candidate awaits its decision (`selection::is_awaiting_decisions`); an audit packet
+  one of whose rows was decided elsewhere has changed, and its subject leaves the run. A recorded
+  discovery is kept. An audit subject whose current input was assessed, by its Work or any other
+  way, leaves its batch on either route (`audit subject settled`): no Work of it is loaded for
+  another request (`load_unsettled`).
+- A new completion of a Work replaces the staged copy of the result its previous seal named, in
+  the same mutation, so a Work never stages two results its apply would refuse as conflicting.
+  Results two configurations' Works stage for one task stay for the operator to reconcile.
 - Whole-input audit judgments carry unique complete subject references, which attribute
   each reply (`execution::audit::decode_batch`): a reply set they cannot attribute (a wrong
   count, a missing, unknown, repeated or omitted reference) is a fault, while a reply

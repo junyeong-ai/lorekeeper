@@ -88,7 +88,8 @@ A recorded review is not a redone synthesis. `audit` lists each assessment this 
 with its `disposition`, `applied_syntheses` counts the syntheses it published, and
 `reviewed_syntheses`, taken with `review_health`, counts the concepts open reviews name by how
 the publication record of their synthesis stands against them: `current` records every one of
-them, `owed` awaits its resynthesis for one opened, retyped or revised since, `unrecorded`
+them, `owed` awaits its resynthesis for one opened or retyped since, or one it answered that was
+revised since, `unrecorded`
 carries no record (authored directly, or published before records), so no review requests its
 resynthesis, and the page or record of an `invalid` one cannot be read.
 

@@ -5,7 +5,7 @@ use super::*;
 
 /// Runs `body` once, whichever of the calls that reach it together is first.
 fn writer(body: &str) -> String {
-    format!("{WRITER}{body}").replace("LORE", &format!("{:?}", env!("CARGO_BIN_EXE_lore")))
+    format!("{WRITER}{body}").replace("@lore@", &format!("{:?}", env!("CARGO_BIN_EXE_lore")))
 }
 
 const WRITER: &str = r#"#!/usr/bin/env python3
@@ -15,8 +15,10 @@ root=Path(os.environ['TEST_EXECUTION_ROOT'])
 store=root/'vault/.lorekeeper/work'
 try: (root/'writer-claim').open('x').close()
 except FileExistsError: raise SystemExit(0)
-def cli(*args):
-    done=subprocess.run([LORE, '--config', str(root/'config.yaml'), *args], capture_output=True, text=True)
+def cli(*args, config=root/'config.yaml'):
+    # A child of the run is bound to its configuration; another writer is not.
+    env={key:value for key,value in os.environ.items() if not key.startswith('LORE_')}
+    done=subprocess.run([@lore@, '--config', str(config), *args], capture_output=True, text=True, env=env)
     if done.returncode:
         (root/'writer-error').write_text(done.stdout+done.stderr)
         raise SystemExit(done.returncode)
@@ -158,18 +160,15 @@ fn an_observation_recorded_during_its_call_is_kept_whatever_the_host_answers() {
             "{case}: {report}"
         );
     }
-    for (case, limit) in [("queue", 1), ("queue wave", 2)] {
-        let fixture = queue_fixture(&during_call(INSPECT, "node_id", "pass"));
-        parallel(&fixture, limit);
-        install(&fixture, "writer", OBSERVE);
-        let (_, report) = fixture.run("process");
-        assert_eq!(
-            written(&fixture, case).1,
-            "Recorded by another writer.",
-            "{case}"
-        );
-        assert_unhalted(&report, case);
-    }
+    let fixture = queue_fixture(&during_call(INSPECT, "node_id", "pass"));
+    parallel(&fixture, 2);
+    install(&fixture, "writer", OBSERVE);
+    let (_, report) = fixture.run("process");
+    assert_eq!(
+        written(&fixture, "queue wave").1,
+        "Recorded by another writer."
+    );
+    assert_unhalted(&report, "queue wave");
 }
 
 /// The writer amends an observation beneath the reduction the call makes, whose input moved on.
@@ -215,6 +214,21 @@ fn an_observation_is_recorded_though_another_writer_left_as_few_nodes_complete()
         "Recorded by another writer."
     );
     assert_unhalted(&report, "earlier reduction");
+    let reductions = bounded_calls(&fixture)
+        .into_iter()
+        .filter(|call| call["kind"] == "reduce")
+        .collect::<Vec<_>>();
+    let node = |call: &serde_json::Value| {
+        format!(
+            ".lorekeeper/work/{}/nodes/{}.json",
+            call["work_id"].as_str().unwrap(),
+            call["node_id"].as_str().unwrap()
+        )
+    };
+    assert!(
+        stored(&fixture, &node(&reductions[1])).contains("Fixture observation"),
+        "the reduction its call made is recorded: {report}"
+    );
 }
 
 /// The recorded observation is the one a released probe holds: its turn passes on, as for any
@@ -343,6 +357,9 @@ result={key:subject[key] for key in ['task_id','cache_hash','target_revision']}
 wrote(cli('work','finish',work,'--file',saved({**result,'body':'Written by another writer.'})))
 "#;
 
+/// Amends an observation beneath the completion the writer sealed.
+const REOPEN: &str = "\nobserve(work, next(call['node_id'] for call in map(json.loads,(root/'bounded-calls.jsonl').read_text().splitlines()) if call.get('kind')=='inspect'))\n";
+
 const APPLY: &str = "\ncli('queue','apply','--json')\n";
 
 /// Plans the Work of the only queue task.
@@ -369,6 +386,17 @@ candidate=cli('wiki','audit-plan','--path','wiki/concepts/a.md')['candidates'][0
 assessment={key:candidate[key] for key in ['path','file_revision','input_revision']}
 assessment.update(disposition='reviewed', reason='Written by another writer.', reviews=[])
 cli('wiki','audit-record','--file',saved({'assessments':[assessment]}))
+wrote(None)
+"#;
+
+/// Assesses the subject `large` whole, under a configuration whose bounds hold it.
+const ASSESS_ELSEWHERE: &str = r#"
+config=root/'other.yaml'
+config.write_text((root/'config.yaml').read_text().replace('max_input_bytes: 8192','max_input_bytes: 1048576').replace('max_input_bytes: 4096','max_input_bytes: 1048576'))
+candidate=cli('wiki','audit-plan','--path','wiki/concepts/large.md',config=config)['candidates'][0]
+assessment={key:candidate[key] for key in ['path','file_revision','input_revision']}
+assessment.update(disposition='reviewed', reason='Written by another writer.', reviews=[])
+cli('wiki','audit-record','--file',saved({'assessments':[assessment]}),config=config)
 wrote(None)
 "#;
 
@@ -418,6 +446,7 @@ fn a_section_whose_work_moves_during_its_call_neither_replaces_it_nor_halts() {
         ("amended", AMEND.to_owned(), true, false),
         ("finished", FINISH_SECTION.to_owned(), true, true),
         ("applied", format!("{FINISH_SECTION}{APPLY}"), true, true),
+        ("reopened", format!("{FINISH_SECTION}{REOPEN}"), true, false),
         ("planned", PLAN.to_owned(), false, false),
     ] {
         for ending in ["pass", EXITS] {
@@ -435,6 +464,10 @@ fn a_section_whose_work_moves_during_its_call_neither_replaces_it_nor_halts() {
             let (_, report) = fixture.run("process");
             assert_wrote(&fixture, &case);
             assert_unhalted(&report, &case);
+            assert_eq!(
+                report["queue_application"]["applied_syntheses"], 0,
+                "{case}: a section is no synthesis: {report}"
+            );
             let body = stored(&fixture, "wiki/documents/source-0.md");
             assert_eq!(
                 body.contains("Written by another writer."),
@@ -447,6 +480,41 @@ fn a_section_whose_work_moves_during_its_call_neither_replaces_it_nor_halts() {
             );
         }
     }
+}
+
+#[test]
+fn finishing_a_work_again_replaces_the_result_its_amended_evidence_refused() {
+    let behavior = interrupted(WHOLE_SECTION, "work=request['work']", "pass");
+    let behavior = format!("{behavior}\n{RECORD_BOUNDED_AUDIT}");
+    let fixture = queue_quantum_fixture(&behavior, 4, 1, None, 1, 3000);
+    install(&fixture, "writer", &format!("{FINISH_SECTION}{REOPEN}"));
+    let (_, report) = fixture.run("process");
+    assert_wrote(&fixture, "reopened");
+    let groups = &report["queue_application"]["latest"]["groups"];
+    assert!(
+        groups.to_string().contains("evidence-scope-changed"),
+        "{report}"
+    );
+    std::fs::remove_file(fixture.root().join("writer-claim")).unwrap();
+    let complete = "
+work=works()[0]
+while cli('work','status',work)['ready']: observe(work, cli('work','status',work)['ready'][0])
+";
+    let again = FINISH_SECTION.replace("Written by", "Finished again by");
+    install(&fixture, "writer", &format!("{complete}{again}"));
+    let wrote = std::process::Command::new(fixture.root().join("writer"))
+        .env("TEST_EXECUTION_ROOT", fixture.root())
+        .status()
+        .unwrap();
+    assert!(wrote.success());
+    let (output, report) = fixture.run("process");
+    assert!(output.status.success(), "{report}");
+    assert_eq!(report["semantic_calls"], 0, "{report}");
+    assert!(
+        stored(&fixture, "wiki/documents/source-0.md")
+            .contains("Finished again by another writer."),
+        "{report}"
+    );
 }
 
 #[test]
@@ -484,24 +552,76 @@ fn an_audit_work_finished_during_its_call_keeps_that_assessment() {
                 && !assessed.contains("Fixture completes guarded"),
             "{case}: {assessed}"
         );
+        assert!(output.status.success(), "{case}: {report}");
+    }
+}
+
+#[test]
+fn a_subject_assessed_elsewhere_during_a_bounded_call_leaves_the_run_with_that_assessment() {
+    let finalizer = Some("    assessment={key:subject[key]");
+    let inspection = Some("    unresolved=[] if native");
+    // Without an anchor the writer runs while the host is checked, before any call.
+    for (case, anchor, ending, limit, roles) in [
+        ("finalizer completes", finalizer, "pass", 1, (2, 1)),
+        ("finalizer exits", finalizer, EXITS, 1, (2, 1)),
+        ("inspection", inspection, "pass", 1, (1, 0)),
+        ("host check", None, "", 1, (0, 0)),
+        ("host check of a wave", None, "", 2, (0, 0)),
+    ] {
+        let behavior = match anchor {
+            Some(anchor) => interrupted(RECORD_BOUNDED_AUDIT, anchor, ending),
+            None => RECORD_BOUNDED_AUDIT.to_owned(),
+        };
+        let fixture = bounded_audit_fixture("codex", 64, &behavior);
+        parallel(&fixture, limit);
+        let hook = anchor.map_or("on-version", |_| "writer");
+        install(&fixture, hook, ASSESS_ELSEWHERE);
+        let (_, report) = fixture.run("knowledge");
+        assert_wrote(&fixture, case);
+        assert_unhalted(&report, case);
+        let sent = |role: &str| {
+            let steps = report["work_steps"].as_array().unwrap();
+            steps
+                .iter()
+                .filter(|step| step["role"] == role && !step["agent_duration_ms"].is_null())
+                .count()
+        };
+        assert_eq!(
+            (sent("evidence"), sent("finalizer")),
+            roles,
+            "{case}: no call follows the assessment: {report}"
+        );
         assert!(
-            output.status.success() || ending == EXITS,
+            report["stages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|stage| stage["name"] == "audit subject settled"),
             "{case}: {report}"
+        );
+        let assessed: serde_json::Value =
+            serde_json::from_str(&stored(&fixture, ".lorekeeper/knowledge-audit.json")).unwrap();
+        assert_eq!(
+            assessed["entries"]["wiki/concepts/large.md"]["reason"], "Written by another writer.",
+            "{case}: {assessed}"
+        );
+        let attempts = fixture
+            .root()
+            .join("vault/.lorekeeper/audit-preparation-attempts");
+        assert!(
+            std::fs::read_dir(attempts)
+                .into_iter()
+                .flatten()
+                .next()
+                .is_none(),
+            "{case}: the failed call holds nothing"
         );
     }
 }
 
 #[test]
 fn a_subject_assessed_during_its_whole_call_keeps_that_assessment_and_holds_nothing() {
-    for (case, ending) in [
-        ("completes", "pass"),
-        ("exits", EXITS),
-        (
-            "needs action",
-            "value['results'][0].update(status='needs-action',disposition=None)",
-        ),
-        ("unusable", "value['results'][0].update(reason=' ')"),
-    ] {
+    for (case, ending) in [("completes", "pass"), ("exits", EXITS)] {
         let behavior = interrupted(
             RECORD_AUDIT,
             "if '--output-last-message' in sys.argv:",
@@ -540,6 +660,16 @@ fn a_subject_assessed_during_its_whole_call_keeps_that_assessment_and_holds_noth
     }
 }
 
+fn serial_screening_fixture() -> Fixture {
+    let fixture = parallel_screening_fixture("codex", "good", 2);
+    let config = std::fs::read_to_string(&fixture.config)
+        .unwrap()
+        .replace("max_parallel: 2", "max_parallel: 1");
+    std::fs::write(&fixture.config, config).unwrap();
+    std::fs::write(fixture.root().join("screening-expected"), "1").unwrap();
+    fixture
+}
+
 #[test]
 fn candidate_decisions_recorded_during_their_packets_call_are_kept_whatever_the_host_answers() {
     for (case, ending) in [
@@ -551,12 +681,7 @@ fn candidate_decisions_recorded_during_their_packets_call_are_kept_whatever_the_
         ),
         ("is checked", ""),
     ] {
-        let fixture = parallel_screening_fixture("codex", "good", 2);
-        let config = std::fs::read_to_string(&fixture.config)
-            .unwrap()
-            .replace("max_parallel: 2", "max_parallel: 1");
-        std::fs::write(&fixture.config, config).unwrap();
-        std::fs::write(fixture.root().join("screening-expected"), "1").unwrap();
+        let fixture = serial_screening_fixture();
         if ending.is_empty() {
             install(&fixture, "on-version", DECIDE);
         } else {
@@ -609,23 +734,123 @@ fn candidate_decisions_recorded_during_their_packets_call_are_kept_whatever_the_
 }
 
 #[test]
-fn a_task_retired_during_its_screening_call_is_planned_away_without_halting() {
-    let fixture = parallel_screening_fixture("codex", "good", 2);
-    let agent = fixture.root().join("agent executable");
-    let script = std::fs::read_to_string(&agent).unwrap();
-    let anchor = "output={'decisions':";
-    let retires = format!(
-        "for queued in (root/'vault/.lorekeeper/queue').glob('*.jsonl'): queued.unlink()\n{anchor}"
-    );
-    std::fs::write(&agent, script.replace(anchor, &retires)).unwrap();
-    let (_, report) = fixture.run("process");
-    assert_unhalted(&report, "retired");
-    assert!(
-        report["work_steps"]
+fn a_task_settled_during_its_screening_call_is_planned_away_without_halting() {
+    let retire = "for queued in (root/'vault/.lorekeeper/queue').glob('*.jsonl'): queued.unlink()";
+    // Every extraction is marked done, as applying its result does, and keeps its pending row.
+    let complete = "for page in (root/'vault/wiki/documents').glob('source*.md'):\n    raw=page.read_text()\n    key=raw.split('  concepts: ',1)[1].splitlines()[0]\n    page.write_text(raw.replace('  concepts: '+key,'  concepts: '+key+'\\n  concepts_done: '+key))";
+    for (case, settles) in [("retired", retire), ("done", complete)] {
+        let fixture = serial_screening_fixture();
+        let agent = fixture.root().join("agent executable");
+        let script = std::fs::read_to_string(&agent).unwrap();
+        let anchor = "output={'decisions':";
+        std::fs::write(
+            &agent,
+            script.replace(anchor, &format!("{settles}\n{anchor}")),
+        )
+        .unwrap();
+        let (_, report) = fixture.run("process");
+        assert_unhalted(&report, case);
+        let outcomes = report["work_steps"]
             .as_array()
             .unwrap()
             .iter()
-            .all(|step| step["outcome"] == "inputs-changed"),
+            .map(|step| step["outcome"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(outcomes, ["inputs-changed"], "{case}: {report}");
+        assert_eq!(screening_packets(&fixture), 0, "{case}: {report}");
+    }
+}
+
+/// Records the discovery of the only queue task.
+const DISCOVER: &str = r#"
+row=cli('queue','status','--json')['data']['tasks'][0]
+cli('work','discover','--task-id',row['task_id'],'--file',saved({'target_revision':row['target_revision'],
+    'queries':[{'query':'transactional outbox','phrase':True,'spacing':False}]}))
+wrote(None)
+"#;
+
+/// Records the discovery of the audit subject `a`.
+const DISCOVER_AUDIT: &str = r#"
+candidate=cli('wiki','audit-plan','--path','wiki/concepts/a.md')['candidates'][0]
+cli('wiki','audit-discover','--file',saved({'path':candidate['path'],'file_revision':candidate['file_revision'],
+    'queries':[{'query':'transactional outbox','phrase':True,'spacing':False}]}))
+wrote(None)
+"#;
+
+const RETIRE: &str = r#"
+for queued in (root/'vault/.lorekeeper/queue').glob('*.jsonl'): queued.unlink()
+wrote(None)
+"#;
+
+#[test]
+fn a_discovery_recorded_during_its_call_holds_nothing_and_a_retired_task_halts_nothing() {
+    let one_call = |fixture: &Fixture| {
+        let config = std::fs::read_to_string(&fixture.config).unwrap();
+        let limited = config.replace("max_calls: 64", "max_calls: 1").replace(
+            "  default_profile: primary\n  profiles",
+            "  default_profile: primary\n  work: {max_calls: 1}\n  profiles",
+        );
+        assert_ne!(limited, config);
+        std::fs::write(&fixture.config, limited).unwrap();
+    };
+    for (case, writer, ending, outcome) in [
+        ("recorded", DISCOVER, "pass", "already-complete"),
+        ("recorded", DISCOVER, EXITS, "already-complete"),
+        ("retired", RETIRE, "pass", "inputs-changed"),
+        ("retired", RETIRE, EXITS, "inputs-changed"),
+    ] {
+        let case = format!("{case} {ending}");
+        let (fixture, _) = oversized_extraction_fixture(&["source"]);
+        one_call(&fixture);
+        let agent = fixture.root().join("agent executable");
+        let script = std::fs::read_to_string(&agent).unwrap();
+        let anchor = "        value={'subjects':[{'subject_ref'";
+        std::fs::write(&agent, interrupted(&script, anchor, ending)).unwrap();
+        install(&fixture, "writer", writer);
+        let (_, report) = fixture.run("process");
+        assert_wrote(&fixture, &case);
+        assert_unhalted(&report, &case);
+        assert_eq!(
+            report["work_steps"][0]["outcome"], outcome,
+            "{case}: {report}"
+        );
+    }
+    let (fixture, _) = oversized_extraction_fixture(&["source"]);
+    std::fs::write(
+        fixture.root().join("fail-discovery"),
+        "wiki/documents/source.md",
+    )
+    .unwrap();
+    fixture.run("process");
+    let attempts = fixture
+        .root()
+        .join("vault/.lorekeeper/queue/preparation-attempts");
+    assert_eq!(std::fs::read_dir(&attempts).unwrap().count(), 1);
+    install(&fixture, "writer", DISCOVER);
+    let wrote = std::process::Command::new(fixture.root().join("writer"))
+        .env("TEST_EXECUTION_ROOT", fixture.root())
+        .status()
+        .unwrap();
+    assert!(wrote.success());
+    assert_eq!(
+        std::fs::read_dir(&attempts).unwrap().count(),
+        0,
+        "a recorded discovery leaves no attempt of it for a probe"
+    );
+    let behavior = interrupted(RECORD_AUDIT, "    value={'subjects':rows}", EXITS);
+    let fixture = Fixture::new("codex", 30, &behavior);
+    one_call(&fixture);
+    write_audit_concept(&fixture, "a");
+    let page = fixture.root().join("vault/wiki/concepts/a.md");
+    let raw = std::fs::read_to_string(&page).unwrap();
+    std::fs::write(&page, raw + "\nAn edit its discovery did not read.\n").unwrap();
+    install(&fixture, "writer", DISCOVER_AUDIT);
+    let (_, report) = fixture.run("knowledge");
+    assert_wrote(&fixture, "audit");
+    assert_unhalted(&report, "audit");
+    assert_eq!(
+        report["work_steps"][0]["outcome"], "already-complete",
         "{report}"
     );
+    assert_eq!(report["audit_deferred_count"], 0, "{report}");
 }

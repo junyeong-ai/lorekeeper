@@ -1667,7 +1667,7 @@ pub(super) fn is_screening_ready(
     read: &lk_vault::ReadControl,
 ) -> miette::Result<bool> {
     let root = session.root();
-    match work_task_controlled(root, task_id, read) {
+    match super::queue::current_task_controlled(root, task_id, read) {
         Ok(_) => selection::is_awaiting_decisions(root, &selection::Request::from_value(request)?),
         Err(error) if is_work_input_changed(&error) => Ok(false),
         Err(error) => Err(error),
@@ -1689,7 +1689,7 @@ pub(super) fn record_screenings(
             let started_at = std::time::Instant::now();
             let result = (|| {
                 read.check().into_diagnostic()?;
-                let task = work_task_controlled(root, task_id, read)?;
+                let task = super::queue::current_task_controlled(root, task_id, read)?;
                 let request = selection::Request::from_value(response.request())?;
                 if request.task_id() != task.task_id || request.cache_hash() != task.cache_hash {
                     return Err(miette::miette!(
@@ -2147,6 +2147,26 @@ fn load_controlled(
     validate_loaded_work(root, config, config_revision, work, prepared)
 }
 
+/// The Work a native run still has to answer, as `load_controlled`: an audit subject another
+/// writer assessed since its batch was planned sends and records nothing more.
+#[cfg(unix)]
+fn load_unsettled(
+    root: &Path,
+    config: &lk_core::config::Config,
+    config_revision: &str,
+    id: &str,
+    read: &lk_vault::ReadControl,
+) -> miette::Result<(Work, Prepared)> {
+    let (work, prepared) = load_controlled(root, config, config_revision, id, read)?;
+    if prepared.is_assessed {
+        return Err(publication_rejection(
+            RejectionKind::SemanticContextChanged,
+            "another writer assessed this audit subject; its selection is planned again",
+        ));
+    }
+    Ok((work, prepared))
+}
+
 fn validate_loaded_work(
     root: &Path,
     config: &lk_core::config::Config,
@@ -2246,26 +2266,58 @@ fn validate_native_finalization(
 fn finalization_changed() -> miette::Report {
     publication_rejection(
         RejectionKind::SemanticContextChanged,
-        "native finalization scope or completed observations changed, or the work was finished; reread and regenerate",
+        "native finalization scope or completed observations changed; reread and regenerate",
     )
 }
 
-/// The completed Work that `result` may still complete: its current finalizer request is
-/// `result`'s and no writer sealed its completion since the request was prepared. Preparation
-/// adopts a sealed one, so the reply to this request neither replaces nor holds it.
+/// Where a prepared finalizer request stands when its reply is recorded or its failure held,
+/// since another writer may have settled its Work meanwhile.
 #[cfg(unix)]
-fn unanswered_result_finalization(
+enum FinalizationStanding<T> {
+    /// The request still completes its Work.
+    Open(T),
+    /// A writer sealed the Work's completion. It is adopted as preparation adopts a seal, and the
+    /// reply neither replaces nor holds it.
+    Answered,
+    /// The Work's scope or completed observations changed, or its seal is blocked.
+    Changed,
+}
+
+#[cfg(unix)]
+fn result_standing(
     root: &Path,
     config: &lk_core::config::Config,
     config_revision: &str,
     work: &Work,
     prepared: &Prepared,
     result: &ResultFinalization,
-) -> miette::Result<Option<state::CompletedWork>> {
-    if sealed_finalization(root, config, config_revision, work, prepared)?.is_some() {
-        return Ok(None);
+) -> miette::Result<FinalizationStanding<state::CompletedWork>> {
+    match sealed_finalization(root, config, config_revision, work, prepared)? {
+        Some(NativeFinalization::Finished) => return Ok(FinalizationStanding::Answered),
+        Some(_) => return Ok(FinalizationStanding::Changed),
+        None => {}
     }
-    current_result_finalization(root, config, work, prepared, &result.request, result.kind)
+    // The Work reads the queries it was planned with; a recipe recorded since asks for others.
+    if let Subject::Queue { task_id, .. } = &prepared.subject
+        && !resources::is_screened(&prepared.context)
+        && let Some(recipe) = discovery::current(root, &super::queue::current_task(root, task_id)?)?
+        && recipe != prepared.result_binding()?.discovery
+    {
+        return Ok(FinalizationStanding::Changed);
+    }
+    Ok(
+        match current_result_finalization(
+            root,
+            config,
+            work,
+            prepared,
+            &result.request,
+            result.kind,
+        )? {
+            Some(completed) => FinalizationStanding::Open(completed),
+            None => FinalizationStanding::Changed,
+        },
+    )
 }
 
 /// The completed Work whose current finalizer request is still `request`, or `None` when its
@@ -3171,7 +3223,7 @@ pub(super) fn prepare_native_step(
 ) -> miette::Result<NativeStep> {
     let started_at = std::time::Instant::now();
     let root = session.root();
-    let (work, prepared) = load_controlled(root, config, config_revision, id, read)?;
+    let (work, prepared) = load_unsettled(root, config, config_revision, id, read)?;
     let (progress, request) = work.prepare_inspection(root, &prepared.resources)?;
     let preparation_duration_ms = started_at.elapsed().as_millis() as u64;
     read.check().into_diagnostic()?;
@@ -3341,11 +3393,7 @@ fn load_inspection_works(
         if works.contains_key(*id) {
             continue;
         }
-        let loaded = Work::load(root, id).and_then(|work| {
-            let prepared =
-                resources::refresh_controlled(root, config, config_revision, &work.context, read)?;
-            validate_loaded_work(root, config, config_revision, work, prepared)
-        });
+        let loaded = load_unsettled(root, config, config_revision, id, read);
         works.insert((*id).to_owned(), loaded);
     }
     Ok(InspectionWorks {
@@ -4408,6 +4456,8 @@ fn prepare_finalization_from_capture(
 
 #[cfg(unix)]
 pub(super) enum ResultFinish {
+    /// Another writer sealed the Work's completion while the host ran (`FinalizationStanding`).
+    Answered,
     /// Staged, with the reason a review proposal was refused when its synthesis published.
     Staged(Option<String>),
     NeedsAction(String),
@@ -4436,12 +4486,14 @@ pub(super) fn finish_result(
     read: &lk_vault::ReadControl,
 ) -> miette::Result<ResultFinish> {
     let root = session.root();
-    let (work, prepared) = load_controlled(root, config, config_revision, id, read)?;
+    let (work, prepared) = load_unsettled(root, config, config_revision, id, read)?;
     let prepared = require_current_roster(root, config, config_revision, &prepared, read)?;
-    let completed =
-        unanswered_result_finalization(root, config, config_revision, &work, &prepared, result)?
-            .map(|snapshot| snapshot.result().clone())
-            .ok_or_else(finalization_changed)?;
+    let completed = match result_standing(root, config, config_revision, &work, &prepared, result)?
+    {
+        FinalizationStanding::Open(snapshot) => snapshot.result().clone(),
+        FinalizationStanding::Answered => return Ok(ResultFinish::Answered),
+        FinalizationStanding::Changed => return Err(finalization_changed()),
+    };
     if completed != result.completed {
         return Err(publication_rejection(
             RejectionKind::SemanticContextChanged,
@@ -4573,6 +4625,13 @@ pub(super) fn finish_result(
 }
 
 #[cfg(unix)]
+pub(super) enum SectionFinish {
+    Recorded,
+    /// Another writer sealed the Work's completion while the host ran (`FinalizationStanding`).
+    Answered,
+}
+
+#[cfg(unix)]
 pub(super) fn record_finalization_action(
     session: &lk_vault::MutationSession,
     config: &lk_core::config::Config,
@@ -4581,10 +4640,14 @@ pub(super) fn record_finalization_action(
     section: SectionFinalization,
     reason: String,
     read: &lk_vault::ReadControl,
-) -> miette::Result<()> {
+) -> miette::Result<SectionFinish> {
     let root = session.root();
     let (work, prepared) =
-        revalidate_section_finalization(root, config, config_revision, id, &section, read)?;
+        match load_section_standing(root, config, config_revision, id, &section, read)? {
+            FinalizationStanding::Open(loaded) => loaded,
+            FinalizationStanding::Answered => return Ok(SectionFinish::Answered),
+            FinalizationStanding::Changed => return Err(section_changed()),
+        };
     let mut plan = work.plan_finalization_action(
         root,
         &prepared.resources,
@@ -4595,7 +4658,7 @@ pub(super) fn record_finalization_action(
     prepared.guard_pages(&mut plan);
     section.scope.guard_pages(&mut plan);
     session.apply(plan).map_err(crate::commands::typed_error)?;
-    Ok(())
+    Ok(SectionFinish::Recorded)
 }
 
 #[cfg(unix)]
@@ -4607,17 +4670,15 @@ pub(super) fn finish_section(
     prepared_section: SectionFinalization,
     body: String,
     read: &lk_vault::ReadControl,
-) -> miette::Result<()> {
+) -> miette::Result<SectionFinish> {
     let root = session.root();
     validate_section_response(&prepared_section.request, &body)?;
-    let (work, prepared) = revalidate_section_finalization(
-        root,
-        config,
-        config_revision,
-        id,
-        &prepared_section,
-        read,
-    )?;
+    let (work, prepared) =
+        match load_section_standing(root, config, config_revision, id, &prepared_section, read)? {
+            FinalizationStanding::Open(loaded) => loaded,
+            FinalizationStanding::Answered => return Ok(SectionFinish::Answered),
+            FinalizationStanding::Changed => return Err(section_changed()),
+        };
     let result = lk_queue::SectionResult {
         body,
         ..prepared_section.result
@@ -4633,49 +4694,31 @@ pub(super) fn finish_section(
     session
         .apply(mutation)
         .map_err(crate::commands::typed_error)?;
-    Ok(())
+    Ok(SectionFinish::Recorded)
 }
 
 #[cfg(unix)]
-fn revalidate_section_finalization(
+fn load_section_standing(
     root: &Path,
     config: &lk_core::config::Config,
     config_revision: &str,
     id: &str,
     section: &SectionFinalization,
     read: &lk_vault::ReadControl,
-) -> miette::Result<(Work, Prepared)> {
+) -> miette::Result<FinalizationStanding<(Work, Prepared)>> {
     let (work, prepared) = load_controlled(root, config, config_revision, id, read)?;
-    unanswered_section_finalization(root, config, config_revision, work, prepared, section)?
-        .ok_or_else(|| {
-            publication_rejection(
-                RejectionKind::SemanticContextChanged,
-                "section finalization scope or completed observations changed, or the work was finished; retained work requires a fresh request",
-            )
-        })
-}
-
-/// The loaded Work while `section` may still complete it, as `unanswered_result_finalization`
-/// judges other finalizers.
-#[cfg(unix)]
-fn unanswered_section_finalization(
-    root: &Path,
-    config: &lk_core::config::Config,
-    config_revision: &str,
-    work: Work,
-    prepared: Prepared,
-    section: &SectionFinalization,
-) -> miette::Result<Option<(Work, Prepared)>> {
-    if sealed_finalization(root, config, config_revision, &work, &prepared)?.is_some() {
-        return Ok(None);
+    match sealed_finalization(root, config, config_revision, &work, &prepared)? {
+        Some(NativeFinalization::Finished) => return Ok(FinalizationStanding::Answered),
+        Some(_) => return Ok(FinalizationStanding::Changed),
+        None => {}
     }
     match prepare_finalization_from_capture(root, config, config_revision, &work, &prepared) {
         Ok(FinalizationPreparation::Ready(current))
             if current.request == section.request && current.completed == section.completed =>
         {
-            Ok(Some((work, prepared)))
+            Ok(FinalizationStanding::Open((work, prepared)))
         }
-        Ok(_) => Ok(None),
+        Ok(_) => Ok(FinalizationStanding::Changed),
         // An observation beneath the root was recorded again, so the Work reduces again.
         Err(error)
             if matches!(
@@ -4683,15 +4726,33 @@ fn unanswered_section_finalization(
                 Some(state::CompletionRefusal::IncompleteReduction)
             ) =>
         {
-            Ok(None)
+            Ok(FinalizationStanding::Changed)
         }
         Err(error) => Err(error),
     }
 }
 
-/// Holds a bounded finalizer whose tool-enabled host failed, for its exact current input, and
-/// returns the target's hold; `None` when the Work's fresh inputs no longer produce the failed
-/// request.
+#[cfg(unix)]
+fn section_changed() -> miette::Report {
+    publication_rejection(
+        RejectionKind::SemanticContextChanged,
+        "section finalization scope or completed observations changed during generation; retained work requires a fresh request",
+    )
+}
+
+/// What became of a bounded finalizer request that completed nothing: its host failed, or its
+/// reply breaks the result contract.
+#[cfg(unix)]
+pub(super) enum FinalizerHold {
+    /// Held for its exact current input.
+    Held(String),
+    /// Another writer sealed the Work's completion while the host ran (`FinalizationStanding`).
+    Answered,
+    /// The Work's fresh inputs no longer produce this request.
+    Changed,
+}
+
+/// Holds a bounded finalizer whose tool-enabled host failed.
 #[cfg(unix)]
 pub(super) fn hold_result(
     session: &lk_vault::MutationSession,
@@ -4701,21 +4762,22 @@ pub(super) fn hold_result(
     result: &ResultFinalization,
     failure: state::InvocationFailure,
     read: &lk_vault::ReadControl,
-) -> miette::Result<Option<String>> {
+) -> miette::Result<FinalizerHold> {
     let root = session.root();
-    let (work, prepared) = match load_controlled(root, config, config_revision, id, read) {
+    let (work, prepared) = match load_unsettled(root, config, config_revision, id, read) {
         Ok(loaded) => loaded,
-        Err(error) if is_work_input_changed(&error) => return Ok(None),
+        Err(error) if is_work_input_changed(&error) => return Ok(FinalizerHold::Changed),
         Err(error) => return Err(error),
     };
     let prepared = match with_current_roster(root, config, config_revision, &prepared, read)? {
         RosterAdmission::Bound(prepared) => *prepared,
-        RosterAdmission::Changed(_) => return Ok(None),
+        RosterAdmission::Changed(_) => return Ok(FinalizerHold::Changed),
     };
-    let Some(completed) =
-        unanswered_result_finalization(root, config, config_revision, &work, &prepared, result)?
-    else {
-        return Ok(None);
+    let completed = match result_standing(root, config, config_revision, &work, &prepared, result)?
+    {
+        FinalizationStanding::Open(completed) => completed,
+        FinalizationStanding::Answered => return Ok(FinalizerHold::Answered),
+        FinalizationStanding::Changed => return Ok(FinalizerHold::Changed),
     };
     let mut plan = lk_vault::MutationPlan::default();
     completed.plan_read_guards(&mut plan);
@@ -4724,7 +4786,7 @@ pub(super) fn hold_result(
         Subject::Queue { task_id, .. } => {
             let task = match super::queue::current_task(root, task_id) {
                 Ok(task) => task,
-                Err(error) if is_work_input_changed(&error) => return Ok(None),
+                Err(error) if is_work_input_changed(&error) => return Ok(FinalizerHold::Changed),
                 Err(error) => return Err(error),
             };
             let reason = generation::rejection::plan_record(
@@ -4739,7 +4801,7 @@ pub(super) fn hold_result(
                 &mut plan,
             )?;
             session.apply(plan).map_err(crate::commands::typed_error)?;
-            Ok(Some(format!("{}: {reason}", task.task_id)))
+            Ok(FinalizerHold::Held(format!("{}: {reason}", task.task_id)))
         }
         Subject::Audit { path, .. } => {
             let binding = audit::assessment_binding(
@@ -4755,14 +4817,12 @@ pub(super) fn hold_result(
             let reason = binding
                 .held(root)?
                 .ok_or_else(|| miette::miette!("audit assessment hold changed after recording"))?;
-            Ok(Some(format!("{path}: {reason}")))
+            Ok(FinalizerHold::Held(format!("{path}: {reason}")))
         }
     }
 }
 
-/// Holds a bounded section finalizer whose tool-enabled host failed, for its exact current
-/// input, and returns the task's hold; `None` when the Work's fresh inputs no longer produce the
-/// failed request.
+/// Holds a bounded section finalizer whose tool-enabled host failed, as `hold_result`.
 #[cfg(unix)]
 pub(super) fn hold_section(
     session: &lk_vault::MutationSession,
@@ -4772,7 +4832,7 @@ pub(super) fn hold_section(
     section: &SectionFinalization,
     failure: state::InvocationFailure,
     read: &lk_vault::ReadControl,
-) -> miette::Result<Option<String>> {
+) -> miette::Result<FinalizerHold> {
     record_section_hold(
         session,
         config,
@@ -4797,7 +4857,7 @@ pub(super) fn reject_section(
     reply: Value,
     detail: &str,
     read: &lk_vault::ReadControl,
-) -> miette::Result<Option<String>> {
+) -> miette::Result<FinalizerHold> {
     record_section_hold(
         session,
         config,
@@ -4821,18 +4881,16 @@ fn record_section_hold(
     section: &SectionFinalization,
     cause: generation::rejection::Cause,
     read: &lk_vault::ReadControl,
-) -> miette::Result<Option<String>> {
+) -> miette::Result<FinalizerHold> {
     let root = session.root();
-    let (work, prepared) = match load_controlled(root, config, config_revision, id, read) {
-        Ok(loaded) => loaded,
-        Err(error) if is_work_input_changed(&error) => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let Some((work, prepared)) =
-        unanswered_section_finalization(root, config, config_revision, work, prepared, section)?
-    else {
-        return Ok(None);
-    };
+    let (work, prepared) =
+        match load_section_standing(root, config, config_revision, id, section, read) {
+            Ok(FinalizationStanding::Open(loaded)) => loaded,
+            Ok(FinalizationStanding::Answered) => return Ok(FinalizerHold::Answered),
+            Ok(FinalizationStanding::Changed) => return Ok(FinalizerHold::Changed),
+            Err(error) if is_work_input_changed(&error) => return Ok(FinalizerHold::Changed),
+            Err(error) => return Err(error),
+        };
     let Subject::Queue { task_id, .. } = &prepared.subject else {
         return Err(miette::miette!(
             "section finalization requires a queue subject"
@@ -4840,7 +4898,7 @@ fn record_section_hold(
     };
     let task = match super::queue::current_task(root, task_id) {
         Ok(task) => task,
-        Err(error) if is_work_input_changed(&error) => return Ok(None),
+        Err(error) if is_work_input_changed(&error) => return Ok(FinalizerHold::Changed),
         Err(error) => return Err(error),
     };
     let mut plan = lk_vault::MutationPlan::default();
@@ -4858,7 +4916,7 @@ fn record_section_hold(
         &mut plan,
     )?;
     session.apply(plan).map_err(crate::commands::typed_error)?;
-    Ok(Some(format!("{}: {reason}", task.task_id)))
+    Ok(FinalizerHold::Held(format!("{}: {reason}", task.task_id)))
 }
 
 #[cfg(unix)]

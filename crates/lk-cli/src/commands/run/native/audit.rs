@@ -542,7 +542,8 @@ impl Runner<'_> {
                                 runner.count_audit_deferral(&path, None);
                                 Ok(format!("{path}: {reason}"))
                             })
-                            .collect()
+                            .collect::<miette::Result<_>>()
+                            .map(FailedRequest::Held)
                     })
                     .await;
                     self.record_work_step(metrics);

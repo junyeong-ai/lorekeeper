@@ -319,6 +319,30 @@ fn packet_status_requires_the_exact_assigned_receipt_and_distinguishes_input_dri
 }
 
 #[test]
+fn a_row_another_packet_decided_settles_the_packet_that_assigned_it() {
+    let fixture = Fixture::new(2);
+    let wide = fixture.packet(20, false).request.unwrap();
+    let narrow = fixture.packet(1, false);
+    assert_eq!(wide.candidates.len(), 2);
+    assert_eq!(narrow.request.as_ref().unwrap().candidates.len(), 1);
+    let status = || {
+        packet_status(
+            &fixture.root,
+            &fixture.dirs,
+            &fixture.candidate(),
+            &wide,
+            &lk_vault::ReadControl::default(),
+        )
+        .unwrap()
+    };
+    assert!(matches!(status(), PacketStatus::Unrecorded));
+    fixture
+        .record(output(&narrow, ScreeningDecision::Inspect))
+        .unwrap();
+    assert!(matches!(status(), PacketStatus::Changed));
+}
+
+#[test]
 fn packet_guard_pins_the_validated_subject_and_candidate_bytes() {
     for subject in [true, false] {
         let fixture = Fixture::new(2);

@@ -162,7 +162,6 @@ pub(super) fn record_controlled(
                 guarded.map_err(|error| carried.carry(error))?;
             }
             guard(assessment, mutation).map_err(|error| carried.carry(error))?;
-            #[cfg(unix)]
             super::work::preparation::plan_retire(
                 root,
                 &super::work::preparation::Key::AuditAssessment {
@@ -216,16 +215,12 @@ pub(super) fn record_discovery_controlled(
         request,
         write,
         |mutation| {
-            #[cfg(unix)]
             super::work::preparation::plan_retire(
                 root,
                 &super::work::preparation::Key::AuditDiscovery { path },
                 mutation,
             )
-            .map_err(into_graph_error)?;
-            #[cfg(not(unix))]
-            let _ = (root, path, mutation);
-            Ok(())
+            .map_err(into_graph_error)
         },
         read,
     )
@@ -256,7 +251,6 @@ pub(super) fn record_screening_controlled(
         output,
         limits,
         |mutation, answered| {
-            #[cfg(unix)]
             if answered {
                 super::work::preparation::plan_retire(
                     root,
@@ -265,8 +259,6 @@ pub(super) fn record_screening_controlled(
                 )
                 .map_err(into_graph_error)?;
             }
-            #[cfg(not(unix))]
-            let _ = (root, path, mutation, answered);
             Ok(())
         },
         read,

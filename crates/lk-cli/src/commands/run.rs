@@ -329,6 +329,25 @@ mod native {
         HostUnavailable(String),
     }
 
+    /// What became of a tool-enabled request whose host failed.
+    enum FailedRequest {
+        /// One reason per target held; none is held once its inputs changed.
+        Held(Vec<String>),
+        /// Another writer finished the Work meanwhile.
+        Answered(String),
+    }
+
+    impl FailedRequest {
+        fn finalizer(id: &str, hold: crate::commands::work::FinalizerHold) -> Self {
+            use crate::commands::work::FinalizerHold;
+            match hold {
+                FinalizerHold::Held(reason) => Self::Held(vec![reason]),
+                FinalizerHold::Answered => Self::Answered(id.into()),
+                FinalizerHold::Changed => Self::Held(Vec::new()),
+            }
+        }
+    }
+
     /// What became of a prepared single turn at the claim that reserves its call.
     enum Reservation {
         Reserved,
@@ -4480,7 +4499,7 @@ mod native {
                                 failure,
                                 runner.supervisor.read_control(),
                             )
-                            .map(Vec::from_iter)
+                            .map(|hold| FailedRequest::finalizer(id, hold))
                         })
                         .await;
                 }
@@ -4510,6 +4529,9 @@ mod native {
             );
             metrics.revalidation_record_duration_ms = Some(started.elapsed().as_millis() as u64);
             match finished {
+                Ok(crate::commands::work::ResultFinish::Answered) => {
+                    self.adopt_finished(&session, id, metrics)
+                }
                 Ok(crate::commands::work::ResultFinish::Rejected(reason)) => {
                     metrics.outcome = WorkOutcome::Rejected;
                     self.record(
@@ -4533,7 +4555,10 @@ mod native {
                     metrics.revalidation_record_duration_ms =
                         Some(started.elapsed().as_millis() as u64);
                     match held {
-                        Ok(Some(reason)) => {
+                        Ok(crate::commands::work::FinalizerHold::Answered) => {
+                            self.adopt_finished(&session, id, metrics)
+                        }
+                        Ok(crate::commands::work::FinalizerHold::Held(reason)) => {
                             metrics.outcome = WorkOutcome::Rejected;
                             self.record(
                                 "native finalization rejection",
@@ -4543,7 +4568,7 @@ mod native {
                             self.replan_after_hold();
                             WorkStep::Deferred(reason)
                         }
-                        Ok(None) => {
+                        Ok(crate::commands::work::FinalizerHold::Changed) => {
                             metrics.outcome = WorkOutcome::InputsChanged;
                             self.record(
                                 "bounded audit inputs changed",
@@ -4671,10 +4696,12 @@ mod native {
                 &breach.to_string(),
                 self.supervisor.read_control(),
             );
-            drop(session);
             metrics.revalidation_record_duration_ms = Some(started.elapsed().as_millis() as u64);
             match held {
-                Ok(Some(reason)) => {
+                Ok(crate::commands::work::FinalizerHold::Answered) => {
+                    self.adopt_finished(&session, id, metrics)
+                }
+                Ok(crate::commands::work::FinalizerHold::Held(reason)) => {
                     self.record(
                         "bounded section rejection",
                         StageState::Skipped,
@@ -4683,7 +4710,7 @@ mod native {
                     self.replan_after_hold();
                     WorkStep::Deferred(reason)
                 }
-                Ok(None) => {
+                Ok(crate::commands::work::FinalizerHold::Changed) => {
                     metrics.outcome = WorkOutcome::InputsChanged;
                     self.finalization_inputs_changed(
                         "bounded section inputs changed",
@@ -4761,11 +4788,12 @@ mod native {
 
         /// Records holds for a tool-enabled request whose host failed, then ends this run like a
         /// read wave with only invocation failures. `hold` returns one reason per held target;
-        /// targets whose inputs changed are not held and get fresh preparation in a later run.
+        /// targets whose inputs changed are not held and get fresh preparation in a later run. A
+        /// Work another writer finished meanwhile is adopted instead.
         async fn hold_failed_request(
             &mut self,
             metrics: &mut WorkStepMetrics,
-            hold: impl FnOnce(&mut Self, &lk_vault::MutationSession) -> miette::Result<Vec<String>>,
+            hold: impl FnOnce(&mut Self, &lk_vault::MutationSession) -> miette::Result<FailedRequest>,
         ) -> WorkStep {
             let started = Instant::now();
             let Some((session, _)) = self.mutation_session("native result invocation hold").await
@@ -4773,17 +4801,19 @@ mod native {
                 return WorkStep::Failed;
             };
             let held = hold(self, &session);
-            drop(session);
             metrics.revalidation_record_duration_ms = Some(started.elapsed().as_millis() as u64);
             let step = match held {
-                Ok(reasons) if reasons.is_empty() => {
+                Ok(FailedRequest::Answered(id)) => {
+                    return self.adopt_finished(&session, &id, metrics);
+                }
+                Ok(FailedRequest::Held(reasons)) if reasons.is_empty() => {
                     self.defer_for_drift(
                         "native result inputs changed",
                         "inputs changed after the failed invocation; no hold was recorded and fresh preparation replaces the request",
                     );
                     WorkStep::Replan
                 }
-                Ok(reasons) => {
+                Ok(FailedRequest::Held(reasons)) => {
                     for reason in &reasons {
                         self.deferred("native result invocation held", reason);
                     }
@@ -4850,7 +4880,7 @@ mod native {
                                     )?,
                                 );
                             }
-                            Ok(held)
+                            Ok(FailedRequest::Held(held))
                         })
                         .await;
                     self.record_work_step(metrics);
@@ -5234,7 +5264,7 @@ mod native {
                                 failure,
                                 runner.supervisor.read_control(),
                             )
-                            .map(Vec::from_iter)
+                            .map(|hold| FailedRequest::finalizer(id, hold))
                         })
                         .await;
                 }
@@ -5306,7 +5336,10 @@ mod native {
             };
             metrics.revalidation_record_duration_ms = Some(started_at.elapsed().as_millis() as u64);
             match finished {
-                Ok(()) => match action {
+                Ok(crate::commands::work::SectionFinish::Answered) => {
+                    self.adopt_finished(&session, id, metrics)
+                }
+                Ok(crate::commands::work::SectionFinish::Recorded) => match action {
                     Some((reason, outcome)) => {
                         self.result.work_telemetry.retained_progress.action_receipts +=
                             usize::from(matches!(outcome, WorkOutcome::NeedsAction));
@@ -5375,7 +5408,7 @@ mod native {
                         self.deferred("bounded work capacity", &reason);
                         return WorkStep::Deferred(reason);
                     }
-                    if is_semantic_context_changed(&error) {
+                    if is_work_input_changed(&error) {
                         return self.work_inputs_changed(stage, error);
                     }
                     self.failure("bounded work progress", error);
@@ -5445,7 +5478,7 @@ mod native {
                         .preparation_duration_ms
                         .as_mut()
                         .expect("measured preparation") += started_at.elapsed().as_millis() as u64;
-                    let changed = is_semantic_context_changed(&error);
+                    let changed = is_work_input_changed(&error);
                     if changed {
                         metrics.outcome = WorkOutcome::InputsChanged;
                     }
@@ -5463,6 +5496,63 @@ mod native {
             self.bounded_finish_prepared(id, metrics, checkpoint).await
         }
 
+        /// Adopts the completion another writer sealed while this finalizer's host ran.
+        fn adopt_finished(
+            &mut self,
+            session: &lk_vault::MutationSession,
+            id: &str,
+            metrics: &mut WorkStepMetrics,
+        ) -> WorkStep {
+            metrics.outcome = WorkOutcome::AlreadyComplete;
+            self.restage(session, id, metrics)
+        }
+
+        /// Stages a finished Work's sealed result where it is not staged yet.
+        fn restage(
+            &mut self,
+            session: &lk_vault::MutationSession,
+            id: &str,
+            metrics: &mut WorkStepMetrics,
+        ) -> WorkStep {
+            let started_at = Instant::now();
+            let restaged = crate::commands::work::restage_finished(
+                session,
+                &self.config,
+                &self.config_revision,
+                id,
+                self.supervisor.read_control(),
+            );
+            metrics.revalidation_record_duration_ms = Some(
+                metrics.revalidation_record_duration_ms.unwrap_or(0)
+                    + started_at.elapsed().as_millis() as u64,
+            );
+            let Err(error) = restaged else {
+                self.record(
+                    "bounded work completion",
+                    StageState::Skipped,
+                    Some("verified sealed result is staged".into()),
+                );
+                return WorkStep::Staged;
+            };
+            metrics.outcome = WorkOutcome::Unsettled;
+            if let Some(reason) = crate::commands::audit::assessment_blocker(&error) {
+                return WorkStep::Deferred(reason);
+            }
+            if let Some(held) = error.downcast_ref::<crate::commands::queue::SynthesisHeld>() {
+                return WorkStep::Deferred(held.to_string());
+            }
+            if is_work_input_changed(&error) {
+                metrics.outcome = WorkOutcome::InputsChanged;
+                return if metrics.stages == [ExecutionStage::Audit] {
+                    self.work_inputs_changed(ExecutionStage::Audit, error)
+                } else {
+                    self.finalization_inputs_changed("bounded finalization inputs changed", error)
+                };
+            }
+            self.failure("bounded work completion", error);
+            WorkStep::Failed
+        }
+
         async fn bounded_finish_prepared(
             &mut self,
             id: &str,
@@ -5476,7 +5566,6 @@ mod native {
             metrics.verification_duration_ms = Some(checkpoint.verification_duration_ms);
             let section = match checkpoint.state {
                 crate::commands::work::NativeFinalization::Finished => {
-                    let started_at = Instant::now();
                     let Some((session, _)) = self.mutation_session("bounded work completion").await
                     else {
                         if self.result.cancelled {
@@ -5485,51 +5574,11 @@ mod native {
                         self.record_work_step(metrics);
                         return WorkStep::Failed;
                     };
-                    let restaged = crate::commands::work::restage_finished(
-                        &session,
-                        &self.config,
-                        &self.config_revision,
-                        id,
-                        self.supervisor.read_control(),
-                    );
-                    metrics.revalidation_record_duration_ms =
-                        Some(started_at.elapsed().as_millis() as u64);
-                    if let Err(error) = restaged {
-                        if let Some(reason) = crate::commands::audit::assessment_blocker(&error) {
-                            self.record_work_step(metrics);
-                            return WorkStep::Deferred(reason);
-                        }
-                        if let Some(held) =
-                            error.downcast_ref::<crate::commands::queue::SynthesisHeld>()
-                        {
-                            self.record_work_step(metrics);
-                            return WorkStep::Deferred(held.to_string());
-                        }
-                        if is_semantic_context_changed(&error) {
-                            metrics.outcome = WorkOutcome::InputsChanged;
-                            let audit = metrics.stages == [ExecutionStage::Audit];
-                            self.record_work_step(metrics);
-                            return if audit {
-                                self.work_inputs_changed(ExecutionStage::Audit, error)
-                            } else {
-                                self.finalization_inputs_changed(
-                                    "bounded finalization inputs changed",
-                                    error,
-                                )
-                            };
-                        }
-                        self.record_work_step(metrics);
-                        self.failure("bounded work completion", error);
-                        return WorkStep::Failed;
-                    }
                     metrics.outcome = WorkOutcome::Restaged;
+                    let step = self.restage(&session, id, &mut metrics);
+                    drop(session);
                     self.record_work_step(metrics);
-                    self.record(
-                        "bounded work completion",
-                        StageState::Skipped,
-                        Some("verified sealed result already staged".into()),
-                    );
-                    return WorkStep::Staged;
+                    return step;
                 }
                 crate::commands::work::NativeFinalization::Ready(section) => section,
                 crate::commands::work::NativeFinalization::Replan => {
@@ -5858,7 +5907,7 @@ mod native {
                             self.queue_admitted.clear();
                             return true;
                         }
-                        Err(error) if is_semantic_context_changed(&error) => {
+                        Err(error) if is_work_input_changed(&error) => {
                             self.record(
                                 "bounded work context",
                                 StageState::Skipped,

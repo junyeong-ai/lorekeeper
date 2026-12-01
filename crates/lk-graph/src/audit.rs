@@ -234,6 +234,21 @@ pub fn record_discovery_with_guard_controlled(
     record_discovery_guarded(session, dirs, pages, request, write, guard, read)
 }
 
+/// Whether the page `raw` at `path` has a recorded discovery of its current revision.
+pub fn has_current_discovery(
+    root: &Path,
+    path: &str,
+    raw: &str,
+    read: &lk_vault::ReadControl,
+) -> Result<bool, GraphError> {
+    let revision = source_revision(&lk_vault::parse_page(raw).map_err(error)?);
+    let (_, receipts) = load_controlled(root, read)?;
+    Ok(receipts
+        .discovery
+        .get(path)
+        .is_some_and(|plan| plan.subject_revision == revision))
+}
+
 fn record_discovery_guarded(
     session: &MutationSession,
     dirs: &VaultDirs,

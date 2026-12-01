@@ -53,6 +53,14 @@ fn recorded_hold(root: &Path, binding: &Binding) -> miette::Result<String> {
         .ok_or_else(|| miette::miette!("recorded preparation attempt does not hold its request"))
 }
 
+/// What became of a discovery request its host did not answer.
+enum DiscoveryHold {
+    Held(String),
+    /// Another writer recorded the subject's discovery while the host ran: it is kept.
+    Answered,
+    Changed,
+}
+
 impl Runner<'_> {
     pub(super) fn invalid_preparation_response(
         &self,
@@ -195,6 +203,8 @@ impl Runner<'_> {
         .held(&self.root)
     }
 
+    /// Holds `subject`'s discovery request for the reason its reply or host gave, unless another
+    /// writer recorded its discovery or changed it meanwhile. Returns whether the run goes on.
     async fn hold_discovery(
         &mut self,
         subject: &DiscoverySubject,
@@ -207,7 +217,7 @@ impl Runner<'_> {
         let Some((session, _)) = self.mutation_session("discovery attempt recording").await else {
             return false;
         };
-        let recorded = (|| -> miette::Result<Option<String>> {
+        let recorded = (|| -> miette::Result<DiscoveryHold> {
             let _queue = task
                 .map(|_| {
                     crate::commands::queue::claim_writer(
@@ -216,11 +226,24 @@ impl Runner<'_> {
                     )
                 })
                 .transpose()?;
-            let mut plan = binding.plan_record(session.root(), disposition.clone())?;
-            let Some(raw) = subject.read_current(session.root(), self.supervisor.read_control())?
-            else {
-                return Ok(None);
+            let read = self.supervisor.read_control();
+            let Some(raw) = subject.read_current(session.root(), read)? else {
+                return Ok(DiscoveryHold::Changed);
             };
+            let is_answered = match task {
+                Some(task) => crate::commands::work::has_current_discovery(session.root(), task)?,
+                None => lk_graph::audit::has_current_discovery(
+                    session.root(),
+                    &subject.path,
+                    &raw,
+                    read,
+                )
+                .map_err(typed_error)?,
+            };
+            if is_answered {
+                return Ok(DiscoveryHold::Answered);
+            }
+            let mut plan = binding.plan_record(session.root(), disposition.clone())?;
             plan.require(Path::new(&subject.path), raw, lk_vault::Pin::Editable);
             if let Some(task) = task {
                 crate::commands::queue::guard_current_task(session.root(), task, &mut plan)?;
@@ -230,7 +253,7 @@ impl Runner<'_> {
                 .check()
                 .map_err(typed_error)?;
             session.apply(plan).map_err(typed_error)?;
-            recorded_hold(session.root(), binding).map(Some)
+            recorded_hold(session.root(), binding).map(DiscoveryHold::Held)
         })();
         drop(session);
         metrics.revalidation_record_duration_ms = Some(
@@ -238,7 +261,7 @@ impl Runner<'_> {
                 + started.elapsed().as_millis() as u64,
         );
         match recorded {
-            Ok(Some(reason)) => {
+            Ok(DiscoveryHold::Held(reason)) => {
                 metrics.outcome = if matches!(disposition, Disposition::NeedsAction { .. }) {
                     WorkOutcome::NeedsAction
                 } else {
@@ -255,13 +278,24 @@ impl Runner<'_> {
                 );
                 true
             }
-            Ok(None) => {
-                if task.is_some() {
-                    self.defer_for_drift("discovery input changed", &subject.path);
-                } else {
-                    self.defer_discovery_drift(&subject.path);
+            Ok(DiscoveryHold::Answered) => {
+                metrics.outcome = WorkOutcome::AlreadyComplete;
+                true
+            }
+            Ok(DiscoveryHold::Changed) => {
+                metrics.outcome = WorkOutcome::InputsChanged;
+                match task {
+                    Some(_) => {
+                        self.defer_for_drift("discovery input changed", &subject.path);
+                    }
+                    None => self.defer_discovery_drift(&subject.path),
                 }
-                false
+                true
+            }
+            Err(error) if task.is_some() && is_work_input_changed(&error) => {
+                metrics.outcome = WorkOutcome::InputsChanged;
+                self.defer_for_drift("discovery input changed", &subject.path);
+                true
             }
             Err(error) => self.failure("discovery attempt recording", error),
         }
@@ -398,6 +432,12 @@ impl Runner<'_> {
                     .retained_progress
                     .discovery_recipes += usize::from(changed);
                 self.record_work_step(metrics);
+                true
+            }
+            Err(error) if is_work_input_changed(&error) => {
+                metrics.outcome = WorkOutcome::InputsChanged;
+                self.record_work_step(metrics);
+                self.queue_replan = QueueReplan::Invalidate;
                 true
             }
             Err(error) => {
@@ -565,7 +605,7 @@ impl Runner<'_> {
                 return self.failure("audit discovery recording", typed_error(error));
             }
         };
-        let mut recorded = 0;
+        let (mut recorded, mut standing) = (0, 0);
         for (subject, queries) in complete {
             match subject.is_current(session.root(), self.supervisor.read_control()) {
                 Ok(true) => {}
@@ -594,6 +634,7 @@ impl Runner<'_> {
                 // Counted as it is recorded, so a later subject's failure keeps the count.
                 Ok(changed) => {
                     recorded += usize::from(changed);
+                    standing += usize::from(!changed);
                     self.result
                         .work_telemetry
                         .retained_progress
@@ -605,10 +646,12 @@ impl Runner<'_> {
                 }
             }
         }
-        metrics.outcome = if recorded > 0 {
-            WorkOutcome::Recorded
-        } else {
-            WorkOutcome::AlreadyComplete
+        metrics.outcome = match (recorded, standing) {
+            // A held peer's outcome stands while no recipe was recorded or kept.
+            (0, 0) if !matches!(metrics.outcome, WorkOutcome::Unsettled) => metrics.outcome,
+            (0, 0) => WorkOutcome::InputsChanged,
+            (0, _) => WorkOutcome::AlreadyComplete,
+            _ => WorkOutcome::Recorded,
         };
         metrics.revalidation_record_duration_ms = Some(
             metrics.revalidation_record_duration_ms.unwrap_or(0)

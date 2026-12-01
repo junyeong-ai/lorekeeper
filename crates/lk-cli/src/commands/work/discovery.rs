@@ -49,19 +49,16 @@ pub(super) fn retire(
     plan: &mut lk_vault::MutationPlan,
 ) -> miette::Result<()> {
     recovery::retire(root, task, plan)?;
-    let path = path(&task.task_id);
-    let raw = match std::fs::read_to_string(lk_vault::page_path(root, &path).into_diagnostic()?) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(miette::miette!("read extraction discovery: {error}")),
+    let Some(raw) = load_record(root, &task.task_id)? else {
+        return Ok(());
     };
-    let record: DiscoveryRecord = serde_json::from_str(&raw).into_diagnostic()?;
+    let record = parse_record(&raw)?;
     if record.task_id != task.task_id || record.cache_hash != task.cache_hash {
         return Err(miette::miette!(
             "extraction discovery belongs to a different retained task"
         ));
     }
-    plan.remove(path, raw);
+    plan.remove(path(&task.task_id), raw);
     Ok(())
 }
 
@@ -157,19 +154,26 @@ pub(super) fn current(
     if task.kind != lk_queue::TaskKind::ExtractConcepts {
         return Ok(None);
     }
-    let raw = match std::fs::read_to_string(
-        lk_vault::page_path(root, &path(&task.task_id)).into_diagnostic()?,
-    ) {
-        Ok(raw) => raw,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(miette::miette!("read extraction discovery: {error}")),
+    let Some(raw) = load_record(root, &task.task_id)? else {
+        return Ok(None);
     };
-    let record: DiscoveryRecord = serde_json::from_str(&raw).into_diagnostic()?;
     let target = std::fs::read_to_string(
         lk_vault::page_path(root, Path::new(&task.target.vault_path)).into_diagnostic()?,
     )
     .into_diagnostic()?;
-    record.current_queries(task, &lk_core::concept::file_revision(&target))
+    parse_record(&raw)?.current_queries(task, &lk_core::concept::file_revision(&target))
+}
+
+fn load_record(root: &Path, task_id: &str) -> miette::Result<Option<String>> {
+    match std::fs::read_to_string(lk_vault::page_path(root, &path(task_id)).into_diagnostic()?) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(miette::miette!("read extraction discovery: {error}")),
+    }
+}
+
+fn parse_record(raw: &str) -> miette::Result<DiscoveryRecord> {
+    serde_json::from_str(raw).into_diagnostic()
 }
 
 pub(super) fn record(
@@ -225,14 +229,34 @@ fn record_selected(
             "discovery recipes require concept extraction"
         ));
     }
-    if expected.is_some() && current(root, &task)?.is_some() {
+    let mut plan = lk_vault::MutationPlan::default();
+    // Its discovery answers whatever request an earlier attempt failed.
+    super::preparation::plan_retire(
+        root,
+        &super::preparation::Key::ExtractionDiscovery {
+            task_id: task.task_id.clone(),
+            cache_hash: task.cache_hash.clone(),
+        },
+        &mut plan,
+    )?;
+    let target_path = Path::new(&task.target.vault_path);
+    let target = std::fs::read_to_string(lk_vault::page_path(root, target_path).into_diagnostic()?)
+        .into_diagnostic()?;
+    if expected.is_some()
+        && let Some(raw) = load_record(root, &task.task_id)?
+        && parse_record(&raw)?
+            .current_queries(&task, &lk_core::concept::file_revision(&target))?
+            .is_some()
+    {
+        if plan.has_changes() {
+            plan.require(path(task_id), raw, lk_vault::Pin::Editable);
+            plan.require(target_path, target, lk_vault::Pin::Editable);
+            session.apply(plan).map_err(crate::commands::typed_error)?;
+        }
         return Ok(false);
     }
     let queries = validate_queries(&request.queries)?;
     let history = recovery::has_history(root, &task)?;
-    let target_path = Path::new(&task.target.vault_path);
-    let target = std::fs::read_to_string(lk_vault::page_path(root, target_path).into_diagnostic()?)
-        .into_diagnostic()?;
     if lk_core::concept::file_revision(&target) != request.target_revision {
         return Err(miette::miette!(
             "extraction discovery target changed; reread before choosing queries"
@@ -246,7 +270,6 @@ fn record_selected(
     };
     let after = serde_json::to_string_pretty(&record).into_diagnostic()?;
     let path = path(task_id);
-    let mut plan = lk_vault::MutationPlan::default();
     if history {
         let receipt_path = recovery::path(task_id);
         let raw = super::state::read_optional(root, &receipt_path)?
@@ -254,10 +277,9 @@ fn record_selected(
         plan.require(receipt_path, raw, lk_vault::Pin::Editable);
     }
     plan.require(target_path, target, lk_vault::Pin::Editable);
-    match std::fs::read_to_string(lk_vault::page_path(root, &path).into_diagnostic()?) {
-        Ok(before) => plan.edit(path, before, after),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => plan.create(path, after),
-        Err(error) => return Err(miette::miette!("read extraction discovery: {error}")),
+    match load_record(root, task_id)? {
+        Some(before) => plan.edit(path, before, after),
+        None => plan.create(path, after),
     }
     session.apply(plan).map_err(crate::commands::typed_error)?;
     Ok(true)

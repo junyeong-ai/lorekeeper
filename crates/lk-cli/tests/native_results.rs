@@ -91,6 +91,10 @@ if request.get('schema') in ['native-selected-results-v4','native-finalize-resul
             assert os.environ.get('LORE_EXECUTION_PROFILE')=='primary'
             if engine=='claude-code': assert os.environ.get('CLAUDE_CODE_EFFORT_LEVEL')=='high'
             else: assert 'model_reasoning_effort="high"' in sys.argv
+        if mode in ['discovery-recipe-drift','recipe-drift'] and not (root/'recipe.json').exists():
+            subject=(item.get('context') or completed['context'])['subject']; recipe=root/'recipe.json'
+            recipe.write_text(json.dumps({'target_revision':subject['target_revision'],'queries':[{'query':'another writer','phrase':True,'spacing':False}]}))
+            __import__('subprocess').run([os.environ['LORE_BIN'],'work','discover','--task-id',subject['task_id'],'--file',str(recipe)],check=True,stdout=sys.stderr)
         if mode.startswith('discovery') and ('recover' in target or 'frontier' in target):
             context=item.get('context') or completed['context']
             disclosed=item.get('discovery') or request.get('discovery')
@@ -101,10 +105,6 @@ if request.get('schema') in ['native-selected-results-v4','native-finalize-resul
                 value={'queries':[{'query':query,'phrase':True,'spacing':False}]}
                 if mode=='discovery-empty': value={'queries':[]}
                 if mode=='discovery-identity': value['task_id']='forged'
-                if mode=='discovery-recipe-drift':
-                    subject=context['subject']; recipe=root/'recipe.json'
-                    recipe.write_text(json.dumps({'target_revision':subject['target_revision'],'queries':[{'query':'another writer','phrase':True,'spacing':False}]}))
-                    __import__('subprocess').run([os.environ['LORE_BIN'],'work','discover','--task-id',subject['task_id'],'--file',str(recipe)],check=True,stdout=sys.stderr)
                 if mode=='discovery-target-drift':
                     path=root/'vault'/target; path.write_text(path.read_text()+'\nExternal change.\n')
                 results.append({'status':'needs-discovery','value':value,'reason':'Explicit fresh owner discovery is required.'}); continue
@@ -2327,6 +2327,35 @@ fn discovery_recovery_refuses_invalid_queries_non_extraction_and_changed_inputs(
             fixture.recovery(&task).exists(),
             mode == "discovery-recipe-drift",
             "{engine}/{mode}: {report}"
+        );
+    }
+}
+
+#[test]
+fn an_extraction_whose_recipe_another_writer_replaced_is_not_published_before_it_is_read() {
+    for planned in [false, true] {
+        let fixture = Fixture::new("codex");
+        let (task, _) = fixture.add("recover", lk_queue::TaskKind::ExtractConcepts, planned);
+        std::fs::write(fixture.root().join("mode"), "recipe-drift").unwrap();
+        let report = fixture.run();
+        assert_eq!(report["halted"], false, "{planned}: {report}");
+        assert!(fixture.done(&task), "{planned}: {report}");
+        let outcomes = report["work_steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|step| step["role"] == "finalizer")
+            .map(|step| step["outcome"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            outcomes,
+            ["inputs-changed", "staged"],
+            "{planned}: {report}"
+        );
+        let calls = std::fs::read_to_string(fixture.root().join("calls.jsonl")).unwrap();
+        assert!(
+            calls.lines().last().unwrap().contains("another writer"),
+            "{planned}: the published extraction answered the replaced recipe"
         );
     }
 }
