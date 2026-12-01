@@ -49,9 +49,9 @@ pub(super) enum CompletionRefusal {
     IncompleteReduction,
     UnsealedResult,
     ChangedResult,
-    /// An observation the frontier seal rests on was recorded again: the evidence changed.
+    /// An observation the seal rests on was recorded again: the evidence changed.
     ChangedObservations,
-    /// An observation the frontier seal names is gone: the retained Work is damaged.
+    /// An observation the seal rests on is gone: the retained Work is damaged.
     MissingObservation,
 }
 
@@ -62,10 +62,10 @@ impl std::fmt::Display for CompletionRefusal {
             Self::UnsealedResult => "work final result is not sealed",
             Self::ChangedResult => "sealed result or completed reduction changed",
             Self::ChangedObservations => {
-                "sealed frontier observations changed; a fresh final result is required"
+                "sealed observations changed; a fresh final result is required"
             }
             Self::MissingObservation => {
-                "an observation the frontier seal depends on is missing from its Work"
+                "an observation the completion seal depends on is missing from its Work"
             }
         })
     }
@@ -2285,20 +2285,42 @@ impl Work {
             mutation.require_absent(refinement::path(self)?);
         }
         let node = evaluated.nodes.last().expect("nonempty tree");
-        let output = evaluated
-            .current
-            .get(&node.id)
-            .ok_or_else(|| miette::Report::new(CompletionRefusal::IncompleteReduction))?;
         let seal_path = work_path(&self.plan.id, "seal.json")?;
-        let raw = read_optional(root, &seal_path)?
-            .ok_or_else(|| miette::Report::new(CompletionRefusal::UnsealedResult))?;
+        let Some(raw) = read_optional(root, &seal_path)? else {
+            return Err(miette::Report::new(
+                if evaluated.current.contains_key(&node.id) {
+                    CompletionRefusal::UnsealedResult
+                } else {
+                    CompletionRefusal::IncompleteReduction
+                },
+            ));
+        };
         let seal: Seal = serde_json::from_str(&raw).map_err(fail)?;
-        if seal.work_id != self.plan.id
+        if require_id(&seal.root_output_revision).is_err()
+            || seal.work_id != self.plan.id
             || seal.root_node != node.id
-            || seal.root_output_revision != output.output_revision
             || seal.final_result_revision != revision(final_result)?
         {
             return Err(miette::Report::new(CompletionRefusal::ChangedResult));
+        }
+        // A completed tree has every output: one that is gone is lost evidence, which no writer's
+        // re-recording explains, while a root that is stale or recorded again was amended.
+        for node in &evaluated.nodes {
+            if !evaluated
+                .raw
+                .contains_key(&output_path(&self.plan.id, &node.id)?)
+            {
+                return Err(miette::Report::new(CompletionRefusal::MissingObservation));
+            }
+        }
+        if evaluated
+            .current
+            .get(&node.id)
+            .is_none_or(|output| output.output_revision != seal.root_output_revision)
+        {
+            // Published or consumed observations are never amended.
+            self.guard_closed_observations(root, &evaluated, &mut MutationPlan::default())?;
+            return Err(miette::Report::new(CompletionRefusal::ChangedObservations));
         }
         for (path, raw) in evaluated.raw {
             mutation.require_pinned(path, raw);
@@ -3906,26 +3928,73 @@ mod tests {
         output.summary = "Corrected source-scoped observation.".into();
         work.record(&session, output, &source).unwrap();
         assert!(!work.progress(root.path(), &source).unwrap().complete);
-        assert!(
-            work.guard_completion(
-                &mut MutationPlan::default(),
-                root.path(),
-                &source,
-                &final_result
-            )
-            .is_err()
-        );
+        let refusal = |result: &Value| {
+            work.guard_completion(&mut MutationPlan::default(), root.path(), &source, result)
+                .unwrap_err()
+                .downcast::<CompletionRefusal>()
+                .unwrap()
+        };
+        assert!(matches!(
+            refusal(&final_result),
+            CompletionRefusal::ChangedObservations
+        ));
         finish(&work, &session, &source);
-        assert!(
-            work.guard_completion(
-                &mut MutationPlan::default(),
-                root.path(),
-                &source,
-                &final_result
-            )
-            .is_err()
+        assert!(matches!(
+            refusal(&final_result),
+            CompletionRefusal::ChangedObservations
+        ));
+        assert!(matches!(
+            refusal(&json!({"body": "changed without a seal"})),
+            CompletionRefusal::ChangedResult
+        ));
+        work.seal(&session, &source, final_result.clone()).unwrap();
+        std::fs::remove_file(root.path().join(output_path(&work.plan.id, &id).unwrap())).unwrap();
+        assert!(matches!(
+            refusal(&final_result),
+            CompletionRefusal::MissingObservation
+        ));
+    }
+
+    #[test]
+    fn a_damaged_root_seal_or_a_changed_published_observation_is_never_changed_evidence() {
+        let root = tempfile::tempdir().unwrap();
+        let source = resources();
+        let session = MutationSession::acquire(root.path()).unwrap();
+        let work = Work::create(&session, &source, "subject", context("one"), limits()).unwrap();
+        finish(&work, &session, &source);
+        let result = json!({"body": "result"});
+        work.seal(&session, &source, result.clone()).unwrap();
+        let refused = || {
+            work.guard_completion(&mut MutationPlan::default(), root.path(), &source, &result)
+                .unwrap_err()
+        };
+        let seal = root
+            .path()
+            .join(work_path(&work.plan.id, "seal.json").unwrap());
+        let sealed = std::fs::read_to_string(&seal).unwrap();
+        let mut damaged: Value = serde_json::from_str(&sealed).unwrap();
+        damaged["root_output_revision"] = json!("no digest");
+        std::fs::write(&seal, damaged.to_string()).unwrap();
+        assert!(matches!(
+            refused().downcast_ref::<CompletionRefusal>(),
+            Some(CompletionRefusal::ChangedResult)
+        ));
+        std::fs::write(&seal, sealed).unwrap();
+        let mut plan = MutationPlan::default();
+        work.plan_publication(&mut plan, root.path(), &result)
+            .unwrap();
+        session.apply(plan).unwrap();
+        let node = work.progress(root.path(), &source).unwrap().root_node;
+        let path = root.path().join(output_path(&work.plan.id, &node).unwrap());
+        let mut stored: StoredOutput =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        stored.output.summary = "Replaced after publication.".into();
+        stored.output_revision = revision(&stored.output).unwrap();
+        std::fs::write(&path, serde_json::to_string(&stored).unwrap()).unwrap();
+        assert_eq!(
+            refused().to_string(),
+            "published work root observation differs from its seal"
         );
-        work.seal(&session, &source, final_result).unwrap();
     }
 
     #[test]
