@@ -3133,9 +3133,34 @@ fn independent_synthesis_progresses_while_another_sources_publication_is_blocked
 fn blocked_synthesis_reports_dependencies_without_planning_or_launching_a_host() {
     let fixture = Fixture::new("codex", 30, "exit 0");
     write_synthesis_pair(&fixture, "blocked", Some("pending"), 400);
+    write_synthesis_pair(&fixture, "held", Some("pending"), 400);
     let (output, result) = fixture.run("process");
     assert!(!output.status.success(), "{result}");
     assert_eq!(result["semantic_calls"], 0, "{result}");
+    assert_eq!(result["queue_deferred_count"], 2, "{result}");
+    assert_eq!(
+        result["queue_deferred"].as_array().unwrap().len(),
+        2,
+        "{result}"
+    );
+    for (deferred, name) in result["queue_deferred"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(["blocked", "held"])
+    {
+        assert_eq!(
+            deferred["target"],
+            format!("wiki/concepts/{name}.md"),
+            "{result}"
+        );
+        assert!(
+            deferred["reasons"][0].as_str().is_some_and(
+                |reason| reason.contains(&format!("{name}-source.md: unfinished summary"))
+            ),
+            "{result}"
+        );
+    }
     assert!(
         result["stages"].as_array().unwrap().iter().any(|stage| {
             stage["name"] == "queue dependencies"

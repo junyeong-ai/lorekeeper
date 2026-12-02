@@ -716,6 +716,13 @@ mod native {
         needs_application: bool,
     }
 
+    /// A queue target the run's latest planning held, with the reasons it gave.
+    #[derive(Clone, Debug, Serialize)]
+    struct DeferredQueueTarget {
+        target: String,
+        reasons: Vec<String>,
+    }
+
     const MAX_PREPARED_QUEUE_TARGETS: usize = 64;
 
     /// Whether `error` refuses an audit subject's request or result for its byte bounds, a
@@ -965,6 +972,10 @@ mod native {
         #[serde(flatten)]
         work_telemetry: WorkTelemetry,
         queue_planning: QueuePlanningMetrics,
+        /// The targets the latest successful queue plan held, up to
+        /// `audit::MAX_DEFERRED_DETAILS`; `queue_deferred_count` counts them all.
+        queue_deferred: Vec<DeferredQueueTarget>,
+        queue_deferred_count: usize,
         mutation_access: MutationAccessMetrics,
         queue_application: QueueApplicationMetrics,
         audit: Option<Vec<lk_graph::audit::AuditCompletion>>,
@@ -1018,6 +1029,8 @@ mod native {
                 automation: None,
                 work_telemetry: WorkTelemetry::default(),
                 queue_planning: QueuePlanningMetrics::default(),
+                queue_deferred: Vec::new(),
+                queue_deferred_count: 0,
                 mutation_access: MutationAccessMetrics::default(),
                 queue_application: QueueApplicationMetrics::default(),
                 audit: None,
@@ -7344,6 +7357,16 @@ mod native {
                     Err(_) if self.result.is_halted() || self.result.cancelled => return false,
                     Err(error) => return self.failure("queue planning", error),
                 };
+                self.result.queue_deferred_count = plan.deferred.len();
+                self.result.queue_deferred = plan
+                    .deferred
+                    .iter()
+                    .take(super::super::audit::MAX_DEFERRED_DETAILS)
+                    .map(|(target, reasons)| DeferredQueueTarget {
+                        target: target.clone(),
+                        reasons: reasons.clone(),
+                    })
+                    .collect();
                 if plan.needs_application {
                     if !self.apply_queue("changed rejected-result validation").await {
                         return false;
