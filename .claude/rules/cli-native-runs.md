@@ -121,7 +121,13 @@ paths:
   rejections and cached refusals earn no progress and cannot sustain continuation.
 - Daily and process classify review health through the shared typed reports.
   Reassessment keeps strict completion nonzero without halting independent queue
-  progress or pausing automation; invalid reviews and failed reads remain fatal.
+  progress, period settlement or automation; invalid reviews and failed reads remain fatal.
+  Daily settles closed periods stage by stage after each drain, whatever work the drain held
+  or could not afford, since each intent judges its own inputs; only a halt, a cancellation
+  or a yield ends that sweep (`Runner::resume_periods`). A settled quarter or year, retained
+  or not, is reopened while one of its child periods is unsettled, quarters before years, so
+  no review is published from a period no longer settled; a retained one is then synthesized
+  again from its children.
   Backlink reconciliation and graph lint run inside the run through the shared graph
   owners and the run's read control; reconciliation also requests the resynthesis of a
   concept whose recorded open reviews changed since its synthesis (cli-native-results.md). A concept page reconciliation skips and a lint
@@ -140,8 +146,9 @@ paths:
   only work still owed. It retires pending rows only, leaving sidecar retention to
   maintenance; a retirement that cannot complete keeps completion nonzero without
   halting or pausing, and unclassifiable rows stay for the final queue check.
-  Queue settlement alone cannot satisfy review completion. Daily requires a passing
-  review check before period resumption and checks again after publication.
+  Queue settlement alone cannot satisfy review completion. Daily checks review health
+  before period settlement and again after publication; a review awaiting reassessment
+  keeps completion nonzero while periods proceed.
 - Stop on fatal or unknown state, cancellation, no verified progress, or an empty plan.
   An input pipe closed by the child may retain a natural numeric nonzero exit only
   after complete stdout draining, reaping and group cleanup. Closed input with exit zero

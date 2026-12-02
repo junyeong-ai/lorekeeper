@@ -274,6 +274,12 @@ enum Status {
     NoData,
 }
 
+impl Status {
+    fn is_settled(self) -> bool {
+        matches!(self, Self::Complete | Self::RetainedComplete | Self::NoData)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InputPage {
@@ -1644,10 +1650,10 @@ async fn input_pages(
     reader: &FsVault,
     config: &Config,
     intent: &Intent,
-    child_periods: &[ClosedPeriod],
+    contributing_children: &[ClosedPeriod],
 ) -> miette::Result<Result<CapturedInputs, String>> {
     let mut paths = BTreeMap::new();
-    if child_periods.is_empty() {
+    if intent.period.kind.stage() == ResumeStage::Base {
         let mut date = intent.period.start;
         while date <= intent.period.end {
             if intent.period.kind == Kind::WeeklyThemes {
@@ -1675,7 +1681,7 @@ async fn input_pages(
                 .map_err(|e| miette::miette!("date: {e}"))?;
         }
     } else {
-        for child in child_periods {
+        for child in contributing_children {
             paths.insert(child.path(config).to_string(), true);
         }
         // Parent category totals read work-log independently of child prose.
@@ -1791,10 +1797,7 @@ pub async fn resume(
     loop {
         let mut added = false;
         for intent in state.intents.values().cloned().collect::<Vec<_>>() {
-            if matches!(
-                intent.status,
-                Status::Complete | Status::RetainedComplete | Status::NoData
-            ) {
+            if intent.status.is_settled() {
                 continue;
             }
             if let Ok(children) = children(&intent.period, config) {
@@ -1840,12 +1843,7 @@ pub async fn resume(
     });
     for key in keys {
         let mut intent = state.intents[&key].clone();
-        if stage.is_some_and(|s| s != intent.period.kind.stage())
-            || matches!(
-                intent.status,
-                Status::Complete | Status::RetainedComplete | Status::NoData
-            )
-        {
+        if stage.is_some_and(|s| s != intent.period.kind.stage()) || intent.status.is_settled() {
             continue;
         }
         let result = process(
@@ -1971,7 +1969,10 @@ async fn process(
             return Ok(());
         }
     };
-    for child in &child_periods {
+    // A child without data contributes no page, so a page it left behind is neither read nor
+    // counted as input.
+    let mut contributing_children = Vec::with_capacity(child_periods.len());
+    for child in child_periods {
         let Some(child_intent) = state.intents.get(&child.key()) else {
             blocked(intent, format!("child period pending: {}", child.key()));
             return Ok(());
@@ -2002,13 +2003,14 @@ async fn process(
             );
             return Ok(());
         }
+        contributing_children.push(child);
     }
     let CapturedInputs {
         pages: inputs,
         has_contributing_page,
         mut guards,
         work_logs,
-    } = match input_pages(reader, config, intent, &child_periods).await? {
+    } = match input_pages(reader, config, intent, &contributing_children).await? {
         Ok(inputs) => inputs,
         Err(reason) => {
             blocked(intent, reason);
@@ -2054,14 +2056,8 @@ async fn process(
         return Ok(());
     }
     let target_before = page(reader, target.as_ref()).await?;
-    let child_inputs = child_periods
+    let child_inputs = contributing_children
         .iter()
-        .filter(|child| {
-            state
-                .intents
-                .get(&child.key())
-                .is_some_and(|i| matches!(i.status, Status::Complete | Status::RetainedComplete))
-        })
         .map(|child| {
             (
                 child.path(config).as_ref().to_path_buf(),
@@ -2198,7 +2194,43 @@ async fn refresh_completed(
             }
         }
     }
+    reopen_unsettled_parents(&mut state.intents, config);
     Ok(())
+}
+
+/// Reopens a settled parent while one of its child periods is unsettled, quarters before the
+/// years that read them, so no review is published from a period that is no longer settled. A
+/// retained parent reopens as an ordinary intent that is synthesized again from its children;
+/// one whose child periods have no intents keeps its page.
+fn reopen_unsettled_parents(intents: &mut BTreeMap<String, Intent>, config: &Config) {
+    let mut parents: Vec<_> = intents
+        .iter()
+        .filter(|(_, intent)| intent.period.kind.stage() != ResumeStage::Base)
+        .map(|(key, intent)| (intent.period.kind.stage() as u8, key.clone()))
+        .collect();
+    parents.sort();
+    for (_, key) in parents {
+        let intent = &intents[&key];
+        if intent.status.is_settled() && has_unsettled_child(intents, &intent.period, config) {
+            let intent = intents.get_mut(&key).expect("listed parent");
+            intent.status = Status::Pending;
+            intent.retained = false;
+        }
+    }
+}
+
+fn has_unsettled_child(
+    intents: &BTreeMap<String, Intent>,
+    period: &ClosedPeriod,
+    config: &Config,
+) -> bool {
+    children(period, config).is_ok_and(|children| {
+        children.iter().any(|child| {
+            intents
+                .get(&child.key())
+                .is_some_and(|intent| !intent.status.is_settled())
+        })
+    })
 }
 
 pub fn report(root: &Path, json: bool) -> miette::Result<()> {
@@ -2288,6 +2320,91 @@ mod tests {
                 .unwrap()
                 .unwrap()
         ));
+    }
+
+    #[test]
+    fn a_settled_parent_reopens_with_its_reopened_children_before_the_year_reads_it() {
+        let (_temp, config) = config();
+        let intent = |kind, day, status| {
+            let mut intent =
+                Intent::new(ClosedPeriod::containing(kind, day).unwrap(), &config).unwrap();
+            intent.status = status;
+            intent.retained = status == Status::RetainedComplete;
+            (intent.period.key(), intent)
+        };
+        let mut intents = BTreeMap::from([
+            intent(Kind::Annual, date(2026, 1, 1), Status::Complete),
+            intent(Kind::Quarterly, date(2025, 10, 1), Status::RetainedComplete),
+            intent(Kind::Quarterly, date(2026, 10, 1), Status::RetainedComplete),
+            intent(Kind::Monthly, date(2026, 11, 1), Status::Pending),
+        ]);
+        for month in 1..=9 {
+            let status = match month {
+                1..=3 => Status::NoData,
+                9 => Status::Pending,
+                _ => Status::Complete,
+            };
+            intents.extend([intent(Kind::Monthly, date(2026, month, 1), status)]);
+        }
+        for month in [1, 4, 7] {
+            intents.extend([intent(
+                Kind::Quarterly,
+                date(2026, month, 1),
+                Status::Complete,
+            )]);
+        }
+        reopen_unsettled_parents(&mut intents, &config);
+        let get = |kind, day| &intents[&ClosedPeriod::containing(kind, day).unwrap().key()];
+        for (kind, day) in [
+            (Kind::Quarterly, date(2026, 7, 1)),
+            (Kind::Quarterly, date(2026, 10, 1)),
+            (Kind::Annual, date(2026, 1, 1)),
+        ] {
+            assert_eq!(
+                (get(kind, day).status, get(kind, day).retained),
+                (Status::Pending, false)
+            );
+        }
+        for month in [1, 4] {
+            assert_eq!(
+                get(Kind::Quarterly, date(2026, month, 1)).status,
+                Status::Complete
+            );
+        }
+        let untouched = get(Kind::Quarterly, date(2025, 10, 1));
+        assert_eq!(
+            (untouched.status, untouched.retained),
+            (Status::RetainedComplete, true),
+            "a retained parent whose child periods have no intents keeps its page"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_parent_reads_no_page_a_child_without_data_left_behind() {
+        let (_temp, config) = config();
+        let root = config.vault.root_path();
+        let year = ClosedPeriod::containing(Kind::Annual, date(2026, 1, 1)).unwrap();
+        let quarter = ClosedPeriod::containing(Kind::Quarterly, date(2026, 10, 1)).unwrap();
+        let left_behind = root.join(quarter.path(&config).as_ref());
+        std::fs::create_dir_all(left_behind.parent().unwrap()).unwrap();
+        std::fs::write(
+            &left_behind,
+            "---\ntype: quarterly\n---\nA review of inputs since removed.\n",
+        )
+        .unwrap();
+        let intent = Intent::new(year, &config).unwrap();
+        let captured = input_pages(&FsVault::new(&root), &config, &intent, &[])
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!captured.has_contributing_page);
+        let work_logs = work_log_dir(&config.vault.dirs);
+        assert!(
+            captured
+                .pages
+                .iter()
+                .all(|input| Path::new(&input.path).starts_with(&work_logs))
+        );
     }
 
     #[tokio::test]

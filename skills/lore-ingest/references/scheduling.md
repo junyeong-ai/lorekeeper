@@ -135,7 +135,11 @@ to no page and an interrupted publication still pause. Daily source
 collection still runs before this pause check; process and knowledge report a known
 pause before waiting for the workflow lease. Reviews needing reassessment keep
 completion nonzero without pausing automation; invalid reviews and failed reads remain
-fatal. Daily checks reviews before and after period publication.
+fatal. Daily checks reviews before and after period publication, but a review awaiting
+reassessment is no input of a period, so periods are still settled while it waits. Each
+closed period judges its own inputs: queue work the drain holds or could not afford keeps
+back only the periods that read it, and the rest are published in the same run. A quarter
+or year whose child period reopens is reopened with it and waits until that child settles again.
 `lore status --json` reports the current UTC-day reservations, remaining configured
 allowance and paused operations without changing the ledger. Each pause names the
 failed stage that stopped its job and, when one was recorded, a bounded detail; the job's `--json` report keeps

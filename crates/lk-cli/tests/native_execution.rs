@@ -5427,7 +5427,18 @@ MERGE
     }
 }
 
-fn assert_daily_period_finalization(with_review: bool) {
+/// What else waits in the vault while a daily run publishes a late period.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Elsewhere {
+    Nothing,
+    /// A review of another page awaits reassessment.
+    ReviewAwaitingReassessment,
+    /// A synthesis whose source's `llm_inputs` cannot be read, which the drain holds.
+    HeldQueueTarget,
+}
+
+fn assert_daily_period_finalization(with_review: bool, elsewhere: Elsewhere) {
+    let pending_elsewhere = elsewhere == Elsewhere::ReviewAwaitingReassessment;
     let fixture = Fixture::with_whole_sections(
         "codex",
         30,
@@ -5440,7 +5451,7 @@ queue = vault / '.lorekeeper/queue'
 lore = os.environ['LORE_BIN']
 while True:
     status = json.loads(subprocess.check_output([lore, 'queue', 'status', '--json']))
-    current = [row for row in status['data']['tasks'] if row['status'] == 'current']
+    current = [row for row in status['data']['tasks'] if row['status'] == 'current' and row['kind'] != 'synthesize-concept']
     if not current:
         break
     row = current[0]
@@ -5530,12 +5541,31 @@ PROCESS"#,
             String::from_utf8_lossy(&output.stderr)
         );
     }
+    if pending_elsewhere {
+        write_review_attention(&fixture, "wiki/documents/reviewed.md", false);
+    }
+    if elsewhere == Elsewhere::HeldQueueTarget {
+        write_synthesis_pair(&fixture, "held", None, 1);
+        let source = vault.join("wiki/documents/held-source.md");
+        let raw = std::fs::read_to_string(&source).unwrap().replace(
+            "title: held source\n",
+            "title: held source\nllm_inputs: invalid\n",
+        );
+        std::fs::write(source, raw).unwrap();
+    }
     std::fs::write(fixture.root().join("resume-period"), "").unwrap();
     let (output, result) = fixture.run("daily");
     let stages = result["stages"].as_array().unwrap();
+    let initial_review_state = if pending_elsewhere {
+        "failed"
+    } else {
+        "completed"
+    };
     let initial_review = stages
         .iter()
-        .position(|stage| stage["name"] == "knowledge reviews" && stage["state"] == "completed")
+        .position(|stage| {
+            stage["name"] == "knowledge reviews" && stage["state"] == initial_review_state
+        })
         .unwrap();
     let period_settled = stages
         .iter()
@@ -5547,32 +5577,58 @@ PROCESS"#,
     if with_review {
         assert_eq!(reviews.len(), 1);
         assert_eq!(reviews[0].changed_evidence, vec![target]);
+    } else if pending_elsewhere {
+        assert_eq!(reviews.len(), 1);
+        assert!(
+            reviews[0]
+                .changed_evidence
+                .iter()
+                .all(|path| path != target)
+        );
     } else {
         assert!(reviews.is_empty());
     }
+    let held = elsewhere == Elsewhere::HeldQueueTarget;
+    if held {
+        let hold = stages
+            .iter()
+            .position(|stage| stage["name"] == "queue dependencies" && stage["state"] == "failed")
+            .expect("the drain holds the unrelated synthesis");
+        assert!(hold < period_settled, "{result}");
+    }
     let queue = fixture.command().args(["queue", "check"]).output().unwrap();
-    assert!(
+    assert_eq!(
         queue.status.success(),
+        !held,
         "{}",
         String::from_utf8_lossy(&queue.stderr)
     );
+    let attention = with_review || elsewhere != Elsewhere::Nothing;
     assert_eq!(
         output.status.success(),
-        !with_review,
+        !attention,
         "Daily must validate reviews after late period publication: {result}"
     );
-    assert_eq!(result["ok"], !with_review);
+    assert_eq!(result["ok"], !attention);
     assert_eq!(result["halted"], false, "{result}");
     let final_stages = &stages[period_settled + 1..];
-    for name in ["graph lint", "queue completion"] {
+    let completion = if held { "failed" } else { "completed" };
+    for (name, state) in [
+        ("graph lint", "completed"),
+        ("queue completion", completion),
+    ] {
         assert!(
             final_stages
                 .iter()
-                .any(|stage| { stage["name"] == name && stage["state"] == "completed" }),
+                .any(|stage| stage["name"] == name && stage["state"] == state),
             "Missing final {name} after period publication: {result}"
         );
     }
-    let expected_review_state = if with_review { "failed" } else { "completed" };
+    let expected_review_state = if with_review || pending_elsewhere {
+        "failed"
+    } else {
+        "completed"
+    };
     assert!(
         final_stages.iter().any(|stage| {
             stage["name"]
@@ -5586,12 +5642,26 @@ PROCESS"#,
 
 #[test]
 fn daily_rechecks_reviews_after_late_period_publication() {
-    assert_daily_period_finalization(true);
+    assert_daily_period_finalization(true, Elsewhere::Nothing);
 }
 
 #[test]
 fn daily_finishes_clean_late_period_publication() {
-    assert_daily_period_finalization(false);
+    assert_daily_period_finalization(false, Elsewhere::Nothing);
+}
+
+/// A review that waits for reassessment is no input of a period, so it keeps the run incomplete
+/// without keeping the period unpublished.
+#[test]
+fn daily_settles_periods_while_an_unrelated_review_awaits_reassessment() {
+    assert_daily_period_finalization(false, Elsewhere::ReviewAwaitingReassessment);
+}
+
+/// A queue target the drain holds keeps the run incomplete, but each period judges its own
+/// inputs, so an unrelated hold leaves the period to settle.
+#[test]
+fn daily_settles_periods_while_the_drain_holds_an_unrelated_target() {
+    assert_daily_period_finalization(false, Elsewhere::HeldQueueTarget);
 }
 
 #[test]

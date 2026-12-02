@@ -7839,11 +7839,19 @@ mod native {
             {
                 return;
             }
+            // Each intent judges its own inputs when it settles, and one whose inputs wait stays
+            // pending with its reason. Work the drain deferred or could not afford is therefore no
+            // reason to leave the other periods unsettled; only a halt, a cancellation or a yield
+            // ends the sweep.
+            let stopped = |runner: &Self| {
+                runner.result.is_halted()
+                    || runner.result.cancelled
+                    || runner.result.yield_reason.is_some()
+            };
             for stage in ["base", "quarter", "annual"] {
-                if self.result.cancelled {
+                if stopped(self) {
                     return;
                 }
-                let before = self.failures();
                 if !self
                     .native(
                         &format!("period resume {stage}"),
@@ -7853,10 +7861,10 @@ mod native {
                 {
                     return;
                 }
-                let drained = self.drain().await;
+                self.drain().await;
                 self.native(&format!("period apply {stage}"), &["queue", "apply"])
                     .await;
-                if !drained || self.failures() != before || self.result.cancelled {
+                if stopped(self) {
                     return;
                 }
                 if !self
@@ -7872,14 +7880,6 @@ mod native {
             self.native("period queue completion", &["queue", "check"])
                 .await;
             self.native("period navigation", &["wiki", "refresh"]).await;
-        }
-
-        fn failures(&self) -> usize {
-            self.result
-                .stages
-                .iter()
-                .filter(|stage| matches!(stage.state, StageState::Failed | StageState::Cancelled))
-                .count()
         }
 
         fn inspect_audit_coverage(&mut self) -> miette::Result<lk_graph::audit::AuditCoverage> {
@@ -9040,6 +9040,9 @@ mod native {
             }
         }
 
+        /// Records review health and answers whether the run may go on to its independent work.
+        /// A review that needs reassessment keeps completion nonzero, but no period, queue task
+        /// or audit reads it, so only a halt or a yield stops what follows.
         fn check_reviews(&mut self) -> bool {
             if self.result.yield_reason.is_some() {
                 return false;
@@ -9057,10 +9060,11 @@ mod native {
                 self.deferred(
                     "knowledge reviews",
                     format!("{pending} reviews require reassessment; inspect `lore wiki reviews`"),
-                )
+                );
             } else {
-                self.record("knowledge reviews", StageState::Completed, None)
+                self.record("knowledge reviews", StageState::Completed, None);
             }
+            true
         }
 
         async fn knowledge(&mut self) {
