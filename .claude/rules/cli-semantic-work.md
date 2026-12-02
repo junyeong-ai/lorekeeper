@@ -9,8 +9,12 @@ paths:
 - `commands/work.rs` binds retained input and audit dependencies to resumable derived
   work. Oversized requests use a fresh configured agent per inspection/reduction and a
   bounded finalizer. Unplanned whole-input summarize/refine/themes use one tool-free
-  section request, including scoped reviews and generation rules; other small requests
-  retain ordinary batching.
+  section request, including scoped reviews and generation rules, when that complete
+  request fits `max_input_bytes` (`section::whole_request_bytes`); one that does not plans
+  its Work and is answered through the bounded route, as an oversized extraction is, when
+  that route's finalizer floor fits. Neither fitting defers such a single-part section
+  without saving a plan, so its whole route serves it again once that fits. Other small requests retain
+  ordinary batching.
 - Bounded section finalizers use the same structured tool-result host as extraction
   and synthesis for necessary targeted source/review reads. Keep inspection workers
   and whole-input section calls tool-free. `source_read` only exposes this exact
@@ -45,7 +49,8 @@ paths:
   frontier request, each built as its route builds it, roster disclosure included, around the
   smallest completion that route carries (`Work::completion_floors`: the route's own transport
   around one observation without content, every field it sends present;
-  `native::bounded_floor`), and is deferred
+  `native::bounded_floor`, and for a section `work::section_floor`, whose root request carries
+  its scoped reviews and refined events), and is deferred
   before any inspection or reduction when that reaches its bound. An audit subject only its
   Work's bounded route can assess measures its smallest assessment request the same way
   (`audit::floor`; cli-native-runs.md). A sealed result, a fitting whole-input request or a prepared

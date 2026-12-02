@@ -2336,7 +2336,7 @@ fn bounded_telemetry_preserves_cancelled_attempt_and_unfinished_work() {
 fn bounded_queue_shares_each_runs_budget_across_independent_documents() {
     let fixture = Fixture::new("codex", 30, RECORD_BOUNDED_AUDIT);
     let config = std::fs::read_to_string(&fixture.config).unwrap().replace("concept_policy: supported-new", "concept_policy: disabled")
-        .replace("  default_profile: primary\n", "  default_profile: primary\n  work: {max_input_bytes: 8192, max_result_bytes: 1024, max_calls: 1}\n");
+        .replace("  default_profile: primary\n", "  default_profile: primary\n  work: {max_input_bytes: 16384, max_result_bytes: 1024, max_calls: 1}\n");
     std::fs::write(&fixture.config, config).unwrap();
     for name in ["a-large", "b-large"] {
         std::fs::write(
@@ -2919,7 +2919,7 @@ fn short_documents_finish_between_resumed_parts_of_a_large_document() {
 fn native_queue_resumes_an_explicit_single_part_work_plan() {
     let fixture = Fixture::new("codex", 30, RECORD_BOUNDED_AUDIT);
     let config = std::fs::read_to_string(&fixture.config).unwrap().replace("concept_policy: supported-new", "concept_policy: disabled")
-        .replace("  default_profile: primary\n", "  default_profile: primary\n  work: {max_input_bytes: 8192, max_result_bytes: 1024, max_calls: 1}\n");
+        .replace("  default_profile: primary\n", "  default_profile: primary\n  work: {max_input_bytes: 16384, max_result_bytes: 1024, max_calls: 1}\n");
     std::fs::write(&fixture.config, config).unwrap();
     fixture.ingest();
     let status = fixture
@@ -6617,7 +6617,7 @@ fn queue_window_fixture(entries: usize, large: bool) -> Fixture {
     );
     let config = std::fs::read_to_string(&fixture.config).unwrap()
         .replace("concept_policy: supported-new", "concept_policy: disabled")
-        .replace("  default_profile: primary\n", &format!("  default_profile: primary\n  work: {{max_input_bytes: {}, max_result_bytes: 1024, max_calls: 1}}\n", if large { 8192 } else { 262144 }));
+        .replace("  default_profile: primary\n", &format!("  default_profile: primary\n  work: {{max_input_bytes: {}, max_result_bytes: 1024, max_calls: 1}}\n", if large { 16384 } else { 262144 }));
     std::fs::write(&fixture.config, config).unwrap();
     for index in 0..entries {
         let name = format!("source-{index:03}");

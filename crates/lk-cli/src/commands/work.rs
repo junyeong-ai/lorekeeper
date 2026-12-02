@@ -2688,42 +2688,60 @@ fn prepare_task_in_session(
         {
             if super::execution::finalization::supports(task.kind) {
                 work.whole_input_bytes(&prepared.resources)?;
-                return Ok(TaskWork::WholeInput {
-                    native: None,
-                    individual: false,
-                }
-                .into());
-            }
-            let owner = lk_vault::resolve_page_owner(root, Path::new(&task.target.vault_path))
-                .into_diagnostic()?;
-            let input = match native::selected_task(config, task, &prepared, &work, &owner) {
-                Ok(input) => input,
-                Err(error) if error.downcast_ref::<generation::ResultCapacity>().is_some() => {
-                    return Ok(TaskWork::Admission {
-                        reason: error.to_string(),
+                let whole =
+                    section::whole_request_bytes(root, config, config_revision, task, read)?;
+                if whole <= work.max_input_bytes {
+                    return Ok(TaskWork::WholeInput {
+                        native: None,
+                        individual: false,
                     }
                     .into());
                 }
-                Err(error) => return Err(error),
-            };
-            let individual = match generation::admission(root, config, &input)? {
-                generation::Admission::Batch => false,
-                generation::Admission::Single => true,
-                generation::Admission::Deferred(reason) => {
-                    return Ok(TaskWork::Admission { reason }.into());
+                // Only a bounded route that fits earns a plan: a plan outlives the scoped reviews
+                // and limits it was judged under, so one saved for a section neither route can
+                // answer would keep the section from its whole route once that fits again.
+                let floor = section_floor(root, config, config_revision, task, &work, &prepared)?;
+                if floor >= work.max_input_bytes {
+                    return Ok(TaskWork::Admission {
+                        reason: format!(
+                            "complete section request needs {whole} bytes and the smallest bounded finalizer request {floor} bytes, at or above max_input_bytes {}; no call is spent on it",
+                            work.max_input_bytes
+                        ),
+                    }
+                    .into());
                 }
-            };
-            let request = native::selected_request(config, std::slice::from_ref(&input))?;
-            let bytes = serde_json::to_vec(&request).into_diagnostic()?.len();
-            if bytes <= work.max_input_bytes
-                && native::selected_characters(std::slice::from_ref(&input))?
-                    <= lk_core::semantic::INSPECTION_CHARACTERS.get()
-            {
-                return Ok(TaskWork::WholeInput {
-                    native: Some(Box::new(input)),
-                    individual,
+            } else {
+                let owner = lk_vault::resolve_page_owner(root, Path::new(&task.target.vault_path))
+                    .into_diagnostic()?;
+                let input = match native::selected_task(config, task, &prepared, &work, &owner) {
+                    Ok(input) => input,
+                    Err(error) if error.downcast_ref::<generation::ResultCapacity>().is_some() => {
+                        return Ok(TaskWork::Admission {
+                            reason: error.to_string(),
+                        }
+                        .into());
+                    }
+                    Err(error) => return Err(error),
+                };
+                let individual = match generation::admission(root, config, &input)? {
+                    generation::Admission::Batch => false,
+                    generation::Admission::Single => true,
+                    generation::Admission::Deferred(reason) => {
+                        return Ok(TaskWork::Admission { reason }.into());
+                    }
+                };
+                let request = native::selected_request(config, std::slice::from_ref(&input))?;
+                let bytes = serde_json::to_vec(&request).into_diagnostic()?.len();
+                if bytes <= work.max_input_bytes
+                    && native::selected_characters(std::slice::from_ref(&input))?
+                        <= lk_core::semantic::INSPECTION_CHARACTERS.get()
+                {
+                    return Ok(TaskWork::WholeInput {
+                        native: Some(Box::new(input)),
+                        individual,
+                    }
+                    .into());
                 }
-                .into());
             }
         }
     }
@@ -2856,7 +2874,9 @@ fn prepare_task_in_session(
                 }
             }
         }
-        if let Some(reason) = bounded_floor_reason(config, task, &work, &prepared)? {
+        if let Some(reason) =
+            bounded_floor_reason(root, config, config_revision, task, &work, &prepared)?
+        {
             preparation.work = TaskWork::Admission { reason };
             return Ok(preparation);
         }
@@ -4210,18 +4230,32 @@ pub(super) fn finalizer_floor_reason(
 /// input bound, or its result envelope alone exceeds the result bound.
 #[cfg(unix)]
 fn bounded_floor_reason(
+    root: &Path,
     config: &lk_core::config::Config,
+    config_revision: &str,
     task: &lk_queue::QueueTask,
     work: &Work,
     prepared: &Prepared,
 ) -> miette::Result<Option<String>> {
-    let floor = match native::bounded_floor(
-        config,
-        task,
-        work,
-        &generation::Owners::build(config, prepared)?,
-        prepared.roster.as_ref(),
-    ) {
+    let floor = if super::execution::finalization::supports(task.kind) {
+        Ok(Some(section_floor(
+            root,
+            config,
+            config_revision,
+            task,
+            work,
+            prepared,
+        )?))
+    } else {
+        native::bounded_floor(
+            config,
+            task,
+            work,
+            &generation::Owners::build(config, prepared)?,
+            prepared.roster.as_ref(),
+        )
+    };
+    let floor = match floor {
         Ok(Some(floor)) => floor,
         Ok(None) => return Ok(None),
         // No finalizer request of this Work can reserve its result envelope either.
@@ -4305,6 +4339,97 @@ pub(super) fn prepare_finalization(
     prepare_finalization_from_capture(&root, config, config_revision, &work, &prepared)
 }
 
+/// A bounded section finalizer's request around `completed`, with the section capture its
+/// scoped reviews come from and the result it binds.
+#[cfg(unix)]
+fn section_finalization_request(
+    root: &Path,
+    config: &lk_core::config::Config,
+    config_revision: &str,
+    task: &lk_queue::QueueTask,
+    work: &Work,
+    prepared: &Prepared,
+    completed: &Value,
+) -> miette::Result<(Prepared, lk_queue::SectionResult, Value)> {
+    let Subject::Queue {
+        task_id,
+        cache_hash,
+        target_revision,
+        ..
+    } = &prepared.subject
+    else {
+        return Err(miette::miette!(
+            "a section finalizer requires a queue subject"
+        ));
+    };
+    let scope = resources::section_task_controlled(root, config, task_id, prepared.read_control())?;
+    let result = lk_queue::SectionResult {
+        context_revision: Some(scope.revision(config_revision)?),
+        task_id: task_id.clone(),
+        cache_hash: cache_hash.clone(),
+        target_revision: target_revision.clone(),
+        body: String::new(),
+    };
+    let envelope_bytes = serde_json::to_vec(&result).into_diagnostic()?.len();
+    let response_bytes = super::execution::finalization::empty_response_bytes();
+    let max_response_bytes = work
+        .plan
+        .max_result_bytes
+        .checked_sub(envelope_bytes)
+        .and_then(|limit| limit.checked_add(response_bytes))
+        .ok_or_else(|| miette::miette!("section result identity exceeds max_result_bytes"))?;
+    let events = (task.kind == lk_queue::TaskKind::RefineEvents)
+        .then(|| refinement_events(root, prepared, task))
+        .transpose()?;
+    let review_resources = scope
+        .resources
+        .iter()
+        .filter(|resource| {
+            !prepared
+                .resources
+                .iter()
+                .any(|original| original == *resource)
+        })
+        .collect::<Vec<_>>();
+    let review_context = json!({
+        "context_revision":result.context_revision,
+        "dependencies":scope.context["purpose"]["review_dependencies"],
+        "resources":review_resources,
+    });
+    let mut request = super::execution::finalization::request(
+        completed,
+        events,
+        max_response_bytes,
+        review_context,
+    )?;
+    request["source_read"] = json!(source::descriptor(work)?);
+    Ok((scope, result, request))
+}
+
+/// The smallest bounded finalizer request a section's Work can send: its scoped reviews, refined
+/// events and instructions around a root observation without content.
+#[cfg(unix)]
+fn section_floor(
+    root: &Path,
+    config: &lk_core::config::Config,
+    config_revision: &str,
+    task: &lk_queue::QueueTask,
+    work: &Work,
+    prepared: &Prepared,
+) -> miette::Result<usize> {
+    let [completion, _] = work.completion_floors()?;
+    let (_, _, request) = section_finalization_request(
+        root,
+        config,
+        config_revision,
+        task,
+        work,
+        prepared,
+        &completion,
+    )?;
+    Ok(serde_json::to_vec(&request).into_diagnostic()?.len())
+}
+
 #[cfg(unix)]
 fn prepare_finalization_from_capture(
     root: &Path,
@@ -4325,13 +4450,7 @@ fn prepare_finalization_from_capture(
             });
         }
     };
-    let Subject::Queue {
-        task_id,
-        cache_hash,
-        target_revision,
-        ..
-    } = &prepared.subject
-    else {
+    let Subject::Queue { task_id, .. } = &prepared.subject else {
         let request = audit::request(work, prepared, &completed)?;
         let request_bytes = serde_json::to_vec(&request).into_diagnostic()?.len();
         if request_bytes > work.max_input_bytes {
@@ -4405,47 +4524,15 @@ fn prepare_finalization_from_capture(
             },
         )));
     }
-    let scope = resources::section_task_controlled(root, config, task_id, prepared.read_control())?;
-    let result = lk_queue::SectionResult {
-        context_revision: Some(scope.revision(config_revision)?),
-        task_id: task_id.clone(),
-        cache_hash: cache_hash.clone(),
-        target_revision: target_revision.clone(),
-        body: String::new(),
-    };
-    let envelope_bytes = serde_json::to_vec(&result).into_diagnostic()?.len();
-    let response_bytes = super::execution::finalization::empty_response_bytes();
-    let max_response_bytes = work
-        .plan
-        .max_result_bytes
-        .checked_sub(envelope_bytes)
-        .and_then(|limit| limit.checked_add(response_bytes))
-        .ok_or_else(|| miette::miette!("section result identity exceeds max_result_bytes"))?;
-    let events = (task.kind == lk_queue::TaskKind::RefineEvents)
-        .then(|| refinement_events(root, prepared, &task))
-        .transpose()?;
-    let review_resources = scope
-        .resources
-        .iter()
-        .filter(|resource| {
-            !prepared
-                .resources
-                .iter()
-                .any(|original| original == *resource)
-        })
-        .collect::<Vec<_>>();
-    let review_context = json!({
-        "context_revision":result.context_revision,
-        "dependencies":scope.context["purpose"]["review_dependencies"],
-        "resources":review_resources,
-    });
-    let mut request = super::execution::finalization::request(
+    let (scope, result, request) = section_finalization_request(
+        root,
+        config,
+        config_revision,
+        &task,
+        work,
+        prepared,
         &completed,
-        events,
-        max_response_bytes,
-        review_context,
     )?;
-    request["source_read"] = json!(source::descriptor(work)?);
     let request_bytes = serde_json::to_vec(&request).into_diagnostic()?.len();
     let max_input_bytes = config
         .execution

@@ -948,7 +948,7 @@ fn whole_section_action_retention_preserves_pending_and_removes_unreferenced_rec
 }
 
 #[test]
-fn whole_section_capacity_defers_complete_review_scope_without_blocking_independent_work() {
+fn a_section_no_route_can_answer_defers_before_any_call_without_blocking_independent_work() {
     let fixture = Fixture::new("codex", 32768);
     let (blocked, _) = fixture.add_with_plan("a", TaskKind::Summarize, false);
     let (independent, _) = fixture.add_with_plan("b", TaskKind::Summarize, false);
@@ -970,7 +970,10 @@ fn whole_section_capacity_defers_complete_review_scope_without_blocking_independ
         "capacity remains incomplete: {report}"
     );
     assert_eq!(report["semantic_calls"], 1, "{report}");
-    assert!(!fixture.root().join("vault/.lorekeeper/work").exists());
+    assert!(
+        !fixture.root().join("vault/.lorekeeper/work").exists(),
+        "a section neither route can answer saves no Work"
+    );
     assert_eq!(
         std::fs::read(
             fixture
@@ -993,13 +996,16 @@ fn whole_section_capacity_defers_complete_review_scope_without_blocking_independ
         );
     }
     assert!(
-        report["stages"]
+        report["queue_deferred"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|stage| stage["detail"]
-                .as_str()
-                .is_some_and(|detail| detail.contains("above max_input_bytes"))),
+            .any(|deferred| {
+                deferred["target"] == blocked.target.vault_path.as_str()
+                    && deferred["reasons"][0]
+                        .as_str()
+                        .is_some_and(|reason| reason.contains("smallest bounded finalizer request"))
+            }),
         "{report}"
     );
 }
@@ -1385,25 +1391,18 @@ fn changed_event_order_is_rejected_before_sealing() {
 }
 
 #[test]
-fn near_limit_saved_work_is_retained_without_spending_a_finalizer_call() {
+fn a_section_whose_finalizer_cannot_fit_spends_no_call() {
     let fixture = Fixture::new("codex", 4096);
     let (_, plan) = fixture.add("source", TaskKind::Summarize);
     let (output, report) = fixture.run();
     assert!(!output.status.success(), "{report}");
-    assert_eq!(report["semantic_calls"], 1);
-    assert_eq!(fixture.calls().len(), 1);
+    assert_eq!(report["semantic_calls"], 0, "{report}");
+    assert!(fixture.calls().is_empty());
     assert!(
-        report["stages"].as_array().unwrap().iter().any(|stage| {
-            stage["name"] == "bounded section capacity"
-                && stage["state"] == "skipped"
-                && stage["detail"]
-                    .as_str()
-                    .is_some_and(|detail| detail.contains("above max_input_bytes"))
-        }),
+        report["queue_deferred"][0]["reasons"][0]
+            .as_str()
+            .is_some_and(|reason| reason.contains("smallest finalizer request")),
         "{report}"
-    );
-    assert!(
-        fixture.json(&["work", "result", plan["work_id"].as_str().unwrap()])["output"].is_object()
     );
     assert!(fixture.work_path(&plan, "plan.json").exists());
     assert!(!fixture.work_path(&plan, "seal.json").exists());

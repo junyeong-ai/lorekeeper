@@ -242,6 +242,13 @@ index instead. A stale Work must be replanned and reread.
 
 ## Native section finalization
 
+A summary, event refinement or theme section whose complete whole-input request exceeds
+`max_input_bytes` is planned as bounded Work when its smallest bounded finalizer request
+fits, and is answered from observations like any bounded section. When neither route fits,
+the run holds the section without a call and reports both sizes; a section whose source
+fits one inspection part saves no plan, so its whole route answers it again once that
+fits. A larger `max_input_bytes`, or smaller scoped reviews, lets a later run answer it.
+
 For bounded summaries, event refinement and theme extraction, Rust sends the completed
 observations, the shared generation rules, any event roster and fresh scoped reviews to
 a host that returns only `{status: complete, body, reason: null}` or `{status:

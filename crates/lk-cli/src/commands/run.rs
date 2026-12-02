@@ -5120,7 +5120,7 @@ mod native {
                 }) => {
                     self.record_work_step(metrics);
                     return WorkStep::Deferred(format!(
-                        "complete section request needs {request_bytes} bytes, above max_input_bytes {max_input_bytes}; retained for explicit capacity adjustment"
+                        "complete section request needs {request_bytes} bytes, above max_input_bytes {max_input_bytes}; the next plan routes it to bounded Work when that route fits"
                     ));
                 }
                 Err(error) if is_work_input_changed(&error) => {
@@ -7128,7 +7128,7 @@ mod native {
                                     max_input_bytes,
                                 } => {
                                     keys.remove(target);
-                                    deferred.insert(target.clone(), vec![format!("complete section request needs {request_bytes} bytes, above max_input_bytes {max_input_bytes}; retained for explicit capacity adjustment")]);
+                                    deferred.insert(target.clone(), vec![format!("complete section request needs {request_bytes} bytes, above max_input_bytes {max_input_bytes}; the next plan routes it to bounded Work when that route fits")]);
                                 }
                             }
                         }

@@ -92,37 +92,12 @@ pub(in crate::commands) fn prepare_controlled(
         )));
     }
     let prepared = super::resources::section_task_controlled(root, config, task_id, read)?;
-    let result = lk_queue::SectionResult {
-        task_id: task.task_id.clone(),
-        cache_hash: task.cache_hash.clone(),
-        target_revision: match &prepared.subject {
-            Subject::Queue {
-                target_revision, ..
-            } => target_revision.clone(),
-            _ => unreachable!("queue task"),
-        },
-        context_revision: Some(prepared.revision(config_revision)?),
-        body: String::new(),
-    };
-    let bounds = super::limits(config)?;
-    let envelope = serde_json::to_vec(&result).into_diagnostic()?.len();
-    let max_response_bytes = bounds
-        .max_result_bytes
-        .checked_sub(envelope)
-        .and_then(|limit| {
-            limit.checked_add(crate::commands::execution::finalization::empty_response_bytes())
-        })
-        .ok_or_else(|| miette::miette!("section result identity exceeds max_result_bytes"))?;
-    let events = (task.kind == lk_queue::TaskKind::RefineEvents)
-        .then(|| super::refinement_events(root, &prepared, &task))
-        .transpose()?;
-    let input = json!({"context":{"subject":prepared.subject,"purpose":prepared.context["purpose"]},
-        "context_revision":prepared.revision(config_revision)?,"resources":prepared.resources});
-    let request = crate::commands::execution::finalization::whole_request(
-        &input,
-        events,
+    let WholeRequest {
+        result,
+        request,
         max_response_bytes,
-    )?;
+    } = whole_request(root, config, config_revision, &task, &prepared)?;
+    let bounds = super::limits(config)?;
     let request_bytes = serde_json::to_vec(&request).into_diagnostic()?.len();
     if request_bytes > bounds.max_input_bytes {
         return Ok(Preparation::Capacity {
@@ -161,6 +136,72 @@ pub(in crate::commands) fn prepare_controlled(
         result,
         binding,
     })))
+}
+
+struct WholeRequest {
+    result: lk_queue::SectionResult,
+    request: Value,
+    max_response_bytes: usize,
+}
+
+/// The whole-input request answering `task` from its section capture `prepared`.
+fn whole_request(
+    root: &Path,
+    config: &lk_core::config::Config,
+    config_revision: &str,
+    task: &lk_queue::QueueTask,
+    prepared: &Prepared,
+) -> miette::Result<WholeRequest> {
+    let result = lk_queue::SectionResult {
+        task_id: task.task_id.clone(),
+        cache_hash: task.cache_hash.clone(),
+        target_revision: match &prepared.subject {
+            Subject::Queue {
+                target_revision, ..
+            } => target_revision.clone(),
+            _ => unreachable!("queue task"),
+        },
+        context_revision: Some(prepared.revision(config_revision)?),
+        body: String::new(),
+    };
+    let envelope = serde_json::to_vec(&result).into_diagnostic()?.len();
+    let max_response_bytes = super::limits(config)?
+        .max_result_bytes
+        .checked_sub(envelope)
+        .and_then(|limit| {
+            limit.checked_add(crate::commands::execution::finalization::empty_response_bytes())
+        })
+        .ok_or_else(|| miette::miette!("section result identity exceeds max_result_bytes"))?;
+    let events = (task.kind == lk_queue::TaskKind::RefineEvents)
+        .then(|| super::refinement_events(root, prepared, task))
+        .transpose()?;
+    let input = json!({"context":{"subject":prepared.subject,"purpose":prepared.context["purpose"]},
+        "context_revision":prepared.revision(config_revision)?,"resources":prepared.resources});
+    let request = crate::commands::execution::finalization::whole_request(
+        &input,
+        events,
+        max_response_bytes,
+    )?;
+    Ok(WholeRequest {
+        result,
+        request,
+        max_response_bytes,
+    })
+}
+
+/// The bytes of `task`'s complete whole-input request. A section whose request does not fit
+/// `max_input_bytes` is answered through its bounded Work, as an oversized extraction is.
+pub(in crate::commands) fn whole_request_bytes(
+    root: &Path,
+    config: &lk_core::config::Config,
+    config_revision: &str,
+    task: &lk_queue::QueueTask,
+    read: &lk_vault::ReadControl,
+) -> miette::Result<usize> {
+    let prepared = super::resources::section_task_controlled(root, config, &task.task_id, read)?;
+    let WholeRequest { request, .. } =
+        whole_request(root, config, config_revision, task, &prepared)?;
+    Ok(serde_json::to_vec(&request).into_diagnostic()?.len())
 }
 
 /// `section` as it prepares now, or none once its request changed. Inputs that no longer prepare a
@@ -329,6 +370,85 @@ mod tests {
             assert_staged_review_scope(bounded, false);
         }
         assert_staged_review_scope(true, true);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_section_whose_whole_request_exceeds_its_bound_is_answered_through_bounded_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let config_path = root.join("config.yaml");
+        let load = |max_input_bytes: usize| {
+            std::fs::write(&config_path, format!(
+                "vault: {{root: ., locale: en}}\nidentity: {{name: Test, email: test@example.com}}\nsources:\n  notes: {{type: manual, params: {{inbox_dir: inbox}}}}\nexecution:\n  work: {{max_input_bytes: {max_input_bytes}, max_result_bytes: 1024}}\n")).unwrap();
+            lk_core::config::Config::load_with_revision(&config_path).unwrap()
+        };
+        let queue = root.join(".lorekeeper/queue");
+        std::fs::create_dir_all(&queue).unwrap();
+        std::fs::create_dir_all(root.join("wiki/documents")).unwrap();
+        let target = "wiki/documents/source.md";
+        let task = lk_queue::QueueLlmClient::new(queue.clone()).build_task(
+            "fixture",
+            lk_queue::TaskKind::Summarize,
+            serde_json::from_value::<lk_queue::SummarizeRequest>(json!({"text":"A proposed decision, not a verified deployment.\n".repeat(150),"max_sentences":3,
+                "locale":"en","source_type":"manual","target":{"vault_path":target,"anchor":"## Summary","kind":"document-summary"}})).unwrap(),
+        );
+        std::fs::write(root.join(target), format!("---\ntype: document\ntitle: Source\nllm_inputs:\n  summary: {}\n---\n# Source\n\n## Summary\n\n## Content\n{}",task.cache_hash, "A proposed decision, not a verified deployment.\n".repeat(150))).unwrap();
+        lk_queue::write_tasks_atomic(&queue.join("tasks.jsonl"), std::slice::from_ref(&task))
+            .unwrap();
+        let (config, revision) = load(1 << 20);
+        let Preparation::Ready(section) =
+            prepare(&root, &config, &revision, &task.task_id).unwrap()
+        else {
+            panic!("ready section");
+        };
+        let whole = serde_json::to_vec(&section.request).unwrap().len();
+        let route = |max_input_bytes| {
+            let (config, revision) = load(max_input_bytes);
+            let session = lk_vault::MutationSession::acquire(&root).unwrap();
+            super::super::prepare_task(&session, &config, &revision, &task.task_id)
+                .unwrap()
+                .work
+        };
+        assert!(matches!(
+            route(whole),
+            super::super::TaskWork::WholeInput { .. }
+        ));
+        assert!(
+            matches!(route(whole - 1), super::super::TaskWork::Partitioned { .. }),
+            "a whole request one byte over its bound plans the section's Work"
+        );
+        assert!(
+            matches!(route(whole - 1), super::super::TaskWork::Partitioned { .. }),
+            "a planned section resumes its Work"
+        );
+        let (config, revision) = load(whole - 1);
+        assert!(prepare(&root, &config, &revision, &task.task_id).is_err());
+
+        let plans = || {
+            walkdir::WalkDir::new(root.join(".lorekeeper/work"))
+                .into_iter()
+                .map(Result::unwrap)
+                .filter(|entry| entry.file_name() == "plan.json")
+                .count()
+        };
+        let saved = plans();
+        let review = root.join("wiki/explorations/large-review.md");
+        std::fs::create_dir_all(review.parent().unwrap()).unwrap();
+        std::fs::write(&review, format!(
+            "---\ntype: exploration\ntitle: Large review\nreview:\n  status: unresolved\n  subjects: [{target}]\n---\n# Large review\n{}\n",
+            "Scoped review evidence. ".repeat(2000)
+        )).unwrap();
+        assert!(
+            matches!(route(whole), super::super::TaskWork::Admission { .. }),
+            "a section neither route can answer is held"
+        );
+        assert_eq!(plans(), saved, "and saves no plan");
+        std::fs::remove_file(&review).unwrap();
+        assert!(
+            matches!(route(whole), super::super::TaskWork::WholeInput { .. }),
+            "so its whole route answers it once that fits again"
+        );
     }
 
     #[cfg(unix)]
