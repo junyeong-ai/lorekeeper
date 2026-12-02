@@ -3176,6 +3176,43 @@ fn blocked_synthesis_reports_dependencies_without_planning_or_launching_a_host()
 }
 
 #[test]
+fn a_task_awaiting_repair_is_reported_held_whether_or_not_work_remains() {
+    let fixture = Fixture::new("codex", 30, "exit 0");
+    let queue = fixture.root().join("vault/.lorekeeper/queue");
+    std::fs::create_dir_all(&queue).unwrap();
+    let held = serde_json::json!({
+        "task_id": "held", "kind": "summarize", "created_at": "2026-10-19T00:00:00Z",
+        "cache_hash": "invalid", "input": {},
+        "target": {"vault_path": "wiki/documents/held.md", "kind": "document-summary", "anchor": "## Summary"}
+    });
+    std::fs::write(queue.join("held.jsonl"), format!("{held}\n")).unwrap();
+    let is_held = |entry: &serde_json::Value| {
+        entry["target"] == "wiki/documents/held.md"
+            && entry["reasons"][0].as_str().is_some_and(|reason| {
+                reason.contains("task held is invalid-request")
+                    && reason.contains("queue line or capture")
+            })
+    };
+    let (output, alone) = fixture.run("process");
+    assert!(!output.status.success(), "{alone}");
+    assert_eq!(alone["semantic_calls"], 0, "{alone}");
+    assert_eq!(alone["queue_deferred_count"], 1, "{alone}");
+    assert!(is_held(&alone["queue_deferred"][0]), "{alone}");
+
+    write_synthesis_pair(&fixture, "blocked", Some("pending"), 400);
+    let (output, beside) = fixture.run("process");
+    assert!(!output.status.success(), "{beside}");
+    assert_eq!(beside["semantic_calls"], 0, "{beside}");
+    assert_eq!(beside["queue_deferred_count"], 2, "{beside}");
+    let deferred = beside["queue_deferred"].as_array().unwrap();
+    assert_eq!(
+        deferred[0]["target"], "wiki/concepts/blocked.md",
+        "{beside}"
+    );
+    assert!(is_held(&deferred[1]), "{beside}");
+}
+
+#[test]
 fn native_queue_checks_synthesis_readiness_only_inside_the_fair_preparation_window() {
     let engine = "codex";
     let fixture = Fixture::new(engine, 30, "exit 0");

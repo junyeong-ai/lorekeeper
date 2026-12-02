@@ -84,11 +84,13 @@ attempts, not distinct tasks. These counters do not enumerate writes an interact
 child CLI performed; use the exact native receipt or a guarded task-identity comparison
 when complete publication accounting is needed.
 
-`queue_deferred` lists the targets the run's latest successful queue plan held, each with
-the reasons planning gave, up to 100; `queue_deferred_count` counts them all, a failed
+`queue_deferred` lists the targets the run's latest queue reading held, each with every
+reason given for it, up to 100: those its plan deferred, and those whose pending task awaits
+a repair (`task … is unreadable` or `… is invalid-request`, naming the task), which a drain
+reports from its own queue reading until a plan reads the queue again. `queue_deferred_count` counts them all, a failed
 planning attempt leaves both as they were, and the `queue dependencies` stage names only
-the first. A held target waits for the source
-publication or the explicit action its reasons name.
+the first target the plan deferred. A held target waits for the source publication, the
+explicit action or the repair its reasons name.
 
 A recorded review is not a redone synthesis. `audit` lists each assessment this run recorded
 with its `disposition`, `applied_syntheses` counts the syntheses it published, and

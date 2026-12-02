@@ -712,6 +712,8 @@ mod native {
     struct QueuePlan {
         jobs: std::collections::BTreeMap<String, QueueDispatch>,
         deferred: std::collections::BTreeMap<String, Vec<String>>,
+        /// Pending tasks selection passed over because each awaits a repair.
+        held: Vec<crate::commands::queue::HeldTask>,
         keys: std::collections::BTreeSet<String>,
         needs_application: bool,
     }
@@ -972,8 +974,9 @@ mod native {
         #[serde(flatten)]
         work_telemetry: WorkTelemetry,
         queue_planning: QueuePlanningMetrics,
-        /// The targets the latest successful queue plan held, up to
-        /// `audit::MAX_DEFERRED_DETAILS`; `queue_deferred_count` counts them all.
+        /// The targets the latest queue reading held, up to `audit::MAX_DEFERRED_DETAILS`:
+        /// those its plan deferred and those whose pending task awaits a repair.
+        /// `queue_deferred_count` counts them all.
         queue_deferred: Vec<DeferredQueueTarget>,
         queue_deferred_count: usize,
         mutation_access: MutationAccessMetrics,
@@ -6831,7 +6834,10 @@ mod native {
                 self.supervisor.read_control(),
             )?;
             self.result.recovered_section_proposals += recovered;
-            let mut tasks = crate::commands::queue::current_tasks_controlled(
+            let crate::commands::queue::CurrentTasks {
+                current: mut tasks,
+                held,
+            } = crate::commands::queue::current_tasks_controlled(
                 session.root(),
                 self.supervisor.read_control(),
             )?;
@@ -6899,6 +6905,7 @@ mod native {
                 return Ok(QueuePlan {
                     jobs,
                     deferred,
+                    held,
                     keys,
                     needs_application,
                 });
@@ -7252,6 +7259,7 @@ mod native {
             Ok(QueuePlan {
                 jobs,
                 deferred,
+                held,
                 keys,
                 needs_application,
             })
@@ -7357,16 +7365,7 @@ mod native {
                     Err(_) if self.result.is_halted() || self.result.cancelled => return false,
                     Err(error) => return self.failure("queue planning", error),
                 };
-                self.result.queue_deferred_count = plan.deferred.len();
-                self.result.queue_deferred = plan
-                    .deferred
-                    .iter()
-                    .take(super::super::audit::MAX_DEFERRED_DETAILS)
-                    .map(|(target, reasons)| DeferredQueueTarget {
-                        target: target.clone(),
-                        reasons: reasons.clone(),
-                    })
-                    .collect();
+                self.report_queue_deferrals(&plan.deferred, &plan.held);
                 if plan.needs_application {
                     if !self.apply_queue("changed rejected-result validation").await {
                         return false;
@@ -7686,6 +7685,28 @@ mod native {
             }
         }
 
+        /// Reports what the latest queue reading kept back: each target its plan deferred and
+        /// each whose pending task awaits a repair, with every reason given for it.
+        fn report_queue_deferrals(
+            &mut self,
+            deferred: &std::collections::BTreeMap<String, Vec<String>>,
+            held: &[crate::commands::queue::HeldTask],
+        ) {
+            let mut targets = deferred.clone();
+            for task in held {
+                targets
+                    .entry(task.target().to_owned())
+                    .or_default()
+                    .push(task.reason());
+            }
+            self.result.queue_deferred_count = targets.len();
+            self.result.queue_deferred = targets
+                .into_iter()
+                .take(super::super::audit::MAX_DEFERRED_DETAILS)
+                .map(|(target, reasons)| DeferredQueueTarget { target, reasons })
+                .collect();
+        }
+
         async fn drain(&mut self) -> bool {
             if self.result.is_halted() || self.result.cancelled {
                 return false;
@@ -7697,6 +7718,8 @@ mod native {
                 Ok(state) => state,
                 Err(error) => return self.failure("queue inspection", error),
             };
+            // What a reading holds stands until a later reading or plan reads the queue again.
+            self.report_queue_deferrals(&std::collections::BTreeMap::new(), &state.held);
             let state = if !state.staged_results.is_empty() || state.pending_mutation {
                 if !self
                     .native("pending queue apply", &["queue", "apply"])
@@ -7704,13 +7727,15 @@ mod native {
                 {
                     return false;
                 }
-                match crate::commands::queue::check::inspect_controlled(
+                let state = match crate::commands::queue::check::inspect_controlled(
                     &self.root,
                     self.supervisor.read_control(),
                 ) {
                     Ok(state) => state,
                     Err(error) => return self.failure("queue inspection", error),
-                }
+                };
+                self.report_queue_deferrals(&std::collections::BTreeMap::new(), &state.held);
+                state
             } else {
                 state
             };

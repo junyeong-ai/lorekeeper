@@ -420,6 +420,7 @@ mod tests {
             unparseable_lines: 0,
             staged_results: Vec::new(),
             pending_mutation: false,
+            held: Vec::new(),
         }
     }
 
@@ -456,6 +457,7 @@ mod tests {
             unparseable_lines: 3,
             staged_results: vec!["result.json".to_string()],
             pending_mutation: true,
+            held: Vec::new(),
         };
         assert_eq!(
             queue_row(&queue),

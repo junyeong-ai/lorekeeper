@@ -15,6 +15,9 @@ pub(crate) struct QueueSettlement {
     pub unparseable_lines: usize,
     pub staged_results: Vec<String>,
     pub pending_mutation: bool,
+    /// The unreadable and invalid-request tasks the counts above report, with their targets.
+    #[serde(skip)]
+    pub held: Vec<super::HeldTask>,
 }
 
 impl QueueSettlement {
@@ -72,12 +75,13 @@ pub(crate) fn inspect_controlled(
     read.check().into_diagnostic()?;
     Ok(QueueSettlement {
         current: load.work,
-        unreadable: load.unreadable,
-        invalid_request: load.invalid_request,
+        unreadable: load.held_count(super::TaskStatus::Unreadable),
+        invalid_request: load.held_count(super::TaskStatus::InvalidRequest),
         invalid_target: load.invalid_target,
         unparseable_lines: load.unparseable,
         staged_results: staged,
         pending_mutation,
+        held: load.held,
     })
 }
 

@@ -179,6 +179,45 @@ pub enum TaskStatus {
     InvalidRequest,
 }
 
+/// A pending task that waits for a repair rather than for work (`Unreadable`,
+/// `InvalidRequest`). Its target is known, so it keeps back only that target.
+#[derive(Clone, Debug)]
+pub(crate) struct HeldTask {
+    task_id: String,
+    target: String,
+    status: TaskStatus,
+    repair: &'static str,
+}
+
+impl HeldTask {
+    fn build(task: &QueueTask, status: TaskStatus) -> Option<Self> {
+        status.awaited_repair().map(|repair| Self {
+            task_id: task.task_id.clone(),
+            target: task.target.vault_path.clone(),
+            status,
+            repair,
+        })
+    }
+
+    pub(crate) fn target(&self) -> &str {
+        &self.target
+    }
+
+    pub(crate) fn status(&self) -> TaskStatus {
+        self.status
+    }
+
+    /// Why its target is held, as a native run reports it.
+    pub(crate) fn reason(&self) -> String {
+        format!(
+            "task {} is {}; it awaits {}",
+            self.task_id,
+            self.status.as_str(),
+            self.repair
+        )
+    }
+}
+
 /// A target that reads as not found: `MissingTarget` when nothing is there, `InvalidTarget`
 /// when a link at the address or at one of its ancestors still names an entry whose
 /// destination is gone.
@@ -222,6 +261,20 @@ impl TaskStatus {
             | TaskStatus::Unreadable
             | TaskStatus::InvalidRequest => true,
             TaskStatus::Current | TaskStatus::InvalidTarget => false,
+        }
+    }
+
+    /// The repair a task with this status waits for while its target is known, so it keeps
+    /// back only that target. Work, dead tasks and an unresolvable target await none.
+    fn awaited_repair(self) -> Option<&'static str> {
+        match self {
+            TaskStatus::Unreadable => Some("the repair of its page or the evidence it cites"),
+            TaskStatus::InvalidRequest => Some("the repair of its queue line or capture"),
+            TaskStatus::Current
+            | TaskStatus::Done
+            | TaskStatus::Stale
+            | TaskStatus::MissingTarget
+            | TaskStatus::InvalidTarget => None,
         }
     }
 
@@ -461,10 +514,18 @@ pub(super) enum TaskSelection {
     CurrentOrDoneExtraction,
 }
 
+/// The pending tasks semantic selection can act on, and those it passes over because each
+/// awaits a repair.
+#[derive(Debug)]
+pub(super) struct CurrentTasks {
+    pub current: Vec<QueueTask>,
+    pub held: Vec<HeldTask>,
+}
+
 pub(super) fn current_tasks_controlled(
     root: &Path,
     read: &lk_vault::ReadControl,
-) -> miette::Result<Vec<QueueTask>> {
+) -> miette::Result<CurrentTasks> {
     read.check().into_diagnostic()?;
     let pending = read_pending_tasks_controlled(&root.join(".lorekeeper/queue"), read);
     read.check().into_diagnostic()?;
@@ -476,7 +537,10 @@ pub(super) fn current_tasks_controlled(
     }
     let mut seen = std::collections::BTreeSet::new();
     let mut revisions = BTreeMap::new();
-    let mut selected = Vec::new();
+    let mut selected = CurrentTasks {
+        current: Vec::new(),
+        held: Vec::new(),
+    };
     for task in pending.tasks.into_values() {
         read.check().into_diagnostic()?;
         if !seen.insert(task.task_id.clone()) {
@@ -485,7 +549,7 @@ pub(super) fn current_tasks_controlled(
                 task.task_id
             ));
         }
-        match classify_with_reader_controlled(
+        let status = classify_with_reader_controlled(
             root,
             &task,
             &mut revisions,
@@ -493,20 +557,19 @@ pub(super) fn current_tasks_controlled(
             &mut |path| selection_text(root, path, read),
             read,
         )?
-        .status
-        {
-            TaskStatus::Current => selected.push(task),
+        .status;
+        match status {
+            TaskStatus::Current => selected.current.push(task),
             TaskStatus::InvalidTarget => {
                 return Err(miette::miette!(
                     "pending task {} names a target that resolves to no page; repair or retire it",
                     task.task_id
                 ));
             }
-            TaskStatus::Done
-            | TaskStatus::Stale
-            | TaskStatus::MissingTarget
-            | TaskStatus::Unreadable
-            | TaskStatus::InvalidRequest => {}
+            TaskStatus::Unreadable | TaskStatus::InvalidRequest => {
+                selected.held.extend(HeldTask::build(&task, status))
+            }
+            TaskStatus::Done | TaskStatus::Stale | TaskStatus::MissingTarget => {}
         }
     }
     read.check().into_diagnostic()?;
@@ -1775,16 +1838,22 @@ fn free_path_avoiding(
 /// under another build's skills is the one genuinely lossy moment in an upgrade.
 pub(crate) struct QueueLoad {
     pub work: usize,
-    /// The target page or the evidence it cites cannot be read, so the task waits for a repair
-    /// of the input that failed.
-    pub unreadable: usize,
-    /// The task's retained request is invalid or names a capture that is gone, so its queue
-    /// line or the capture needs repair.
-    pub invalid_request: usize,
+    /// Tasks whose target is known that wait for a repair: an unreadable page or cited
+    /// evidence, or a retained request that is invalid or names a capture that is gone.
+    pub held: Vec<HeldTask>,
     /// The task names a target address outside the vault, so its queue line needs repair.
     pub invalid_target: usize,
     /// The queue LINE decoded no target at all, so the work it names is unknown.
     pub unparseable: usize,
+}
+
+impl QueueLoad {
+    pub(crate) fn held_count(&self, status: TaskStatus) -> usize {
+        self.held
+            .iter()
+            .filter(|task| task.status() == status)
+            .count()
+    }
 }
 
 pub(crate) fn queue_load(vault_root: &Path) -> miette::Result<QueueLoad> {
@@ -1800,8 +1869,7 @@ pub(crate) fn queue_load_controlled(
     let queue_dir = vault_root.join(".lorekeeper").join("queue");
     let mut load = QueueLoad {
         work: 0,
-        unreadable: 0,
-        invalid_request: 0,
+        held: Vec::new(),
         invalid_target: 0,
         unparseable: 0,
     };
@@ -1818,10 +1886,8 @@ pub(crate) fn queue_load_controlled(
         for task in read.tasks {
             match classify_task_controlled(vault_root, &task, &mut revisions, control)? {
                 s if s.is_work() => load.work += 1,
-                TaskStatus::Unreadable => load.unreadable += 1,
                 TaskStatus::InvalidTarget => load.invalid_target += 1,
-                TaskStatus::InvalidRequest => load.invalid_request += 1,
-                _ => {}
+                status => load.held.extend(HeldTask::build(&task, status)),
             }
         }
     }
@@ -1831,13 +1897,15 @@ pub(crate) fn queue_load_controlled(
 
 async fn count(opts: &super::GlobalOptions, root: Option<PathBuf>) -> miette::Result<()> {
     let (vault_root, _) = resolve_vault_root(opts, root)?;
+    let load = queue_load(&vault_root)?;
+    let unreadable = load.held_count(TaskStatus::Unreadable);
+    let invalid_request = load.held_count(TaskStatus::InvalidRequest);
     let QueueLoad {
         work: current,
-        unreadable,
-        invalid_request,
         invalid_target,
         unparseable,
-    } = queue_load(&vault_root)?;
+        ..
+    } = load;
     // stdout stays the machine contract: how many tasks a drain can act on. A task nothing can
     // classify is not one of them — spending a session on it would help nothing — but reporting
     // only the number leaves a queue that is BLOCKED indistinguishable from one that is empty,
@@ -3944,7 +4012,13 @@ mod tests {
             &[task("daily/s/2026-05-23.md", "live"), corrupt],
         );
         let load = queue_load(dir.path()).unwrap();
-        assert_eq!((load.unreadable, load.invalid_request), (1, 1));
+        assert_eq!(
+            (
+                load.held_count(TaskStatus::Unreadable),
+                load.held_count(TaskStatus::InvalidRequest)
+            ),
+            (1, 1)
+        );
     }
 
     /// A drain reads only its work, while the counts still describe the whole queue.

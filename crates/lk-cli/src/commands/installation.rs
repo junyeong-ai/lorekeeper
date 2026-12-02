@@ -801,7 +801,7 @@ mod update_boundary_tests {
             std::fs::write(queue.join("pending.jsonl"), format!("{body}\n")).unwrap();
             let load = super::super::queue::queue_load(&dir.path().join("vault")).unwrap();
             assert_eq!(load.work, 0);
-            assert_eq!(load.invalid_request + load.unparseable, 1);
+            assert_eq!(load.held.len() + load.unparseable, 1);
             assert!(refuse_while_work_is_queued(&opts, false).is_err());
             assert!(refuse_while_work_is_queued(&opts, true).is_ok());
         }

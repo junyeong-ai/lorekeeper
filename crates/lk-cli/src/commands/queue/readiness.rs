@@ -623,6 +623,7 @@ mod tests {
         let current = || {
             super::super::current_tasks_controlled(root.path(), &read)
                 .unwrap()
+                .current
                 .into_iter()
                 .map(|task| task.task_id)
                 .collect::<Vec<_>>()
