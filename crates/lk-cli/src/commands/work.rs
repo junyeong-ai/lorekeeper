@@ -69,9 +69,6 @@ pub enum WorkCommand {
         /// Exact retained concept-extraction task identifier
         #[arg(long)]
         task_id: String,
-        /// Issue the deferred decisions for explicit reassessment instead
-        #[arg(long)]
-        reassess: bool,
     },
     /// Record a decision for every candidate of one issued packet
     SelectRecord {
@@ -1004,7 +1001,7 @@ pub(super) fn task_context(
                         "progress":progress,
                         "cost":screening.selection.cost(&screening.inventory.capture)?,
                         "plan_command":["lore","work","select","--task-id",task_id],
-                        "authority":"A ranked roster is not a semantic assessment, and matches it left out were not examined. Read and record each assigned candidate-card decision; unresolved applicability remains deferred. `work select` seals a completely decided roster before evidence is read. Selected bodies still require full evidence inspection before publication."}));
+                        "authority":"A ranked roster is not a semantic assessment, and matches it left out were not examined. Read and record each assigned candidate-card decision; a deferred card is read in full. `work select` seals a completely decided roster before evidence is read. Selected bodies still require full evidence inspection before publication."}));
                 }
                 let read = lk_vault::ReadControl::default();
                 let mut reviews =
@@ -1471,16 +1468,12 @@ impl Screening {
     /// The next thing this task's screening needs, decided from one captured roster.
     fn turn(&self) -> miette::Result<ScreeningTurn> {
         let progress = self.selection.progress();
-        let state = match self.selection.next_request(false)? {
+        let state = match self.selection.next_request()? {
             Some(request) => match self.selection.hold_reason(&request)? {
                 Some(reason) => ScreeningState::Deferred(reason),
                 None => ScreeningState::Ready(serde_json::to_value(request).into_diagnostic()?),
             },
-            None if progress.complete => ScreeningState::Complete,
-            None => ScreeningState::Deferred(format!(
-                "{} deferred candidate decisions remain; work retained for explicit reassessment",
-                progress.deferred
-            )),
+            None => ScreeningState::Complete,
         };
         Ok(ScreeningTurn {
             state,
@@ -1857,8 +1850,8 @@ fn with_current_roster<'a>(
     let progress = screening.selection.progress();
     if !progress.complete {
         return Ok(RosterAdmission::Changed(format!(
-            "candidate screening is incomplete: {} unknown, {} deferred; not-selected covers candidate cards only",
-            progress.unknown, progress.deferred,
+            "candidate screening is incomplete: {} unknown; not-selected covers candidate cards only",
+            progress.unknown,
         )));
     }
     let mut reviews = lk_vault::ReviewInventory::load_controlled(root, &config.vault.dirs, read)
@@ -5421,11 +5414,11 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
                     json!({"status":if reason.is_some() {"needs-admission"} else {"admitted"},
                     "cost":screening.selection.cost(&screening.inventory.capture)?,"reason":reason,
                     "max_screening_batches":config.execution.effective_work().into_diagnostic()?.max_screening_batches,
-                    "authority":"Compact UTF-8 JSON bytes and exact packet counts for the undecided candidates, not tokens, billed cost, latency or semantic relevance. Each query lists the pages it matched and how many the ranked roster carries; unrostered matches were not examined. Deferred and unknown candidates remain incomplete."})
+                    "authority":"Compact UTF-8 JSON bytes and exact packet counts for the undecided candidates, not tokens, billed cost, latency or semantic relevance. Each query lists the pages it matched and how many the ranked roster carries; unrostered matches were not examined. Unknown candidates remain incomplete; deferred ones are read in full."})
                 }
             }
         }
-        WorkCommand::Select { task_id, reassess } => {
+        WorkCommand::Select { task_id } => {
             match current_screening(&root, &config, &config_revision, &task_id)? {
                 ScreeningPreparation::Capacity(capacity) => return Err(capacity.into()),
                 ScreeningPreparation::SourceBlocked { work_id } => {
@@ -5441,15 +5434,11 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
                     })
                 }
                 ScreeningPreparation::Candidates(screening) => {
-                    let admission = if reassess {
-                        None
-                    } else {
-                        screening.selection.admission_reason(&config)?
-                    };
+                    let admission = screening.selection.admission_reason(&config)?;
                     let progress = screening.selection.progress();
                     let request = match &admission {
                         Some(_) => None,
-                        None => screening.selection.next_request(reassess)?,
+                        None => screening.selection.next_request()?,
                     };
                     let hold = request
                         .as_ref()
@@ -5460,10 +5449,8 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
                         "needs-admission"
                     } else if request.is_some() {
                         "screening"
-                    } else if progress.complete {
-                        "ready"
                     } else {
-                        "deferred"
+                        "ready"
                     };
                     let selection = (status == "ready")
                         .then(|| seal_roster(&root, &pin, &screening.selection))
@@ -6211,7 +6198,7 @@ mod tests {
             panic!("complete source observations admit candidate screening");
         };
         assert!(observed.source_observations.is_some());
-        let request = observed.selection.next_request(false).unwrap().unwrap();
+        let request = observed.selection.next_request().unwrap().unwrap();
         let value = serde_json::to_value(&request).unwrap();
         assert_eq!(
             value["source"]["role"],
@@ -8979,7 +8966,7 @@ mod tests {
                     .unwrap()
             };
             let request =
-                serde_json::to_value(screening().selection.next_request(false).unwrap().unwrap())
+                serde_json::to_value(screening().selection.next_request().unwrap().unwrap())
                     .unwrap();
             assert!(
                 !root.join(".lorekeeper/queue/screening").exists(),

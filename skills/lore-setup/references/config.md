@@ -240,8 +240,8 @@ are unchanged; byte limits only change how cards are packed. Legacy byte-bound w
 its exact original configuration; changing operational settings does not migrate it.
 `execution.work.extraction_context` defaults to `progressive`: examine bounded cards
 for the ranked candidate roster, then read selected bodies and their required
-reviews/evidence. Card-only exclusions do not establish whole-body findings; deferred
-decisions block completion. `full-context` reads every retrieved candidate body.
+reviews/evidence. Card-only exclusions do not establish whole-body findings; a deferred
+card is read in full. `full-context` reads every retrieved candidate body.
 Both retain complete source reads and exact candidate/review guards. See
 [extraction discovery](../../lore-process/references/discovery.md) for the staged protocol.
 Input must be at least 4096 bytes; results at least 1024 bytes and at most one quarter

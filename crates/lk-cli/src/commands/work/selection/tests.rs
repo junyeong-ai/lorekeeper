@@ -161,12 +161,12 @@ fn only_changed_and_added_cards_return_for_screening() {
     let fixture = Fixture::new(4);
     let selection = fixture.selection();
     assert!(!fixture.root.join(".lorekeeper").exists());
-    let request = selection.next_request(false).unwrap().unwrap();
+    let request = selection.next_request().unwrap().unwrap();
     assert_eq!(request.candidates.len(), 4);
     fixture.record(&request, inspect_first);
     let complete = fixture.selection();
     assert!(complete.progress().complete);
-    assert!(complete.next_request(false).unwrap().is_none());
+    assert!(complete.next_request().unwrap().is_none());
     assert_eq!(complete.selected_owners(), BTreeSet::from([owner(0)]));
     let ledger = std::fs::read(fixture.ledger()).unwrap();
 
@@ -187,7 +187,7 @@ fn only_changed_and_added_cards_return_for_screening() {
         ),
         (1, 2, 2)
     );
-    let request = current.next_request(false).unwrap().unwrap();
+    let request = current.next_request().unwrap().unwrap();
     assert_eq!(owners(&request), [owner(1), owner(4)]);
     assert_eq!(std::fs::read(fixture.ledger()).unwrap(), ledger);
 
@@ -201,7 +201,7 @@ fn keys_bind_card_source_and_contract_but_not_packing() {
     let fixture = Fixture::new(3);
     let selection = fixture.selection();
     let before = keys(&selection);
-    let whole = selection.next_request(false).unwrap().unwrap();
+    let whole = selection.next_request().unwrap().unwrap();
     assert_eq!(whole.candidates.len(), 3);
 
     let narrow = fixture
@@ -214,7 +214,7 @@ fn keys_bind_card_source_and_contract_but_not_packing() {
             },
         )
         .unwrap();
-    let packet = narrow.next_request(false).unwrap().unwrap();
+    let packet = narrow.next_request().unwrap().unwrap();
     assert!(packet.candidates.len() < 3);
     assert_ne!(packet.request_revision, whole.request_revision);
     assert_eq!(keys(&narrow), before);
@@ -222,7 +222,7 @@ fn keys_bind_card_source_and_contract_but_not_packing() {
     let resumed = fixture.selection();
     assert_eq!(resumed.progress().unknown, 3 - packet.candidates.len());
     assert_eq!(
-        owners(&resumed.next_request(false).unwrap().unwrap()),
+        owners(&resumed.next_request().unwrap().unwrap()),
         owners(&whole)[packet.candidates.len()..]
     );
 
@@ -251,9 +251,9 @@ fn keys_bind_card_source_and_contract_but_not_packing() {
 }
 
 #[test]
-fn deferred_decisions_hold_until_explicit_reassessment() {
+fn a_deferred_decision_is_read_and_final() {
     let fixture = Fixture::new(2);
-    let request = fixture.selection().next_request(false).unwrap().unwrap();
+    let request = fixture.selection().next_request().unwrap().unwrap();
     let defer_first = |owner: &str| {
         if owner == self::owner(0) {
             ScreeningDecision::Defer
@@ -262,47 +262,28 @@ fn deferred_decisions_hold_until_explicit_reassessment() {
         }
     };
     fixture.record(&request, defer_first);
-    let held = fixture.selection();
-    let progress = held.progress();
+    let decided = fixture.selection();
+    let progress = decided.progress();
     assert_eq!((progress.deferred, progress.unknown), (1, 0));
-    assert!(!progress.complete);
-    assert!(held.next_request(false).unwrap().is_none());
-    assert!(held.binding().is_err());
+    assert!(progress.complete);
+    assert!(decided.next_request().unwrap().is_none());
+    assert!(decided.binding().is_ok());
+    assert_eq!(decided.selected_owners(), BTreeSet::from([owner(0)]));
 
     let ledger = std::fs::read(fixture.ledger()).unwrap();
     fixture.record(&request, defer_first);
     assert_eq!(std::fs::read(fixture.ledger()).unwrap(), ledger);
-    assert!(plan_record(&fixture.root, &request, answer(&request, inspect_first)).is_err());
-
-    let reassessment = held.next_request(true).unwrap().unwrap();
-    assert_eq!(owners(&reassessment), [owner(0)]);
-    assert!(reassessment.reassess && reassessment.candidates[0].previous.is_some());
-    let output = answer(&reassessment, inspect_first);
-    assert_eq!(
-        held.request_for(&output).unwrap().request_revision,
-        reassessment.request_revision
-    );
-    fixture.record(&reassessment, inspect_first);
-    let complete = fixture.selection();
-    assert!(complete.progress().complete);
-    assert_eq!(complete.selected_owners(), BTreeSet::from([owner(0)]));
-    assert!(complete.next_request(true).unwrap().is_none());
-    assert!(complete.request_for(&output).is_err());
-    assert!(
-        plan_record(
-            &fixture.root,
-            &reassessment,
-            answer(&reassessment, |_| { ScreeningDecision::NotSelected })
-        )
-        .is_err()
-    );
+    let replacement = answer(&request, inspect_first);
+    assert!(decided.request_for(&replacement).is_err());
+    assert!(plan_record(&fixture.root, &request, replacement).is_err());
+    assert_eq!(std::fs::read(fixture.ledger()).unwrap(), ledger);
 }
 
 #[test]
 fn standalone_outputs_must_answer_a_current_request_exactly() {
     let fixture = Fixture::new(2);
     let selection = fixture.selection();
-    let request = selection.next_request(false).unwrap().unwrap();
+    let request = selection.next_request().unwrap().unwrap();
     let output = answer(&request, inspect_first);
     assert_eq!(
         selection.request_for(&output).unwrap().request_revision,
@@ -329,7 +310,7 @@ fn standalone_outputs_must_answer_a_current_request_exactly() {
 #[test]
 fn a_sealed_roster_binds_its_decisions_without_rereading_unselected_pages() {
     let fixture = Fixture::new(3);
-    let request = fixture.selection().next_request(false).unwrap().unwrap();
+    let request = fixture.selection().next_request().unwrap().unwrap();
     fixture.record(&request, inspect_first);
     let selection = fixture.selection();
     let binding = selection.binding().unwrap();
@@ -413,7 +394,7 @@ fn an_empty_roster_is_complete_without_any_stored_state() {
     let fixture = Fixture::new(0);
     let selection = fixture.selection();
     assert!(selection.progress().complete);
-    assert!(selection.next_request(false).unwrap().is_none());
+    assert!(selection.next_request().unwrap().is_none());
     assert!(selection.selected_owners().is_empty());
     let binding = selection.binding().unwrap();
     assert!(!fixture.root.join(".lorekeeper").exists());
@@ -476,7 +457,7 @@ fn indivisible_candidates_report_typed_capacity_instead_of_clipping() {
 #[test]
 fn stored_state_refuses_ambiguous_or_foreign_bytes() {
     let fixture = Fixture::new(2);
-    let request = fixture.selection().next_request(false).unwrap().unwrap();
+    let request = fixture.selection().next_request().unwrap().unwrap();
     fixture.record(&request, inspect_first);
     let path = fixture.ledger();
     let original = std::fs::read_to_string(&path).unwrap();
@@ -511,7 +492,7 @@ fn stored_state_refuses_ambiguous_or_foreign_bytes() {
 fn holds_name_exact_requests_and_clear_only_by_explicit_retry() {
     let fixture = Fixture::new(2);
     let selection = fixture.selection();
-    let request = selection.next_request(false).unwrap().unwrap();
+    let request = selection.next_request().unwrap().unwrap();
     assert!(selection.hold_reason(&request).unwrap().is_none());
     assert!(selection.plan_retry(&fixture.root).is_err());
     fixture.apply(
@@ -547,7 +528,7 @@ fn holds_name_exact_requests_and_clear_only_by_explicit_retry() {
     );
 
     let other_contract = fixture.build(&"d".repeat(64), source(), LIMITS).unwrap();
-    let reissued = other_contract.next_request(false).unwrap().unwrap();
+    let reissued = other_contract.next_request().unwrap().unwrap();
     assert_ne!(reissued.request_revision, request.request_revision);
     assert!(
         other_contract
@@ -607,7 +588,7 @@ fn holds_name_exact_requests_and_clear_only_by_explicit_retry() {
 
     fixture.write(2, "", "has its own declared scope.");
     let grown = fixture.selection();
-    let next = grown.next_request(false).unwrap().unwrap();
+    let next = grown.next_request().unwrap().unwrap();
     assert!(grown.hold_reason(&next).unwrap().is_none());
     std::fs::remove_file(fixture.root.join(owner(2))).unwrap();
 
@@ -651,7 +632,7 @@ fn retention_removes_whole_stores_of_retired_tasks_and_keeps_pending_and_staged_
     );
     fixture.task_id.clone_from(&task.task_id);
     fixture.cache_hash.clone_from(&task.cache_hash);
-    let request = fixture.selection().next_request(false).unwrap().unwrap();
+    let request = fixture.selection().next_request().unwrap().unwrap();
     fixture.record(&request, inspect_first);
     let selection = fixture.selection();
     fixture.seal(&selection);

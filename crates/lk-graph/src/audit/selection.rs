@@ -260,7 +260,12 @@ impl SelectionProgress {
         self.rows
             .iter()
             .filter_map(|row| match row.input.key(&self.purpose_revision) {
-                Ok(key) if self.decisions.get(&key) == Some(&ScreeningDecision::Inspect) => {
+                Ok(key)
+                    if self
+                        .decisions
+                        .get(&key)
+                        .is_some_and(|decision| decision.admits_reading()) =>
+                {
                     Some(Ok(row.input.owner.clone()))
                 }
                 Ok(_) => None,
@@ -470,7 +475,7 @@ pub(super) fn project(
             ScreeningDecision::Defer => progress.deferred += 1,
         }
     }
-    progress.complete = progress.unknown == 0 && progress.deferred == 0;
+    progress.complete = progress.unknown == 0;
     Ok(progress)
 }
 

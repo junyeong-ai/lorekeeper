@@ -64,8 +64,8 @@ and CLI discovery, not a second graph authority.
   semantics and scoped reviews. The packet also lists the recipe's other queries as
   context; they, subject evidence, direct links and subject reviews stay outside every
   key, so a new citation or an added query keeps recorded decisions; re-recorded queries for an
-  unchanged subject keep the screening state. Unknown or deferred
-  candidates prevent assessment. Excluding discovery context never excludes mandatory
+  unchanged subject keep the screening state. Unknown candidates
+  prevent assessment; a deferred candidate is admitted for reading like an inspected one. Excluding discovery context never excludes mandatory
   evidence or direct links; excluded candidate bytes remain publication guards.
   Evidence-associated card reviews bind identity and input guards without becoming
   assessment subject reviews.

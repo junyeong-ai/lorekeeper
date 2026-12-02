@@ -42,12 +42,13 @@ paths:
   ambiguous or foreign state remains fatal.
   The retired packet-selection store `.lorekeeper/queue/selection/` is never read or
   imported; maintenance removes it (see `cli-task-maintenance.md`).
-- A roster is completely decided when no row is unknown or `defer`; anything less blocks
-  completion, and card-only rejection is not a full-body assessment. A decision other
-  than `defer` is final for its key. When the only undecided rows are `defer`, that
-  target alone is held until `work select --reassess` issues those rows with their
-  `previous` reference; fresh validated state must not become a missing-request failure
-  or repeat paid screening. Continue undecided rows even when earlier cards defer.
+- A roster is completely decided when no row is unknown; anything less blocks completion,
+  and card-only rejection is not a full-body assessment. `inspect` and `defer` both admit
+  the full body (`ScreeningDecision::admits_reading`): a card the screener could not settle
+  is settled by reading it, so no roster waits on an act no run performs. Every recorded
+  decision is final for its key, so a sealed roster's decisions cannot change under the
+  result bound to them; fresh validated state must not become a missing-request failure or
+  repeat paid screening. Continue undecided rows even when earlier cards defer.
 - `rejections.json` keeps the latest semantic hold (rejected reference coverage or
   reasons), matched by request revision, and the latest operational hold (failed
   invocation), matched by the request's contract-independent input revision so it
@@ -58,8 +59,8 @@ paths:
   incomplete and independent targets continue. A hold no longer applies once the
   undecided rows change. `work select-retry --task-id ID` clears only the current
   packet's operational hold, guarded by the ledger it read; `--dry-run` writes nothing.
-  Standalone `select-record` answers the current request for undecided rows, or for
-  deferred rows under reassessment, by its exact request revision.
+  Standalone `select-record` answers the current request for undecided rows by its exact
+  request revision.
 - Extraction evidence Work binds only what it reads: the source, the selected owners,
   their scoped reviews and an observed source's observations. Its context states
   `extraction_scope.policy` and `selected`; recipes, the roster and unread candidates

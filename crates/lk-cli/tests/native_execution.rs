@@ -3946,7 +3946,7 @@ fn screening_decisions(request: &serde_json::Value, defer: bool) -> serde_json::
 }
 
 #[test]
-fn terminal_screening_defer_preserves_receipts_and_allows_independent_publication() {
+fn a_deferred_card_is_read_and_its_screening_receipts_stay_beside_independent_publication() {
     let (fixture, task) = progressive_extraction_fixture(
         "codex",
         &format!("{WHOLE_SECTION}\nexit 97"),
@@ -4061,21 +4061,29 @@ fn terminal_screening_defer_preserves_receipts_and_allows_independent_publicatio
     let report = &campaign["runs"][0];
     assert_eq!(report["halted"], false, "{campaign}");
     assert_eq!(report["budget_exhausted"], false, "{campaign}");
-    assert_eq!(report["semantic_calls"], 1, "{campaign}");
+    assert!(
+        report["work_steps"].as_array().unwrap().iter().any(|step| {
+            step["role"] == "finalizer" && step["stages"] == serde_json::json!(["extraction"])
+        }),
+        "the deferred card is read and the extraction reaches its finalizer: {campaign}"
+    );
     assert_eq!(report["queue_application"]["applied"], 1, "{campaign}");
     assert!(report["queue_planning"]["attempts"].as_u64().unwrap() <= 4);
     let current = execution_json(&fixture, &["work", "select", "--task-id", &task.task_id]);
-    assert_eq!(current["status"], "deferred");
+    assert_eq!(current["status"], "ready");
     assert_eq!(
         current["progress"]["screening_id"],
         selection["progress"]["screening_id"]
     );
     assert_eq!(current["progress"]["deferred"], 1);
     assert_eq!(current["progress"]["unknown"], 0);
-    assert_eq!(current["progress"]["complete"], false);
-    assert!(current["request"].is_null());
-    assert!(current["selection"].is_null());
-    assert_eq!(screening_files(), retained);
+    assert_eq!(current["progress"]["complete"], true);
+    let unchanged = |retained: &std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>| {
+        retained
+            .iter()
+            .all(|(path, raw)| std::fs::read(path).unwrap() == *raw)
+    };
+    assert!(unchanged(&retained), "no screening decision is rewritten");
     assert_eq!(
         std::fs::read(root.join(&task.target.vault_path)).unwrap(),
         source
@@ -4095,18 +4103,7 @@ fn terminal_screening_defer_preserves_receipts_and_allows_independent_publicatio
     assert!(!output.status.success());
     assert_eq!(repeated["halted"], false, "{repeated}");
     assert_eq!(repeated["semantic_calls"], 0, "{repeated}");
-    assert_eq!(screening_files(), retained);
-    let reassessment = execution_json(
-        &fixture,
-        &["work", "select", "--task-id", &task.task_id, "--reassess"],
-    );
-    assert_eq!(reassessment["status"], "screening");
-    assert_eq!(reassessment["request"]["reassess"], true);
-    let candidates = reassessment["request"]["candidates"].as_array().unwrap();
-    assert_eq!(candidates.len(), 1, "only the deferred row returns");
-    assert_eq!(candidates[0]["owner"], "wiki/documents/candidate-000.md");
-    assert!(candidates[0]["previous"].is_object());
-    assert_eq!(screening_files(), retained);
+    assert!(unchanged(&retained));
     let ledger = retained
         .keys()
         .find(|path| path.file_name().unwrap() == "ledger.json")
@@ -4601,7 +4598,7 @@ fn native_screening_refuses_model_owned_identity_without_rebinding_or_losing_met
 }
 
 #[test]
-fn progressive_cli_reassesses_deferred_cards_and_publication_guards_only_selected_owners() {
+fn progressive_cli_reads_deferred_cards_and_guards_only_selected_owners() {
     let (fixture, task) = progressive_extraction_fixture("codex", "exit 0", 6, 16384, 4096);
     let root = fixture.root().join("vault");
     let target = root.join("wiki/documents/source.md");
@@ -4634,10 +4631,10 @@ fn progressive_cli_reassesses_deferred_cards_and_publication_guards_only_selecte
         let status = execution_json(&fixture, &["work", "select", "--task-id", &task.task_id]);
         let request = &status["request"];
         if request.is_null() {
-            assert_eq!(status["status"], "deferred");
+            assert_eq!(status["status"], "ready");
             assert_eq!(status["progress"]["unknown"], 0);
             assert_eq!(status["progress"]["deferred"], 1);
-            assert_eq!(status["progress"]["complete"], false);
+            assert_eq!(status["progress"]["complete"], true);
             break;
         }
         assert!(recorded.insert(request["request_revision"].as_str().unwrap().to_owned()));
@@ -4667,9 +4664,13 @@ fn progressive_cli_reassesses_deferred_cards_and_publication_guards_only_selecte
         );
     }
     assert_eq!(std::fs::read_to_string(&target).unwrap(), before);
-    let pending = execution_json(&fixture, &["work", "context", "--task-id", &task.task_id]);
-    assert_eq!(pending["status"], "needs-screening");
-    assert!(pending["resources"].is_null());
+    let deferred_read = execution_json(&fixture, &["work", "context", "--task-id", &task.task_id]);
+    assert_eq!(deferred_read["status"], "ready");
+    assert_eq!(
+        deferred_read["context"]["purpose"]["extraction_scope"]["selected"],
+        serde_json::json!(["wiki/documents/candidate-000.md"]),
+        "a deferred card is read"
+    );
     let first = first.unwrap();
     let record = |request: &serde_json::Value| {
         std::fs::write(
@@ -4692,25 +4693,8 @@ fn progressive_cli_reassesses_deferred_cards_and_publication_guards_only_selecte
     };
     assert!(
         !record(&first).status.success(),
-        "a recorded packet is not rewritten; only its deferred row can be reassessed"
+        "a recorded decision is final, deferred or not"
     );
-    let reassessment = execution_json(
-        &fixture,
-        &["work", "select", "--task-id", &task.task_id, "--reassess"],
-    );
-    let deferred = reassessment["request"]["candidates"].as_array().unwrap();
-    assert_eq!(deferred.len(), 1);
-    assert_eq!(deferred[0]["owner"], "wiki/documents/candidate-000.md");
-    assert!(deferred[0]["previous"].is_object());
-    let reassessed = record(&reassessment["request"]);
-    assert!(
-        reassessed.status.success(),
-        "{}",
-        String::from_utf8_lossy(&reassessed.stderr)
-    );
-    let unsealed = execution_json(&fixture, &["work", "context", "--task-id", &task.task_id]);
-    assert_eq!(unsealed["status"], "needs-screening");
-    assert_eq!(unsealed["progress"]["complete"], true);
     let sealed = execution_json(&fixture, &["work", "select", "--task-id", &task.task_id]);
     assert_eq!(sealed["status"], "ready");
     assert_eq!(sealed["selection"]["policy"], "independent-screening-v1");

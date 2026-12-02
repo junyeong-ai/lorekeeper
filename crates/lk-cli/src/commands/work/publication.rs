@@ -327,7 +327,7 @@ mod tests {
                 .into_candidates()
                 .unwrap()
             };
-            let request = screen().selection.next_request(false).unwrap().unwrap();
+            let request = screen().selection.next_request().unwrap().unwrap();
             let value = serde_json::to_value(&request).unwrap();
             let output = serde_json::from_value(json!({
                 "task_id":value["task_id"],

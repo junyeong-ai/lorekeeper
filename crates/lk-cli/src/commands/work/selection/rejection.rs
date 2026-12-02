@@ -259,7 +259,7 @@ impl Selection {
     #[cfg(unix)]
     pub fn plan_retry(&self, root: &Path) -> miette::Result<MutationPlan> {
         let request = self
-            .next_request(false)?
+            .next_request()?
             .ok_or_else(|| fail("candidate screening has no undecided packet"))?;
         let input = request.input_revision()?;
         plan_update(root, &request, |rejections| {

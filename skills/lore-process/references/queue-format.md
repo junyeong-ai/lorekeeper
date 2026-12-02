@@ -161,8 +161,8 @@ Progressive results carry the exact ready context's optional typed `selection`:
 roster and `decisions_revision` for that roster's complete decisions.
 
 The sealed roster lists every candidate the screening covered. Its decisions distinguish
-selected full-body inputs from card-only `not-selected` assessments; unknown or deferred
-candidates block completion. Reused owners must be selected and read at their exact
+full-body inputs (`inspect`, and `defer`, which reading settles) from card-only
+`not-selected` assessments; unknown candidates block completion. Reused owners must be selected and read at their exact
 full file revisions. The source, the selected owners and their scoped review/evidence
 dependencies stay guarded, and a change to any of them invalidates the draft. A
 candidate that was not selected is bound by its judged card, so its later edits do not.

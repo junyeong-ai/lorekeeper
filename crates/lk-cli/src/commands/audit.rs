@@ -303,7 +303,7 @@ impl InputAvailability {
             .read_control()
             .check()
             .map_err(lk_graph::GraphError::from)?;
-        let mut reasons = match captured {
+        let reasons = match captured {
             Ok(reasons) => reasons,
             // A page its inputs read was removed after it was derived: this subject waits for a
             // later plan, and its peers stay available.
@@ -312,18 +312,6 @@ impl InputAvailability {
             }
             Err(error) => return Err(lk_graph::GraphError::Io(error.to_string())),
         };
-        if let Some(progress) = candidate
-            .discovery
-            .as_ref()
-            .and_then(|discovery| discovery.selection.as_ref())
-            && progress.unknown == 0
-            && progress.deferred != 0
-        {
-            reasons.push(format!(
-                "{} audit discovery candidates require explicit reassessment",
-                progress.deferred
-            ));
-        }
         if reasons.is_empty() {
             return Ok(true);
         }

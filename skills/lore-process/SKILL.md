@@ -93,8 +93,8 @@ schema generation replaces that file wholesale.
    source-written name/alias, search distinguishing terms, and examine candidate scope.
    A lexical owner is a candidate for reuse, not proof of the same subject. Record
    discovery, complete the configured examination and require ready context before
-   drafting. Progressive screening is card-only; selected owners need full reads and
-   deferred decisions block completion. Publish a new owner before a later result
+   drafting. Progressive screening is card-only; selected and deferred owners need full
+   reads. Publish a new owner before a later result
    rediscovering it can claim reuse. Keep current-batch proposals in a bounded artifact.
 
 3. **Stage atomically** under `<vault>/.lorekeeper/queue/results/`:

@@ -304,8 +304,6 @@ struct RequestCandidate {
     path: String,
     queries: Vec<DiscoveryQuery>,
     card: Card,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    previous: Option<DecisionReference>,
 }
 
 /// One bounded packet of candidates. Its revision identifies the transport, never a
@@ -324,6 +322,8 @@ pub(super) struct Request {
     candidates: Vec<RequestCandidate>,
     max_reason_json_bytes: usize,
     max_result_bytes: usize,
+    /// Part of the stored packet format. A recorded decision is final, so no request
+    /// reassesses one and this is always false.
     reassess: bool,
     request_revision: String,
 }
@@ -364,6 +364,7 @@ impl Request {
             || self.candidates.is_empty()
             || !(3..=MAX_REASON_JSON_BYTES).contains(&self.max_reason_json_bytes)
             || self.max_result_bytes == 0
+            || self.reassess
             || self
                 .candidates
                 .windows(2)
@@ -376,11 +377,6 @@ impl Request {
             super::discovery::validate_queries(&candidate.queries)?;
             if !is_owner(&candidate.owner)
                 || candidate.queries.is_empty()
-                || candidate.previous.is_some() != self.reassess
-                || candidate
-                    .previous
-                    .as_ref()
-                    .is_some_and(|previous| !is_revision(&previous.packet))
                 || candidate.candidate_key
                     != candidate_key(
                         &self.contract_revision,
@@ -415,7 +411,6 @@ impl Request {
                         &candidate.path,
                         &candidate.queries,
                         &candidate.card,
-                        &candidate.previous,
                     )
                 })
                 .collect::<Vec<_>>(),
@@ -744,11 +739,7 @@ struct Envelope<'a> {
 }
 
 impl Envelope<'_> {
-    fn request(
-        &self,
-        candidates: Vec<RequestCandidate>,
-        reassess: bool,
-    ) -> miette::Result<Request> {
+    fn request(&self, candidates: Vec<RequestCandidate>) -> miette::Result<Request> {
         Request {
             policy: POLICY.into(),
             task_id: self.task_id.into(),
@@ -761,7 +752,7 @@ impl Envelope<'_> {
             candidates,
             max_reason_json_bytes: self.max_reason_json_bytes,
             max_result_bytes: self.limits.max_result_bytes,
-            reassess,
+            reassess: false,
             request_revision: String::new(),
         }
         .sealed()
@@ -837,17 +828,13 @@ impl Selection {
             max_reason_json_bytes: reason_limit(identity.task_id, limits.max_result_bytes)?,
         };
         for (owner, row) in &rows.0 {
-            let request = envelope.request(
-                vec![RequestCandidate {
-                    candidate_key: "0".repeat(64),
-                    owner: owner.clone(),
-                    path: row.path.clone(),
-                    queries: row.queries.clone(),
-                    card: row.card.clone(),
-                    previous: None,
-                }],
-                false,
-            )?;
+            let request = envelope.request(vec![RequestCandidate {
+                candidate_key: "0".repeat(64),
+                owner: owner.clone(),
+                path: row.path.clone(),
+                queries: row.queries.clone(),
+                card: row.card.clone(),
+            }])?;
             if encoded(&request)?.len() > limits.max_input_bytes {
                 return Ok(false);
             }
@@ -913,7 +900,7 @@ impl Selection {
             .iter()
             .filter(|member| member.decision.is_none())
         {
-            selection.pack(&[member], false)?;
+            selection.pack(&[member])?;
         }
         Ok(selection)
     }
@@ -937,36 +924,27 @@ impl Selection {
         }
     }
 
-    fn candidate(member: &Member, reassess: bool) -> RequestCandidate {
+    fn candidate(member: &Member) -> RequestCandidate {
         RequestCandidate {
             candidate_key: member.key.clone(),
             owner: member.owner.clone(),
             path: member.row.path.clone(),
             queries: member.row.queries.clone(),
             card: member.row.card.clone(),
-            previous: reassess
-                .then(|| {
-                    member
-                        .decision
-                        .as_ref()
-                        .map(|(reference, _)| reference.clone())
-                })
-                .flatten(),
         }
     }
 
     /// The longest prefix of `members` that fits both byte bounds. One candidate that
     /// cannot fit alone is a typed capacity failure, never a clipped card.
-    fn pack(&self, members: &[&Member], reassess: bool) -> miette::Result<Request> {
+    fn pack(&self, members: &[&Member]) -> miette::Result<Request> {
         let envelope = self.envelope();
         let mut request = None;
         for count in 1..=members.len() {
             let proposed = envelope.request(
                 members[..count]
                     .iter()
-                    .map(|member| Self::candidate(member, reassess))
+                    .map(|member| Self::candidate(member))
                     .collect(),
-                reassess,
             )?;
             let input_bytes = encoded(&proposed)?.len();
             let output_bytes = envelope.output_bytes(count)?;
@@ -992,31 +970,28 @@ impl Selection {
         request.ok_or_else(|| fail("a screening packet requires at least one candidate"))
     }
 
-    fn pending(&self, reassess: bool) -> Vec<&Member> {
+    fn pending(&self) -> Vec<&Member> {
         self.members
             .iter()
-            .filter(|member| match &member.decision {
-                None => !reassess,
-                Some((_, decision)) => reassess && *decision == ScreeningDecision::Defer,
-            })
+            .filter(|member| member.decision.is_none())
             .collect()
     }
 
-    /// The next packet of undecided rows, or of deferred rows under explicit reassessment.
-    pub fn next_request(&self, reassess: bool) -> miette::Result<Option<Request>> {
-        let pending = self.pending(reassess);
+    /// The next packet of undecided rows.
+    pub fn next_request(&self) -> miette::Result<Option<Request>> {
+        let pending = self.pending();
         if pending.is_empty() {
             return Ok(None);
         }
-        self.pack(&pending, reassess).map(Some)
+        self.pack(&pending).map(Some)
     }
 
     fn remaining(&self) -> miette::Result<(usize, usize)> {
-        let pending = self.pending(false);
+        let pending = self.pending();
         let mut remaining = pending.as_slice();
         let (mut packets, mut bytes) = (0, 0);
         while !remaining.is_empty() {
-            let request = self.pack(remaining, false)?;
+            let request = self.pack(remaining)?;
             remaining = &remaining[request.candidates.len()..];
             packets += 1;
             bytes += encoded(&request)?.len();
@@ -1037,7 +1012,7 @@ impl Selection {
                 .count()
         };
         let deferred = count(ScreeningDecision::Defer);
-        let unknown = self.pending(false).len();
+        let unknown = self.pending().len();
         SelectionProgress {
             screening_id: self.screening_id().into(),
             candidates: self.members.len(),
@@ -1045,7 +1020,7 @@ impl Selection {
             card_not_selected: count(ScreeningDecision::NotSelected),
             deferred,
             unknown,
-            complete: unknown == 0 && deferred == 0,
+            complete: unknown == 0,
             examination_scope: CARD_SCOPE,
         }
     }
@@ -1143,7 +1118,7 @@ impl Selection {
                 member
                     .decision
                     .as_ref()
-                    .is_some_and(|(_, decision)| *decision == ScreeningDecision::Inspect)
+                    .is_some_and(|(_, decision)| decision.admits_reading())
             })
             .map(|member| member.owner.clone())
             .collect()
@@ -1180,8 +1155,8 @@ impl Selection {
         let progress = self.progress();
         if !progress.complete {
             return Err(fail(format!(
-                "candidate screening is incomplete: {} unknown, {} deferred; not-selected covers candidate cards only",
-                progress.unknown, progress.deferred,
+                "candidate screening is incomplete: {} unknown; not-selected covers candidate cards only",
+                progress.unknown,
             )));
         }
         let roster = self.roster_revision()?;
@@ -1213,7 +1188,7 @@ impl Selection {
     }
 
     /// Rebuild the request a standalone output answers from the current roster. The rows
-    /// it names must all be undecided, or all deferred for an explicit reassessment.
+    /// it names must all be undecided: a recorded decision is final.
     pub fn request_for(&self, output: &ScreeningOutput) -> miette::Result<Request> {
         let keys = output
             .decisions
@@ -1230,20 +1205,16 @@ impl Selection {
                 "screening output names a candidate outside the current roster; request the current packet with lore work select",
             ));
         }
-        let reassess = members
-            .iter()
-            .all(|member| matches!(member.decision, Some((_, ScreeningDecision::Defer))));
-        if !reassess && members.iter().any(|member| member.decision.is_some()) {
+        if members.iter().any(|member| member.decision.is_some()) {
             return Err(fail(
-                "screening decisions are already recorded; only deferred decisions accept an explicit reassessment",
+                "screening decisions are already recorded; a recorded decision is final",
             ));
         }
         let request = self.envelope().request(
             members
                 .iter()
-                .map(|member| Self::candidate(member, reassess))
+                .map(|member| Self::candidate(member))
                 .collect(),
-            reassess,
         )?;
         if request.request_revision != output.request_revision {
             return Err(fail(
@@ -1313,16 +1284,16 @@ fn decisions_revision<'a>(
     digest(&(POLICY, roster_revision, decisions.collect::<Vec<_>>()))
 }
 
-/// Whether every candidate of an issued request still awaits its decision: the ledger holds the
-/// deferral the request reassesses, or nothing. Another writer's decision of any candidate
-/// answers the request.
+/// Whether every candidate of an issued request still awaits its decision. Another writer's
+/// decision of any candidate answers the request.
 pub(super) fn is_awaiting_decisions(root: &Path, request: &Request) -> miette::Result<bool> {
     request.validate()?;
     let directory = directory(&request.task_id, &request.cache_hash)?;
     let ledger = CapturedLedger::load(root, &directory, &request.task_id, &request.cache_hash)?;
-    Ok(request.candidates.iter().all(|candidate| {
-        ledger.references.get(&candidate.candidate_key) == candidate.previous.as_ref()
-    }))
+    Ok(request
+        .candidates
+        .iter()
+        .all(|candidate| !ledger.references.contains_key(&candidate.candidate_key)))
 }
 
 /// Record the decisions for one issued request. Decisions bind their candidate keys, so
@@ -1390,25 +1361,18 @@ pub(super) fn plan_record(
             packet: packet_revision.clone(),
             row,
         };
-        let current = ledger
+        let decided = ledger
             .resolve(
                 root,
                 &request.task_id,
                 &request.cache_hash,
                 &candidate.candidate_key,
             )?
-            .cloned();
-        let recorded = ledger.references.get(&candidate.candidate_key);
-        match (current, &candidate.previous) {
-            (None, None) => {}
-            (Some(_), _) if recorded == Some(&reference) => {}
-            (Some(current), Some(previous))
-                if current.decision == ScreeningDecision::Defer && recorded == Some(previous) => {}
-            _ => {
-                return Err(fail(
-                    "a candidate decision is already recorded; only its current deferred decision accepts an explicit reassessment",
-                ));
-            }
+            .is_some();
+        if decided && ledger.references.get(&candidate.candidate_key) != Some(&reference) {
+            return Err(fail(
+                "a candidate decision is already recorded; a recorded decision is final",
+            ));
         }
         after.insert(candidate.candidate_key.clone(), reference);
     }
@@ -1527,7 +1491,7 @@ pub(super) fn load_sealed(
                 "candidate screening: a sealed roster row has no recorded decision",
             ));
         };
-        if decision == ScreeningDecision::Inspect {
+        if decision.admits_reading() {
             selected.insert(row.owner.clone());
         }
         decisions.push((row.key.as_str(), decision));
@@ -1538,11 +1502,7 @@ pub(super) fn load_sealed(
             .iter()
             .map(|(key, decision)| (*key, &ledger.references[*key], *decision)),
     )?;
-    if decisions
-        .iter()
-        .any(|(_, decision)| *decision == ScreeningDecision::Defer)
-        || current != binding.decisions_revision
-    {
+    if current != binding.decisions_revision {
         return Err(publication_rejection(
             RejectionKind::SelectionDecisionsChanged,
             "candidate screening: selection decisions changed since drafting",

@@ -328,7 +328,7 @@ report `status: ready`; a native request is prepared from that ready context and
 runs the command. The default
 progressive scope first examines the ranked candidate-card roster, then reads
 selected bodies and their required reviews/evidence in full. `not-selected` certifies
-no whole-body negative judgment; unresolved `defer` blocks completion. `full-context`
+no whole-body negative judgment; an unresolved `defer` is read in full. `full-context`
 instead reads and guards every retrieved body. Both read the complete retained source
 and guard the target and the scoped review/evidence dependencies of what was read; a
 progressive result binds the candidates it did not select through their judged cards.

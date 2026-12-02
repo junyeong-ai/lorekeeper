@@ -114,10 +114,12 @@ the subject's authored revision and its own candidate: that page's authored revi
 matched queries and scoped reviews. New citations to the subject, edits of pages it
 links, its reviews and the recipe's other queries keep recorded decisions; re-recording
 changed queries for an unchanged subject asks only about candidates whose own matched
-queries changed. A changed subject, candidate or query meaning requires fresh decisions. Unknown and deferred
-candidates prevent completed assessment. Native runs continue later unknown candidates but
-never automatically reassess a defer; use `audit-candidates SUBJECT --reassess` only for an
-explicitly authorized reassessment and copy its `reassess: true` into the submission.
+queries changed. A changed subject, candidate or query meaning requires fresh decisions. Unknown
+candidates prevent completed assessment; a deferred candidate is admitted for reading like an
+inspected one, within the same limit on discovery pages read in full, so a defer never holds
+its subject. Native runs never reassess a defer; use
+`audit-candidates SUBJECT --reassess` only for an explicitly authorized reassessment and
+copy its `reassess: true` into the submission.
 Configured scope or byte-capacity holds retain the whole inventory and all prior decisions.
 The final audit reads every admitted body; screening creates no citation or completed audit.
 

@@ -8463,7 +8463,8 @@ mod native {
                 let Some(request) = packet.request else {
                     self.defer_audit_screening(
                         &candidate,
-                        "discovery candidates remain deferred for explicit reassessment".into(),
+                        "no discovery candidate awaits screening; retained for later assessment"
+                            .into(),
                     );
                     refreshed = false;
                     plan = match self.audit_plan(paths) {
@@ -9273,7 +9274,7 @@ mod native {
             if selected_deferred > 0 {
                 self.deferred(
                     "audit discovery dependencies",
-                    format!("{selected_deferred} selected subjects have unfinished inputs or deferred candidate decisions; retained for later assessment"),
+                    format!("{selected_deferred} selected subjects wait for their inputs or their candidate screening; retained for later assessment"),
                 );
             }
             if plan.candidates.is_empty() {

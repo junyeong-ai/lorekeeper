@@ -300,15 +300,6 @@ fn packet_status_requires_the_exact_assigned_receipt_and_distinguishes_input_dri
         .record(output(&next, ScreeningDecision::NotSelected))
         .unwrap();
     assert!(fixture.packet(20, false).request.is_none());
-    assert!(
-        !fixture
-            .candidate()
-            .discovery
-            .unwrap()
-            .selection
-            .unwrap()
-            .is_ready()
-    );
     let address = &request.candidates[0].input.path;
     let raw = std::fs::read_to_string(fixture.root.join(address)).unwrap();
     fixture.write(address, &(raw + "\nAn authored change.\n"));
@@ -949,60 +940,38 @@ fn decisions_bind_the_read_subject_not_its_evidence_or_other_queries() {
 }
 
 #[test]
-fn deferred_cards_do_not_repeat_or_hide_later_unknown_candidates() {
+fn deferred_cards_are_read_without_repeating_or_hiding_later_unknown_candidates() {
     let fixture = Fixture::new(3);
     let first = fixture.packet(1, false);
     fixture
         .record(output(&first, ScreeningDecision::Defer))
         .unwrap();
+    let deferred = first.request.as_ref().unwrap().candidates[0]
+        .input
+        .owner
+        .clone();
     let next = fixture.packet(20, false);
     assert_eq!(next.request.as_ref().unwrap().candidates.len(), 2);
     fixture
         .record(output(&next, ScreeningDecision::NotSelected))
         .unwrap();
-    let held = fixture.packet(20, false);
-    assert!(held.request.is_none());
-    assert_eq!(held.progress.unknown, 0);
-    assert_eq!(held.progress.deferred, 1);
-    assert!(!held.progress.complete);
-    let candidate = fixture.candidate();
-    let before = std::fs::read(fixture.root.join(crate::audit::STATE)).unwrap();
-    assert!(
-        crate::audit::record(
-            &MutationSession::acquire(&fixture.root).unwrap(),
-            &fixture.dirs,
-            crate::audit::AuditCorpus {
-                kinds: &BTreeSet::from([
-                    crate::audit::AuditSubjectKind::Concept,
-                    crate::audit::AuditSubjectKind::Document
-                ]),
-                min_sources: 0,
-            },
-            &fixture.pages(),
-            AuditResults {
-                assessments: vec![AuditAssessment {
-                    path: SUBJECT.into(),
-                    file_revision: candidate.file_revision,
-                    input_revision: candidate.input_revision,
-                    disposition: AuditDisposition::Reviewed,
-                    reason: "A deferred candidate remains unresolved.".into(),
-                    reviews: vec![]
-                }]
-            },
-            u64::MAX
-        )
-        .is_err()
-    );
+    let decided = fixture.packet(20, false);
+    assert!(decided.request.is_none());
+    assert_eq!(decided.progress.unknown, 0);
+    assert_eq!(decided.progress.deferred, 1);
+    assert!(decided.progress.is_ready());
     assert_eq!(
-        std::fs::read(fixture.root.join(crate::audit::STATE)).unwrap(),
-        before
+        decided.progress.selected_owners().unwrap(),
+        BTreeSet::from([deferred])
     );
     let explicit = fixture.packet(20, true);
     assert_eq!(explicit.request.as_ref().unwrap().candidates.len(), 1);
     fixture
-        .record(output(&explicit, ScreeningDecision::Inspect))
+        .record(output(&explicit, ScreeningDecision::NotSelected))
         .unwrap();
-    assert!(fixture.packet(20, false).progress.is_ready());
+    let reassessed = fixture.packet(20, false).progress;
+    assert!(reassessed.is_ready());
+    assert!(reassessed.selected_owners().unwrap().is_empty());
 }
 
 #[test]

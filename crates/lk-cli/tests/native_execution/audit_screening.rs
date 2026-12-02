@@ -571,7 +571,7 @@ fn a_candidate_edited_during_its_own_packet_is_drift_not_a_halt() {
 }
 
 #[test]
-fn native_audit_screening_keeps_defer_and_advances_later_unknown_candidates() {
+fn native_audit_screening_reads_a_deferred_card_and_advances_later_unknown_candidates() {
     let fixture = fixture("codex", 21, "defer-first", false, RECORD_AUDIT);
     let (_, first) = fixture.run("knowledge");
     assert_eq!(first["halted"], false, "{first}");
@@ -585,11 +585,15 @@ fn native_audit_screening_keeps_defer_and_advances_later_unknown_candidates() {
     assert_eq!(complete["progress"]["not_selected"], 20);
     assert_eq!(complete["progress"]["unknown"], 0);
     assert!(complete["request"].is_null());
-    assert_eq!(complete["progress"]["complete"], false);
+    assert_eq!(complete["progress"]["complete"], true);
     let (_, third) = fixture.run("knowledge");
     assert_eq!(third["halted"], false, "{third}");
-    assert_eq!(calls(&fixture).len(), 2);
-    assert_eq!(packet(&fixture)["progress"]["deferred"], 1);
+    assert_eq!(third["audit"][0]["assessed_path"], SUBJECT, "{third}");
+    assert_eq!(
+        calls(&fixture).len(),
+        2,
+        "the deferred card is read, not screened again"
+    );
     for (path, raw) in before {
         assert_eq!(std::fs::read(path).unwrap(), raw);
     }

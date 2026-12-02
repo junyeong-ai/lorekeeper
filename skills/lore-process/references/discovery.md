@@ -71,8 +71,7 @@ questions and processing blockers through later examination and finalization.
 `work cost --task-id ID` is read-only: it reports the roster's candidates, per-query
 matched and rostered pages, the packets the undecided candidates still need, compact
 JSON bytes and deferred/unknown counts. Remaining request bytes cover undecided
-candidates; they exclude future reassessment of deferred decisions, prompts, host
-envelopes, tokens and billed cost.
+candidates; they exclude prompts, host envelopes, tokens and billed cost.
 Packet cost remains unknown until oversized source observations are complete.
 An optional `execution.work.max_screening_batches` bounds the packets the undecided
 candidates need; omission adds no limit. A completely decided roster remains usable.
@@ -111,24 +110,22 @@ that request exactly once, with unique object fields at every level:
 
 Choose `inspect` for a body needed to judge identity, scope or a relevant claim;
 `not-selected` is a reasoned **card-only** assessment for this extraction, never a
-whole-body negative finding. Use `defer` when applicability remains unresolved.
+whole-body negative finding. Use `defer` when applicability remains unresolved; the body
+of a deferred candidate is read like an inspected one.
 Insufficient previews do not establish irrelevance. Each reason’s serialized JSON string, including quotes and escapes, must fit
 `max_reason_json_bytes`; the complete output must fit `max_result_bytes`. Do not infer equivalence from names or turn search scores into
 admission rules.
 
 For interactive processing, stage the output under the vault's `.lorekeeper/drafts/` and run
 `work select-record --task-id ID --file FILE`, then run `work select` again.
-Unknown or deferred candidates block extraction completion. A recorded decision other
-than `defer` is final for that card under that source and screening model. To
-reassess deferred cards, run `work select --task-id ID --reassess`: it issues only the
-deferred rows, each with its `previous` decision reference, and `select-record` answers
-that request. A failed native screening invocation holds that packet's input; after
+Unknown candidates block extraction completion. A recorded decision is final for that
+card under that source and screening model. A failed native screening invocation holds that packet's input; after
 diagnosing it, preview `work select-retry --task-id ID --dry-run`, then omit
 `--dry-run` to clear only the current packet's operational hold. It never changes
 paid decisions or semantic rejections.
 Do not reconstruct requests from stored packets or copy keys between requests.
 
-Once every candidate is decided and none is deferred, `work select` seals that exact
+Once every candidate is decided, `work select` seals that exact
 roster and reports `status: ready` with the typed `selection`. An empty candidate roster
 needs no screening model response: `work select` seals it at once. No matches do not
 establish that the source contains nothing to extract.
