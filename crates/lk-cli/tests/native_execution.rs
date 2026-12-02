@@ -3206,16 +3206,16 @@ fn native_queue_checks_synthesis_readiness_only_inside_the_fair_preparation_wind
     assert_eq!(cursor["queue"], "wiki/concepts/z-later.md");
     let (_, next) = fixture.run("process");
     assert_eq!(
-        next["semantic_calls"], 0,
-        "the later invalid input must still refuse: {next}"
+        next["halted"], false,
+        "a source whose markers cannot be read holds only the synthesis reading it: {next}"
     );
-    assert_eq!(next["halted"], true);
     assert!(
-        next["stages"]
+        !next["stages"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|stage| { stage["name"] == "queue planning" && stage["state"] == "failed" })
+            .any(|stage| stage["name"] == "queue planning"),
+        "{next}"
     );
     assert!(planned_queue_subjects(&fixture).is_empty());
 }

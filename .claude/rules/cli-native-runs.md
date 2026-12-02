@@ -211,8 +211,8 @@ paths:
   result, an observation a frontier seal names, or one beneath a reduction it names, that is gone and a
   lost sealed roster are `RetainedWorkInvalid`, while an observation recorded again after
   its seal is `EvidenceScopeChanged`; a result invalid in itself is `InvalidProposal`), a `TaskNotCurrent` whose status means its inputs moved on
-  (`TaskStatus::is_input_change`; one left unreadable during its call is drift, while an unresolvable target or
-  an invalid request is a fault at once), the audit drift variants of
+  (`TaskStatus::is_input_change`; one left unreadable or invalid during its call is drift, while an unresolvable
+  target is a fault at once), the audit drift variants of
   `GraphError`, an assessment recording that meets audit inputs left unfinished after planning
   (`queue::readiness::UnfinishedAuditInputs`), `VaultError::{MutationConflict, PageRemoved,
   RssOriginChanged}`. Such a failure records
@@ -221,14 +221,16 @@ paths:
   from the current vault. A later fault in the same job still pauses it: after a drift
   halt the final read-only checks run in process and classify what they find (lint, review
   health and the queue check as a normal run does), so an unreadable page, a lint error, an
-  invalid review, an interrupted mutation journal or queue data no page repair answers (an
-  unparseable line, a retained request that is invalid or selects an immutable payload that
-  is gone or altered (`TaskStatus::InvalidRequest`), or a target that resolves to no page)
-  replaces the drift as the pause cause. A row whose target page cannot be read
-  names its task: planning passes over it, and the queue check reports it held (`queue
-  completion` failed, `ok: false`) without pausing, so the repaired page is the only step it
-  waits on. Readiness treats a page whose input markers are not strings as an unfinished input
-  (`Unfinished::Unreadable`), so neither a period nor an audit reads it as settled. Drift that recurs
+  invalid review, an interrupted mutation journal or queue data that names no target (an
+  unparseable line, or a target that resolves to no page) replaces the drift as the pause
+  cause. A row whose target is known keeps back only that target and what reads it, whatever
+  the repair it waits on: one whose page or cited evidence cannot be read (`Unreadable`), and
+  one whose retained request is invalid or selects an immutable payload that is gone or
+  altered (`InvalidRequest`). Planning passes over it, and the queue check reports it held
+  (`queue completion` failed, `ok: false`) without pausing, so its repair is the only step it
+  waits on. Readiness treats a page whose input markers are not strings, or whose
+  `llm_inputs` record is not a mapping, as an unfinished input (`Unfinished::Unreadable`),
+  so neither a period nor an audit reads it as settled and only the subjects reading it wait. Drift that recurs
   is bounded: the ledger counts per operation, in the defaulted `drift_runs` field,
   consecutive scheduled invocations that a drift halt ended before semantic progress in any
   of their batches (retained progress, a recorded assessment or a committed section-proposal

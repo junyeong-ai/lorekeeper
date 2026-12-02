@@ -26,7 +26,8 @@ pub(crate) enum Unfinished {
     Unanswered,
     /// The page records the input but no longer carries the section its answer goes in.
     MissingSection,
-    /// A marker of the input is not a string, so the queue cannot tell whether it was answered.
+    /// The queue cannot tell whether the input was answered: one of its markers is not a string,
+    /// or the page's whole `llm_inputs` record is not a mapping.
     Unreadable,
 }
 
@@ -40,19 +41,20 @@ impl Unfinished {
     }
 }
 
-pub(crate) fn unfinished_inputs(
-    page: &lk_vault::VaultPage,
-) -> Result<Vec<(&'static str, Unfinished)>, String> {
+pub(crate) fn unfinished_inputs(page: &lk_vault::VaultPage) -> Vec<(&'static str, Unfinished)> {
     let Some(inputs) = page
         .frontmatter
         .get(lk_core::frontmatter::field::LLM_INPUTS)
         .filter(|inputs| !inputs.is_null())
     else {
-        return Ok(Vec::new());
+        return Vec::new();
     };
-    let inputs = inputs
-        .as_object()
-        .ok_or_else(|| "llm_inputs must be an object or null".to_owned())?;
+    let Some(inputs) = inputs.as_object() else {
+        return vec![(
+            lk_core::frontmatter::field::LLM_INPUTS,
+            Unfinished::Unreadable,
+        )];
+    };
     let format = page
         .frontmatter
         .get("type")
@@ -60,8 +62,7 @@ pub(crate) fn unfinished_inputs(
     let keys = lk_queue::TargetKind::iter()
         .map(|kind| kind.llm_inputs_key())
         .collect::<BTreeSet<_>>();
-    Ok(keys
-        .into_iter()
+    keys.into_iter()
         .filter_map(|key| {
             let mut kinds =
                 lk_queue::TargetKind::iter().filter(|kind| kind.llm_inputs_key() == key);
@@ -86,7 +87,7 @@ pub(crate) fn unfinished_inputs(
             };
             Some((key, reason))
         })
-        .collect())
+        .collect()
 }
 
 impl InputReadiness {
@@ -223,12 +224,10 @@ impl InputReadiness {
         };
         let page =
             lk_vault::parse_page(&raw).map_err(|error| miette::miette!("{path}: {error}"))?;
-        let mut reasons = BTreeSet::new();
-        for (key, reason) in
-            unfinished_inputs(&page).map_err(|error| miette::miette!("{path}: {error}"))?
-        {
-            reasons.insert(format!("{path}: {}", reason.describe(key)));
-        }
+        let mut reasons = unfinished_inputs(&page)
+            .into_iter()
+            .map(|(key, reason)| format!("{path}: {}", reason.describe(key)))
+            .collect::<BTreeSet<_>>();
         for task in self.tasks.get(&owner).into_iter().flatten() {
             self.read.check().into_diagnostic()?;
             let target = resolve_target_path(&task.target.vault_path)
@@ -293,9 +292,9 @@ impl InputReadiness {
         for (owner, approved) in &self.pages {
             self.read.check().into_diagnostic()?;
             if !approved.reasons.is_empty() {
-                return Err(miette::miette!(
-                    "cannot publish an assessment with unfinished inputs"
-                ));
+                return Err(miette::Report::new(UnfinishedAuditInputs(
+                    approved.reasons.clone(),
+                )));
             }
             let relative = owner
                 .strip_prefix(&root)

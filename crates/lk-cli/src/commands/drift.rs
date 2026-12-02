@@ -192,6 +192,10 @@ mod tests {
                 input: path(),
             }),
             crate::commands::typed_error(lk_vault::VaultError::RssOriginChanged(path())),
+            miette::Report::new(crate::commands::queue::TaskNotCurrent {
+                status: Some(crate::commands::queue::TaskStatus::InvalidRequest),
+                detail: path(),
+            }),
             miette::Report::new(crate::commands::queue::readiness::UnfinishedAuditInputs(
                 vec![path()],
             )),
@@ -207,10 +211,6 @@ mod tests {
             rejection(RejectionKind::RetainedWorkInvalid, "unsealed"),
             miette::Report::new(crate::commands::queue::TaskNotCurrent {
                 status: Some(crate::commands::queue::TaskStatus::InvalidTarget),
-                detail: path(),
-            }),
-            miette::Report::new(crate::commands::queue::TaskNotCurrent {
-                status: Some(crate::commands::queue::TaskStatus::InvalidRequest),
                 detail: path(),
             }),
             crate::commands::typed_error(GraphError::Io("unreadable".into())),

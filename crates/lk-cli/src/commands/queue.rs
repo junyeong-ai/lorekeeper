@@ -173,8 +173,9 @@ pub enum TaskStatus {
     /// the set its cache identity names or invalid as addresses or selectors, or the immutable
     /// RSS payload a citation itself selects is gone or altered. No repair of a page answers
     /// it, so it is neither work nor dead: reported and retained until its queue line or the
-    /// capture is repaired, or a regeneration replaces it. Semantic selection passes over it, and a native
-    /// run's queue check refuses it, so a scheduled operation pauses for that repair.
+    /// capture is repaired, or a regeneration replaces it. Its target is known, so it keeps back
+    /// only itself: semantic selection passes over it, readiness treats its target as
+    /// unfinished, and a native run reports it held without pausing.
     InvalidRequest,
 }
 
@@ -210,15 +211,17 @@ enum Artifact {
 
 impl TaskStatus {
     /// Whether a task that has this status, after it was selected as current, means its
-    /// inputs moved on, as those of one left unreadable do: an editor is writing its page, or a
-    /// page it cites left. An unresolvable target or an invalid request is a fault at once.
+    /// inputs moved on, as those of one left unreadable or invalid do: an editor is writing its
+    /// page, a page it cites left, or a capture it cites was lost. Each keeps back only its own
+    /// target. An unresolvable target names nothing to keep back, so it is a fault at once.
     pub(in crate::commands) fn is_input_change(self) -> bool {
         match self {
             TaskStatus::Done
             | TaskStatus::Stale
             | TaskStatus::MissingTarget
-            | TaskStatus::Unreadable => true,
-            TaskStatus::Current | TaskStatus::InvalidTarget | TaskStatus::InvalidRequest => false,
+            | TaskStatus::Unreadable
+            | TaskStatus::InvalidRequest => true,
+            TaskStatus::Current | TaskStatus::InvalidTarget => false,
         }
     }
 
@@ -2478,6 +2481,8 @@ fn classify_with_reader_controlled(
         let Some(target) = resolve_target_path(&task.target.vault_path) else {
             return Ok(TaskStatus::InvalidTarget);
         };
+        // An invalid request is judged before its target is read, so its row and any answer
+        // staged for it stay retained for its repair wherever the page went.
         if task.generation_policy().is_err() || task.validate_retained_input().is_err() {
             return Ok(TaskStatus::InvalidRequest);
         }
@@ -3864,6 +3869,15 @@ mod tests {
         assert_eq!(
             classify_task(dir.path(), &t).unwrap(),
             TaskStatus::InvalidTarget
+        );
+        let mut invalid = t.clone();
+        invalid
+            .input
+            .insert("generation_policy".into(), "unsupported-v0".into());
+        assert_eq!(
+            classify_task(dir.path(), &invalid).unwrap(),
+            TaskStatus::InvalidRequest,
+            "an invalid request stays retained for its repair wherever its target went"
         );
 
         let ancestor = TempDir::new().unwrap();

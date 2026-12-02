@@ -129,7 +129,9 @@ the independent valid results it reaches, and the operation pauses once that app
 task whose target page cannot be read (malformed frontmatter or `llm_inputs`) is held instead:
 runs pass over it and report it in `queue completion` without pausing, and repairing the page
 releases it. A task whose own retained request is invalid, or whose cited immutable RSS payload
-is gone, still pauses, since no page repair answers it. Daily source
+is gone, is held the same way until its queue line or the capture is repaired or the task is
+regenerated (`lore queue regenerate`); queue lines that name no target, a target that resolves
+to no page and an interrupted publication still pause. Daily source
 collection still runs before this pause check; process and knowledge report a known
 pause before waiting for the workflow lease. Reviews needing reassessment keep
 completion nonzero without pausing automation; invalid reviews and failed reads remain

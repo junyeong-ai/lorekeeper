@@ -213,14 +213,38 @@ fn default_plans_and_status_cover_concepts_while_exact_paths_still_reach_documen
     assert_eq!(fixture.bytes(), before);
 }
 
+/// A subject whose input is unfinished, or whose input's `llm_inputs` record cannot be read at
+/// all, waits alone; its peer stays ready.
 #[test]
 fn selected_readiness_keeps_blocked_subjects_and_scoped_review_evidence_visible() {
+    for (inputs, reason) in [
+        (
+            "{summary: pending}",
+            "daily/evidence.md: unfinished summary",
+        ),
+        (
+            "[pending]",
+            "daily/evidence.md: llm_inputs markers cannot be read",
+        ),
+        (
+            "unstructured",
+            "daily/evidence.md: llm_inputs markers cannot be read",
+        ),
+    ] {
+        selected_readiness_defers_one_subject(inputs, reason);
+    }
+}
+
+fn selected_readiness_defers_one_subject(inputs: &str, reason: &str) {
     let fixture = Fixture::build();
     let subject = "wiki/documents/a.md";
     let evidence = "daily/evidence.md";
     fixture.write(subject, &authored("A"));
     fixture.write("wiki/documents/b.md", &authored("B"));
-    let raw = "---\ntype: daily\nllm_inputs: {summary: pending}\n---\n## Summary\nAn unfinished observation.\n";
+    let raw = format!(
+        "---\ntype: daily\nllm_inputs: {inputs}\n---\n## Summary\nAn unfinished observation.\n"
+    );
+    let raw = raw.as_str();
     fixture.write(evidence, raw);
     let revision = source_revision(&lk_vault::parse_page(raw).unwrap());
     fixture.write(
@@ -249,10 +273,7 @@ fn selected_readiness_keeps_blocked_subjects_and_scoped_review_evidence_visible(
     );
     assert_eq!(selected["readiness"]["deferred_count"], 1);
     assert_eq!(selected["readiness"]["deferred"][0]["path"], subject);
-    assert_eq!(
-        selected["readiness"]["deferred"][0]["reasons"][0],
-        "daily/evidence.md: unfinished summary"
-    );
+    assert_eq!(selected["readiness"]["deferred"][0]["reasons"][0], reason);
     assert_eq!(fixture.bytes(), before);
     assert!(!fixture.vault.join(".lorekeeper").exists());
 }

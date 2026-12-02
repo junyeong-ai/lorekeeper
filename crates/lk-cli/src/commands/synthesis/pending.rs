@@ -1433,7 +1433,7 @@ async fn page(reader: &FsVault, path: &Path) -> miette::Result<Option<VaultPage>
 }
 
 fn page_semantics_ready(page: &VaultPage) -> bool {
-    super::super::queue::readiness::unfinished_inputs(page).is_ok_and(|keys| keys.is_empty())
+    super::super::queue::readiness::unfinished_inputs(page).is_empty()
 }
 
 struct CapturedInputs {

@@ -55,7 +55,7 @@ pub async fn run(opts: &super::GlobalOptions) -> miette::Result<()> {
                     "    `{section}` records an input, but the page carries no section for its answer"
                 ),
                 Unfinished::Unreadable => {
-                    eprintln!("    `{section}` has a marker that is not a string");
+                    eprintln!("    `{section}` markers cannot be read");
                 }
             }
         }
@@ -325,25 +325,20 @@ pub(crate) fn audit(
             let defects = scan_defects(&text);
             let credentials = scan_credentials(&text);
             let unanswered = match lk_core::frontmatter::parse_page(&text) {
-                Ok(page) => match super::queue::readiness::unfinished_inputs(&page) {
-                    Ok(keys) => {
-                        // Queued work answers an unanswered section; it cannot land in a
-                        // missing one, so that stays a defect whatever the queue holds.
-                        let rel = path.strip_prefix(vault_root).unwrap_or(path).to_path_buf();
-                        let (queued, outstanding): (Vec<_>, Vec<_>) =
-                            keys.into_iter().partition(|(key, reason)| {
+                Ok(page) => {
+                    // Queued work answers an unanswered section; it cannot land in a missing
+                    // one, so that stays a defect whatever the queue holds.
+                    let rel = path.strip_prefix(vault_root).unwrap_or(path).to_path_buf();
+                    let (queued, outstanding): (Vec<_>, Vec<_>) =
+                        super::queue::readiness::unfinished_inputs(&page)
+                            .into_iter()
+                            .partition(|(key, reason)| {
                                 *reason == Unfinished::Unanswered
                                     && in_flight_keys.contains(&(rel.clone(), *key))
                             });
-                        in_flight.extend(queued.into_iter().map(|(key, _)| (rel.clone(), key)));
-                        outstanding
-                    }
-                    Err(error) => {
-                        eprintln!("⚠ {}: semantic inputs: {error}", path.display());
-                        errors += 1;
-                        Vec::new()
-                    }
-                },
+                    in_flight.extend(queued.into_iter().map(|(key, _)| (rel.clone(), key)));
+                    outstanding
+                }
                 Err(e) => {
                     eprintln!("⚠ {}: frontmatter: {e}", path.display());
                     errors += 1;
@@ -451,7 +446,6 @@ mod tests {
         super::super::queue::readiness::unfinished_inputs(
             &lk_core::frontmatter::parse_page(text).expect("frontmatter"),
         )
-        .expect("valid semantic inputs")
         .into_iter()
         .map(|(key, _)| key)
         .collect()
@@ -464,17 +458,22 @@ mod tests {
             ("", "Source.", None, 0),
             ("llm_inputs: null\n", "Source.", None, 0),
             ("llm_inputs: {summary: null}\n", "Source.", None, 0),
-            ("llm_inputs: unstructured\n", "Source.", None, 1),
+            (
+                "llm_inputs: unstructured\n",
+                "Source.",
+                Some(("llm_inputs", Unreadable)),
+                0,
+            ),
             (
                 "llm_inputs: {summary: current}\n",
                 "## Summary\n",
-                Some(Unanswered),
+                Some(("summary", Unanswered)),
                 0,
             ),
             (
                 "llm_inputs: {summary: current}\n",
                 "Source.",
-                Some(MissingSection),
+                Some(("summary", MissingSection)),
                 0,
             ),
             (
@@ -486,19 +485,19 @@ mod tests {
             (
                 "llm_inputs: {summary: current, summary_done: current}\n",
                 "Source.",
-                Some(MissingSection),
+                Some(("summary", MissingSection)),
                 0,
             ),
             (
                 "llm_inputs: {summary: '', summary_done: ''}\n",
                 "## Summary\n",
-                Some(Unanswered),
+                Some(("summary", Unanswered)),
                 0,
             ),
             (
                 "llm_inputs: {summary_done: []}\n",
                 "## Summary\n",
-                Some(Unreadable),
+                Some(("summary", Unreadable)),
                 0,
             ),
         ] {
@@ -516,12 +515,8 @@ mod tests {
                 usize::from(outstanding.is_some()),
                 "{inputs}"
             );
-            if let Some(reason) = outstanding {
-                assert_eq!(
-                    report.pages[0].unanswered,
-                    [("summary", reason)],
-                    "{inputs}"
-                );
+            if let Some(outstanding) = outstanding {
+                assert_eq!(report.pages[0].unanswered, [outstanding], "{inputs}");
             }
         }
     }

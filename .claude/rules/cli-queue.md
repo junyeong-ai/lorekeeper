@@ -145,8 +145,8 @@ paths:
   Classify retained rejected tasks before capturing current semantic scope. Done,
   stale, missing-target, unreadable and invalid-request tasks receive no new host admission;
   deterministic apply still owns reapplication or retirement, and an unreadable or
-  invalid-request row keeps its rejection. A native run's queue check reports a row whose page
-  cannot be read as held without pausing, while an `invalid-request` row stays a fault: its
+  invalid-request row keeps its rejection. A native run's queue check reports both as held
+  without pausing, since each names the target it keeps back. An `invalid-request` row's
   retained request fails its own validation (generation policy, retained input, or synthesis
   citations, each judged as an address and selector before any cited page is read), or the
   immutable RSS payload a citation itself selects is gone or altered (`RetainedCaptureChanged`,

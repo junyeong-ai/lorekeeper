@@ -137,43 +137,88 @@ fn an_unrecordable_concept_defers_graph_stages_and_unreadable_pages_remain_fatal
     }
 }
 
+/// A task whose target is known keeps back only itself, whatever its repair: a marker of its
+/// page, or its own retained request. The rest of the queue is published without a pause, and
+/// the repair alone releases it.
 #[test]
-fn an_unreadable_task_keeps_back_only_itself_until_its_page_is_repaired() {
-    let behavior = format!("{WHOLE_SECTION}\n{RECORD_BOUNDED_AUDIT}");
-    let fixture = queue_quantum_fixture(&behavior, 8, 1, None, 2, 3);
-    configure(&fixture, Some(20), 60);
-    let page = fixture.root().join("vault/wiki/documents/source-1.md");
-    let original = std::fs::read_to_string(&page).unwrap();
-    let marker = original
-        .lines()
-        .find(|line| line.starts_with("  summary: "))
-        .unwrap();
-    let malformed = format!("  summary: [{}]", &marker["  summary: ".len()..]);
-    std::fs::write(&page, original.replace(marker, &malformed)).unwrap();
-    let summarized = |name: &str| {
-        let raw = std::fs::read_to_string(fixture.root().join("vault/wiki/documents").join(name));
-        raw.unwrap().contains("summary_done")
-    };
+fn a_task_with_a_known_target_keeps_back_only_itself_until_its_repair() {
+    for (corruption, held) in [
+        ("page marker", "1 unreadable"),
+        ("request policy", "1 invalid request"),
+    ] {
+        let behavior = format!("{WHOLE_SECTION}\n{RECORD_BOUNDED_AUDIT}");
+        let fixture = queue_quantum_fixture(&behavior, 8, 1, None, 2, 3);
+        configure(&fixture, Some(20), 60);
+        let page = fixture.root().join("vault/wiki/documents/source-1.md");
+        let original_page = std::fs::read_to_string(&page).unwrap();
+        let queue = std::fs::read_dir(fixture.root().join("vault/.lorekeeper/queue"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.extension()
+                    .is_some_and(|extension| extension == "jsonl")
+                    && std::fs::read_to_string(path)
+                        .unwrap()
+                        .contains("wiki/documents/source-1.md")
+            })
+            .unwrap();
+        let original_queue = std::fs::read_to_string(&queue).unwrap();
+        if corruption == "page marker" {
+            let marker = original_page
+                .lines()
+                .find(|line| line.starts_with("  summary: "))
+                .unwrap();
+            let malformed = format!("  summary: [{}]", &marker["  summary: ".len()..]);
+            std::fs::write(&page, original_page.replace(marker, &malformed)).unwrap();
+        } else {
+            let lines = original_queue
+                .lines()
+                .map(|line| {
+                    let mut task: serde_json::Value = serde_json::from_str(line).unwrap();
+                    if task["target"]["vault_path"] == "wiki/documents/source-1.md" {
+                        task["input"]["generation_policy"] = "unsupported-v0".into();
+                    }
+                    task.to_string() + "\n"
+                })
+                .collect::<String>();
+            std::fs::write(&queue, lines).unwrap();
+        }
+        let summarized = |name: &str| {
+            let raw =
+                std::fs::read_to_string(fixture.root().join("vault/wiki/documents").join(name));
+            raw.unwrap().contains("summary_done")
+        };
 
-    let report = run(&fixture, "process", false);
-    let held = &report["runs"][0];
-    assert_eq!(held["halted"], false, "{report}");
-    assert!(held["automation"]["stop"].is_null(), "{report}");
-    let completion = held["stages"].as_array().unwrap().iter();
-    let mut completion = completion.filter(|stage| stage["name"] == "queue completion");
-    assert!(
-        completion
-            .next_back()
-            .is_some_and(|stage| stage["state"] == "failed"
-                && stage["detail"].as_str().unwrap().contains("1 unreadable")),
-        "{report}"
-    );
-    assert!(summarized("source-0.md") && !summarized("source-1.md"));
+        let report = run(&fixture, "process", false);
+        let run_report = &report["runs"][0];
+        assert_eq!(run_report["halted"], false, "{corruption}: {report}");
+        assert!(
+            run_report["automation"]["stop"].is_null(),
+            "{corruption}: {report}"
+        );
+        let completion = run_report["stages"].as_array().unwrap().iter();
+        let mut completion = completion.filter(|stage| stage["name"] == "queue completion");
+        assert!(
+            completion
+                .next_back()
+                .is_some_and(|stage| stage["state"] == "failed"
+                    && stage["detail"].as_str().unwrap().contains(held)),
+            "{corruption}: {report}"
+        );
+        assert!(
+            summarized("source-0.md") && !summarized("source-1.md"),
+            "{corruption}"
+        );
 
-    std::fs::write(&page, original).unwrap();
-    let repaired = run(&fixture, "process", false);
-    assert_eq!(repaired["runs"][0]["halted"], false, "{repaired}");
-    assert!(summarized("source-1.md"), "{repaired}");
+        std::fs::write(&page, original_page).unwrap();
+        std::fs::write(&queue, original_queue).unwrap();
+        let repaired = run(&fixture, "process", false);
+        assert_eq!(
+            repaired["runs"][0]["halted"], false,
+            "{corruption}: {repaired}"
+        );
+        assert!(summarized("source-1.md"), "{corruption}: {repaired}");
+    }
 }
 
 #[test]
