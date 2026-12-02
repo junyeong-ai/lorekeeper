@@ -66,7 +66,10 @@ paths:
 - Section instructions follow the typed input form: whole-input requests read retained
   resources directly; bounded finalizers compose completed observations and their evidence
   mapping. Neither representation may claim the other is supplied. Both retain complete
-  input bounds, scoped review requirements and native publication ownership.
+  input bounds, scoped review requirements and native publication ownership. In both,
+  content the retained source never held (a feed's truncated excerpt) is a limit the body
+  states, not a needs-action: no later run could supply it, so such an action would hold
+  the section forever.
   A native refine-events reply returns every event heading in order and lists the events
   outside the source's focus by index in `off_focus` (`execution/finalization.rs`
   `refine`): Rust writes each of those from its heading, the locale's off-focus sentence

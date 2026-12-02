@@ -2869,7 +2869,7 @@ fn resumed_knowledge_batches_share_budget_across_oversized_subjects() {
 fn short_documents_finish_between_resumed_parts_of_a_large_document() {
     let fixture = Fixture::with_whole_sections("codex", 30, RECORD_BOUNDED_AUDIT);
     let config = std::fs::read_to_string(&fixture.config).unwrap().replace("concept_policy: supported-new", "concept_policy: disabled")
-        .replace("  default_profile: primary\n", "  default_profile: primary\n  work: {max_input_bytes: 8192, max_result_bytes: 1024, max_calls: 1}\n");
+        .replace("  default_profile: primary\n", "  default_profile: primary\n  work: {max_input_bytes: 10240, max_result_bytes: 1024, max_calls: 1}\n");
     std::fs::write(&fixture.config, config).unwrap();
     std::fs::write(
         fixture.root().join("vault/inbox/a-large.md"),
