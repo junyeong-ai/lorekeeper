@@ -372,17 +372,21 @@ mod tests {
         assert_staged_review_scope(true, true);
     }
 
+    /// The configuration of a summary fixture under `max_input_bytes`.
     #[cfg(unix)]
-    #[test]
-    fn a_section_whose_whole_request_exceeds_its_bound_is_answered_through_bounded_work() {
-        let directory = tempfile::tempdir().unwrap();
-        let root = directory.path().canonicalize().unwrap();
+    fn load_summary_config(
+        root: &Path,
+        max_input_bytes: usize,
+    ) -> (lk_core::config::Config, String) {
         let config_path = root.join("config.yaml");
-        let load = |max_input_bytes: usize| {
-            std::fs::write(&config_path, format!(
-                "vault: {{root: ., locale: en}}\nidentity: {{name: Test, email: test@example.com}}\nsources:\n  notes: {{type: manual, params: {{inbox_dir: inbox}}}}\nexecution:\n  work: {{max_input_bytes: {max_input_bytes}, max_result_bytes: 1024}}\n")).unwrap();
-            lk_core::config::Config::load_with_revision(&config_path).unwrap()
-        };
+        std::fs::write(&config_path, format!(
+            "vault: {{root: ., locale: en}}\nidentity: {{name: Test, email: test@example.com}}\nsources:\n  notes: {{type: manual, params: {{inbox_dir: inbox}}}}\nexecution:\n  work: {{max_input_bytes: {max_input_bytes}, max_result_bytes: 1024}}\n")).unwrap();
+        lk_core::config::Config::load_with_revision(&config_path).unwrap()
+    }
+
+    /// A pending summary of a 150-line document, and the size of its complete whole request.
+    #[cfg(unix)]
+    fn summary_fixture(root: &Path) -> (lk_queue::QueueTask, usize) {
         let queue = root.join(".lorekeeper/queue");
         std::fs::create_dir_all(&queue).unwrap();
         std::fs::create_dir_all(root.join("wiki/documents")).unwrap();
@@ -396,13 +400,23 @@ mod tests {
         std::fs::write(root.join(target), format!("---\ntype: document\ntitle: Source\nllm_inputs:\n  summary: {}\n---\n# Source\n\n## Summary\n\n## Content\n{}",task.cache_hash, "A proposed decision, not a verified deployment.\n".repeat(150))).unwrap();
         lk_queue::write_tasks_atomic(&queue.join("tasks.jsonl"), std::slice::from_ref(&task))
             .unwrap();
-        let (config, revision) = load(1 << 20);
-        let Preparation::Ready(section) =
-            prepare(&root, &config, &revision, &task.task_id).unwrap()
+        let (config, revision) = load_summary_config(root, 1 << 20);
+        let Preparation::Ready(section) = prepare(root, &config, &revision, &task.task_id).unwrap()
         else {
             panic!("ready section");
         };
         let whole = serde_json::to_vec(&section.request).unwrap().len();
+        (task, whole)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_section_whose_whole_request_exceeds_its_bound_is_answered_through_bounded_work() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let load = |max_input_bytes| load_summary_config(&root, max_input_bytes);
+        let (task, whole) = summary_fixture(&root);
+        let target = &task.target.vault_path;
         let route = |max_input_bytes| {
             let (config, revision) = load(max_input_bytes);
             let session = lk_vault::MutationSession::acquire(&root).unwrap();
@@ -448,6 +462,78 @@ mod tests {
         assert!(
             matches!(route(whole), super::super::TaskWork::WholeInput { .. }),
             "so its whole route answers it once that fits again"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_observation_its_finalizer_cannot_take_is_compacted_before_finalization() {
+        use super::super::{TaskWork, prepare_task};
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (task, whole) = summary_fixture(&root);
+        let planned = |max_input_bytes| {
+            let (config, revision) = load_summary_config(&root, max_input_bytes);
+            let session = lk_vault::MutationSession::acquire(&root).unwrap();
+            let work = prepare_task(&session, &config, &revision, &task.task_id)
+                .unwrap()
+                .work;
+            drop(session);
+            (config, revision, work)
+        };
+        let (config, revision, TaskWork::Partitioned { id }) = planned(whole - 1) else {
+            panic!("a whole request over its bound plans its Work");
+        };
+        let (work, prepared) = super::super::load(&root, &config, &revision, &id).unwrap();
+        let floor = super::super::section_floor(&root, &config, &revision, &task, &work, &prepared)
+            .unwrap();
+        let bound = floor + 400;
+        assert!(bound < whole);
+        let (config, revision, TaskWork::Partitioned { id }) = planned(bound) else {
+            panic!("the section plans its Work under the tighter bound");
+        };
+        let (work, prepared) = super::super::load(&root, &config, &revision, &id).unwrap();
+        let observe = |summary: &str| {
+            let session = lk_vault::MutationSession::acquire(&root).unwrap();
+            while let (_, Some(request)) =
+                work.prepare_inspection(&root, &prepared.resources).unwrap()
+            {
+                let output = super::super::state::WorkOutput {
+                    work_id: id.clone(),
+                    node_id: request["node_id"].as_str().unwrap().into(),
+                    input_revision: request["input_revision"].as_str().unwrap().into(),
+                    summary: summary.into(),
+                    findings: Vec::new(),
+                    source_questions: Vec::new(),
+                    unresolved: Vec::new(),
+                    resolutions: Vec::new(),
+                };
+                work.record(&session, output, &prepared.resources).unwrap();
+            }
+        };
+        observe(&"A proposed decision, not a verified deployment. ".repeat(12));
+        assert!(
+            matches!(planned(bound).2, TaskWork::Partitioned { .. }),
+            "a root its finalizer cannot take is asked again"
+        );
+        let compactions: Value = serde_json::from_slice(
+            &std::fs::read(root.join(format!(".lorekeeper/work/{id}/inspection-compactions.json")))
+                .unwrap(),
+        )
+        .unwrap();
+        let (_, compaction) = compactions["nodes"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .next()
+            .unwrap();
+        assert!(compaction["replaces"].is_string());
+        assert!(compaction["excess_bytes"].as_u64() > Some(0));
+
+        observe("A proposed decision.");
+        assert!(
+            matches!(planned(bound).2, TaskWork::RootFinalization { .. }),
+            "its compacted root fits the finalizer"
         );
     }
 

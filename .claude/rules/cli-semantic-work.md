@@ -56,6 +56,31 @@ paths:
   (`audit::floor`; cli-native-runs.md). A sealed result, a fitting whole-input request or a prepared
   finalization is never deferred this way. Stored corruption, invalid evidence and I/O
   remain strict; shared preparation preserves independent work.
+- A node's answer is sized for its consumer (`state/compaction.rs`). A compaction request
+  asks a node once more for its exact input, stating what an earlier complete answer measured
+  and how many bytes shorter, in that measurement's unit, the next one must be. An evidence
+  reply the run refused for its size (cli-native-results.md) asks one through its capacity
+  rejection itself, whichever binary recorded it; the Work's result bound stays its limit. A
+  root observation its bounded queue finalizer could not take, whose request exceeded the
+  input bound by some excess, asks one that queue planning stores in the Work's
+  `inspection-compactions.json`: that finalizer embeds the whole observation, inherited
+  questions included, so its replacement must fit the recorded root's whole bytes less the
+  excess (`max_observation_bytes`, within the result bound), checked whole when it is decoded
+  and recorded, a record guarding the stored bytes that bound it. Planning defers instead
+  when that leaves no room beyond every question the root inherits from its children; in the
+  same mutation it retires the attempt the replaced observation had settled and supersedes
+  the finalizer holds bound to that completion. Only the root's observation can be replaced.
+  The replaced observation no longer answers the node, nor settles the compaction request's
+  own attempts for a probe; an answer citing more resources may exceed again, each repeat
+  within less. An action, refusal,
+  failed invocation or hold recorded for a derived compaction request stores that request
+  too, so the held request stays the one asked. The compaction instructs the worker and
+  bounds its answer, never its input: neither the input revision nor the input bound counts
+  it, and the worker's request JSON omits it. It follows its exact node input, so a changed
+  input asks afresh, and a node a writer answered is judged by its canonical input; `work
+  retry` leaves a stored one, so an operator's retry is another compacted request. Audit Work
+  keeps a root its assessment cannot take as a typed capacity hold: its admission judges
+  subjects before any writer step.
 - Resume current explicit Work plans even when the remaining batch fits whole input;
   validate their exact manifest before using recorded observations. An audit subject's
   single-part plan holding nothing beyond its manifest is the exception (cli-native-runs.md). A Work directory of the

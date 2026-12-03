@@ -211,6 +211,23 @@ impl Refinement {
 }
 
 impl Refinements {
+    /// The compaction each refusal for size this sidecar holds asks, by node.
+    pub(super) fn compactions(
+        &self,
+    ) -> impl Iterator<Item = (&str, super::compaction::Compaction)> {
+        self.actions.values().filter_map(|record| {
+            record.action.capacity.as_ref().map(|capacity| {
+                (
+                    record.node_id.as_str(),
+                    super::compaction::Compaction::from_capacity(
+                        &record.action.input_revision,
+                        capacity,
+                    ),
+                )
+            })
+        })
+    }
+
     pub(super) fn has_action_for_node(&self, node: &str) -> bool {
         self.actions.values().any(|action| action.node_id == node)
     }
@@ -576,10 +593,13 @@ impl Work {
             {
                 return Err(fail("refinement requires an unfinished ready inspection"));
             }
-            let request = self
+            let canonical = self
                 .node_input(node, &evaluated.inputs, &evaluated.current)
                 .map_err(NodeInputError::report)?;
-            original_canonical_request_bytes = Some(encoded(&request)?.len());
+            original_canonical_request_bytes = Some(encoded(&canonical)?.len());
+            let request = self
+                .node_request(node, &evaluated)
+                .map_err(NodeInputError::report)?;
             let contract = contract(&request)?;
             if let Some(action) = &incoming
                 && (node.refinement.is_some()

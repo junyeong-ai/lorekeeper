@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 mod attempts;
+mod compaction;
 mod evidence;
 mod finalization;
 mod frontier;
@@ -341,6 +342,11 @@ struct Evaluation<'a> {
     raw: BTreeMap<PathBuf, Pinned>,
     ready: Vec<String>,
     refinements: Option<refinement::Refinements>,
+    compactions: compaction::Compactions,
+    /// The stored compaction requests' bytes, which their writer replaces.
+    compactions_raw: Option<String>,
+    /// The compaction each refusal for size asks, by node, behind a stored one.
+    refusals: BTreeMap<String, Vec<compaction::Compaction>>,
 }
 
 /// How a request prepared earlier stands now, judged under a claim that keeps every other writer
@@ -1495,6 +1501,85 @@ impl Work {
         Ok(input)
     }
 
+    /// The request a node is asked: its canonical input, carrying the compaction an earlier
+    /// answer to that exact input calls for. That compaction instructs the worker and bounds its
+    /// answer; it is no input, so neither the input revision nor the input bound counts it.
+    fn node_request(
+        &self,
+        node: &Node,
+        evaluated: &Evaluation<'_>,
+    ) -> Result<Value, NodeInputError> {
+        let mut request = self.node_input(node, &evaluated.inputs, &evaluated.current)?;
+        let input_revision = request["input_revision"].as_str().unwrap_or_default();
+        if let Some(compaction) = Self::compaction_for(node, input_revision, evaluated) {
+            request["compaction"] = compaction.request();
+        }
+        Ok(request)
+    }
+
+    /// The compaction `node`'s input `input_revision` is asked under: one stored for that exact
+    /// input, unless it replaced an observation the node has since recorded again, or else the
+    /// one a refusal of an answer to that input for its size asks.
+    fn compaction_for<'e>(
+        node: &Node,
+        input_revision: &str,
+        evaluated: &'e Evaluation<'_>,
+    ) -> Option<&'e compaction::Compaction> {
+        Self::stored_compaction(node, input_revision, evaluated).or_else(|| {
+            evaluated
+                .refusals
+                .get(&node.id)?
+                .iter()
+                .find(|compaction| compaction.input_revision == input_revision)
+        })
+    }
+
+    fn stored_compaction<'e>(
+        node: &Node,
+        input_revision: &str,
+        evaluated: &'e Evaluation<'_>,
+    ) -> Option<&'e compaction::Compaction> {
+        evaluated.compactions.get(&node.id).filter(|compaction| {
+            compaction.input_revision == input_revision
+                && (compaction.replaces.is_none() || !evaluated.current.contains_key(&node.id))
+        })
+    }
+
+    /// Whether the compaction `request` asks is the one stored for its node.
+    fn stores_compaction_for(node: &Node, request: &Value, evaluated: &Evaluation<'_>) -> bool {
+        request["input_revision"]
+            .as_str()
+            .is_some_and(|input| Self::stored_compaction(node, input, evaluated).is_some())
+    }
+
+    /// Stores the compaction `request` was asked under beside what holds it, unless a stored
+    /// compaction asked it: a refusal for size derived it, and the held request must stay the
+    /// one asked, whatever refusal a later answer records.
+    fn plan_held_compaction(
+        &self,
+        root: &Path,
+        node: &Node,
+        request: &Value,
+        evaluated: &Evaluation<'_>,
+        mutation: &mut MutationPlan,
+    ) -> miette::Result<()> {
+        let Some(compaction) = compaction::Compaction::from_request(request)? else {
+            return Ok(());
+        };
+        if Self::stores_compaction_for(node, request, evaluated) {
+            return Ok(());
+        }
+        evaluated.compactions.clone().plan_insert(
+            self,
+            &evaluated.nodes,
+            root,
+            evaluated.compactions_raw.clone(),
+            &node.id,
+            compaction,
+            mutation,
+        )
+    }
+
     fn evidence_guards(&self, outputs: &[&WorkOutput]) -> miette::Result<Vec<Value>> {
         let indices = outputs.iter().flat_map(|output| {
             output
@@ -1596,6 +1681,22 @@ impl Work {
         {
             raw.insert(path, Pinned::new(text, Pin::Editable));
         }
+        let (compactions, compactions_raw) = compaction::Compactions::load(root, self, &nodes)?;
+        let mut refusals: BTreeMap<String, Vec<compaction::Compaction>> = BTreeMap::new();
+        let actions = read_optional(root, &work_path(&self.plan.id, "inspection-actions.json")?)?
+            .map(|raw| inspection::InspectionActions::decode(&raw, self))
+            .transpose()?;
+        for (node, compaction) in actions
+            .iter()
+            .flat_map(inspection::InspectionActions::compactions)
+            .chain(
+                refinements
+                    .iter()
+                    .flat_map(refinement::Refinements::compactions),
+            )
+        {
+            refusals.entry(node.into()).or_default().push(compaction);
+        }
         let mut ready = Vec::new();
         for node in &nodes {
             let path = output_path(&self.plan.id, &node.id)?;
@@ -1638,7 +1739,15 @@ impl Work {
                 }
                 Err(error) => return Err(error.report()),
             };
-            if input["input_revision"].as_str() == Some(stored.output.input_revision.as_str()) {
+            // An observation a finalizer could not take no longer answers its node, which is asked
+            // again within the room that finalizer leaves.
+            let replaced = compactions.get(&node.id).is_some_and(|compaction| {
+                compaction.input_revision == stored.output.input_revision
+                    && compaction.replaces.as_ref() == Some(&stored.output_revision)
+            });
+            if !replaced
+                && input["input_revision"].as_str() == Some(stored.output.input_revision.as_str())
+            {
                 let child_outputs = children
                     .iter()
                     .map(|child| &child.output)
@@ -1658,6 +1767,9 @@ impl Work {
             raw,
             ready,
             refinements,
+            compactions,
+            compactions_raw,
+            refusals,
         })
     }
 
@@ -1690,8 +1802,17 @@ impl Work {
         if !answered && !evaluated.ready.contains(&node.id) {
             return Ok(Standing::Changed);
         }
-        match self.node_input(node, &evaluated.inputs, &evaluated.current) {
-            Ok(input) if input == *request => {}
+        // A node a writer answered is judged by its canonical input: the compaction that asked it
+        // ends with that answer.
+        let current = if answered {
+            self.node_input(node, &evaluated.inputs, &evaluated.current)
+                .map(|input| (input, compaction::without_compaction(request)))
+        } else {
+            self.node_request(node, &evaluated)
+                .map(|input| (input, request.clone()))
+        };
+        match current {
+            Ok((input, request)) if input == request => {}
             Ok(_) | Err(NodeInputError::Bound(_)) => return Ok(Standing::Changed),
             Err(error) => return Err(error.report()),
         }
@@ -1746,6 +1867,96 @@ impl Work {
     }
 
     #[cfg(unix)]
+    /// Plans the compaction of the root observation its bounded finalizer could not take: that
+    /// request needed `request_bytes`, above `max_input_bytes`. The root is asked again within
+    /// its recorded size less that excess, which a finalizer around its next answer fits unless
+    /// that answer cites more resources; a further excess asks it within less again. None when
+    /// the root holds no current observation or the excess leaves it no room.
+    #[cfg(unix)]
+    pub(super) fn plan_root_compaction(
+        &self,
+        root: &Path,
+        resources: &[SemanticResource],
+        request_bytes: usize,
+        max_input_bytes: usize,
+    ) -> miette::Result<Option<MutationPlan>> {
+        let evaluated = self.evaluate(root, resources)?;
+        let node = evaluated.nodes.last().expect("nonempty work tree");
+        let Some(stored) = evaluated.current.get(&node.id) else {
+            return Ok(None);
+        };
+        let children = match &node.kind {
+            NodeKind::Inspect { .. } => Vec::new(),
+            NodeKind::Reduce { children } => children
+                .iter()
+                .map(|id| &evaluated.current[id].output)
+                .collect(),
+        };
+        // The finalizer embeds the whole observation, so the excess comes off its whole bytes,
+        // and the questions it inherits stay: an answer without its own content is the floor.
+        let previous_reply_bytes = compaction::observation_bytes(&stored.output)?;
+        let inherited = inherited_questions(&children)?;
+        let of_kind = |kind| {
+            inherited
+                .values()
+                .filter(|(question_kind, _)| *question_kind == kind)
+                .map(|(_, question)| (*question).clone())
+                .collect()
+        };
+        let floor = WorkOutput {
+            summary: String::new(),
+            findings: Vec::new(),
+            source_questions: of_kind(QuestionKind::Source),
+            unresolved: of_kind(QuestionKind::Processing),
+            resolutions: Vec::new(),
+            ..stored.output.clone()
+        };
+        let floor_bytes = compaction::observation_bytes(&floor)?;
+        let Some(max_observation_bytes) = request_bytes
+            .checked_sub(max_input_bytes)
+            .and_then(|excess| previous_reply_bytes.checked_sub(excess))
+            .map(|bytes| bytes.min(self.plan.max_result_bytes))
+            .filter(|bytes| *bytes > floor_bytes)
+        else {
+            return Ok(None);
+        };
+        let compaction = compaction::Compaction {
+            input_revision: stored.output.input_revision.clone(),
+            previous_reply_bytes,
+            excess_bytes: previous_reply_bytes - max_observation_bytes,
+            replaces: Some(stored.output_revision.clone()),
+        };
+        let mut plan = MutationPlan::default();
+        let (compactions, before) = (
+            evaluated.compactions.clone(),
+            evaluated.compactions_raw.clone(),
+        );
+        let node_id = node.id.clone();
+        for (path, raw) in evaluated.raw {
+            plan.require_pinned(path, raw);
+        }
+        compactions.plan_insert(
+            self,
+            &evaluated.nodes,
+            root,
+            before,
+            &node_id,
+            compaction,
+            &mut plan,
+        )?;
+        // The observation this replaces settled the node's earlier attempt, and the finalizer
+        // request a hold kept back read it: the compaction request starts free of both.
+        attempts::InspectionAttempts::plan_retire(
+            self,
+            root,
+            &evaluated.nodes,
+            &node_id,
+            &mut plan,
+        )?;
+        super::host::plan_supersede(root, self, &mut plan)?;
+        Ok(Some(plan))
+    }
+
     pub(super) fn has_root_output(&self, root: &Path) -> miette::Result<bool> {
         let nodes = self.capture_refinements(root)?.nodes;
         let node = nodes.last().expect("nonempty work tree");
@@ -1785,7 +1996,7 @@ impl Work {
                     .iter()
                     .find(|node| &node.id == id)
                     .expect("ready node belongs to the evaluated tree");
-                match self.node_input(node, &evaluated.inputs, &evaluated.current) {
+                match self.node_request(node, &evaluated) {
                     Ok(input) => inputs.push(input),
                     Err(NodeInputError::Bound(_)) if !inputs.is_empty() => break,
                     Err(error) => return Err(error.report()),
@@ -1808,7 +2019,7 @@ impl Work {
             .iter()
             .find(|node| node.id == node_id)
             .ok_or_else(|| fail("unknown work node"))?;
-        self.node_input(node, &evaluated.inputs, &evaluated.current)
+        self.node_request(node, &evaluated)
             .map_err(NodeInputError::report)
     }
 
@@ -2002,6 +2213,18 @@ impl Work {
                 .collect(),
         };
         validate_output(&output, node, &children)?;
+        let bound = Self::compaction_for(node, &output.input_revision, &evaluated)
+            .and_then(compaction::Compaction::max_observation_bytes);
+        if let Some(max_bytes) = bound {
+            let actual_bytes = compaction::observation_bytes(&output)?;
+            if actual_bytes > max_bytes {
+                return Err(OutputCapacity {
+                    actual_bytes,
+                    max_bytes,
+                }
+                .into());
+            }
+        }
         let mut stored =
             StoredOutput::build(output, &children, self.plan.max_result_bytes, reused_from)?;
         stored.refinement = node.refinement.clone();
@@ -2010,6 +2233,18 @@ impl Work {
         let path = output_path(&self.plan.id, &node.id)?;
         let before = evaluated.raw.get(&path).map(|pinned| pinned.raw.clone());
         let mut mutation = MutationPlan::default();
+        // A whole-observation bound comes from the stored compaction that replaced the node's
+        // observation; the record answers it only while it stands.
+        if bound.is_some() {
+            mutation.require(
+                compaction::path(self)?,
+                evaluated
+                    .compactions_raw
+                    .clone()
+                    .ok_or_else(|| fail("a stored compaction bound has no stored bytes"))?,
+                Pin::Editable,
+            );
+        }
         let closed = self.guard_closed_observations(root, &evaluated, &mut mutation)?;
         let unchanged = evaluated.current.get(&node.id).is_some_and(|prior| {
             prior.output == stored.output

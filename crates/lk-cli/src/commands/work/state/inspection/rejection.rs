@@ -298,7 +298,7 @@ impl Work {
             return Err(fail("native observation requires an unfinished ready node"));
         }
         if self
-            .node_input(node, &evaluated.inputs, &evaluated.current)
+            .node_request(node, &evaluated)
             .map_err(NodeInputError::report)?
             != *request
         {
@@ -377,6 +377,12 @@ impl Work {
         if !evaluated.raw.contains_key(&output) {
             mutation.require_absent(output);
         }
+        let node = evaluated
+            .nodes
+            .iter()
+            .find(|node| node.id == node_id)
+            .expect("validated output node");
+        self.plan_held_compaction(root, node, request, &evaluated, &mut mutation)?;
         for (path, raw) in evaluated.raw {
             if path != target {
                 mutation.require_pinned(path, raw);

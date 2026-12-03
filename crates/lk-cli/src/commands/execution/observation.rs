@@ -160,6 +160,23 @@ fn result_limit(input: &Value, limit: usize) -> miette::Result<usize> {
     }
 }
 
+/// The whole-observation bytes a compaction request that replaces a recorded observation lets
+/// its answer take, inherited questions included.
+fn max_observation_bytes(input: &Value) -> miette::Result<Option<usize>> {
+    input
+        .get("compaction")
+        .and_then(|compaction| compaction.get("max_observation_bytes"))
+        .map(|value| {
+            value
+                .as_u64()
+                .and_then(|value| usize::try_from(value).ok())
+                .ok_or_else(|| {
+                    miette::miette!("native request has an invalid max_observation_bytes")
+                })
+        })
+        .transpose()
+}
+
 fn response_limit(
     input: &Value,
     fields: &[&str],
@@ -255,9 +272,13 @@ pub(in crate::commands) fn contract_revision(request: &Value) -> miette::Result<
     ))
 }
 
+/// The request JSON a worker reads. A compaction is no input: the instruction states it.
 fn native_request(request: &Value) -> miette::Result<Value> {
     let questions = ActiveQuestions::from_request(request)?;
     let mut native = questions.request(request);
+    if let Some(native) = native.as_object_mut() {
+        native.remove("compaction");
+    }
     if questions.has_inherited() {
         native["question_retention"] = "native-snapshot-v1".into();
     }
@@ -289,13 +310,20 @@ fn evidence_instruction(request: &Value) -> miette::Result<String> {
     } else {
         EVIDENCE_RESULT_BOUND
     };
+    let compaction = match request.get("compaction") {
+        Some(compaction) => format!(
+            "This request repeats one whose complete answer measured {} compact UTF-8 JSON bytes, {} more than its consumer can take, so that answer does not stand. Compose the observation again at least that much shorter: state each finding once and briefly, merge findings that share scope, effective time and attribution, and drop restated background, keeping every decision-relevant finding, qualification and its evidence. ",
+            compaction["previous_reply_bytes"], compaction["excess_bytes"]
+        ),
+        None => String::new(),
+    };
     let reduction = if request["kind"] == "reduce" {
         "Compose this node's supplied child observations and evidence mappings. This is an observation reduction, not a whole-Work assessment, final semantic generation or publication. The global context describes the Work's eventual purpose; it does not assign source reading outside these children. An intermediate subtree can omit the audit subject or other resources assigned elsewhere. Their absence alone is not a processing blocker for this reduction. The evidence roster maps cited resources; it is not a manifest of every inspected resource. Consolidate repeated claims with the same scope, effective time and attribution, carrying their exact supporting evidence references. Do not concatenate the child catalogues or repeat incidental background. Preserve materially different conditions, contradictory claims, negative evidence and uncertainty as distinct observations; do not merge them into a stronger claim. Native Rust retains inherited questions independently of this authored compaction, under the question protocol. Preserve decision-relevant findings, qualifications and uncertainty from these children; do not assert that the whole Work or audit is complete. The existing rules for inherited questions, evidence and processing inability still apply. "
     } else {
         ""
     };
     Ok(format!(
-        "{EVIDENCE_INSTRUCTION_PREFIX}{DECISION_RELEVANCE}{references}\n{event_goal}{reduction}{refinement}{bound}Plan a faithful concise observation within the native reply allowance before composing it. If the decision-relevant content still cannot fit, use needs-action; never truncate or silently omit material evidence to fit. Summary, finding statements, present scope/time/attribution strings, new questions and resolution reasons must contain a non-whitespace character. Empty findings are valid; unknown optional metadata is null, never blank filler. {EVIDENCE_INSTRUCTION_SUFFIX}"
+        "{EVIDENCE_INSTRUCTION_PREFIX}{DECISION_RELEVANCE}{references}\n{event_goal}{reduction}{refinement}{bound}{compaction}Plan a faithful concise observation within the native reply allowance before composing it. If the decision-relevant content still cannot fit, use needs-action; never truncate or silently omit material evidence to fit. Summary, finding statements, present scope/time/attribution strings, new questions and resolution reasons must contain a non-whitespace character. Empty findings are valid; unknown optional metadata is null, never blank filler. {EVIDENCE_INSTRUCTION_SUFFIX}"
     ))
 }
 
@@ -514,6 +542,19 @@ pub(in crate::commands) fn decode_observation(
                     max_bytes: result_limit(request, limit)?,
                 }
                 .into());
+            }
+            if let Some(max_bytes) = max_observation_bytes(request)? {
+                let actual_bytes = serde_json::to_vec(&output)
+                    .expect("observation serializes")
+                    .len()
+                    + 1;
+                if actual_bytes > max_bytes {
+                    return Err(OutputCapacity {
+                        actual_bytes,
+                        max_bytes,
+                    }
+                    .into());
+                }
             }
             match output.validate_text() {
                 Ok(()) => Ok(ObservationResponse::Complete(output)),
@@ -1298,6 +1339,35 @@ mod tests {
 
     fn completion() -> Value {
         json!({"status":"complete","observation":{"summary":"한🙂\\\"", "findings":[],"source_questions":[],"unresolved":[],"resolutions":[]},"action":null})
+    }
+
+    #[test]
+    fn a_compaction_instructs_the_worker_and_bounds_its_answer_outside_its_input() {
+        let plain = request();
+        let mut compacted = plain.clone();
+        compacted["compaction"] = json!({"previous_reply_bytes": 3000, "excess_bytes": 400, "max_observation_bytes": 1024});
+        assert_eq!(
+            native_request(&compacted).unwrap(),
+            native_request(&plain).unwrap()
+        );
+        assert_ne!(
+            contract_revision(&compacted).unwrap(),
+            contract_revision(&plain).unwrap()
+        );
+        assert!(
+            evidence_instruction(&compacted)
+                .unwrap()
+                .contains("measured 3000 compact UTF-8 JSON bytes, 400 more than")
+        );
+        assert_eq!(result_limit(&compacted, 4096).unwrap(), 2048);
+        let mut long = completion();
+        long["observation"]["summary"] = json!("x".repeat(1100));
+        let refused = decode_observation(long.clone(), &compacted, 4096).unwrap_err();
+        assert!(
+            refused.downcast_ref::<OutputCapacity>().is_some(),
+            "{refused}"
+        );
+        assert!(decode_observation(long, &plain, 4096).is_ok());
     }
 
     #[test]

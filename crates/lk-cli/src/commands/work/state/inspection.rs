@@ -151,6 +151,20 @@ impl InspectionActions {
             .get(request["node_id"].as_str().expect("validated node"))
             .cloned())
     }
+    /// The compaction each refusal for size asks, by node.
+    pub(super) fn compactions(
+        &self,
+    ) -> impl Iterator<Item = (&str, super::compaction::Compaction)> {
+        self.actions.iter().filter_map(|(node, action)| {
+            action.capacity.as_ref().map(|capacity| {
+                (
+                    node.as_str(),
+                    super::compaction::Compaction::from_capacity(&action.input_revision, capacity),
+                )
+            })
+        })
+    }
+
     pub(super) fn decode(raw: &str, work: &Work) -> miette::Result<Self> {
         let actions: Self = crate::commands::work::receipt::decode(raw).map_err(fail)?;
         if !matches!(
@@ -205,12 +219,15 @@ impl InspectionActions {
             return Ok(None);
         };
         if action.request_revision != request_revision(request, contract)? {
+            // A refusal for size asks the compaction a compacted request carries, so only another
+            // action holds that request across contract changes.
             if usage == InspectionActionUse::Admission
                 && work.plan.policy == lk_core::semantic::SEMANTIC_POLICY
                 && request["work_id"] == work.plan.id
                 && request["input_revision"].as_str() == Some(action.input_revision.as_str())
+                && !(action.capacity.is_some() && request.get("compaction").is_some())
             {
-                let mut input = request.clone();
+                let mut input = super::compaction::without_compaction(request);
                 input
                     .as_object_mut()
                     .ok_or_else(|| fail("inspection request is not an object"))?
@@ -315,7 +332,7 @@ impl Work {
                 .find(|node| &node.id == id)
                 .expect("ready node belongs to the evaluated tree");
             let request = self
-                .node_input(node, &evaluated.inputs, &evaluated.current)
+                .node_request(node, &evaluated)
                 .map_err(NodeInputError::report)?;
             if let Some(rejected) = &rejected
                 && let Some(reason) = rejected.reason(self, &request, &contract(&request)?)?
@@ -421,7 +438,7 @@ impl Work {
             return Err(fail("inspection action requires an unfinished ready node"));
         }
         let current = self
-            .node_input(node, &evaluated.inputs, &evaluated.current)
+            .node_request(node, &evaluated)
             .map_err(NodeInputError::report)?;
         if &current != request {
             return Err(fail("inspection action request changed before recording"));
@@ -433,9 +450,39 @@ impl Work {
         {
             return Err(fail("inspection action differs from its current request"));
         }
+        // A compaction request a refusal for size asked is stored with what holds it, so the
+        // held request stays the one asked rather than one this action's own refusal would ask.
+        let compaction = super::compaction::Compaction::from_request(request)?
+            .filter(|_| !Self::stores_compaction_for(node, request, &evaluated));
+        let node_id = node.id.clone();
+        let nodes = evaluated.nodes.clone();
+        let compactions = (
+            evaluated.compactions.clone(),
+            evaluated.compactions_raw.clone(),
+        );
+        let mut plan = self.plan_inspection_record(root, request, action, evaluated)?;
+        if let Some(compaction) = compaction {
+            let (stored, before) = compactions;
+            stored.plan_insert(self, &nodes, root, before, &node_id, compaction, &mut plan)?;
+        }
+        Ok(plan)
+    }
+
+    /// Records `action` for the ready node `request` asks, in the refinement sidecar once the
+    /// Work holds one.
+    fn plan_inspection_record(
+        &self,
+        root: &Path,
+        request: &Value,
+        action: InspectionAction,
+        evaluated: Evaluation<'_>,
+    ) -> miette::Result<MutationPlan> {
         if let Some(refinements) = evaluated.refinements.clone() {
             return refinements.plan_action(self, root, request, action, evaluated);
         }
+        let node = request["node_id"]
+            .as_str()
+            .ok_or_else(|| fail("inspection request has no node identity"))?;
         let path = work_path(&self.plan.id, "inspection-actions.json")?;
         let before = read_optional(root, &path)?;
         let mut actions = match &before {
@@ -452,10 +499,10 @@ impl Work {
         if action.refinement_request.is_some() {
             actions.schema = "inspection-actions-v3".into();
         }
-        actions.actions.insert(node.id.clone(), action);
+        actions.actions.insert(node.into(), action);
         let mut plan = MutationPlan::default();
         plan.require_absent(super::refinement::path(self)?);
-        let output = output_path(&self.plan.id, &node.id)?;
+        let output = output_path(&self.plan.id, node)?;
         if !evaluated.raw.contains_key(&output) {
             plan.require_absent(output);
         }

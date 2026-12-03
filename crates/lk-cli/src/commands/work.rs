@@ -2795,12 +2795,24 @@ fn prepare_task_in_session(
                 NativeFinalization::Ready(FinalizationPreparation::Capacity {
                     request_bytes,
                     max_input_bytes,
-                }) => {
-                    preparation.work = TaskWork::Admission {
-                        reason: finalization_capacity_reason(request_bytes, max_input_bytes),
-                    };
-                    return Ok(preparation);
-                }
+                }) => match work.plan_root_compaction(
+                    root,
+                    &prepared.resources,
+                    request_bytes,
+                    max_input_bytes,
+                )? {
+                    // The root is asked again, compacted, as the Work's next evidence request.
+                    Some(mut plan) => {
+                        prepared.guard_pages(&mut plan);
+                        session.apply(plan).map_err(crate::commands::typed_error)?;
+                    }
+                    None => {
+                        preparation.work = TaskWork::Admission {
+                            reason: finalization_capacity_reason(request_bytes, max_input_bytes),
+                        };
+                        return Ok(preparation);
+                    }
+                },
                 NativeFinalization::Finished | NativeFinalization::Ready(_) => {
                     preparation.work = TaskWork::RootFinalization { id: work.plan.id };
                     return Ok(preparation);

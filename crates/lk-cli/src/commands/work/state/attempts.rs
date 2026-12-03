@@ -302,6 +302,30 @@ impl InspectionAttempts {
         self.entries.contains_key(id)
     }
 
+    /// Retires `node`'s retained attempt, which the observation now replaced had settled, so
+    /// the compaction request that asks the node again starts with no failure of its own.
+    #[cfg(unix)]
+    pub(super) fn plan_retire(
+        work: &Work,
+        root: &Path,
+        nodes: &[Node],
+        node: &str,
+        mutation: &mut MutationPlan,
+    ) -> miette::Result<()> {
+        let path = path(work)?;
+        let Some(before) = read_optional(root, &path)? else {
+            return Ok(());
+        };
+        let mut attempts = Self::decode(&before, work, nodes)?;
+        if attempts.entries.remove(node).is_none() {
+            return Ok(());
+        }
+        let after = encoded(&attempts)?;
+        mutation
+            .publish_expected(root, path, Some(before), after)
+            .map_err(fail)
+    }
+
     /// The node whose unanswered failure is the vault's released probe, if this Work holds it.
     pub(super) fn released_probe(&self, answers: &HostAnswers) -> Option<&str> {
         self.entries.iter().find_map(|(id, entry)| {
@@ -453,11 +477,16 @@ pub(in crate::commands) fn pending_holds(root: &Path) -> miette::Result<Vec<Pend
             },
             _ => continue,
         };
+        let replaced = super::compaction::replaced_outputs(root, work_id)?;
         for (node_id, engine, host) in pending {
             // A node whose observation is recorded settled its request, whichever host
-            // answered it; its retained attempt releases nothing.
-            if read_optional(root, &super::output_path(work_id, &node_id)?)?.is_some() {
-                continue;
+            // answered it; its retained attempt releases nothing. An observation a compaction
+            // replaces answers it no longer.
+            if let Some(raw) = read_optional(root, &super::output_path(work_id, &node_id)?)? {
+                let stored: StoredOutput = serde_json::from_str(&raw).map_err(fail)?;
+                if replaced.get(&node_id) != Some(&stored.output_revision) {
+                    continue;
+                }
             }
             holds.push(PendingHold {
                 identity: HoldIdentity::Inspection {
@@ -507,7 +536,7 @@ impl Work {
             .ok_or_else(|| fail("inspection attempt names an unknown node"))?;
         if !evaluated.ready.contains(&node.id)
             || self
-                .node_input(node, &evaluated.inputs, &evaluated.current)
+                .node_request(node, &evaluated)
                 .map_err(NodeInputError::report)?
                 != *request
         {
@@ -525,6 +554,7 @@ impl Work {
         let canonical_revision = revision(request)?;
         let answers = HostAnswers::load(root)?;
         let current = attempts.entries.get(&node.id);
+        let holds = !matches!(update, AttemptUpdate::Retry);
         let held = match update {
             AttemptUpdate::Retry => {
                 let retryable = match current {
@@ -610,6 +640,9 @@ impl Work {
         }
         if evaluated.refinements.is_none() {
             mutation.require_absent(refinement::path(self)?);
+        }
+        if holds {
+            self.plan_held_compaction(root, node, request, &evaluated, &mut mutation)?;
         }
         for (path, raw) in evaluated.raw {
             mutation.require_pinned(path, raw);
