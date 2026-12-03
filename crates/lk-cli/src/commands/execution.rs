@@ -7,6 +7,8 @@ use std::time::Instant;
 use lk_core::execution::{AgentEngine, ExecutionProfile};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+use super::work::state::{HostEnd, InvocationFailure};
+
 pub(super) mod audit;
 pub(super) mod diagnostic;
 pub(super) mod finalization;
@@ -27,6 +29,9 @@ pub(super) const UNATTENDED: &str = "This is one unattended Lorekeeper vault-dat
 pub(super) struct ChildResult {
     pub success: bool,
     pub exit_code: Option<i32>,
+    /// The signal that ended the child before any deadline, cancellation or cleanup of Lore's:
+    /// one Lore did not send.
+    pub signal: Option<i32>,
     pub cancelled: bool,
     pub detail: Option<String>,
     pub stdout: Vec<u8>,
@@ -42,12 +47,31 @@ pub(super) struct ChildResult {
 }
 
 impl ChildResult {
+    /// The failure an invocation that ended without its answer holds its request by: a
+    /// confirmed session timeout, a numeric nonzero exit or a signal Lore did not send, such
+    /// as an upgrade replacing the host or the system reclaiming memory. A cancelled, failed
+    /// or unclean supervision holds nothing.
     #[cfg(unix)]
-    pub(super) fn failed_exit(&self) -> Option<i32> {
-        if self.termination == ChildTermination::Exited && !self.cancelled && !self.success {
-            self.exit_code.filter(|code| (1..=255).contains(code))
-        } else {
-            None
+    pub(super) fn invocation_failure(
+        &self,
+        engine: AgentEngine,
+        host: Option<HostEnd>,
+    ) -> Option<InvocationFailure> {
+        if self.success || self.cancelled {
+            return None;
+        }
+        match self.termination {
+            ChildTermination::TimedOut => Some(InvocationFailure::TimedOut { engine, host }),
+            ChildTermination::Exited => match (self.exit_code, self.signal) {
+                (Some(code @ 1..=255), _) => Some(InvocationFailure::Exited { engine, code, host }),
+                (None, Some(signal)) => Some(InvocationFailure::Signaled {
+                    engine,
+                    signal,
+                    host,
+                }),
+                _ => None,
+            },
+            _ => None,
         }
     }
 }
@@ -729,6 +753,7 @@ async fn run_child(
             return Ok(ChildResult {
                 success: status.success() && !closed,
                 exit_code: status.code(),
+                signal: std::os::unix::process::ExitStatusExt::signal(&status),
                 cancelled: false,
                 detail,
                 stdout,
@@ -760,6 +785,7 @@ async fn run_child(
     Ok(ChildResult {
         success: false,
         exit_code: None,
+        signal: None,
         cancelled,
         detail: Some(detail),
         stdout: Vec::new(),
@@ -848,7 +874,7 @@ async fn run_children(
                             let mut detail = format!("supervised child task: {error}");
                             running.lock().await.stop(&mut detail).await;
                             let result = if cancelled.is_some_and(ChildCancellation::is_user_cancelled) {
-                                Ok(ChildResult {success:false,exit_code:None,cancelled:true,detail:Some(detail),stdout:Vec::new(),stdout_capture:StdoutCapture::Unavailable,stderr_tail:None,termination:ChildTermination::Cancelled,finished_at:jiff::Timestamp::now()})
+                                Ok(ChildResult {success:false,exit_code:None,signal:None,cancelled:true,detail:Some(detail),stdout:Vec::new(),stdout_capture:StdoutCapture::Unavailable,stderr_tail:None,termination:ChildTermination::Cancelled,finished_at:jiff::Timestamp::now()})
                             } else {
                                 Err(miette::miette!("{detail}"))
                             };
@@ -874,6 +900,7 @@ async fn run_children(
                 Ok(ChildResult {
                     success: false,
                     exit_code: None,
+                    signal: None,
                     cancelled: true,
                     detail: Some(detail),
                     stdout: Vec::new(),
@@ -1281,7 +1308,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn only_a_confirmed_numeric_exit_can_be_isolated_as_an_input_failure() {
+    fn only_an_end_the_child_reached_unanswered_holds_its_request() {
+        let engine = AgentEngine::Codex;
         for termination in [
             ChildTermination::Exited,
             ChildTermination::TimedOut,
@@ -1290,11 +1318,19 @@ mod tests {
             ChildTermination::IoFailed,
             ChildTermination::CleanupFailed,
         ] {
-            for exit_code in [None, Some(0), Some(1), Some(255), Some(256)] {
+            for (exit_code, signal) in [
+                (None, None),
+                (Some(0), None),
+                (Some(1), None),
+                (Some(255), None),
+                (Some(256), None),
+                (None, Some(9)),
+            ] {
                 let child = ChildResult {
                     success: false,
                     exit_code,
-                    cancelled: false,
+                    signal,
+                    cancelled: termination == ChildTermination::Cancelled,
                     detail: None,
                     stdout: Vec::new(),
                     stdout_capture: StdoutCapture::Complete,
@@ -1302,14 +1338,27 @@ mod tests {
                     termination,
                     finished_at: jiff::Timestamp::now(),
                 };
-                assert_eq!(
-                    child.failed_exit(),
-                    if termination == ChildTermination::Exited {
-                        exit_code.filter(|code| (1..=255).contains(code))
-                    } else {
-                        None
+                let expected = match (termination, exit_code, signal) {
+                    (ChildTermination::TimedOut, ..) => {
+                        Some(InvocationFailure::TimedOut { engine, host: None })
                     }
-                );
+                    (ChildTermination::Exited, Some(code @ 1..=255), _) => {
+                        Some(InvocationFailure::Exited {
+                            engine,
+                            code,
+                            host: None,
+                        })
+                    }
+                    (ChildTermination::Exited, None, Some(signal)) => {
+                        Some(InvocationFailure::Signaled {
+                            engine,
+                            signal,
+                            host: None,
+                        })
+                    }
+                    _ => None,
+                };
+                assert_eq!(child.invocation_failure(engine, None), expected);
             }
         }
     }
@@ -1530,7 +1579,9 @@ Path(os.environ['TEST_ROOT'],'received.json').write_text(json.dumps(request,ensu
     #[cfg(unix)]
     #[tokio::test]
     async fn captured_failure_distinguishes_normal_exit_from_signal_termination() {
-        for (ending, expected) in [("exit 1", Some(1)), ("kill -TERM $$", None)] {
+        for (ending, expected, signal) in
+            [("exit 1", Some(1), None), ("kill -TERM $$", None, Some(15))]
+        {
             let mut command = tokio::process::Command::new("sh");
             command.args(["-c", &format!("printf '%s' '{{\"ok\":false}}'; {ending}")]);
             let mut child = RunningChild::spawn(command, false, ChildOutput::Forward).unwrap();
@@ -1546,6 +1597,7 @@ Path(os.environ['TEST_ROOT'],'received.json').write_text(json.dumps(request,ensu
             assert!(!result.success);
             assert!(!result.cancelled);
             assert_eq!(result.exit_code, expected);
+            assert_eq!(result.signal, signal);
             assert_eq!(result.stdout, b"{\"ok\":false}");
             assert_eq!(result.stdout_capture, StdoutCapture::Complete);
         }
@@ -1779,14 +1831,34 @@ Path(os.environ['TEST_ROOT'],'received.json').write_text(json.dumps(request,ensu
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn closed_stdin_preserves_only_clean_nonzero_exits() {
-        for (script, termination, code) in [
-            ("printf result; exit 51", ChildTermination::Exited, Some(51)),
-            ("printf result; exit 0", ChildTermination::IoFailed, Some(0)),
+    async fn closed_stdin_holds_an_unanswered_end_but_never_a_clean_exit() {
+        let engine = AgentEngine::Codex;
+        for (script, termination, code, failure) in [
+            (
+                "printf result; exit 51",
+                ChildTermination::Exited,
+                Some(51),
+                Some(InvocationFailure::Exited {
+                    engine,
+                    code: 51,
+                    host: None,
+                }),
+            ),
+            (
+                "printf result; exit 0",
+                ChildTermination::IoFailed,
+                Some(0),
+                None,
+            ),
             (
                 "printf result; kill -TERM $$",
                 ChildTermination::Exited,
                 None,
+                Some(InvocationFailure::Signaled {
+                    engine,
+                    signal: 15,
+                    host: None,
+                }),
             ),
         ] {
             let (mut child, _directory) = build_closed_stdin_child(script).await;
@@ -1805,7 +1877,7 @@ Path(os.environ['TEST_ROOT'],'received.json').write_text(json.dumps(request,ensu
             assert_eq!(result.exit_code, code);
             assert_eq!(result.stdout, b"result");
             assert_eq!(result.stdout_capture, StdoutCapture::Complete);
-            assert_eq!(result.failed_exit(), code.filter(|code| *code != 0));
+            assert_eq!(result.invocation_failure(engine, None), failure);
             assert!(child.cleaned);
         }
     }
@@ -1853,7 +1925,7 @@ Path(os.environ['TEST_ROOT'],'received.json').write_text(json.dumps(request,ensu
             assert_eq!(result.cancelled, termination == ChildTermination::Cancelled);
             assert_eq!(result.exit_code, None);
             assert_eq!(result.stdout_capture, StdoutCapture::Unavailable);
-            assert_eq!(result.failed_exit(), None);
+            assert_eq!(result.invocation_failure(AgentEngine::Codex, None), None);
             assert!(child.cleaned);
         }
         // A child that exits while a descendant ignoring TERM holds its stdout settles once

@@ -50,6 +50,13 @@ pub(crate) enum InvocationFailure {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<HostEnd>,
     },
+    /// Ended by a signal Lore did not send.
+    Signaled {
+        engine: lk_core::execution::AgentEngine,
+        signal: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<HostEnd>,
+    },
     InvalidResponse {
         engine: lk_core::execution::AgentEngine,
         revision: String,
@@ -70,6 +77,7 @@ impl InvocationFailure {
             Self::Exited { code, .. } if !(1..=255).contains(code) => {
                 Err(fail("invalid invocation exit code"))
             }
+            Self::Signaled { signal, .. } if *signal < 1 => Err(fail("invalid invocation signal")),
             Self::InvalidResponse { revision, .. } => require_id(revision),
             _ => Ok(()),
         }
@@ -85,6 +93,7 @@ impl InvocationFailure {
         match self {
             Self::TimedOut { engine, .. }
             | Self::Exited { engine, .. }
+            | Self::Signaled { engine, .. }
             | Self::InvalidResponse { engine, .. }
             | Self::MissingResponse { engine, .. } => *engine,
         }
@@ -95,6 +104,7 @@ impl InvocationFailure {
         match self {
             Self::TimedOut { host, .. }
             | Self::Exited { host, .. }
+            | Self::Signaled { host, .. }
             | Self::InvalidResponse { host, .. }
             | Self::MissingResponse { host, .. } => host.as_ref(),
         }
@@ -104,6 +114,7 @@ impl InvocationFailure {
         match self {
             Self::TimedOut { host, .. }
             | Self::Exited { host, .. }
+            | Self::Signaled { host, .. }
             | Self::InvalidResponse { host, .. }
             | Self::MissingResponse { host, .. } => host.as_mut(),
         }
@@ -117,6 +128,10 @@ impl std::fmt::Display for InvocationFailure {
             Self::Exited { code, .. } => write!(
                 f,
                 "native invocation exited with status {code}; no provider cause was classified"
+            ),
+            Self::Signaled { signal, .. } => write!(
+                f,
+                "native invocation was ended by signal {signal}, which Lore did not send"
             ),
             Self::InvalidResponse { .. } => {
                 f.write_str("native invocation returned an unusable response")

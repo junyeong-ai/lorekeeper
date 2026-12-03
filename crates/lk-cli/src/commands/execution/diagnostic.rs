@@ -74,6 +74,7 @@ pub(in crate::commands) struct HostFailure {
     phase: Phase,
     engine: AgentEngine,
     exit_code: Option<i32>,
+    signal: Option<i32>,
     termination: Option<ChildTermination>,
     stdout_capture: StdoutCapture,
     stdout_bytes: Option<usize>,
@@ -105,6 +106,7 @@ impl HostFailure {
             child.stdout_capture,
             &child.stdout,
         );
+        failure.signal = child.signal;
         failure.termination = Some(child.termination);
         failure.stderr_tail = child.stderr_tail.clone();
         failure
@@ -138,6 +140,7 @@ impl HostFailure {
             phase,
             engine,
             exit_code,
+            signal: None,
             termination: None,
             stdout_capture: capture,
             stdout_bytes: (capture == StdoutCapture::Complete).then_some(bytes.len()),
@@ -175,6 +178,7 @@ mod tests {
         let child = ChildResult {
             success: true,
             exit_code: Some(0),
+            signal: None,
             cancelled: false,
             detail: None,
             stdout: bytes.to_vec(),
@@ -240,6 +244,7 @@ mod tests {
             let child = ChildResult {
                 success: false,
                 exit_code: Some(1),
+                signal: None,
                 cancelled: false,
                 detail: None,
                 stdout: b"SECRET".to_vec(),

@@ -2659,7 +2659,8 @@ fn process_campaign_continues_budget_progress_with_review_attention_but_stops_in
 }
 
 #[test]
-fn process_campaign_stops_on_fatal_cancelled_or_changed_configuration_after_progress() {
+fn process_campaign_stops_after_progress_on_a_signaled_host_cancellation_or_changed_configuration()
+{
     let section = WHOLE_SECTION.to_owned();
     for mode in ["signal", "cancelled", "configuration"] {
         let behavior = RECORD_BOUNDED_AUDIT.replace(
@@ -2693,18 +2694,23 @@ fn process_campaign_stops_on_fatal_cancelled_or_changed_configuration_after_prog
         assert_eq!(runs.len(), 2, "{mode}: {report}");
         assert_eq!(
             report["stop_reason"],
-            if mode == "cancelled" {
-                "cancelled"
-            } else {
-                "failed"
+            match mode {
+                "signal" => "no-progress",
+                "cancelled" => "cancelled",
+                _ => "failed",
             },
             "{report}"
         );
         assert_eq!(runs[0]["retained_progress"]["evidence_nodes"], 1);
         assert_eq!(runs[1]["retained_progress"]["evidence_nodes"], 0);
         if mode == "signal" {
-            assert_eq!(runs[1]["halted"], true);
-            assert!(runs[1]["work_steps"][0]["host_failure"]["exit_code"].is_null());
+            assert_eq!(
+                runs[1]["halted"], false,
+                "the signaled call is held: {report}"
+            );
+            let failure = &runs[1]["work_steps"][0]["host_failure"];
+            assert!(failure["exit_code"].is_null(), "{report}");
+            assert_eq!(failure["signal"], 15, "{report}");
         }
         assert_eq!(
             runs.iter()
@@ -8349,15 +8355,17 @@ fn native_screening_wave_preserves_independent_response_when_a_peer_fails() {
 
 #[test]
 fn failed_only_screening_wave_stops_without_progress_and_requires_exact_explicit_retry() {
-    for timeout in [false, true] {
+    // A signal Lore did not send holds its request as a numeric exit does.
+    for ending in ["exit", "timeout", "signal"] {
+        let timeout = ending == "timeout";
         let fixture = parallel_screening_fixture("codex", "failed", 2);
         let agent = fixture.root().join("agent executable");
         let body = std::fs::read_to_string(&agent).unwrap().replace(
             "if leader and mode=='failed': raise SystemExit(51)",
-            if timeout {
-                "if mode=='failed': time.sleep(30)"
-            } else {
-                "if mode=='failed': raise SystemExit(51)"
+            match ending {
+                "timeout" => "if mode=='failed': time.sleep(30)",
+                "signal" => "if mode=='failed': os.kill(os.getpid(), 9)",
+                _ => "if mode=='failed': raise SystemExit(51)",
             },
         );
         std::fs::write(agent, body).unwrap();
@@ -8386,8 +8394,13 @@ fn failed_only_screening_wave_stops_without_progress_and_requires_exact_explicit
                 if timeout { "timed-out" } else { "exited" },
                 "{report}"
             );
-            if !timeout {
-                assert_eq!(failure["exit_code"], 51, "{report}");
+            match ending {
+                "exit" => assert_eq!(failure["exit_code"], 51, "{report}"),
+                "signal" => {
+                    assert!(failure["exit_code"].is_null(), "{report}");
+                    assert_eq!(failure["signal"], 9, "{report}");
+                }
+                _ => {}
             }
         }
         let (_, repeated) = fixture.run("process");

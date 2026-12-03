@@ -53,7 +53,8 @@ publication result for whether it published. The reason is never written to a va
 
 A failed structured host includes `host_failure`. Its `phase` is `version-preflight`,
 `invocation` or `response`; preflight never consumes a semantic call. It reports the
-engine, exit code and the JSON shape of captured stdout. `stdout_capture` is
+engine, exit code or the `signal` Lore did not send that ended the host, and the JSON shape
+of captured stdout. `stdout_capture` is
 `complete`, `not-captured` or `unavailable`; only complete capture has a known byte
 count and JSON format. Stdout diagnostics expose fixed status tokens, types, UTF-8 byte
 lengths and member counts, never payloads or session data. `stderr_tail` is the host's

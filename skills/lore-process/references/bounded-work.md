@@ -92,16 +92,18 @@ REVISION are the retained input values the failed run reported.
 | Audit discovery, screening or assessment preparation | `lore work retry-preparation --stage audit-discovery\|audit-screening\|audit-assessment --path PATH --input-revision HASH` |
 | Tool-enabled selected result, bounded result or section finalizer | `lore work retry-generation --task-id ID --input-revision REVISION` |
 
-Confirmed tool-free inspect/reduce session timeouts, numeric nonzero exits and unusable
-replies hold the node's exact input across contract changes. A wave with only
+A confirmed session timeout, a numeric nonzero exit or a signal Lore did not send (an
+upgrade replacing the host, the system reclaiming memory) ends an invocation unanswered.
+Unanswered tool-free inspect/reduce invocations and unusable replies hold the node's exact
+input across contract changes. A wave with only
 invocation failures ends the run without pausing the scheduled operation; independent
-successful results stay saved. A confirmed timeout or numeric nonzero exit of a
-tool-enabled result host or section finalizer holds each task of its exact request and
+successful results stay saved. An unanswered tool-enabled result host or section finalizer
+holds each task of its exact request and
 ends the run the same way; inputs the host changed before failing are prepared afresh.
 A tool-enabled reply attributed to its task or audit subject that breaks its result
 contract holds only that input: a task as a generation rejection, an audit subject as an
 assessment preparation hold. Its peers still publish, and the hold stays until the input
-changes or its retry command clears it. Signal exits, unknown failures, failed process
+changes or its retry command clears it. Unknown failures, failed process
 cleanup and replies the run cannot attribute (a wrong result count, a whole-input
 assessment's missing or repeated subject reference, output that is not the result JSON)
 remain fatal.

@@ -36,13 +36,13 @@ paths:
   screening returns complete decisions or needs-action. Prepare a
   fitting prefix from exact input bytes and minimum complete-reply bytes, retaining
   all remaining subjects. This wire feasibility bound supplies no lexical queries.
-  Confirmed timeouts/numeric exits and invalid remote responses from read-only hosts
-  retain input-bound operational attempts; local transport I/O/kind, signal/cleanup,
+  Unanswered ends (cli-native-holds.md) and invalid remote responses from read-only hosts
+  retain input-bound operational attempts; local transport I/O/kind, cleanup,
   unknown errors and tool-enabled replies the run cannot attribute, while their request still
   needs one (cli-native-runs.md), stay fatal. Five closed
   preparation owners are extraction discovery, audit discovery, audit screening, whole
   sections and audit assessments; the last holds a tool-enabled whole or bounded
-  assessment's confirmed timeout/numeric exit after completed process-group cleanup, and a
+  assessment's unanswered end after completed process-group cleanup, and a
   reply attributed to its subject that breaks the assessment contract as an invalid
   response, which no later answer releases (cli-native-holds.md). Their
   latest per-parent attempts stay separate from semantic actions and paid decisions;
@@ -112,11 +112,11 @@ paths:
   order is irrelevant. The canonical request carries each row's key and owner; the
   native presentation leaves both to Rust. Reserve key expansion in the reply
   allowance. Reference-coverage or blank/oversized decision-reason rejection journals a
-  semantic hold for that exact request revision; confirmed numeric nonzero exits and
+  semantic hold for that exact request revision; unanswered ends (cli-native-holds.md) and
   unusable tool-free replies journal an operational hold (cli-extraction.md owns
   `rejections.json`). Reasons obey compact UTF-8 JSON string bytes, including
-  quotes/escapes, not character count. Signal/cleanup errors and failed fresh scope
-  validation stay fatal.
+  quotes/escapes, not character count. Cleanup errors and failed fresh scope validation
+  stay fatal.
 - A native synthesis finalizer may return `needs-review` with one review proposal
   (`work/review.rs`): its kind (`conflict`, `evidence-gap`), title, Markdown judgment and
   the inspected source pages it rests on, by roster index. It takes the coordinator's part
@@ -212,8 +212,8 @@ paths:
   An unknown reference records a typed operational rejection for that exact task/input,
   with actual request identity and bounded reply evidence. It publishes no semantic
   result, earns no action progress and does not pause independent work. Unchanged input
-  holds survive instruction changes. The same per-task receipt holds a confirmed
-  timeout/numeric exit of a tool-enabled selected, bounded result or bounded section
+  holds survive instruction changes. The same per-task receipt holds an unanswered end of a
+  tool-enabled selected, bounded result or bounded section
   finalizer for its exact input and, for a bounded one, the completion its request read
   (cli-native-holds.md). Receipts are strict native-generation-rejection-v2 with a
   typed proposal or invocation cause; a proposal is refused for an unknown owner reference,

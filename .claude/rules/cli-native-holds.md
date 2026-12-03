@@ -12,21 +12,24 @@ paths:
 
 ## Invocation failures, holds and probes (`work/host.rs`, `work/preparation.rs`)
 
-- Confirmed session timeouts, numeric nonzero exits and unusable remote responses from
+- An invocation ends unanswered by a confirmed session timeout, a numeric nonzero exit or a
+  signal Lore did not send (`execution::ChildResult::invocation_failure`): an upgrade
+  replacing the host or the system reclaiming memory kills the call, not the operation.
+  Unanswered ends and unusable remote responses from
   tool-free Inspect/Reduce hold only that node's exact input across instruction-contract
   changes. Attempts persist separately from observations and semantic actions through the
   mutation journal; they are not retained semantic progress. Timeout counts written before a
   timeout became an unanswered failure read as pending holds whose host and time were not
   kept, so any recorded answer releases them once, a probe scan reaches them, and an
-  unanswered failure after that release exhausts them by the same any-host rule. A confirmed
-  timeout, numeric nonzero exit or answerless exit of a tool-enabled finalizer, after
+  unanswered failure after that release exhausts them by the same any-host rule. An
+  unanswered end or answerless exit of a tool-enabled finalizer, after
   completed process-group cleanup, holds only its exact request: each queue task's input (and
   a bounded one's completion) in its native generation receipt, each audit subject's context
   (and a bounded one's completion) as an audit-assessment preparation attempt, so a held
   frontier leaves its reductions, and the frontiers and root they reach, to fresh requests;
   a selected request's receipt holds only that route. Inputs the host changed before failing
   are not held; they are prepared afresh. Preserve valid wave peers. Every
-  invocation that ends without an answer (a timeout, a failed exit, empty output, a missing
+  invocation that ends without an answer (an unanswered end, empty output, a missing
   terminal result or a successful Claude envelope without structured output,
   `execution::observation::is_answerless`, as distinct from a malformed or oversized
   answer), on any route and in serial or parallel waves, counts against its host
@@ -39,7 +42,7 @@ paths:
   configurations keep calling and returned results keep publishing. Only when no
   configuration that answered in the run remains untripped does its campaign stop
   (`host-fault`) instead of starting another batch, without pausing the scheduled operation
-  or counting semantic progress. Signal exits, process cleanup failure, local I/O,
+  or counting semantic progress. Process cleanup failure, local I/O,
   tool-enabled replies the run cannot attribute to a task or subject, while one still needs its
   answer (cli-native-runs.md), and unknown errors remain fatal.
 - An unanswered failure cannot tell a host fault from a request the host cannot serve, so

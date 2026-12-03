@@ -3017,7 +3017,8 @@ mod native {
             };
             metrics.host_end = Self::host_end(metrics, child.finished_at);
             if !child.success {
-                if child.termination == execution::ChildTermination::TimedOut
+                if let Some(failure) =
+                    child.invocation_failure(invocation.engine, metrics.host_end.clone())
                     && self.configuration_is_current()
                 {
                     metrics.outcome = WorkOutcome::Failed;
@@ -3027,30 +3028,7 @@ mod native {
                         execution::diagnostic::Phase::Invocation,
                         &child,
                     ));
-                    return Some(ObservationReply::InvocationFailed(
-                        crate::commands::work::state::InvocationFailure::TimedOut {
-                            engine: invocation.engine,
-                            host: metrics.host_end.clone(),
-                        },
-                    ));
-                }
-                if let Some(code) = child.failed_exit()
-                    && self.configuration_is_current()
-                {
-                    metrics.outcome = WorkOutcome::Failed;
-                    metrics.unanswered = true;
-                    metrics.host_failure = Some(execution::diagnostic::HostFailure::from_child(
-                        invocation.engine,
-                        execution::diagnostic::Phase::Invocation,
-                        &child,
-                    ));
-                    return Some(ObservationReply::InvocationFailed(
-                        crate::commands::work::state::InvocationFailure::Exited {
-                            engine: invocation.engine,
-                            code,
-                            host: metrics.host_end.clone(),
-                        },
-                    ));
+                    return Some(ObservationReply::InvocationFailed(failure));
                 }
                 if child.cancelled {
                     metrics.outcome = WorkOutcome::Cancelled;
@@ -4018,55 +3996,7 @@ mod native {
                 }
                 let child = match attempt.result {
                     Ok(child) if child.success => child,
-                    Ok(child) if child.termination == execution::ChildTermination::TimedOut => {
-                        turn.metrics.unanswered = true;
-                        turn.metrics.host_failure =
-                            Some(execution::diagnostic::HostFailure::from_child(
-                                engine,
-                                execution::diagnostic::Phase::Invocation,
-                                &child,
-                            ));
-                        turn.metrics.outcome = WorkOutcome::Failed;
-                        replies.push(crate::commands::work::InspectionReply {
-                            work_id: turn.work_id.clone(),
-                            node_id: turn.node_id.clone(),
-                            request: turn.request.clone(),
-                            response: crate::commands::work::InspectionResponse::InvocationFailed(
-                                crate::commands::work::state::InvocationFailure::TimedOut {
-                                    engine,
-                                    host: turn.metrics.host_end.clone(),
-                                },
-                            ),
-                        });
-                        returned.push(turn);
-                        continue;
-                    }
-                    Ok(child) if child.failed_exit().is_some() => {
-                        turn.metrics.unanswered = true;
-                        turn.metrics.host_failure =
-                            Some(execution::diagnostic::HostFailure::from_child(
-                                engine,
-                                execution::diagnostic::Phase::Invocation,
-                                &child,
-                            ));
-                        turn.metrics.outcome = WorkOutcome::Failed;
-                        replies.push(crate::commands::work::InspectionReply {
-                            work_id: turn.work_id.clone(),
-                            node_id: turn.node_id.clone(),
-                            request: turn.request.clone(),
-                            response: crate::commands::work::InspectionResponse::InvocationFailed(
-                                crate::commands::work::state::InvocationFailure::Exited {
-                                    engine,
-                                    code: child.failed_exit().expect("numeric failed exit"),
-                                    host: turn.metrics.host_end.clone(),
-                                },
-                            ),
-                        });
-                        returned.push(turn);
-                        continue;
-                    }
                     Ok(child) => {
-                        accepted = false;
                         turn.metrics.host_failure =
                             Some(execution::diagnostic::HostFailure::from_child(
                                 engine,
@@ -4074,8 +4004,26 @@ mod native {
                                 &child,
                             ));
                         turn.metrics.outcome = WorkOutcome::Failed;
-                        self.halt("bounded work receipt", child.detail);
-                        self.record_work_step(turn.metrics);
+                        match child.invocation_failure(engine, turn.metrics.host_end.clone()) {
+                            Some(failure) => {
+                                turn.metrics.unanswered = true;
+                                replies.push(crate::commands::work::InspectionReply {
+                                    work_id: turn.work_id.clone(),
+                                    node_id: turn.node_id.clone(),
+                                    request: turn.request.clone(),
+                                    response:
+                                        crate::commands::work::InspectionResponse::InvocationFailed(
+                                            failure,
+                                        ),
+                                });
+                                returned.push(turn);
+                            }
+                            None => {
+                                accepted = false;
+                                self.halt("bounded work receipt", child.detail);
+                                self.record_work_step(turn.metrics);
+                            }
+                        }
                         continue;
                     }
                     Err(error) => match self.unstarted_call(&mut turn.metrics, error) {
@@ -4434,24 +4382,9 @@ mod native {
                     &child,
                 ));
                 let engine = self.agent_profile(metrics).engine();
-                if let Some(code) = child.failed_exit() {
+                if let Some(failure) = child.invocation_failure(engine, metrics.host_end.clone()) {
                     metrics.unanswered = true;
-                    return Some(ResultReply::InvocationFailed(
-                        crate::commands::work::state::InvocationFailure::Exited {
-                            engine,
-                            code,
-                            host: metrics.host_end.clone(),
-                        },
-                    ));
-                }
-                if child.termination == execution::ChildTermination::TimedOut {
-                    metrics.unanswered = true;
-                    return Some(ResultReply::InvocationFailed(
-                        crate::commands::work::state::InvocationFailure::TimedOut {
-                            engine,
-                            host: metrics.host_end.clone(),
-                        },
-                    ));
+                    return Some(ResultReply::InvocationFailed(failure));
                 }
                 self.failure(
                     "native result host",
@@ -6484,33 +6417,6 @@ mod native {
                                 }
                             }
                         }
-                        Ok(child)
-                            if child.failed_exit().is_some()
-                                || child.termination == execution::ChildTermination::TimedOut =>
-                        {
-                            step.outcome = WorkOutcome::Failed;
-                            step.unanswered = true;
-                            step.host_failure =
-                                Some(execution::diagnostic::HostFailure::from_child(
-                                    engine,
-                                    execution::diagnostic::Phase::Invocation,
-                                    &child,
-                                ));
-                            let failure = match child.failed_exit() {
-                                Some(code) => {
-                                    crate::commands::work::state::InvocationFailure::Exited {
-                                        engine,
-                                        code,
-                                        host: host_end.clone(),
-                                    }
-                                }
-                                None => crate::commands::work::state::InvocationFailure::TimedOut {
-                                    engine,
-                                    host: host_end.clone(),
-                                },
-                            };
-                            Some(failed_reply(failure))
-                        }
                         Ok(child) => {
                             step.outcome = WorkOutcome::Failed;
                             step.host_failure =
@@ -6519,8 +6425,16 @@ mod native {
                                     execution::diagnostic::Phase::Invocation,
                                     &child,
                                 ));
-                            self.halt("candidate screening", child.detail);
-                            None
+                            match child.invocation_failure(engine, host_end.clone()) {
+                                Some(failure) => {
+                                    step.unanswered = true;
+                                    Some(failed_reply(failure))
+                                }
+                                None => {
+                                    self.halt("candidate screening", child.detail);
+                                    None
+                                }
+                            }
                         }
                         Err(error) => match self.unstarted_call(&mut step, error) {
                             Ok(reason) => {
