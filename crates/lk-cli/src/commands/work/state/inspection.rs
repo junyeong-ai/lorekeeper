@@ -382,6 +382,7 @@ impl Work {
             request,
             contract,
             InspectionAction::build(request, contract, reason)?,
+            None,
         )
     }
 
@@ -392,6 +393,7 @@ impl Work {
         request: &Value,
         contract: &str,
         capacity: OutputCapacity,
+        draft: Option<WorkOutput>,
     ) -> miette::Result<MutationPlan> {
         if capacity.max_bytes == 0
             || capacity.max_bytes > self.plan.max_result_bytes
@@ -401,7 +403,7 @@ impl Work {
         }
         let mut action = InspectionAction::build(request, contract, capacity.to_string())?;
         action.capacity = Some(capacity);
-        self.plan_inspection_block(root, resources, request, contract, action)
+        self.plan_inspection_block(root, resources, request, contract, action, draft)
     }
 
     #[cfg(unix)]
@@ -416,7 +418,7 @@ impl Work {
     ) -> miette::Result<MutationPlan> {
         let mut action = InspectionAction::build(request, contract, reason)?;
         action.refinement_request = Some(response);
-        self.plan_inspection_block(root, resources, request, contract, action)
+        self.plan_inspection_block(root, resources, request, contract, action, None)
     }
 
     fn plan_inspection_block(
@@ -426,6 +428,7 @@ impl Work {
         request: &Value,
         contract: &str,
         action: InspectionAction,
+        draft: Option<WorkOutput>,
     ) -> miette::Result<MutationPlan> {
         action.validate(self)?;
         let evaluated = self.evaluate(root, resources)?;
@@ -450,10 +453,41 @@ impl Work {
         {
             return Err(fail("inspection action differs from its current request"));
         }
-        // A compaction request a refusal for size asked is stored with what holds it, so the
-        // held request stays the one asked rather than one this action's own refusal would ask.
-        let compaction = super::compaction::Compaction::from_request(request)?
-            .filter(|_| !Self::stores_compaction_for(node, request, &evaluated));
+        // An answer refused for its size that would record but for it is the draft its node's
+        // compaction presents, when that request fits its bound and the node's stored compaction
+        // neither holds a draft nor replaces a recorded observation: a refusal under a draft
+        // holds, whether or not that draft fitted beside the input, and a replacement keeps the
+        // root's bound. Otherwise a compaction request a refusal derived is stored with what
+        // holds it, so the held request stays the one asked.
+        let stored = Self::stored_compaction(node, &action.input_revision, &evaluated);
+        let children = match &node.kind {
+            NodeKind::Inspect { .. } => Vec::new(),
+            NodeKind::Reduce { children } => children
+                .iter()
+                .map(|id| &evaluated.current[id].output)
+                .collect(),
+        };
+        let drafted = match (draft, &action.capacity) {
+            (Some(draft), Some(capacity))
+                if stored
+                    .is_none_or(|stored| stored.draft.is_none() && stored.replaces.is_none())
+                    && super::validate_output(&draft, node, &children).is_ok() =>
+            {
+                let compaction = super::compaction::Compaction {
+                    draft: Some(draft),
+                    ..super::compaction::Compaction::from_capacity(&action.input_revision, capacity)
+                };
+                let mut presented = super::compaction::without_compaction(request);
+                presented["compaction"] = compaction.request(compaction.draft.as_ref());
+                self.presents_draft(&presented)?.then_some(compaction)
+            }
+            _ => None,
+        };
+        let compaction = match drafted {
+            Some(drafted) => Some(drafted),
+            None => super::compaction::Compaction::from_request(request)?
+                .filter(|_| !Self::stores_compaction_for(node, request, &evaluated)),
+        };
         let node_id = node.id.clone();
         let nodes = evaluated.nodes.clone();
         let compactions = (
@@ -461,9 +495,16 @@ impl Work {
             evaluated.compactions_raw.clone(),
         );
         let mut plan = self.plan_inspection_record(root, request, action, evaluated)?;
-        if let Some(compaction) = compaction {
-            let (stored, before) = compactions;
-            stored.plan_insert(self, &nodes, root, before, &node_id, compaction, &mut plan)?;
+        let (stored, before) = compactions;
+        match (compaction, before) {
+            (Some(compaction), before) => {
+                stored.plan_insert(self, &nodes, root, before, &node_id, compaction, &mut plan)?;
+            }
+            // The held request reads the stored compactions it leaves as they are.
+            (None, Some(before)) => {
+                plan.require(super::compaction::path(self)?, before, Pin::Editable);
+            }
+            (None, None) => {}
         }
         Ok(plan)
     }

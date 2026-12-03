@@ -3398,7 +3398,11 @@ pub(super) enum InspectionResponse {
         reason: String,
         response: state::RefinementResponse,
     },
-    Capacity(state::OutputCapacity),
+    /// Refused for its size; a complete observation is the draft its compaction condenses.
+    Capacity {
+        capacity: state::OutputCapacity,
+        draft: Option<Box<state::WorkOutput>>,
+    },
 }
 
 #[cfg(unix)]
@@ -3797,7 +3801,7 @@ fn record_prepared_inspections(
                                 )?,
                                 InspectionRecordOutcome::Deferred(reason),
                             ),
-                            InspectionResponse::Capacity(capacity) => {
+                            InspectionResponse::Capacity { capacity, draft } => {
                                 let reason = capacity.to_string();
                                 (
                                     work.plan_inspection_capacity(
@@ -3806,6 +3810,7 @@ fn record_prepared_inspections(
                                         &reply.request,
                                         &revision,
                                         capacity,
+                                        draft.map(|draft| *draft),
                                     )?,
                                     InspectionRecordOutcome::Rejected(reason),
                                 )

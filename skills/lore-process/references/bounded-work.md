@@ -108,12 +108,17 @@ remain fatal.
 
 A native reply with blank text or evidence outside its assigned ranges is recorded as a
 rejection in `observation-rejections.json`, and a reply over its result allowance as a
-capacity rejection, never as an observation. A capacity rejection asks for compaction: the
-next run asks that node once more, stating what the refused reply measured, and holds it if
-that answer is still too large. A root observation whose bounded queue finalizer exceeds the
-input bound is asked again the same way, within its recorded size less the excess
-(`inspection-compactions.json`). Otherwise the node stays incomplete and the unchanged request
-is not sent again. A corrected observation enters only through guarded
+capacity rejection, never as an observation. A capacity rejection asks for compaction: a
+refused reply that would have recorded but for its size is kept as a draft
+(`inspection-compactions.json`), and the next run asks that node once more to condense it by
+at least what it exceeded, while the request carrying the draft fits the input bound. A
+refusal that kept no draft asks once more stating only what the reply measured, and an answer
+to that request still too large becomes the draft on the same terms. A
+refusal of the request that held a draft holds the node. A root observation whose bounded
+queue finalizer exceeds the input bound is asked again the same way, its recorded
+observation the draft, within its recorded size less the excess, which also bounds any
+observation recorded for that input later. Otherwise the node stays
+incomplete and the unchanged request is not sent again. A corrected observation enters only through guarded
 `lore work record`. Never edit Work, action, receipt or screening files under
 `.lorekeeper/` to bypass a guard; published-Work retention owns their cleanup.
 

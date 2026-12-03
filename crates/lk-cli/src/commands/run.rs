@@ -3136,22 +3136,9 @@ mod native {
                     execution::observation::response_failure(engine, bytes, host.clone()),
                 )
             };
-            let output = match execution::observation::decode_response(engine, bytes, limit) {
+            let output = match execution::observation::decode_structured_output(engine, bytes) {
                 Ok(output) => output,
-                Err(error) => {
-                    if let Some(capacity) =
-                        error.downcast_ref::<crate::commands::work::state::OutputCapacity>()
-                    {
-                        metrics.result_json_bytes = Some(capacity.actual_bytes);
-                        if execution::observation::validate_evidence_response(engine, bytes)
-                            .is_err()
-                        {
-                            return Some(invalid());
-                        }
-                        return Some(crate::commands::work::InspectionResponse::Capacity(
-                            capacity.clone(),
-                        ));
-                    }
+                Err(_) => {
                     metrics.host_failure = Some(execution::diagnostic::HostFailure::from_child(
                         engine,
                         execution::diagnostic::Phase::Response,
@@ -3210,13 +3197,20 @@ mod native {
                         },
                     },
                 ),
+                Ok(execution::observation::ObservationResponse::Oversized { capacity, draft }) => {
+                    Some(crate::commands::work::InspectionResponse::Capacity {
+                        capacity,
+                        draft: Some(Box::new(draft)),
+                    })
+                }
                 Err(error) => {
                     if let Some(capacity) =
                         error.downcast_ref::<crate::commands::work::state::OutputCapacity>()
                     {
-                        return Some(crate::commands::work::InspectionResponse::Capacity(
-                            capacity.clone(),
-                        ));
+                        return Some(crate::commands::work::InspectionResponse::Capacity {
+                            capacity: capacity.clone(),
+                            draft: None,
+                        });
                     }
                     Some(invalid())
                 }

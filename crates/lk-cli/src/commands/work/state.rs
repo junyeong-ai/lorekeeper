@@ -18,6 +18,7 @@ mod frontier;
 mod inspection;
 mod observations;
 mod output;
+mod presentation;
 mod refinement;
 mod retention;
 #[cfg(unix)]
@@ -39,7 +40,9 @@ pub(crate) use output::ObservationTextError;
 #[cfg(unix)]
 pub(crate) use output::result_bytes as output_result_bytes;
 #[cfg(unix)]
-pub(crate) use output::retention_overhead as question_retention_overhead;
+pub(in crate::commands) use presentation::{
+    ActiveQuestions, Question, Resolution, native_request, native_request_bytes,
+};
 #[cfg(unix)]
 pub(super) use refinement::RefinementPreview;
 pub(super) use retention::is_empty_work_directory;
@@ -347,6 +350,8 @@ struct Evaluation<'a> {
     compactions_raw: Option<String>,
     /// The compaction each refusal for size asks, by node, behind a stored one.
     refusals: BTreeMap<String, Vec<compaction::Compaction>>,
+    /// The recorded observation a stored compaction replaces, by node: its draft.
+    replaced: BTreeMap<String, WorkOutput>,
 }
 
 /// How a request prepared earlier stands now, judged under a claim that keeps every other writer
@@ -1512,14 +1517,34 @@ impl Work {
         let mut request = self.node_input(node, &evaluated.inputs, &evaluated.current)?;
         let input_revision = request["input_revision"].as_str().unwrap_or_default();
         if let Some(compaction) = Self::compaction_for(node, input_revision, evaluated) {
-            request["compaction"] = compaction.request();
+            // The draft is presented with the input it answered while both fit one request.
+            let draft = match &compaction.replaces {
+                Some(_) => evaluated.replaced.get(&node.id),
+                None => compaction.draft.as_ref(),
+            };
+            request["compaction"] = compaction.request(draft);
+            if draft.is_some()
+                && !self
+                    .presents_draft(&request)
+                    .map_err(NodeInputError::Other)?
+            {
+                request["compaction"] = compaction.request(None);
+            }
         }
         Ok(request)
     }
 
-    /// The compaction `node`'s input `input_revision` is asked under: one stored for that exact
-    /// input, unless it replaced an observation the node has since recorded again, or else the
-    /// one a refusal of an answer to that input for its size asks.
+    /// Whether `request`, carrying its compaction's draft, fits the input bound both as stored
+    /// and as the request its worker reads, which renders the draft as the reply body.
+    fn presents_draft(&self, request: &Value) -> miette::Result<bool> {
+        Ok(encoded(request)?.len() <= self.max_input_bytes
+            && presentation::native_request_bytes(request)? <= self.max_input_bytes)
+    }
+
+    /// The compaction `node`'s next answer to input `input_revision` is asked under: one stored
+    /// for that exact input, or else the one a refusal of an answer to that input for its size
+    /// asks. A node that holds an answer is asked nothing: the answer ends the compaction that
+    /// asked it.
     fn compaction_for<'e>(
         node: &Node,
         input_revision: &str,
@@ -1531,6 +1556,7 @@ impl Work {
                 .get(&node.id)?
                 .iter()
                 .find(|compaction| compaction.input_revision == input_revision)
+                .filter(|_| !evaluated.current.contains_key(&node.id))
         })
     }
 
@@ -1540,8 +1566,7 @@ impl Work {
         evaluated: &'e Evaluation<'_>,
     ) -> Option<&'e compaction::Compaction> {
         evaluated.compactions.get(&node.id).filter(|compaction| {
-            compaction.input_revision == input_revision
-                && (compaction.replaces.is_none() || !evaluated.current.contains_key(&node.id))
+            compaction.input_revision == input_revision && !evaluated.current.contains_key(&node.id)
         })
     }
 
@@ -1567,6 +1592,15 @@ impl Work {
             return Ok(());
         };
         if Self::stores_compaction_for(node, request, evaluated) {
+            // The held request reads the stored compaction it leaves as it is.
+            mutation.require(
+                compaction::path(self)?,
+                evaluated
+                    .compactions_raw
+                    .clone()
+                    .ok_or_else(|| fail("a stored compaction has no stored bytes"))?,
+                Pin::Editable,
+            );
             return Ok(());
         }
         evaluated.compactions.clone().plan_insert(
@@ -1698,6 +1732,7 @@ impl Work {
             refusals.entry(node.into()).or_default().push(compaction);
         }
         let mut ready = Vec::new();
+        let mut replaced = BTreeMap::new();
         for node in &nodes {
             let path = output_path(&self.plan.id, &node.id)?;
             let stored_raw = read_optional(root, &path)?;
@@ -1741,13 +1776,16 @@ impl Work {
             };
             // An observation a finalizer could not take no longer answers its node, which is asked
             // again within the room that finalizer leaves.
-            let replaced = compactions.get(&node.id).is_some_and(|compaction| {
+            let is_replaced = compactions.get(&node.id).is_some_and(|compaction| {
                 compaction.input_revision == stored.output.input_revision
                     && compaction.replaces.as_ref() == Some(&stored.output_revision)
             });
-            if !replaced
-                && input["input_revision"].as_str() == Some(stored.output.input_revision.as_str())
-            {
+            if input["input_revision"].as_str() != Some(stored.output.input_revision.as_str()) {
+                ready.push(node.id.clone());
+            } else if is_replaced {
+                replaced.insert(node.id.clone(), stored.output);
+                ready.push(node.id.clone());
+            } else {
                 let child_outputs = children
                     .iter()
                     .map(|child| &child.output)
@@ -1755,8 +1793,6 @@ impl Work {
                 validate_output(&stored.output, node, &child_outputs)?;
                 stored.validate_inheritance(&child_outputs)?;
                 current.insert(node.id.clone(), stored);
-            } else {
-                ready.push(node.id.clone());
             }
         }
         Ok(Evaluation {
@@ -1770,6 +1806,7 @@ impl Work {
             compactions,
             compactions_raw,
             refusals,
+            replaced,
         })
     }
 
@@ -1925,6 +1962,7 @@ impl Work {
             previous_reply_bytes,
             excess_bytes: previous_reply_bytes - max_observation_bytes,
             replaces: Some(stored.output_revision.clone()),
+            draft: None,
         };
         let mut plan = MutationPlan::default();
         let (compactions, before) = (
@@ -2213,7 +2251,12 @@ impl Work {
                 .collect(),
         };
         validate_output(&output, node, &children)?;
-        let bound = Self::compaction_for(node, &output.input_revision, &evaluated)
+        // A replacement bounds every observation of the input it names, answered or not, so the
+        // observation it replaced cannot answer the node again.
+        let bound = evaluated
+            .compactions
+            .get(&node.id)
+            .filter(|compaction| compaction.input_revision == output.input_revision)
             .and_then(compaction::Compaction::max_observation_bytes);
         if let Some(max_bytes) = bound {
             let actual_bytes = compaction::observation_bytes(&output)?;

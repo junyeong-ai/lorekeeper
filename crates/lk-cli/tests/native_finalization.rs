@@ -29,7 +29,7 @@ work=request['work'] if kind in ['finalize-section','whole-section'] else reques
 work_id=work.get('work_id') or work.get('context_revision')
 compaction='This request repeats one whose complete answer measured' in raw
 with (root/'calls.jsonl').open('a') as f:
-    f.write(json.dumps({'kind':kind,'work_id':work_id,'node_id':work.get('node_id'),'compaction':compaction})+'\n')
+    f.write(json.dumps({'kind':kind,'work_id':work_id,'node_id':work.get('node_id'),'compaction':compaction,'draft':'draft' in request})+'\n')
 if kind in ['finalize-section','whole-section']:
     if (root/'measure-planning').exists(): print('FINALIZER_ADMISSION_HOST',file=sys.stderr,flush=True)
     assert all(key in request for key in ['instructions','max_response_bytes','events'])
@@ -113,7 +113,9 @@ if kind in ['inspect','reduce']:
             path=root/'vault'/request['context']['subject']['target']
             path.write_text(path.read_text()+'\nExternal edit during inspection.\n')
         output={'status':'needs-action','observation':None,'action':action}
-    if mode=='compactable-inspection' and compaction: (root/'compacted').write_text('compacted')
+    if mode=='compactable-inspection' and 'draft' in request:
+        output['observation']={**request['draft'],'summary':'Condensed from the draft.'}
+        (root/'compacted').write_text('compacted')
     oversized=mode in ['oversized-inspection','oversized-inspection-drift'] or (mode=='compactable-inspection' and not (root/'compacted').exists())
     if oversized and 'a-blocked' in request['context']['subject']['target']:
         output['observation']['summary']='x'*2048
@@ -1551,12 +1553,13 @@ fn an_oversized_observation_is_asked_once_more_compacted_without_blocking_indepe
             .unwrap();
         let capacity = &action["capacity"];
         assert!(capacity["actual_bytes"].as_u64() > capacity["max_bytes"].as_u64());
-        assert!(
-            !fixture
-                .work_path(&blocked, "inspection-compactions.json")
-                .exists(),
-            "the refusal itself asks the compaction"
+        let compactions = fixture.work_path(&blocked, "inspection-compactions.json");
+        let stored: Value = serde_json::from_slice(&std::fs::read(&compactions).unwrap()).unwrap();
+        assert_eq!(
+            stored["nodes"][node]["previous_reply_bytes"], capacity["actual_bytes"],
+            "{mode}: the refused answer is the draft of its compaction"
         );
+        assert_eq!(stored["nodes"][node]["draft"]["summary"], "x".repeat(2048));
         assert!(
             !fixture
                 .work_path(&blocked, &format!("nodes/{node}.json"))
@@ -1568,12 +1571,12 @@ fn an_oversized_observation_is_asked_once_more_compacted_without_blocking_indepe
         let asked = fixture.calls()[calls..]
             .iter()
             .filter(|call| call["kind"] != "finalize-section" && call["node_id"] == node.as_str())
-            .map(|call| call["compaction"].clone())
+            .map(|call| (call["compaction"].clone(), call["draft"].clone()))
             .collect::<Vec<_>>();
         assert_eq!(
             asked,
-            [json!(true)],
-            "{mode}: the node is asked once more, compacted"
+            [(json!(true), json!(true))],
+            "{mode}: the node is asked once more to condense its draft"
         );
         if compacts {
             assert!(
@@ -1588,12 +1591,9 @@ fn an_oversized_observation_is_asked_once_more_compacted_without_blocking_indepe
             );
             continue;
         }
-        let compactions: Value = serde_json::from_slice(
-            &std::fs::read(fixture.work_path(&blocked, "inspection-compactions.json")).unwrap(),
-        )
-        .unwrap();
         assert_eq!(
-            compactions["nodes"][node]["previous_reply_bytes"], capacity["actual_bytes"],
+            serde_json::from_slice::<Value>(&std::fs::read(&compactions).unwrap()).unwrap(),
+            stored,
             "the held compaction request stays the one asked"
         );
         let raw = std::fs::read(&receipt).unwrap();

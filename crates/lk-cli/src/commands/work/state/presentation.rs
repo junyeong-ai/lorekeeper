@@ -1,30 +1,70 @@
-use std::collections::{BTreeMap, BTreeSet};
+//! The request a native worker reads for a node request, and the keys its reply answers by:
+//! inherited questions as keyed tuples, and a compaction's draft as the reply body that
+//! answered it. It is a pure rendering of the canonical request, so the Work decides with it
+//! whether a draft reaches its worker within the input bound on every platform.
+use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::collections::BTreeSet;
 
+#[cfg(unix)]
 use lk_core::semantic::SemanticRange;
+#[cfg(unix)]
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::commands::work::state::{
-    QuestionKind, WorkOutput, WorkQuestion, WorkResolution, inherited_questions,
-};
+#[cfg(unix)]
+use super::WorkResolution;
+use super::{QuestionKind, WorkOutput, WorkQuestion, inherited_questions};
 
+/// The request JSON a worker reads. A compaction is no input: the instruction states it, and a
+/// compaction request carries the draft it condenses as the reply body that answered it.
+pub(in crate::commands) fn native_request(request: &Value) -> miette::Result<Value> {
+    let questions = ActiveQuestions::from_request(request)?;
+    let mut native = questions.request(request);
+    if let Some(native) = native.as_object_mut() {
+        native.remove("compaction");
+    }
+    if let Some(draft) = request
+        .get("compaction")
+        .and_then(|compaction| compaction.get("draft"))
+    {
+        let draft = serde_json::from_value::<WorkOutput>(draft.clone())
+            .map_err(|_| miette::miette!("compaction request has an invalid draft"))?;
+        native["draft"] = questions.draft_body(&draft)?;
+    }
+    if questions.has_inherited() {
+        native["question_retention"] = "native-snapshot-v1".into();
+    }
+    Ok(native)
+}
+
+/// The compact JSON bytes of the request a worker reads for `request`.
+pub(in crate::commands) fn native_request_bytes(request: &Value) -> miette::Result<usize> {
+    Ok(serde_json::to_vec(&native_request(request)?)
+        .expect("request serializes")
+        .len())
+}
+
+#[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Question {
+pub(in crate::commands) struct Question {
     question: String,
     evidence: Vec<SemanticRange>,
 }
 
+#[cfg(unix)]
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Resolution {
+pub(in crate::commands) struct Resolution {
     question_key: usize,
     reason: String,
     evidence: Vec<SemanticRange>,
 }
 
-pub(super) struct ActiveQuestions {
+pub(in crate::commands) struct ActiveQuestions {
     inherited: Vec<(QuestionKind, WorkQuestion)>,
+    #[cfg(unix)]
     used_ids: BTreeSet<String>,
 }
 
@@ -54,6 +94,7 @@ impl ActiveQuestions {
             .into_values()
             .map(|(kind, question)| (kind, question.clone()))
             .collect();
+        #[cfg(unix)]
         let used_ids = children
             .iter()
             .flat_map(|child| {
@@ -72,6 +113,7 @@ impl ActiveQuestions {
             .collect();
         Ok(Self {
             inherited,
+            #[cfg(unix)]
             used_ids,
         })
     }
@@ -80,6 +122,7 @@ impl ActiveQuestions {
         !self.inherited.is_empty()
     }
 
+    #[cfg(unix)]
     pub fn retention_overhead(&self) -> miette::Result<usize> {
         if !self.has_inherited() {
             return Ok(0);
@@ -89,10 +132,49 @@ impl ActiveQuestions {
             .iter()
             .filter(|(kind, _)| *kind == QuestionKind::Source)
             .count();
-        crate::commands::work::state::question_retention_overhead(
-            source,
-            self.inherited.len() - source,
-        )
+        super::output::retention_overhead(source, self.inherited.len() - source)
+    }
+
+    /// `draft`, an observation answering this request, as the reply body that answers it: its
+    /// own content with every finding field the reply schema requires, its new questions without
+    /// Rust's ids, and its resolutions by the key of the inherited question each resolves.
+    pub fn draft_body(&self, draft: &WorkOutput) -> miette::Result<Value> {
+        let keys = self
+            .inherited
+            .iter()
+            .enumerate()
+            .map(|(key, (_, question))| (question.id.as_str(), key))
+            .collect::<BTreeMap<_, _>>();
+        let new = |questions: &[WorkQuestion]| {
+            questions
+                .iter()
+                .filter(|question| !keys.contains_key(question.id.as_str()))
+                .map(|question| json!({"question": question.question, "evidence": question.evidence}))
+                .collect::<Vec<_>>()
+        };
+        let resolutions = draft
+            .resolutions
+            .iter()
+            .map(|resolution| {
+                keys.get(resolution.id.as_str())
+                    .map(|key| {
+                        json!({"question_key": key, "reason": resolution.reason,
+                            "evidence": resolution.evidence})
+                    })
+                    .ok_or_else(|| miette::miette!("draft resolves no inherited question"))
+            })
+            .collect::<miette::Result<Vec<_>>>()?;
+        Ok(json!({
+            "summary": draft.summary,
+            "findings": draft.findings.iter().map(|finding| json!({
+                "statement": finding.statement, "scope": finding.scope,
+                "effective_time": finding.effective_time, "attribution": finding.attribution,
+                "evidence": finding.evidence,
+            })).collect::<Vec<_>>(),
+            "source_questions": new(&draft.source_questions),
+            "unresolved": new(&draft.unresolved),
+            "resolutions": resolutions,
+        }))
     }
 
     pub fn request(&self, request: &Value) -> Value {
@@ -142,6 +224,7 @@ impl ActiveQuestions {
         request
     }
 
+    #[cfg(unix)]
     pub fn apply(
         self,
         output: &mut WorkOutput,

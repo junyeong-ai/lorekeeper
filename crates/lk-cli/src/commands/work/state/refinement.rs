@@ -1529,6 +1529,7 @@ mod tests {
                             actual_bytes: work.plan.max_result_bytes + 1,
                             max_bytes: work.plan.max_result_bytes,
                         },
+                        None,
                     )
                 } else {
                     work.plan_inspection_action(

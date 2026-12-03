@@ -5,9 +5,14 @@
 //! could not take.
 //!
 //! A refusal for size is itself the request to compact: its capacity rejection names the input,
-//! the allowance and what the answer measured. The compaction is stored here once an answer to
-//! it is held, so the held request stays the one asked, and for a root a finalizer could not
-//! take, which no refusal names.
+//! the allowance and what the answer measured. The refused answer, when it was a complete
+//! observation that would record but for its size, is the draft the compaction request presents
+//! to condense, since a worker shortens its own text far more reliably than it regenerates a
+//! shorter one; it is stored here with its compaction while the request carrying it fits the
+//! input bound. A compaction a refusal asks without a draft is stored once an answer to it is
+//! held, so the held request stays the one asked. A root a finalizer could not take stores the
+//! compaction that replaces its recorded observation, which stays its node's record and is that
+//! compaction's draft.
 use super::*;
 
 const SCHEMA: &str = "inspection-compactions-v1";
@@ -22,6 +27,8 @@ pub(super) fn path(work: &Work) -> miette::Result<PathBuf> {
 /// longer answers the node; that finalizer embeds the whole observation, inherited questions
 /// included, so its replacement must fit `max_observation_bytes` whole. An answer the run
 /// refused was never recorded, so it replaces none, and the Work's result bound is its limit.
+/// `draft` is that earlier answer, which the request presents to condense; a replacement stores
+/// none, since its draft is the observation it replaces.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Compaction {
@@ -31,15 +38,21 @@ pub(super) struct Compaction {
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
-        deserialize_with = "replaced_output"
+        deserialize_with = "present"
     )]
     pub replaces: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub draft: Option<WorkOutput>,
 }
 
-fn replaced_output<'de, D: serde::Deserializer<'de>>(
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    String::deserialize(deserializer).map(Some)
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 /// One stored compaction, read only from its object form.
@@ -92,6 +105,7 @@ impl Compaction {
             previous_reply_bytes: capacity.actual_bytes,
             excess_bytes: capacity.actual_bytes.saturating_sub(capacity.max_bytes),
             replaces: None,
+            draft: None,
         }
     }
 
@@ -114,6 +128,11 @@ impl Compaction {
             previous_reply_bytes: bytes("previous_reply_bytes")?,
             excess_bytes: bytes("excess_bytes")?,
             replaces: None,
+            draft: compaction
+                .get("draft")
+                .map(|draft| serde_json::from_value(draft.clone()))
+                .transpose()
+                .map_err(|_| fail("invalid compaction draft"))?,
         }))
     }
 
@@ -125,14 +144,18 @@ impl Compaction {
     }
 
     /// What the node's request carries: the measured answer, how much shorter the next one
-    /// must be, and the whole-observation bound of one that replaces a recorded observation.
-    pub(super) fn request(&self) -> Value {
+    /// must be, the whole-observation bound of one that replaces a recorded observation, and
+    /// the `draft` it presents to condense.
+    pub(super) fn request(&self, draft: Option<&WorkOutput>) -> Value {
         let mut request = json!({
             "previous_reply_bytes": self.previous_reply_bytes,
             "excess_bytes": self.excess_bytes,
         });
         if let Some(bytes) = self.max_observation_bytes() {
             request["max_observation_bytes"] = bytes.into();
+        }
+        if let Some(output) = draft {
+            request["draft"] = json!(output);
         }
         request
     }
@@ -143,7 +166,10 @@ impl Compaction {
         if let Some(output) = &self.replaces {
             require_id(output)?;
         }
-        if self.excess_bytes == 0 || self.excess_bytes >= self.previous_reply_bytes {
+        if self.excess_bytes == 0
+            || self.excess_bytes >= self.previous_reply_bytes
+            || self.replaces.is_some() && self.draft.is_some()
+        {
             return Err(fail("invalid inspection compaction request"));
         }
         Ok(())
@@ -153,7 +179,11 @@ impl Compaction {
     /// observation feeds a finalizer, and a replacement fits the result bound.
     fn validate(&self, work: &Work, nodes: &[Node], node: &str) -> miette::Result<()> {
         self.validate_shape()?;
-        if !nodes.iter().any(|candidate| candidate.id == node)
+        if self.draft.as_ref().is_some_and(|draft| {
+            draft.work_id != work.plan.id
+                || draft.node_id != node
+                || draft.input_revision != self.input_revision
+        }) || !nodes.iter().any(|candidate| candidate.id == node)
             || self.replaces.is_some() && nodes.last().is_none_or(|root| root.id != node)
             || self
                 .max_observation_bytes()
@@ -174,9 +204,13 @@ pub(super) struct Compactions {
     nodes: BTreeMap<String, StoredCompaction>,
 }
 
-/// A node holds at most one compaction of bounded identities and counts.
-fn storage_bound(nodes: &[Node]) -> usize {
-    nodes.len().saturating_add(1).saturating_mul(1024)
+/// A node holds at most one compaction: bounded identities and counts, and a draft no larger
+/// than one request.
+fn storage_bound(work: &Work, nodes: &[Node]) -> usize {
+    nodes
+        .len()
+        .saturating_add(1)
+        .saturating_mul(work.max_input_bytes.saturating_add(1024))
 }
 
 /// The recorded observation each stored compaction of Work `work_id` replaces, by node, for a
@@ -220,7 +254,7 @@ impl Compactions {
         let Some(raw) = read_optional(root, &path(work)?)? else {
             return Ok((Self::default(), None));
         };
-        if raw.len() > storage_bound(nodes) {
+        if raw.len() > storage_bound(work, nodes) {
             return Err(fail("inspection compactions exceed their storage bound"));
         }
         let stored = Self::decode(&raw, &work.plan.id)?;
@@ -254,7 +288,7 @@ impl Compactions {
         self.work_id.clone_from(&work.plan.id);
         self.nodes.insert(node.into(), StoredCompaction(compaction));
         let raw = encoded(&self)?;
-        if raw.len() > storage_bound(nodes) {
+        if raw.len() > storage_bound(work, nodes) {
             return Err(fail("inspection compactions exceed their storage bound"));
         }
         mutation
@@ -269,17 +303,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_answer_refused_for_its_size_is_asked_once_more_compacted_then_held() {
+    fn a_refused_answer_is_the_draft_its_compaction_presents_once() {
         let root = tempfile::tempdir().unwrap();
         let session = MutationSession::acquire(root.path()).unwrap();
         let source = resources();
         let work =
             Work::create(&session, &source, "subject", context("subject"), limits()).unwrap();
-        let (_, request) = work.prepare_inspection(root.path(), &source).unwrap();
-        let request = request.unwrap();
-        assert!(request.get("compaction").is_none());
+        let request = loop {
+            let (_, request) = work.prepare_inspection(root.path(), &source).unwrap();
+            let request = request.unwrap();
+            if request["kind"] == "reduce" {
+                break request;
+            }
+            let id = request["node_id"].as_str().unwrap();
+            work.record(&session, draft(&work, root.path(), id, &source), &source)
+                .unwrap();
+        };
+        let node = request["node_id"].as_str().unwrap().to_owned();
+        let answer = |summary: &str| WorkOutput {
+            summary: summary.into(),
+            ..draft(&work, root.path(), &node, &source)
+        };
         let max_bytes = work.plan.max_result_bytes;
-        let refuse = |request: &Value, actual_bytes| {
+        let refuse = |request: &Value, actual_bytes, answer: Option<WorkOutput>| {
             let plan = work
                 .plan_inspection_capacity(
                     root.path(),
@@ -290,32 +336,280 @@ mod tests {
                         actual_bytes,
                         max_bytes,
                     },
+                    answer,
                 )
                 .unwrap();
             session.apply(plan).unwrap();
         };
-        refuse(&request, max_bytes + 300);
-        let (_, compacted) = work.prepare_inspection(root.path(), &source).unwrap();
-        let compacted = compacted.unwrap();
-        assert_eq!(compacted["input_revision"], request["input_revision"]);
-        assert_eq!(
-            compacted["compaction"],
-            json!({"previous_reply_bytes": max_bytes + 300, "excess_bytes": 300})
-        );
-        assert_eq!(
-            work.load_inspection_hold(root.path(), &compacted, "contract")
-                .unwrap(),
-            None
-        );
-
-        refuse(&compacted, max_bytes + 10);
-        let (_, repeated) = work.prepare_inspection(root.path(), &source).unwrap();
-        assert_eq!(repeated.as_ref(), Some(&compacted));
-        assert!(
-            work.load_inspection_hold(root.path(), &compacted, "contract")
+        let next = || {
+            let (_, request) = work.prepare_inspection(root.path(), &source).unwrap();
+            request.unwrap()
+        };
+        let held = |request: &Value| {
+            work.load_inspection_hold(root.path(), request, "contract")
                 .unwrap()
                 .is_some()
+        };
+
+        // A refused answer that would not record, like a refusal earlier releases recorded
+        // without one, asks once more without a draft; the answer that refuses records the
+        // draft the next request condenses.
+        refuse(&request, max_bytes + 300, Some(answer(" ")));
+        let feedback = next();
+        assert_eq!(
+            feedback["compaction"],
+            json!({"previous_reply_bytes": max_bytes + 300, "excess_bytes": 300})
         );
+        assert!(!held(&feedback));
+        let refused = answer("A first answer the run refused for its size.");
+        refuse(&feedback, max_bytes + 200, Some(refused.clone()));
+        let condense = next();
+        assert_eq!(
+            condense["compaction"],
+            json!({"previous_reply_bytes": max_bytes + 200, "excess_bytes": 200,
+                "draft": refused})
+        );
+        assert_eq!(condense["input_revision"], request["input_revision"]);
+        assert!(!held(&condense));
+
+        // An answer to the request that presented the draft and still exceeds holds it, as long
+        // as the compaction that asked it stands.
+        let capacity = OutputCapacity {
+            actual_bytes: max_bytes + 10,
+            max_bytes,
+        };
+        let hold = || {
+            work.plan_inspection_capacity(
+                root.path(),
+                &source,
+                &condense,
+                "contract",
+                capacity.clone(),
+                Some(answer("A longer answer.")),
+            )
+            .unwrap()
+        };
+        let compactions = root.path().join(path(&work).unwrap());
+        let stored = std::fs::read(&compactions).unwrap();
+        let stale = hold();
+        let mut changed: Value = serde_json::from_slice(&stored).unwrap();
+        changed["nodes"][node.as_str()]["excess_bytes"] = json!(201);
+        std::fs::write(&compactions, serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert!(session.apply(stale).is_err());
+        std::fs::write(&compactions, &stored).unwrap();
+        session.apply(hold()).unwrap();
+        assert_eq!(next(), condense);
+        assert!(held(&condense));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replacement_presents_the_observation_it_replaces_and_bounds_every_record() {
+        let root = tempfile::tempdir().unwrap();
+        let session = MutationSession::acquire(root.path()).unwrap();
+        let source = resources();
+        let limits = WorkLimits {
+            max_input_bytes: 30_000,
+            ..limits()
+        };
+        let work = Work::create(&session, &source, "subject", context("subject"), limits).unwrap();
+        let mut answered = None;
+        while let (_, Some(request)) = work.prepare_inspection(root.path(), &source).unwrap() {
+            let output = draft(
+                &work,
+                root.path(),
+                request["node_id"].as_str().unwrap(),
+                &source,
+            );
+            work.record(&session, output.clone(), &source).unwrap();
+            answered = Some(output);
+        }
+        let answered = answered.unwrap();
+        let node = answered.node_id.clone();
+        let excess = 4;
+        let plan = work
+            .plan_root_compaction(root.path(), &source, 30_000 + excess, 30_000)
+            .unwrap()
+            .unwrap();
+        session.apply(plan).unwrap();
+        let request = work.input(root.path(), &node, &source).unwrap();
+        assert_eq!(request["compaction"]["draft"], json!(answered));
+
+        // An answer to it refused for its size leaves the replacement, its bound and its draft.
+        let compactions = root.path().join(path(&work).unwrap());
+        let stored = std::fs::read(&compactions).unwrap();
+        let previous = observation_bytes(&answered).unwrap();
+        let refusal = work
+            .plan_inspection_capacity(
+                root.path(),
+                &source,
+                &request,
+                "contract",
+                OutputCapacity {
+                    actual_bytes: previous,
+                    max_bytes: previous - excess,
+                },
+                Some(WorkOutput {
+                    summary: "A longer answer than the room left.".into(),
+                    ..answered.clone()
+                }),
+            )
+            .unwrap();
+        session.apply(refusal).unwrap();
+        assert_eq!(std::fs::read(&compactions).unwrap(), stored);
+        assert_eq!(work.input(root.path(), &node, &source).unwrap(), request);
+
+        let mut compact = answered.clone();
+        compact.summary = "Read.".into();
+        session
+            .apply(work.plan_observation(&session, compact, &source).unwrap())
+            .unwrap();
+        let Err(refused) = work.plan_observation(&session, answered, &source) else {
+            panic!("the observation a replacement replaced answers its node again");
+        };
+        assert!(
+            refused.downcast_ref::<OutputCapacity>().is_some(),
+            "{refused}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_replacement_drafts_only_the_input_it_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let session = MutationSession::acquire(root.path()).unwrap();
+        let source = resources();
+        let limits = WorkLimits {
+            max_input_bytes: 6000,
+            ..limits()
+        };
+        let work = Work::create(&session, &source, "subject", context("subject"), limits).unwrap();
+        let mut recorded = Vec::new();
+        while let (_, Some(request)) = work.prepare_inspection(root.path(), &source).unwrap() {
+            let output = draft(
+                &work,
+                root.path(),
+                request["node_id"].as_str().unwrap(),
+                &source,
+            );
+            work.record(&session, output.clone(), &source).unwrap();
+            recorded.push(output);
+        }
+        let node = recorded.last().unwrap().node_id.clone();
+        assert_eq!(
+            work.input(root.path(), &node, &source).unwrap()["kind"],
+            "reduce"
+        );
+        let plan = work
+            .plan_root_compaction(root.path(), &source, 6004, 6000)
+            .unwrap()
+            .unwrap();
+        session.apply(plan).unwrap();
+        assert!(
+            work.input(root.path(), &node, &source).unwrap()["compaction"]
+                .get("draft")
+                .is_some()
+        );
+
+        // An amended child changes the root's input: the replaced observation answered the
+        // earlier one and drafts nothing for a compaction of this one.
+        session
+            .apply(
+                work.plan_observation(
+                    &session,
+                    WorkOutput {
+                        summary: "The amended child observation.".into(),
+                        ..recorded[0].clone()
+                    },
+                    &source,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let changed = work.input(root.path(), &node, &source).unwrap();
+        assert!(changed.get("compaction").is_none());
+        let refusal = work
+            .plan_inspection_capacity(
+                root.path(),
+                &source,
+                &changed,
+                "contract",
+                OutputCapacity {
+                    actual_bytes: work.plan.max_result_bytes + 1,
+                    max_bytes: work.plan.max_result_bytes,
+                },
+                None,
+            )
+            .unwrap();
+        session.apply(refusal).unwrap();
+        let asked = work.input(root.path(), &node, &source).unwrap();
+        assert_eq!(asked["input_revision"], changed["input_revision"]);
+        assert!(asked["compaction"].get("draft").is_none(), "{asked}");
+    }
+
+    #[test]
+    fn a_draft_is_presented_only_while_the_request_its_worker_reads_fits() {
+        let root = tempfile::tempdir().unwrap();
+        let session = MutationSession::acquire(root.path()).unwrap();
+        let source = resources();
+        let bound = 30_000;
+        let limits = WorkLimits {
+            max_input_bytes: bound,
+            ..limits()
+        };
+        let work = Work::create(&session, &source, "subject", context("subject"), limits).unwrap();
+        let (_, request) = work.prepare_inspection(root.path(), &source).unwrap();
+        let request = request.unwrap();
+        let node = request["node_id"].as_str().unwrap().to_owned();
+        let range: SemanticRange =
+            serde_json::from_value(request["input"]["ranges"][0]["range"].clone()).unwrap();
+        let capacity = OutputCapacity {
+            actual_bytes: work.plan.max_result_bytes + 1,
+            max_bytes: work.plan.max_result_bytes,
+        };
+        let input_revision = request["input_revision"].as_str().unwrap();
+        let carrying = |answer: &WorkOutput| {
+            let mut carrying = request.clone();
+            carrying["compaction"] = Compaction {
+                draft: Some(answer.clone()),
+                ..Compaction::from_capacity(input_revision, &capacity)
+            }
+            .request(Some(answer));
+            carrying
+        };
+        // Findings without scope, time or attribution grow as the reply body renders them, so
+        // a draft that fits as stored can overflow the request its worker reads.
+        let finding = WorkFinding {
+            statement: "The source states a claim.".into(),
+            scope: None,
+            effective_time: None,
+            attribution: None,
+            evidence: vec![range],
+        };
+        let mut answer = WorkOutput {
+            findings: vec![finding; 60],
+            ..draft(&work, root.path(), &node, &source)
+        };
+        let stored = encoded(&carrying(&answer)).unwrap().len();
+        answer.summary.push_str(&"x".repeat(bound - stored));
+        assert_eq!(encoded(&carrying(&answer)).unwrap().len(), bound);
+        assert!(
+            super::super::presentation::native_request_bytes(&carrying(&answer)).unwrap() > bound
+        );
+        let refusal = work
+            .plan_inspection_capacity(
+                root.path(),
+                &source,
+                &request,
+                "contract",
+                capacity.clone(),
+                Some(answer),
+            )
+            .unwrap();
+        session.apply(refusal).unwrap();
+        assert!(!root.path().join(path(&work).unwrap()).exists());
+        let asked = work.input(root.path(), &node, &source).unwrap();
+        assert!(asked["compaction"].get("draft").is_none(), "{asked}");
     }
 
     #[cfg(unix)]
@@ -381,6 +675,16 @@ mod tests {
         session.apply(plan).unwrap();
         assert!(!work.progress(root.path(), &source).unwrap().complete);
         let request = work.input(root.path(), &node, &source).unwrap();
+
+        // A replacement's draft is the observation it replaces, never a stored copy of it.
+        let compactions = root.path().join(path(&work).unwrap());
+        let stored = std::fs::read(&compactions).unwrap();
+        let mut corrupt: Value = serde_json::from_slice(&stored).unwrap();
+        assert!(corrupt["nodes"][node.as_str()].get("draft").is_none());
+        corrupt["nodes"][node.as_str()]["draft"] = json!(answered);
+        std::fs::write(&compactions, serde_json::to_vec(&corrupt).unwrap()).unwrap();
+        assert!(work.input(root.path(), &node, &source).is_err());
+        std::fs::write(&compactions, &stored).unwrap();
         let previous = observation_bytes(&answered).unwrap();
         assert_eq!(
             request["compaction"],
@@ -389,13 +693,44 @@ mod tests {
         );
 
         // The settled timeout of the replaced answer is no probe; one of the compaction request
-        // stays a probe candidate beside the observation it replaces.
+        // stays a probe candidate beside the observation it replaces, as long as the compaction
+        // that asked it stands.
         assert_eq!(probes(), 0);
-        let (failed, _) = work
-            .plan_inspection_attempt(root.path(), &source, &request, "contract", timeout())
-            .unwrap();
-        session.apply(failed).unwrap();
+        let failed = || {
+            work.plan_inspection_attempt(root.path(), &source, &request, "contract", timeout())
+                .unwrap()
+                .0
+        };
+        let stale = failed();
+        let mut changed: Value = serde_json::from_slice(&stored).unwrap();
+        changed["nodes"][node.as_str()]["excess_bytes"] = json!(excess + 1);
+        std::fs::write(&compactions, serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert!(session.apply(stale).is_err());
+        std::fs::write(&compactions, &stored).unwrap();
+        session.apply(failed()).unwrap();
         assert_eq!(probes(), 1);
+
+        // That draft is too large to present here; a refused answer to the replacement neither
+        // replaces it nor drops the root's bound.
+        let refusal = work
+            .plan_inspection_capacity(
+                root.path(),
+                &source,
+                &request,
+                "contract",
+                OutputCapacity {
+                    actual_bytes: previous,
+                    max_bytes: previous - excess,
+                },
+                Some(WorkOutput {
+                    summary: "A shorter answer.".into(),
+                    ..answered.clone()
+                }),
+            )
+            .unwrap();
+        session.apply(refusal).unwrap();
+        assert_eq!(std::fs::read(&compactions).unwrap(), stored);
+        assert_eq!(work.input(root.path(), &node, &source).unwrap(), request);
 
         // The same answer again does not fit: the questions it inherits count.
         let Err(refused) = work.plan_observation(&session, answered.clone(), &source) else {

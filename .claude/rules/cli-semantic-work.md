@@ -58,15 +58,28 @@ paths:
   remain strict; shared preparation preserves independent work.
 - A node's answer is sized for its consumer (`state/compaction.rs`). A compaction request
   asks a node once more for its exact input, stating what an earlier complete answer measured
-  and how many bytes shorter, in that measurement's unit, the next one must be. An evidence
-  reply the run refused for its size (cli-native-results.md) asks one through its capacity
-  rejection itself, whichever binary recorded it; the Work's result bound stays its limit. A
+  and how many bytes shorter, in that measurement's unit, the next one must be, and presents
+  that answer as its draft: a worker condenses its own text far more reliably than it
+  regenerates a shorter one. An evidence reply the
+  run refused for its size (cli-native-results.md) asks one: an observation it held that would
+  record but for its size (`validate_output`) is stored with the compaction, in the Work's
+  `inspection-compactions.json`, as the draft, while the request carrying it fits the input
+  bound as stored and as its worker reads it (`Work::presents_draft`); otherwise the refusal
+  keeps the measurement alone. A refusal that kept none (no such observation,
+  or a capacity rejection an earlier release recorded) asks through the capacity rejection
+  itself, stating the measurement alone, and an answer to that request refused for its size
+  becomes the draft on the same terms. A refusal
+  under a stored draft or a replacement holds, so a node is asked to condense once. The Work's result bound
+  stays its limit. A
   root observation its bounded queue finalizer could not take, whose request exceeded the
-  input bound by some excess, asks one that queue planning stores in the Work's
-  `inspection-compactions.json`: that finalizer embeds the whole observation, inherited
+  input bound by some excess, asks one that queue planning stores: the recorded observation
+  stays the node's record and is that compaction's draft, never stored again. That finalizer
+  embeds the whole observation, inherited
   questions included, so its replacement must fit the recorded root's whole bytes less the
   excess (`max_observation_bytes`, within the result bound), checked whole when it is decoded
-  and recorded, a record guarding the stored bytes that bound it. Planning defers instead
+  and whenever an observation of that input is recorded, answered or not, so the replaced
+  observation cannot answer the node again; a record guards the stored bytes that bound it,
+  as an action, refusal or attempt guards the stored compaction its held request read. Planning defers instead
   when that leaves no room beyond every question the root inherits from its children; in the
   same mutation it retires the attempt the replaced observation had settled and supersedes
   the finalizer holds bound to that completion. Only the root's observation can be replaced.
@@ -76,8 +89,12 @@ paths:
   failed invocation or hold recorded for a derived compaction request stores that request
   too, so the held request stays the one asked. The compaction instructs the worker and
   bounds its answer, never its input: neither the input revision nor the input bound counts
-  it, and the worker's request JSON omits it. It follows its exact node input, so a changed
-  input asks afresh, and a node a writer answered is judged by its canonical input; `work
+  it, and the worker's request JSON carries only its draft, as the reply body that answered
+  it, and only while the request carrying it fits the input bound both as stored and as the
+  worker reads it; a draft that does not fit leaves the measurement alone. It follows its exact node input, so a changed input asks
+  afresh, and a node holding an answer is asked nothing: that answer, a writer's or a
+  replacement's, ends the compaction that asked it, and the node is judged by its canonical
+  input; `work
   retry` leaves a stored one, so an operator's retry is another compacted request. Audit Work
   keeps a root its assessment cannot take as a typed capacity hold: its admission judges
   subjects before any writer step.

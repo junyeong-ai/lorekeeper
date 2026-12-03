@@ -250,9 +250,10 @@ paths:
   recording and preserve independent parallel results. A valid decoded evidence output
   above its allowance records a typed exact capacity rejection through the same fresh
   Work/node guards. It supplies no observation and preserves independent progress, and it
-  is the node's compaction request (cli-semantic-work.md): the node is asked once more, told
-  what the refused answer measured, and an answer to that compaction request that is still
-  too large, or its action, holds, so no unchanged request is paid for twice. Transport
+  is the node's compaction request (cli-semantic-work.md): a refused observation that would
+  record but for its size is the draft the node is asked once more to condense, told what it
+  measured, and a refusal
+  under a draft, or its action, holds, so no unchanged request is paid for twice. Transport
   errors, malformed responses and corrupt state remain failures; never truncate the reply.
 - Deferred audit subjects remain unassessed; verify receipts only for the other selected
   subjects and retain an incomplete overall result. Corrupt or unknown-scope state
