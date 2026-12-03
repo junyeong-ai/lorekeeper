@@ -76,7 +76,7 @@ impl Fixture {
         } else {
             "2.1.303 (Claude Code)"
         };
-        std::fs::write(&agent, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then printf '%s\\n' '{version}'; if [ -x \"$TEST_EXECUTION_ROOT/on-version\" ]; then \"$TEST_EXECUTION_ROOT/on-version\"; fi; exit; fi\nprintf '%s\\n' \"$@\" > \"$TEST_EXECUTION_ROOT/arguments\"\nexport TEST_INTERACTIVE_INPUT=\"$TEST_EXECUTION_ROOT/interactive-request-$$.txt\"\ncase \"$*\" in *--output-last-message*|*--safe-mode*--tools\\ Read*) /bin/cat > \"$TEST_INTERACTIVE_INPUT\" ;; *--output-schema*|*--safe-mode*) ;; *) /bin/cat > \"$TEST_INTERACTIVE_INPUT\" ;; esac\nif [ -f \"$TEST_INTERACTIVE_INPUT\" ]; then /bin/cp \"$TEST_INTERACTIVE_INPUT\" \"$TEST_EXECUTION_ROOT/interactive-request.txt\"; fi\n{behavior}\n")).unwrap();
+        std::fs::write(&agent, format!("#!/bin/sh\nif [ \"$1\" = --version ]; then printf '%s\\n' '{version}'; if [ -x \"$TEST_EXECUTION_ROOT/on-version\" ]; then \"$TEST_EXECUTION_ROOT/on-version\"; fi; exit; fi\nprintf '%s\\n' \"$@\" > \"$TEST_EXECUTION_ROOT/arguments\"\nexport TEST_INTERACTIVE_INPUT=\"$TEST_EXECUTION_ROOT/interactive-request-$$.txt\"\ncase \"$*\" in *--output-last-message*|*--safe-mode*--tools\\ Read*) /bin/cat > \"$TEST_INTERACTIVE_INPUT\" ;; *--output-schema*|*--safe-mode*) /bin/cat > \"$TEST_EXECUTION_ROOT/received-$$.txt\"; exec < \"$TEST_EXECUTION_ROOT/received-$$.txt\" ;; *) /bin/cat > \"$TEST_INTERACTIVE_INPUT\" ;; esac\nif [ -f \"$TEST_INTERACTIVE_INPUT\" ]; then /bin/cp \"$TEST_INTERACTIVE_INPUT\" \"$TEST_EXECUTION_ROOT/interactive-request.txt\"; fi\n{behavior}\n")).unwrap();
         std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755)).unwrap();
         let config = root.join("config.yaml");
         std::fs::write(&config, format!("vault:\n  root: vault\nidentity:\n  name: Test\n  email: test@example.com\nsources:\n  notes:\n    type: manual\n    params: {{inbox_dir: inbox}}\n    labels: [knowledge]\n    concept_policy: supported-new\nexecution:\n  default_profile: primary\n  profiles:\n    primary:\n      engine: {engine}\n      executable: {}\n      timeout_seconds: {timeout}\n      work: {{extraction_context: full-context}}\n", serde_json::to_string(&agent).unwrap())).unwrap();
@@ -5226,7 +5226,7 @@ fn sealed_queue_work_restages_a_missing_result_without_calling_the_model_again()
 #[test]
 fn bounded_audit_resumes_call_budgets_and_exit_zero_cannot_forge_a_receipt() {
     let engine = "codex";
-    let no_receipt = bounded_audit_fixture(engine, 1, "/bin/cat > /dev/null\nexit 0");
+    let no_receipt = bounded_audit_fixture(engine, 1, "exit 0");
     let (output, result) = no_receipt.run("knowledge");
     assert!(!output.status.success());
     assert!(
@@ -6769,15 +6769,6 @@ fn native_queue_preserves_interactive_batching_and_stops_at_capability_boundarie
                     .root()
                     .join("vault/.lorekeeper/execution-cursor.json"),
                 r#"{"queue":"wiki/documents/source-002.md","audit":null}"#,
-            )
-            .unwrap();
-            // The summary host reads its whole request before answering nothing, so the
-            // failure is an unanswered invocation on every platform's pipe capacity.
-            let agent = fixture.root().join("agent executable");
-            let script = std::fs::read_to_string(&agent).unwrap();
-            std::fs::write(
-                agent,
-                script.replacen("exit 0", "/bin/cat > /dev/null\nexit 0", 1),
             )
             .unwrap();
         } else {
