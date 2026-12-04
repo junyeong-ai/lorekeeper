@@ -58,28 +58,35 @@ paths:
   remain strict; shared preparation preserves independent work.
 - A node's answer is sized for its consumer (`state/compaction.rs`). A compaction request
   asks a node once more for its exact input, stating what an earlier complete answer measured
-  and how many bytes shorter, in that measurement's unit, the next one must be, and presents
-  that answer as its draft: a worker condenses its own text far more reliably than it
-  regenerates a shorter one. An evidence reply the
-  run refused for its size (cli-native-results.md) asks one: an observation it held that would
-  record but for its size (`validate_output`) is stored with the compaction, in the Work's
-  `inspection-compactions.json`, as the draft, while the request carrying it fits the input
-  bound as stored and as its worker reads it (`Work::presents_draft`); otherwise the refusal
-  keeps the measurement alone. A refusal that kept none (no such observation,
-  or a capacity rejection an earlier release recorded) asks through the capacity rejection
-  itself, stating the measurement alone, and an answer to that request refused for its size
-  becomes the draft on the same terms. A refusal
-  under a stored draft or a replacement holds, so a node is asked to condense once. The Work's result bound
-  stays its limit. A
+  and how many bytes shorter, in that measurement's unit, the next one must be. A request that
+  holds that answer as its draft is a condensation request: its worker reads the draft in
+  place of the input it does not repeat (`presentation::worker_request`, as `work read` gives
+  it; a native worker reads the draft as the reply body that answered), under its own
+  instruction and without refinement, since a worker condenses its own text far more reliably
+  than it regenerates a shorter one. The instruction states the share of the draft to cut:
+  the excess against the draft's content as the worker reads it, since its identity and the
+  inherited questions Rust keeps are measured with it but never shortened; refine-events
+  keeps each event apart. Rust validates the condensed answer against the exact input
+  like any answer. A draft is presented while that request fits the input bound both as
+  `work read` gives it and as a native worker reads it (`Work::presents_draft`); otherwise
+  the request states the measurement alone. An evidence reply the run refused for its size
+  (cli-native-results.md) asks one: an observation it held that would record but for its size
+  (`validate_output`) is stored with the compaction, in the Work's
+  `inspection-compactions.json`, as the draft it presents. A refusal that kept none (no such
+  observation, or a capacity rejection an earlier release recorded) asks through the capacity
+  rejection itself, and an answer to that request refused for its size becomes the draft on
+  the same terms. A refusal under a stored draft or a replacement holds, so a node is asked to
+  condense once. The Work's result bound stays its limit. A
   root observation its bounded queue finalizer could not take, whose request exceeded the
   input bound by some excess, asks one that queue planning stores: the recorded observation
   stays the node's record and is that compaction's draft, never stored again. That finalizer
-  embeds the whole observation, inherited
-  questions included, so its replacement must fit the recorded root's whole bytes less the
-  excess (`max_observation_bytes`, within the result bound), checked whole when it is decoded
-  and whenever an observation of that input is recorded, answered or not, so the replaced
-  observation cannot answer the node again; a record guards the stored bytes that bound it,
-  as an action, refusal or attempt guards the stored compaction its held request read. Planning defers instead
+  embeds the whole observation, inherited questions included, so its replacement must fit the
+  recorded root's whole bytes less the excess (`max_observation_bytes`), checked whole when it
+  is decoded and whenever an observation of that input is recorded, answered or not, so the
+  replaced observation cannot answer the node again; what the worker authors stays within the
+  result bound, while the questions the root inherits can take the whole past it. A record
+  guards the stored bytes that bound it, as an action, refusal or attempt guards the stored
+  compaction its held request read. Planning defers instead
   when that leaves no room beyond every question the root inherits from its children; in the
   same mutation it retires the attempt the replaced observation had settled and supersedes
   the finalizer holds bound to that completion. Only the root's observation can be replaced.
@@ -89,9 +96,7 @@ paths:
   failed invocation or hold recorded for a derived compaction request stores that request
   too, so the held request stays the one asked. The compaction instructs the worker and
   bounds its answer, never its input: neither the input revision nor the input bound counts
-  it, and the worker's request JSON carries only its draft, as the reply body that answered
-  it, and only while the request carrying it fits the input bound both as stored and as the
-  worker reads it; a draft that does not fit leaves the measurement alone. It follows its exact node input, so a changed input asks
+  it. It follows its exact node input, so a changed input asks
   afresh, and a node holding an answer is asked nothing: that answer, a writer's or a
   replacement's, ends the compaction that asked it, and the node is judged by its canonical
   input; `work
@@ -238,8 +243,8 @@ paths:
   closure. Never infer splits from action prose or retry unchanged holds automatically.
 - New-policy original Inspect alone may return `needs-smaller-inspection`. Retain its
   exact request/contract/captured response and one strictly smaller expansion atomically
-  using v3 sidecars; keep old original-action files unchanged. Children and Reduce cannot
-  request automatic refinement. Expansion input capacity retains the typed hold; unknown
+  using v3 sidecars; keep old original-action files unchanged. Children, Reduce and condensation
+  requests cannot request automatic refinement. Expansion input capacity retains the typed hold; unknown
   errors stay strict. A refined outcome is durable action progress, not a paid observation,
   and must preserve the same call/parallel budget, cancellation and fresh guard boundaries.
 - Native queue extraction/synthesis and native audits may finalize a disjoint current

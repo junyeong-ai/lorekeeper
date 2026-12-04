@@ -74,8 +74,16 @@ fn schema() -> Value {
         "required":["status","observation","action"]})
 }
 
+/// Whether `request` asks its worker to condense a draft rather than read its input.
+fn condenses_draft(request: &Value) -> bool {
+    request
+        .get("compaction")
+        .is_some_and(|compaction| compaction.get("draft").is_some())
+}
+
 fn can_refine(request: &Value) -> bool {
-    request["kind"] == "inspect"
+    !condenses_draft(request)
+        && request["kind"] == "inspect"
         && [
             lk_core::semantic::INSPECTION_POLICY,
             lk_core::semantic::LEGACY_INSPECTION_POLICY,
@@ -296,11 +304,74 @@ const DECISION_RELEVANCE: &str = "Use the native context's operation and task ki
 const RETAINED_RESULT_BOUND: &str = "For this reduction, Rust preserves exactly unchanged inherited questions in a self-contained native snapshot; their text, IDs, kinds and evidence do not consume the authored result allowance. Your new summary, findings, questions and resolutions, together with Rust-generated identity and retained-position metadata, must fit max_result_bytes. All inherited questions still participate in the complete input limit and must be read; never drop or resolve them merely to fit a budget. ";
 const EVIDENCE_INSTRUCTION_SUFFIX: &str = "Needs-action records no observation and cannot discharge inherited concerns. Native Rust validates and stores the response; do not run lore work record or write files.";
 
-fn evidence_instruction(request: &Value) -> miette::Result<String> {
-    let references = super::finalization::reference_rules()?;
-    let event_goal = if request["context"]["purpose"]["task_kind"]
+/// The share of its draft, in percent, a condensation must cut: the excess against the
+/// draft's content as its worker reads it, which is how a reply writes it. The draft's
+/// identity, and the inherited questions Rust keeps beside an answer, are measured with it but
+/// no condensation shortens them. A draft whose content cannot shed the excess is asked to shed
+/// all of it, which only needs-action answers.
+fn condensation_share(request: &Value, questions: &ActiveQuestions) -> miette::Result<usize> {
+    let compaction = &request["compaction"];
+    let excess = compaction["excess_bytes"]
+        .as_u64()
+        .and_then(|value| usize::try_from(value).ok())
+        .ok_or_else(|| miette::miette!("compaction request has an invalid excess_bytes"))?;
+    let draft = serde_json::from_value::<WorkOutput>(compaction["draft"].clone())
+        .map_err(|_| miette::miette!("compaction request has an invalid draft"))?;
+    let empty = WorkOutput {
+        summary: String::new(),
+        findings: Vec::new(),
+        source_questions: Vec::new(),
+        unresolved: Vec::new(),
+        resolutions: Vec::new(),
+        ..draft.clone()
+    };
+    let bytes = |output: &WorkOutput| -> miette::Result<usize> {
+        Ok(serde_json::to_vec(&questions.draft_body(output)?)
+            .expect("reply body serializes")
+            .len())
+    };
+    let content = bytes(&draft)? - bytes(&empty)?;
+    Ok(if excess < content {
+        (excess * 100).div_ceil(content)
+    } else {
+        100
+    })
+}
+
+const CONDENSED_EVENTS: &str = "For refine-events, the eventual section retains every event: keep each event's findings apart from another event's, with the title and evidence the draft gives them, even where they share scope, effective time and attribution. ";
+
+fn refines_events(request: &Value) -> bool {
+    request["context"]["purpose"]["task_kind"]
         == serde_json::to_value(lk_queue::TaskKind::RefineEvents).expect("task kind serializes")
-    {
+}
+
+/// What a worker condensing its node's draft is told: the draft stands in for the input it
+/// answered, so only the rules its shorter rendering must keep apply.
+fn condensation_instruction(request: &Value) -> miette::Result<String> {
+    let questions = ActiveQuestions::from_request(request)?;
+    let events = if refines_events(request) {
+        CONDENSED_EVENTS
+    } else {
+        ""
+    };
+    let bound = if questions.has_inherited() {
+        "Rust keeps the questions this node inherits unchanged beside your answer; they are not in the draft and take none of the authored allowance. Your summary, findings, new questions and resolutions, with Rust-generated identity and retained-position metadata, must fit max_result_bytes. "
+    } else {
+        EVIDENCE_RESULT_BOUND
+    };
+    Ok(format!(
+        "{} The request's draft is that answer, as its observation, and stands in for the node's input, which this request does not repeat: native Rust checks the condensed answer against that exact input. Return {{status: complete, observation: the draft condensed by at least {} percent of its length, action: null}}: {COMPACTION_RULES} {events}Add no claim, question or resolution the draft does not make, and keep for each finding, question and resolution at least one evidence reference the draft gives it, copied exactly. Unknown scope, effective time and attribution stay null. Return every resolution the draft makes with its question_key: Rust reopens an inherited question whose resolution the answer leaves out. source_questions and unresolved hold only the draft's new questions, with question and evidence, never an id. Return only judgment fields; never return work_id, node_id or input_revision. {bound}If the draft cannot be condensed that far without losing a decision-relevant finding, qualification or concern, return {{status: needs-action, observation: null, action: {{reason}}}} with a concrete nonblank reason. Summary, finding statements, present scope/time/attribution strings, new questions and resolution reasons must contain a non-whitespace character. The entire response envelope must fit the native reply allowance below. {EVIDENCE_INSTRUCTION_SUFFIX}",
+        refused_answer(&request["compaction"]),
+        condensation_share(request, &questions)?
+    ))
+}
+
+fn evidence_instruction(request: &Value) -> miette::Result<String> {
+    if condenses_draft(request) {
+        return condensation_instruction(request);
+    }
+    let references = super::finalization::reference_rules()?;
+    let event_goal = if refines_events(request) {
         "For refine-events, the eventual section retains every supplied event. Preserve each assigned event's own title when present and enough grounded findings, conditions and event-specific uncertainty to write its body. Keep different events distinct even with similar topics or identical titles; a reduction must not replace separate events with a thematic digest. A continued range may omit its event heading: retain its exact evidence range without inventing an identity or claiming the entire event was read. The finalizer can perform a targeted retained-source read for missing context. A title or link alone does not establish the linked article's findings. "
     } else {
         ""
@@ -316,10 +387,6 @@ fn evidence_instruction(request: &Value) -> miette::Result<String> {
         EVIDENCE_RESULT_BOUND
     };
     let compaction = match request.get("compaction") {
-        Some(compaction) if compaction.get("draft").is_some() => format!(
-            "{} draft is that answer, as its observation. Return it condensed by at least that many bytes: {COMPACTION_RULES} Add no claim the draft does not make. ",
-            refused_answer(compaction)
-        ),
         Some(compaction) => format!(
             "{} Compose the observation again at least that much shorter: {COMPACTION_RULES} ",
             refused_answer(compaction)
@@ -986,6 +1053,27 @@ mod tests {
     }
 
     #[test]
+    fn a_replacement_cuts_its_share_from_the_draft_content_its_worker_reads() {
+        let mut request = reduction();
+        let child = request["children"][0]["output"].clone();
+        let draft = json!({"work_id":"w","node_id":"root","input_revision":"current",
+            "summary":"x".repeat(400),"findings":[],"resolutions":[],
+            "source_questions":child["source_questions"],"unresolved":child["unresolved"]});
+        let previous = serde_json::to_vec(&draft).unwrap().len() + 1;
+        let excess = previous / 10;
+        request["compaction"] = json!({"previous_reply_bytes": previous, "excess_bytes": excess,
+            "max_observation_bytes": previous - excess, "draft": draft});
+        let instruction = evidence_instruction(&request).unwrap();
+        assert!(
+            instruction.contains(&format!(
+                "condensed by at least {} percent of its length",
+                (excess * 100).div_ceil(400)
+            )),
+            "its 400-byte summary is all the draft's content: {instruction}"
+        );
+    }
+
+    #[test]
     fn native_questions_retain_active_payloads_and_separate_closed_history() {
         let request = reduction();
         let before = serde_json::to_vec(&request).unwrap();
@@ -1431,10 +1519,19 @@ mod tests {
             contract_revision(&condense).unwrap(),
             contract_revision(&feedback).unwrap()
         );
+        let instruction = evidence_instruction(&condense).unwrap();
+        assert!(instruction.contains("draft is that answer"));
+        assert!(
+            instruction.contains("percent of its length"),
+            "{instruction}"
+        );
+        assert!(!instruction.contains(CONDENSED_EVENTS));
+        condense["context"]["purpose"]["task_kind"] = json!(lk_queue::TaskKind::RefineEvents);
         assert!(
             evidence_instruction(&condense)
                 .unwrap()
-                .contains("draft is that answer")
+                .contains(CONDENSED_EVENTS),
+            "a condensation keeps separate events apart"
         );
     }
 

@@ -23,6 +23,18 @@ impl std::fmt::Display for OutputCapacity {
     }
 }
 
+impl OutputCapacity {
+    /// Whether this names an allowance a request of `work` sets and an answer above it: a result
+    /// allowance, within the result bound, or the whole observation a finalizer leaves a root
+    /// replacement, below the input bound that finalizer exceeded.
+    fn is_rejection_for(&self, work: &Work) -> bool {
+        self.max_bytes > 0
+            && self.actual_bytes > self.max_bytes
+            && (self.max_bytes <= work.plan.max_result_bytes
+                || self.max_bytes < work.max_input_bytes)
+    }
+}
+
 impl std::error::Error for OutputCapacity {}
 impl miette::Diagnostic for OutputCapacity {}
 
@@ -100,9 +112,7 @@ impl InspectionAction {
             }
         }
         if let Some(capacity) = &self.capacity
-            && (capacity.max_bytes == 0
-                || capacity.max_bytes > work.plan.max_result_bytes
-                || capacity.actual_bytes <= capacity.max_bytes)
+            && !capacity.is_rejection_for(work)
         {
             return Err(fail("invalid inspection capacity rejection"));
         }
@@ -191,13 +201,11 @@ impl InspectionActions {
             require_id(&action.input_revision)?;
             require_id(&action.request_revision)?;
             nonblank(&action.reason)?;
-            if let Some(capacity) = &action.capacity
-                && (!matches!(
+            if action.capacity.is_some()
+                && !matches!(
                     actions.schema.as_str(),
                     "inspection-actions-v2" | "inspection-actions-v3"
-                ) || capacity.max_bytes == 0
-                    || capacity.max_bytes > work.plan.max_result_bytes
-                    || capacity.actual_bytes <= capacity.max_bytes)
+                )
             {
                 return Err(fail("invalid inspection capacity rejection"));
             }
@@ -395,12 +403,6 @@ impl Work {
         capacity: OutputCapacity,
         draft: Option<WorkOutput>,
     ) -> miette::Result<MutationPlan> {
-        if capacity.max_bytes == 0
-            || capacity.max_bytes > self.plan.max_result_bytes
-            || capacity.actual_bytes <= capacity.max_bytes
-        {
-            return Err(fail("invalid inspection capacity rejection"));
-        }
         let mut action = InspectionAction::build(request, contract, capacity.to_string())?;
         action.capacity = Some(capacity);
         self.plan_inspection_block(root, resources, request, contract, action, draft)
@@ -456,7 +458,7 @@ impl Work {
         // An answer refused for its size that would record but for it is the draft its node's
         // compaction presents, when that request fits its bound and the node's stored compaction
         // neither holds a draft nor replaces a recorded observation: a refusal under a draft
-        // holds, whether or not that draft fitted beside the input, and a replacement keeps the
+        // holds, whether or not that draft was presented, and a replacement keeps the
         // root's bound. Otherwise a compaction request a refusal derived is stored with what
         // holds it, so the held request stays the one asked.
         let stored = Self::stored_compaction(node, &action.input_revision, &evaluated);

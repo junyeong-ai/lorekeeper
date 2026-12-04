@@ -7,12 +7,12 @@
 //! A refusal for size is itself the request to compact: its capacity rejection names the input,
 //! the allowance and what the answer measured. The refused answer, when it was a complete
 //! observation that would record but for its size, is the draft the compaction request presents
-//! to condense, since a worker shortens its own text far more reliably than it regenerates a
-//! shorter one; it is stored here with its compaction while the request carrying it fits the
-//! input bound. A compaction a refusal asks without a draft is stored once an answer to it is
-//! held, so the held request stays the one asked. A root a finalizer could not take stores the
-//! compaction that replaces its recorded observation, which stays its node's record and is that
-//! compaction's draft.
+//! to condense in place of the input it answered, since a worker shortens its own text far more
+//! reliably than it regenerates a shorter one; it is stored here with its compaction while the
+//! request that presents it fits the input bound. A compaction a refusal asks without a draft
+//! is stored once an answer to it is held, so the held request stays the one asked. A root a
+//! finalizer could not take stores the compaction that replaces its recorded observation, which
+//! stays its node's record and is that compaction's draft.
 use super::*;
 
 const SCHEMA: &str = "inspection-compactions-v1";
@@ -175,8 +175,8 @@ impl Compaction {
         Ok(())
     }
 
-    /// What a compaction of `node` in `work`, whose tree is `nodes`, must hold: only the root's
-    /// observation feeds a finalizer, and a replacement fits the result bound.
+    /// What a compaction of `node` in `work`, whose tree is `nodes`, must hold: its draft
+    /// answers that node's input, and only the root's observation feeds a finalizer.
     fn validate(&self, work: &Work, nodes: &[Node], node: &str) -> miette::Result<()> {
         self.validate_shape()?;
         if self.draft.as_ref().is_some_and(|draft| {
@@ -185,9 +185,6 @@ impl Compaction {
                 || draft.input_revision != self.input_revision
         }) || !nodes.iter().any(|candidate| candidate.id == node)
             || self.replaces.is_some() && nodes.last().is_none_or(|root| root.id != node)
-            || self
-                .max_observation_bytes()
-                .is_some_and(|bytes| bytes > work.plan.max_result_bytes)
         {
             return Err(fail("invalid inspection compaction request"));
         }
@@ -548,11 +545,11 @@ mod tests {
     }
 
     #[test]
-    fn a_draft_is_presented_only_while_the_request_its_worker_reads_fits() {
+    fn a_draft_is_condensed_without_the_input_it_answered() {
         let root = tempfile::tempdir().unwrap();
         let session = MutationSession::acquire(root.path()).unwrap();
         let source = resources();
-        let bound = 30_000;
+        let bound = 6000;
         let limits = WorkLimits {
             max_input_bytes: bound,
             ..limits()
@@ -560,56 +557,123 @@ mod tests {
         let work = Work::create(&session, &source, "subject", context("subject"), limits).unwrap();
         let (_, request) = work.prepare_inspection(root.path(), &source).unwrap();
         let request = request.unwrap();
+        assert_eq!(request["kind"], "inspect");
         let node = request["node_id"].as_str().unwrap().to_owned();
         let range: SemanticRange =
             serde_json::from_value(request["input"]["ranges"][0]["range"].clone()).unwrap();
-        let capacity = OutputCapacity {
-            actual_bytes: work.plan.max_result_bytes + 1,
-            max_bytes: work.plan.max_result_bytes,
-        };
-        let input_revision = request["input_revision"].as_str().unwrap();
-        let carrying = |answer: &WorkOutput| {
-            let mut carrying = request.clone();
-            carrying["compaction"] = Compaction {
-                draft: Some(answer.clone()),
-                ..Compaction::from_capacity(input_revision, &capacity)
-            }
-            .request(Some(answer));
-            carrying
-        };
-        // Findings without scope, time or attribution grow as the reply body renders them, so
-        // a draft that fits as stored can overflow the request its worker reads.
-        let finding = WorkFinding {
-            statement: "The source states a claim.".into(),
-            scope: None,
-            effective_time: None,
-            attribution: None,
-            evidence: vec![range],
-        };
-        let mut answer = WorkOutput {
-            findings: vec![finding; 60],
+        let answer = |summary: String| WorkOutput {
+            summary,
+            findings: vec![WorkFinding {
+                statement: "The source states a claim.".into(),
+                scope: None,
+                effective_time: None,
+                attribution: None,
+                evidence: vec![range.clone()],
+            }],
             ..draft(&work, root.path(), &node, &source)
         };
-        let stored = encoded(&carrying(&answer)).unwrap().len();
-        answer.summary.push_str(&"x".repeat(bound - stored));
-        assert_eq!(encoded(&carrying(&answer)).unwrap().len(), bound);
-        assert!(
-            super::super::presentation::native_request_bytes(&carrying(&answer)).unwrap() > bound
-        );
-        let refusal = work
-            .plan_inspection_capacity(
-                root.path(),
-                &source,
-                &request,
-                "contract",
-                capacity.clone(),
-                Some(answer),
-            )
+        let refuse = |request: &Value, answer: WorkOutput| {
+            let plan = work
+                .plan_inspection_capacity(
+                    root.path(),
+                    &source,
+                    request,
+                    "contract",
+                    OutputCapacity {
+                        actual_bytes: work.plan.max_result_bytes + 1,
+                        max_bytes: work.plan.max_result_bytes,
+                    },
+                    Some(answer),
+                )
+                .unwrap();
+            session.apply(plan).unwrap();
+        };
+        let next = || work.input(root.path(), &node, &source).unwrap();
+
+        // A draft whose condensation alone exceeds the bound is not kept: the measurement asks.
+        refuse(&request, answer("x".repeat(bound)));
+        let measured = next();
+        assert!(measured["compaction"].get("draft").is_none(), "{measured}");
+
+        // Its refused answer is the draft beside an input near the bound, which the request the
+        // worker reads leaves out.
+        let refused = answer("A refused answer. ".repeat(bound / 54));
+        refuse(&measured, refused.clone());
+        let condense = next();
+        assert_eq!(condense["compaction"]["draft"], json!(refused));
+        assert!(encoded(&condense).unwrap().len() > bound);
+        let read = super::super::presentation::worker_request(&condense);
+        assert!(read.get("input").is_none(), "{read}");
+        assert_eq!(read["compaction"]["draft"], json!(refused));
+        assert!(encoded(&read).unwrap().len() <= bound);
+        let native = super::super::presentation::native_request(&condense).unwrap();
+        assert!(native.get("input").is_none(), "{native}");
+        assert_eq!(native["draft"]["summary"], refused.summary);
+        assert!(serde_json::to_vec(&native).unwrap().len() <= bound);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_root_whose_inherited_questions_exceed_the_result_bound_is_replaced_within_the_room_left() {
+        let root = tempfile::tempdir().unwrap();
+        let session = MutationSession::acquire(root.path()).unwrap();
+        let source = resources();
+        let limits = WorkLimits {
+            max_input_bytes: 6000,
+            max_result_bytes: 700,
+        };
+        let work = Work::create(&session, &source, "subject", context("subject"), limits).unwrap();
+        let mut answered = None;
+        while let (_, Some(request)) = work.prepare_inspection(root.path(), &source).unwrap() {
+            let id = request["node_id"].as_str().unwrap().to_owned();
+            let mut output = draft(&work, root.path(), &id, &source);
+            if let Some(part) = work.plan.parts.iter().find(|part| part.id == id) {
+                output.source_questions.push(WorkQuestion {
+                    id: format!("{id}:source:0"),
+                    question: "The source does not establish the scope it applies to. ".repeat(3),
+                    evidence: vec![part.ranges[0].clone()],
+                });
+            }
+            work.record(&session, output.clone(), &source).unwrap();
+            answered = Some(output);
+        }
+        let answered = answered.unwrap();
+        let previous = observation_bytes(&answered).unwrap();
+        assert!(previous > work.plan.max_result_bytes);
+
+        // The finalizer's room counts the inherited questions the result bound does not.
+        let excess = 4;
+        let plan = work
+            .plan_root_compaction(root.path(), &source, 6000 + excess, 6000)
+            .unwrap()
             .unwrap();
-        session.apply(refusal).unwrap();
-        assert!(!root.path().join(path(&work).unwrap()).exists());
-        let asked = work.input(root.path(), &node, &source).unwrap();
-        assert!(asked["compaction"].get("draft").is_none(), "{asked}");
+        session.apply(plan).unwrap();
+        let request = work.input(root.path(), &answered.node_id, &source).unwrap();
+        assert_eq!(
+            request["compaction"]["max_observation_bytes"],
+            previous - excess
+        );
+        // An answer over that room is refused under it, though it exceeds the result bound.
+        work.plan_inspection_capacity(
+            root.path(),
+            &source,
+            &request,
+            "contract",
+            OutputCapacity {
+                actual_bytes: previous,
+                max_bytes: previous - excess,
+            },
+            None,
+        )
+        .unwrap();
+        let compact = WorkOutput {
+            summary: "Read.".into(),
+            ..answered
+        };
+        session
+            .apply(work.plan_observation(&session, compact, &source).unwrap())
+            .unwrap();
+        assert!(work.progress(root.path(), &source).unwrap().complete);
     }
 
     #[cfg(unix)]
@@ -689,7 +753,7 @@ mod tests {
         assert_eq!(
             request["compaction"],
             json!({"previous_reply_bytes": previous, "excess_bytes": excess,
-                "max_observation_bytes": previous - excess})
+                "max_observation_bytes": previous - excess, "draft": answered})
         );
 
         // The settled timeout of the replaced answer is no probe; one of the compaction request
@@ -710,8 +774,8 @@ mod tests {
         session.apply(failed()).unwrap();
         assert_eq!(probes(), 1);
 
-        // That draft is too large to present here; a refused answer to the replacement neither
-        // replaces it nor drops the root's bound.
+        // A refused answer to the replacement neither replaces its draft nor drops the root's
+        // bound.
         let refusal = work
             .plan_inspection_capacity(
                 root.path(),

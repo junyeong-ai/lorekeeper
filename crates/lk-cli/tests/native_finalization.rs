@@ -93,7 +93,7 @@ if kind in ['finalize-section','whole-section']:
         if mode=='forged-guards': output['task_id']='forged'
 else:
     questions=[]
-    if kind=='inspect':
+    if kind=='inspect' and 'draft' not in request:
         span=request['input']['ranges'][0]['range']
         questions=[{'question':'The retained source does not verify deployment.',
                     'evidence':[{key:span[key] for key in ['resource','start','end']}]}]

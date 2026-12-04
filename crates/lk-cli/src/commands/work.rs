@@ -5627,7 +5627,7 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
         }
         WorkCommand::Read { work_id, node_id } => {
             let (work, prepared) = load(&root, &config, &config_revision, &work_id)?;
-            work.input(&root, &node_id, &prepared.resources)?
+            state::worker_request(&work.input(&root, &node_id, &prepared.resources)?)
         }
         WorkCommand::Source {
             work_id,

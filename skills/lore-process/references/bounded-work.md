@@ -113,7 +113,9 @@ rejection in `observation-rejections.json`, and a reply over its result allowanc
 capacity rejection, never as an observation. A capacity rejection asks for compaction: a
 refused reply that would have recorded but for its size is kept as a draft
 (`inspection-compactions.json`), and the next run asks that node once more to condense it by
-at least what it exceeded, while the request carrying the draft fits the input bound. A
+at least what it exceeded. Its request, as `lore work read` gives it, carries the draft in
+place of the input while that request fits the input bound; Rust checks the condensed reply
+against that input. A
 refusal that kept no draft asks once more stating only what the reply measured, and an answer
 to that request still too large becomes the draft on the same terms. A
 refusal of the request that held a draft holds the node. A root observation whose bounded
@@ -174,6 +176,12 @@ file in it is older than `maintenance.retention_days`.
   child's open concern unchanged, or resolve it with explicit evidence and reason.
   Never silently discard concerns to fit the output limit. If a faithful bounded
   result cannot fit, report the limit and retain pending work.
+- A `compaction` with a `draft` asks for that earlier answer again, shorter by at least
+  `excess_bytes`. The draft carries what the node read, so the request omits `input`,
+  `inspection`, `children` and `evidence`: condense the draft without adding a claim,
+  keeping every resolution and, for each finding, question and resolution, evidence the
+  draft gives it. Keep separate events apart. If it cannot shrink that far without
+  losing a decision-relevant finding or concern, report the limit and retain pending work.
 
 A reduction composes only its supplied children, including at an intermediate
 refinement root. The global context describes the eventual task; it does not assign

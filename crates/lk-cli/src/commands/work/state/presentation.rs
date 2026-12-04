@@ -1,7 +1,8 @@
-//! The request a native worker reads for a node request, and the keys its reply answers by:
-//! inherited questions as keyed tuples, and a compaction's draft as the reply body that
-//! answered it. It is a pure rendering of the canonical request, so the Work decides with it
-//! whether a draft reaches its worker within the input bound on every platform.
+//! The request a worker reads for a node request: a compaction that presents a draft has its
+//! worker condense that draft in place of the node's input. A native worker reads it with the
+//! keys its reply answers by: inherited questions as keyed tuples, and the draft as the reply
+//! body that answered. Both are pure renderings of the canonical request, so the Work decides
+//! with them whether a draft reaches its worker within the input bound on every platform.
 use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::collections::BTreeSet;
@@ -16,21 +17,47 @@ use serde_json::{Value, json};
 use super::WorkResolution;
 use super::{QuestionKind, WorkOutput, WorkQuestion, inherited_questions};
 
-/// The request JSON a worker reads. A compaction is no input: the instruction states it, and a
-/// compaction request carries the draft it condenses as the reply body that answered it.
+/// The node input a request that presents a draft leaves to that draft.
+const INPUT_FIELDS: [&str; 4] = ["input", "inspection", "children", "evidence"];
+
+fn presented_draft(request: &Value) -> Option<&Value> {
+    request
+        .get("compaction")
+        .and_then(|compaction| compaction.get("draft"))
+}
+
+/// The request a worker reads for node request `request`. A compaction that presents a draft
+/// asks the worker to condense it, and the draft already carries what the node read, so it
+/// stands in for the node's input; Rust judges the answer against that exact input.
+pub(in crate::commands) fn worker_request(request: &Value) -> Value {
+    let mut worker = request.clone();
+    if presented_draft(request).is_some()
+        && let Some(fields) = worker.as_object_mut()
+    {
+        for field in INPUT_FIELDS {
+            fields.remove(field);
+        }
+    }
+    worker
+}
+
+/// The request JSON a native worker reads: its worker's request without the compaction, which
+/// the instruction states.
 pub(in crate::commands) fn native_request(request: &Value) -> miette::Result<Value> {
     let questions = ActiveQuestions::from_request(request)?;
+    if let Some(draft) = presented_draft(request) {
+        let draft = serde_json::from_value::<WorkOutput>(draft.clone())
+            .map_err(|_| miette::miette!("compaction request has an invalid draft"))?;
+        let mut native = worker_request(request);
+        if let Some(fields) = native.as_object_mut() {
+            fields.remove("compaction");
+        }
+        native["draft"] = questions.draft_body(&draft)?;
+        return Ok(native);
+    }
     let mut native = questions.request(request);
     if let Some(native) = native.as_object_mut() {
         native.remove("compaction");
-    }
-    if let Some(draft) = request
-        .get("compaction")
-        .and_then(|compaction| compaction.get("draft"))
-    {
-        let draft = serde_json::from_value::<WorkOutput>(draft.clone())
-            .map_err(|_| miette::miette!("compaction request has an invalid draft"))?;
-        native["draft"] = questions.draft_body(&draft)?;
     }
     if questions.has_inherited() {
         native["question_retention"] = "native-snapshot-v1".into();
@@ -38,7 +65,7 @@ pub(in crate::commands) fn native_request(request: &Value) -> miette::Result<Val
     Ok(native)
 }
 
-/// The compact JSON bytes of the request a worker reads for `request`.
+/// The compact JSON bytes of the request a native worker reads for `request`.
 pub(in crate::commands) fn native_request_bytes(request: &Value) -> miette::Result<usize> {
     Ok(serde_json::to_vec(&native_request(request)?)
         .expect("request serializes")

@@ -39,6 +39,7 @@ pub(crate) use observations::reconcile_observation_index;
 pub(crate) use output::ObservationTextError;
 #[cfg(unix)]
 pub(crate) use output::result_bytes as output_result_bytes;
+pub(in crate::commands) use presentation::worker_request;
 #[cfg(unix)]
 pub(in crate::commands) use presentation::{
     ActiveQuestions, Question, Resolution, native_request, native_request_bytes,
@@ -1517,7 +1518,7 @@ impl Work {
         let mut request = self.node_input(node, &evaluated.inputs, &evaluated.current)?;
         let input_revision = request["input_revision"].as_str().unwrap_or_default();
         if let Some(compaction) = Self::compaction_for(node, input_revision, evaluated) {
-            // The draft is presented with the input it answered while both fit one request.
+            // The draft stands in for the input it answered while its condensation fits one request.
             let draft = match &compaction.replaces {
                 Some(_) => evaluated.replaced.get(&node.id),
                 None => compaction.draft.as_ref(),
@@ -1534,11 +1535,14 @@ impl Work {
         Ok(request)
     }
 
-    /// Whether `request`, carrying its compaction's draft, fits the input bound both as stored
-    /// and as the request its worker reads, which renders the draft as the reply body.
+    /// Whether `request` presents its compaction's draft: the request its worker reads in place
+    /// of the input fits the input bound, both as `work read` gives it and as a native worker
+    /// reads it.
     fn presents_draft(&self, request: &Value) -> miette::Result<bool> {
-        Ok(encoded(request)?.len() <= self.max_input_bytes
-            && presentation::native_request_bytes(request)? <= self.max_input_bytes)
+        Ok(
+            encoded(&presentation::worker_request(request))?.len() <= self.max_input_bytes
+                && presentation::native_request_bytes(request)? <= self.max_input_bytes,
+        )
     }
 
     /// The compaction `node`'s next answer to input `input_revision` is asked under: one stored
@@ -1952,7 +1956,6 @@ impl Work {
         let Some(max_observation_bytes) = request_bytes
             .checked_sub(max_input_bytes)
             .and_then(|excess| previous_reply_bytes.checked_sub(excess))
-            .map(|bytes| bytes.min(self.plan.max_result_bytes))
             .filter(|bytes| *bytes > floor_bytes)
         else {
             return Ok(None);
