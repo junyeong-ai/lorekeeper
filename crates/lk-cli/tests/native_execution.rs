@@ -276,6 +276,9 @@ else:
     def review(subject):
         if not (root/'audit-review').exists():
             return None
+        only=(root/'audit-review').read_text().split()
+        if only and not any(part in subject['context']['subject']['path'] for part in only):
+            return None
         evidence=[index for index,resource in enumerate(subject['resources']) if resource['authority']=='subject']
         return {'kind':'evidence-gap','title':'Unlinked note evidence gap','body':'No source supports the retry policy this subject states.','evidence':evidence,'distinct_from':[]}
     value={'results':[{'subject_ref':subject['subject_ref'],'status':'complete','disposition':'follow-up' if review(subject) else 'reviewed','reason':'Read the exact supplied subject and its scoped evidence.','review':review(subject)} for subject in request['subjects']]}
@@ -799,6 +802,75 @@ fn a_follow_up_publishes_the_review_it_proposes_and_records_against_it() {
         .unwrap();
     let plan: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
     assert_eq!(plan["follow_up_current"], 1, "{plan}");
+}
+
+#[test]
+fn a_batch_takes_one_address_per_review_and_holds_only_a_proposal_left_without_one() {
+    let fixture = Fixture::new("codex", 30, RECORD_AUDIT);
+    let subjects = [
+        "wiki/documents/alpha.md",
+        "wiki/documents/beta.md",
+        "wiki/documents/gamma.md",
+    ];
+    for subject in subjects {
+        let page = fixture.root().join("vault").join(subject);
+        std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+        let title = Path::new(subject).file_stem().unwrap().to_str().unwrap();
+        std::fs::write(
+            &page,
+            format!("---\ntype: document\ntitle: {title}\n---\nService X retries are advisory.\n"),
+        )
+        .unwrap();
+        record_discovery(&fixture, subject);
+    }
+    // Every address for the proposals' title but its last is taken.
+    let explorations = fixture.root().join("vault/wiki/explorations");
+    std::fs::create_dir_all(&explorations).unwrap();
+    for name in std::iter::once("unlinked-note-evidence-gap.md".to_owned())
+        .chain((2..64).map(|suffix| format!("unlinked-note-evidence-gap-{suffix}.md")))
+    {
+        std::fs::write(
+            explorations.join(name),
+            "---\ntype: exploration\n---\nTaken.\n",
+        )
+        .unwrap();
+    }
+    let config = std::fs::read_to_string(&fixture.config).unwrap()
+        .replace("  default_profile: primary\n", "  default_profile: primary\n  work: {max_input_bytes: 262144, max_result_bytes: 65536, max_calls: 1}\n")
+        + "graph:\n  audit:\n    subjects: [document]\n";
+    std::fs::write(&fixture.config, config).unwrap();
+    std::fs::write(fixture.root().join("audit-review"), "alpha beta").unwrap();
+    // The proposal left without an address holds its own subject; the batch records the rest
+    // and the operation goes on.
+    let (_, result) = fixture.run("knowledge");
+    assert_eq!(result["halted"], false, "{result}");
+    assert_eq!(result["semantic_calls"], 1, "{result}");
+    assert_eq!(result["retained_progress"]["audit_reviews"], 1, "{result}");
+    assert_eq!(
+        result["retained_progress"]["action_receipts"], 1,
+        "{result}"
+    );
+    let state: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            fixture
+                .root()
+                .join("vault/.lorekeeper/knowledge-audit.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let entries = state["entries"].as_object().unwrap();
+    assert_eq!(entries.len(), 2, "{state}");
+    assert_eq!(
+        entries["wiki/documents/gamma.md"]["disposition"],
+        "reviewed"
+    );
+    assert!(
+        explorations
+            .join("unlinked-note-evidence-gap-64.md")
+            .is_file(),
+        "the batch's one review took the last address"
+    );
 }
 
 #[test]

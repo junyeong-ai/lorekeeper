@@ -178,6 +178,14 @@ pub enum VaultError {
     /// A page a writer removed after it was enumerated or named.
     #[error("page is no longer in the vault: {}", .0.display())]
     PageRemoved(std::path::PathBuf),
+    /// Every address the review at `index` of a publication could take for its title is taken
+    /// (`plan_review_publications`).
+    #[error("every review address for the title of {review} is taken")]
+    ReviewAddressTaken { index: usize, review: String },
+    /// A new review that cannot publish as it is (`plan_review_publications`): its metadata, a
+    /// linked directory, or a link to a concept.
+    #[error("review publication refused: {0}")]
+    ReviewRefused(String),
     #[error("original: {0}")]
     Original(String),
     #[error("search index: {0}")]

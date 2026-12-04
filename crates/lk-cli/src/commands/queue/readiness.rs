@@ -361,26 +361,8 @@ impl InputReadiness {
         candidate: &lk_graph::audit::AuditCandidate,
     ) -> miette::Result<Vec<String>> {
         self.read.check().into_diagnostic()?;
-        let mut paths = BTreeSet::from([candidate.path.as_str()]);
-        paths.extend(
-            candidate
-                .evidence
-                .iter()
-                .chain(&candidate.related_pages)
-                .map(|citation| citation.path.as_str()),
-        );
-        for review in &candidate.reviews {
-            if review.file_revision.is_some() {
-                paths.insert(&review.path);
-            }
-            for evidence in &review.evidence {
-                if let Some(current) = &evidence.current {
-                    paths.insert(&current.path);
-                }
-            }
-        }
         let mut reasons = BTreeSet::new();
-        for path in paths {
+        for path in candidate.read_pages() {
             self.read.check().into_diagnostic()?;
             reasons.extend(self.page(root, path)?);
         }

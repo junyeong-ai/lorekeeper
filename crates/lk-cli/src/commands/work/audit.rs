@@ -188,10 +188,11 @@ pub(in crate::commands) enum Judged {
 }
 
 /// Judge `prepared`'s subject complete, with the review a follow-up proposes once Rust admits it
-/// and the result carrying it fits `max_result_bytes`. A proposal repeating an open scoped review
-/// leaves the judgment to that review. Any other refused proposal holds the subject as an action
-/// naming the proposed review and the refusal: its finding is recorded nowhere else, so no
-/// follow-up records against another open review in its place.
+/// and the result carrying it fits `max_result_bytes`; its recording places it. A proposal
+/// repeating an open scoped review leaves the judgment to that review. Any other refused proposal,
+/// one left without an address or one the recording would not publish included, holds the subject
+/// as an action naming the proposed review and the refusal: its finding is recorded nowhere else,
+/// so no follow-up records against another open review in its place.
 fn judge(
     root: &std::path::Path,
     config: &lk_core::config::Config,
@@ -206,14 +207,13 @@ fn judge(
         ..assessment(prepared)?
     };
     let mut result = lk_graph::audit::AuditResults::from(vec![assessment]);
-    if let Some(proposal) = review {
-        let refusal = match super::review::admit_audit(root, config, prepared, &proposal)? {
+    if let Some(proposal) = &review {
+        let refusal = match super::review::admit_audit(root, config, prepared, proposal)? {
             Ok(admitted) => {
                 result.reviews.push(admitted.into_publication());
                 let bytes = serde_json::to_vec(&result).into_diagnostic()?.len();
                 let limit = super::limits(config)?.max_result_bytes;
                 (bytes > limit).then(|| {
-                    result.reviews.clear();
                     format!(
                         "the result carrying it takes {bytes} bytes, above max_result_bytes {limit}"
                     )
@@ -223,24 +223,40 @@ fn judge(
             Err(refusal) => Some(refusal.to_string()),
         };
         if let Some(refusal) = refusal {
-            return Ok(Judged::NeedsAction(format!(
-                "{}; its proposed {} review \"{}\" was refused: {refusal}",
-                result.assessments[0].reason,
-                serde_json::to_value(proposal.kind)
-                    .into_diagnostic()?
-                    .as_str()
-                    .unwrap_or_default(),
-                proposal.title.trim(),
-            )));
+            return refused(&result, proposal, &refusal);
         }
     }
     match prepared.validate_audit_result(root, &serde_json::to_value(&result).into_diagnostic()?) {
         Ok(assessment) => Ok(Judged::Assessed(assessment, result.reviews.pop())),
-        Err(error) => match crate::commands::audit::assessment_blocker(&error) {
-            Some(reason) => Ok(Judged::NeedsAction(reason)),
-            None => Err(error),
-        },
+        Err(error) => {
+            if let Some(proposal) = &review
+                && let Some(refusal) = crate::commands::audit::review_refusal(&error)
+            {
+                return refused(&result, proposal, &refusal);
+            }
+            match crate::commands::audit::assessment_blocker(&error) {
+                Some(reason) => Ok(Judged::NeedsAction(reason)),
+                None => Err(error),
+            }
+        }
     }
+}
+
+/// The action holding a subject whose follow-up proposed a review that was `refusal`ed.
+fn refused(
+    result: &lk_graph::audit::AuditResults,
+    proposal: &super::ProposedReview,
+    refusal: &str,
+) -> miette::Result<Judged> {
+    Ok(Judged::NeedsAction(format!(
+        "{}; its proposed {} review \"{}\" was refused: {refusal}",
+        result.assessments[0].reason,
+        serde_json::to_value(proposal.kind)
+            .into_diagnostic()?
+            .as_str()
+            .unwrap_or_default(),
+        proposal.title.trim(),
+    )))
 }
 
 /// The audit-assessment attempt binding for this prepared subject and its context revision. A

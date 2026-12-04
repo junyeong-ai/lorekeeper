@@ -126,9 +126,20 @@ paths:
   on the bounded route from the sealed result, so a review never lands without the judgment it
   completes. It is an ordinary review; only a concept's records `judged_citation_digest`. A
   proposal repeating an open scoped review leaves the judgment to that review; any other refusal,
-  a repeat of a closed review or a result it would take past `max_result_bytes` included, holds
-  the subject as an action naming the proposed review and the refusal, since no review records
-  that finding. Runs count published reviews in `retained_progress.audit_reviews`.
+  a repeat of a closed review, a result it would take past `max_result_bytes` or no address left
+  for its title included, holds the subject as an action naming the proposed review and the
+  refusal, since no review records that finding; so does a proposal its recording would refuse
+  (`commands::audit::review_refusal`). Admission takes an address only for a proposal that would
+  publish; the recording places every review of its journal (crates/lk-graph/AGENTS.md), and one
+  it finds no address for (`ReviewAddressTaken`, naming the assessments recording with it) holds
+  only those subjects: a whole batch records again without them and then holds them as actions
+  naming the review, keeping what those subjects read guarded so no review takes an absence
+  their holds guard, and a bounded result defers its subject. A finish never seals a result its
+  recording would refuse for its reviews: it plans their publication beside what it read and
+  validates each where it would publish, and refuses one whose title has no address left, so its
+  author chooses another before anything seals. A sealed result whose review a later recording
+  refuses holds only its subject (`commands::audit::recording_hold`). Runs count published
+  reviews in `retained_progress.audit_reviews`.
 - A native synthesis finalizer may return `needs-review` with one review proposal
   (`work/review.rs`): its kind (`conflict`, `evidence-gap`), title, Markdown judgment and
   the inspected source pages it rests on, by roster index. It takes the coordinator's part
@@ -170,8 +181,8 @@ paths:
   vault's review inventory), how its question differs; Rust refuses an incomplete list. A
   proposal repeating a scoped review exactly (kind, title, judgment and evidence, whatever its
   status, compared against every review the Work's scope depends on) is that review and is
-  refused. A new review never takes an address that folds (case, NFC) onto a removed review
-  whose absence the request guards. A target publishes at most one review per run, spent when
+  refused. A new review never takes an address that reaches a removed review whose absence the
+  request guards, under any spelling its filesystem folds (case, NFC). A target publishes at most one review per run, spent when
   it publishes: a further admissible proposal in that run publishes and records nothing and
   defers only that target, while one admission refuses for any reason has its synthesis staged for guarded queue application. The published
   review records its `kind`, `judged_citation_digest`, `judged_input_digest` and

@@ -184,11 +184,16 @@ and CLI discovery, not a second graph authority.
   A fresh review inventory may be borrowed within one capture; evaluate only scoped
   reviews and retain fresh byte guards. Controlled reads propagate cancellation,
   including cached lookups, instead of classifying it as invalid or missing input.
-- A recording may publish new open reviews beside its assessments (`AuditResults.reviews`):
-  each names a subject whose follow-up the recording records, rests only on non-concept pages
-  or RSS events that assessment read, and publishes in the same journal at its address or the
-  next vacant one for its title (`lk_vault::plan_review_publications`). The assessment's read
-  identity, and the scope its completed Work guard compares, stay what it read;
+- A recording may publish new reviews beside its assessments (`AuditResults.reviews`): each is
+  a valid open review, every subject it names is a follow-up the same recording records
+  (`validate_review_publications`), it rests only on non-concept pages each of those
+  assessments read (`AuditCandidate::read_pages`, the set input readiness checks, under any
+  spelling of their files, never a concept under any) or RSS events their subjects cite
+  (`check_review_evidence`), and it publishes in the same journal at its address or the next
+  vacant one for its title that no step of the journal reaches (`plan_review_publications`),
+  where these checks judge it. A review with no address left is `ReviewAddressTaken`, naming
+  the assessments recording with it, and one that cannot publish as it is `ReviewRefused`.
+  The assessment's read identity, and the scope its completed Work guard compares, stay what it read;
   validation, the stored reviews and the currency key read each such review as a capture reads
   it once published (`published_review_dependencies`), so the receipt is current against it.
 - Audit completion follows native merge receipts from the same workflow to a currently

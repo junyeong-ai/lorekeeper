@@ -5540,7 +5540,7 @@ mod native {
                 Err(error) => error,
             };
             metrics.outcome = WorkOutcome::Unsettled;
-            if let Some(reason) = crate::commands::audit::assessment_blocker(&error) {
+            if let Some(reason) = crate::commands::audit::recording_hold(&error) {
                 return WorkStep::Deferred(reason);
             }
             if let Some(held) = error.downcast_ref::<crate::commands::queue::SynthesisHeld>() {

@@ -145,6 +145,9 @@ pub(super) struct Prepared {
     /// An audit subject's citations, which map an RSS event the audit read to the citation
     /// selecting it.
     pub(super) audit_citations: Vec<lk_core::concept::Citation>,
+    /// Every page an assessment of an audit subject reads (`AuditCandidate::read_pages`), which
+    /// a review it publishes may rest on.
+    audit_read_pages: BTreeSet<String>,
     /// The vault layout an audit result's reviews are read under.
     dirs: lk_core::config::VaultDirs,
     /// Whether an audit subject's current input is assessed (`AuditReason::Current`).
@@ -337,8 +340,8 @@ impl Prepared {
     }
 
     /// The one assessment `result` holds for this subject, checked against the scoped reviews this
-    /// capture read and the reviews `result` publishes with it, each read as it will be once
-    /// published.
+    /// capture read and the reviews `result` publishes with it, each planned and read as its
+    /// recording would publish it.
     pub fn validate_audit_result(
         &self,
         root: &Path,
@@ -380,20 +383,61 @@ impl Prepared {
             .audit_reviews
             .clone()
             .ok_or_else(|| miette::miette!("audit capture has no scoped review inventory"))?;
-        let published = lk_graph::audit::published_review_dependencies(
+        // Each review is judged where its recording beside what this capture read would place it.
+        let addresses = if results.reviews.is_empty() {
+            Vec::new()
+        } else {
+            let mut around = lk_vault::MutationPlan::default();
+            self.guard_pages(&mut around);
+            lk_graph::audit::plan_review_publications(
+                root,
+                &self.dirs,
+                &results.reviews,
+                &around,
+                |_| vec![path.clone()],
+            )
+            .map_err(crate::commands::typed_error)?
+            .1
+        };
+        let published = results
+            .reviews
+            .iter()
+            .zip(addresses)
+            .map(|(review, path)| lk_vault::ReviewPublication {
+                path,
+                content: review.content.clone(),
+            })
+            .collect::<Vec<_>>();
+        let follow_ups = (assessment.disposition == lk_graph::audit::AuditDisposition::FollowUp)
+            .then_some(path.as_str());
+        lk_graph::audit::validate_review_publications(
             root,
             &self.dirs,
-            assessment,
-            &results.reviews,
+            follow_ups.as_slice(),
+            &published,
             &self.read,
         )
         .map_err(crate::commands::typed_error)?;
-        if published.len() != results.reviews.len() {
-            return Err(miette::miette!(
-                "a review the audit result publishes names no subject it assesses"
-            ));
+        let read_pages = self
+            .audit_read_pages
+            .iter()
+            .map(String::as_str)
+            .collect::<BTreeSet<_>>();
+        for (_, dependency) in lk_graph::audit::published_review_dependencies(
+            root, &self.dirs, assessment, &published, &self.read,
+        )
+        .map_err(crate::commands::typed_error)?
+        {
+            lk_graph::audit::check_review_evidence(
+                root,
+                &read_pages,
+                &self.audit_citations,
+                &self.dirs,
+                &dependency,
+            )
+            .map_err(crate::commands::typed_error)?;
+            reviews.push(dependency);
         }
-        reviews.extend(published.into_iter().map(|(_, dependency)| dependency));
         lk_graph::audit::validate_assessment_reviews(&reviews, assessment)
             .map_err(lk_graph::GraphError::from)
             .map_err(miette::Report::msg)?;
@@ -769,6 +813,7 @@ impl<'a> Capture<'a> {
             audit_reviews: None,
             audit_context_cards: Vec::new(),
             audit_citations: Vec::new(),
+            audit_read_pages: BTreeSet::new(),
             dirs: config.vault.dirs.clone(),
             is_assessed: false,
             selected_owners: None,
@@ -1612,6 +1657,11 @@ fn capture_audit_scope_controlled(
     prepared.audit_reviews = Some(candidate.reviews.clone());
     prepared.audit_context_cards = candidate.context_cards.clone();
     prepared.audit_citations = candidate.evidence.clone();
+    prepared.audit_read_pages = candidate
+        .read_pages()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
     prepared.is_assessed = candidate.reason == lk_graph::audit::AuditReason::Current;
     Ok(prepared)
 }
@@ -2184,6 +2234,7 @@ mod tests {
             graph_citations: None,
             audit_context_cards: Vec::new(),
             audit_citations: Vec::new(),
+            audit_read_pages: BTreeSet::new(),
             dirs: Default::default(),
             is_assessed: false,
             audit_reviews: Some(vec![lk_graph::audit::AuditReviewDependency {

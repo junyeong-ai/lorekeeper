@@ -115,6 +115,22 @@ pub enum AuditAssessmentError {
     FollowUpWithoutOpenReview,
     #[error("audit review must currently assess this subject")]
     UnscopedReview { review: String },
+    #[error("a review an audit recording publishes must be a valid open review: {review}")]
+    ReviewNotOpen { review: String },
+    #[error("the review {review} names no subject it follows up")]
+    ReviewNamesNoSubject { review: String },
+    #[error("the review {review} names {subject}, whose follow-up this recording does not record")]
+    ReviewSubjectNotFollowedUp { review: String, subject: String },
+    #[error("the review {review} cites {evidence}, which its assessment did not read as evidence")]
+    ReviewEvidenceUnread { review: String, evidence: String },
+    /// Holds the `assessments` recording with the review.
+    #[error("every review address for the title of {review} is taken")]
+    ReviewAddressTaken {
+        review: String,
+        assessments: Vec<String>,
+    },
+    #[error("review publication refused: {reason}")]
+    ReviewRefused { reason: String },
 }
 
 /// Validate scoped review obligations independently of assessment input identity.
@@ -782,6 +798,33 @@ pub struct AuditCandidate {
     pub discovery: Option<AuditDiscovery>,
     pub reason: AuditReason,
     pub priority: AuditPriority,
+}
+
+impl AuditCandidate {
+    /// Every page an assessment of this candidate reads: the subject, its citations and related
+    /// pages, its scoped reviews and their current evidence.
+    pub fn read_pages(&self) -> BTreeSet<&str> {
+        let mut pages = BTreeSet::from([self.path.as_str()]);
+        pages.extend(
+            self.evidence
+                .iter()
+                .chain(&self.related_pages)
+                .map(|citation| citation.path.as_str()),
+        );
+        for review in &self.reviews {
+            if review.file_revision.is_some() {
+                pages.insert(&review.path);
+            }
+            pages.extend(
+                review
+                    .evidence
+                    .iter()
+                    .filter_map(|evidence| evidence.current.as_ref())
+                    .map(|current| current.path.as_str()),
+            );
+        }
+        pages
+    }
 }
 
 /// What a subject's currency key binds beside its scoped reviews, citations and discovery
@@ -1844,31 +1887,126 @@ fn scoped_reviews(
     Ok(result)
 }
 
-/// Refuses a review an assessment publishes that rests on anything but what the assessment read:
-/// a non-concept page among its subject, citations and related pages, or an RSS event it cites.
-fn rests_on_reads(
-    candidate: &AuditCandidate,
+/// Refuses a review an assessment publishes that rests on anything but what that assessment read
+/// (`read_pages`, as `AuditCandidate::read_pages` gives them, under any spelling of their files):
+/// a non-concept page, or an RSS event among the subject's `citations`.
+pub fn check_review_evidence(
+    root: &Path,
+    read_pages: &BTreeSet<&str>,
+    citations: &[Citation],
     dirs: &VaultDirs,
     review: &AuditReviewDependency,
 ) -> Result<(), GraphError> {
+    // A page read under one spelling is read under every spelling of its file, and a concept
+    // under none.
+    let owner = |path: &str| lk_vault::resolve_page_owner(root, Path::new(path)).ok();
+    let read_owners = read_pages
+        .iter()
+        .filter_map(|path| owner(path))
+        .collect::<BTreeSet<_>>();
+    let concepts = owner(&lk_core::vault_path::address(
+        &lk_core::vault_path::concepts_dir(dirs),
+    ));
     for evidence in &review.evidence {
         let cited = &evidence.recorded;
         let read = if cited.rss_event.is_some() {
-            candidate.evidence.contains(cited)
+            citations.contains(cited)
         } else {
-            !is_address_of(Path::new(&cited.path), dirs, AuditSubjectKind::Concept)
-                && (cited.path == candidate.path
-                    || candidate
-                        .evidence
-                        .iter()
-                        .chain(&candidate.related_pages)
-                        .any(|page| page.path == cited.path))
+            let cited_owner = owner(&cited.path);
+            let is_concept = is_address_of(Path::new(&cited.path), dirs, AuditSubjectKind::Concept)
+                || cited_owner
+                    .as_ref()
+                    .zip(concepts.as_ref())
+                    .is_some_and(|(owner, concepts)| owner.starts_with(concepts));
+            !is_concept
+                && (read_pages.contains(cited.path.as_str())
+                    || cited_owner.is_some_and(|owner| read_owners.contains(&owner)))
         };
         if !read {
-            return Err(error(format!(
-                "the review {} cites {}, which its assessment of {} did not read as evidence",
-                review.path, cited.path, candidate.path
-            )));
+            return Err(AuditAssessmentError::ReviewEvidenceUnread {
+                review: review.path.clone(),
+                evidence: cited.path.clone(),
+            }
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Plans publishing the reviews a recording carries beside the steps of `around`, its journal
+/// (`lk_vault::plan_review_publications`). A review that cannot publish is the assessment error
+/// that holds the assessments recording with it, which `recording_with` gives by the review's
+/// index: one no address is left for, or one refused as it is.
+pub fn plan_review_publications(
+    root: &Path,
+    dirs: &VaultDirs,
+    reviews: &[lk_vault::ReviewPublication],
+    around: &MutationPlan,
+    recording_with: impl Fn(usize) -> Vec<String>,
+) -> Result<(MutationPlan, Vec<String>), GraphError> {
+    lk_vault::plan_review_publications(root, dirs, reviews, around).map_err(|failure| match failure
+    {
+        lk_vault::VaultError::ReviewAddressTaken { index, review } => {
+            AuditAssessmentError::ReviewAddressTaken {
+                review,
+                assessments: recording_with(index),
+            }
+            .into()
+        }
+        lk_vault::VaultError::ReviewRefused(reason) => {
+            AuditAssessmentError::ReviewRefused { reason }.into()
+        }
+        failure => GraphError::from(failure),
+    })
+}
+
+/// Checks the reviews a recording publishes: each is a valid open review naming only subjects
+/// whose follow-up the recording records (`follow_ups`, by address), so no review lands on a
+/// subject that was not judged with it.
+pub fn validate_review_publications(
+    root: &Path,
+    dirs: &VaultDirs,
+    follow_ups: &[&str],
+    reviews: &[lk_vault::ReviewPublication],
+    read: &lk_vault::ReadControl,
+) -> Result<(), GraphError> {
+    let follow_ups = follow_ups
+        .iter()
+        .map(|path| {
+            lk_vault::resolve_page_owner(root, Path::new(path))
+                .map(|owner| page_address(&owner))
+                .map_err(error)
+        })
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    for review in reviews {
+        read.check().map_err(GraphError::from)?;
+        let report =
+            lk_vault::evaluate_review_publication(root, dirs, &review.path, &review.content, read)?
+                .filter(|report| report.effective_state == lk_vault::ReviewEffectiveState::Open)
+                .ok_or_else(|| AuditAssessmentError::ReviewNotOpen {
+                    review: review.path.clone(),
+                })?;
+        if report.subjects().is_empty() {
+            return Err(AuditAssessmentError::ReviewNamesNoSubject {
+                review: review.path.clone(),
+            }
+            .into());
+        }
+        for subject in report.subjects() {
+            let owner = if exact_page_address(subject) {
+                lk_vault::find_page_owner(root, Path::new(subject))
+                    .map_err(error)?
+                    .map(|owner| page_address(&owner))
+            } else {
+                None
+            };
+            if !owner.is_some_and(|owner| follow_ups.contains(&owner)) {
+                return Err(AuditAssessmentError::ReviewSubjectNotFollowedUp {
+                    review: review.path.clone(),
+                    subject: subject.clone(),
+                }
+                .into());
+            }
         }
     }
     Ok(())
@@ -1876,7 +2014,7 @@ fn rests_on_reads(
 
 /// The dependencies the reviews `reviews` give `assessment`'s subject once published, by their
 /// index in `reviews`: one for each that names the subject, read from its content at its address
-/// as a capture reads it. A published review records a follow-up of each subject it names.
+/// as a capture reads it.
 pub fn published_review_dependencies(
     root: &Path,
     dirs: &VaultDirs,
@@ -1886,24 +2024,16 @@ pub fn published_review_dependencies(
 ) -> Result<Vec<(usize, AuditReviewDependency)>, GraphError> {
     let mut dependencies = Vec::new();
     for (index, review) in reviews.iter().enumerate() {
-        let Some(dependency) = published_review_dependency(
+        if let Some(dependency) = published_review_dependency(
             root,
             dirs,
             &assessment.path,
             &review.path,
             &review.content,
             read,
-        )?
-        else {
-            continue;
-        };
-        if assessment.disposition != AuditDisposition::FollowUp {
-            return Err(error(format!(
-                "the review {} accompanies a reviewed assessment of {}; a published review records a follow-up",
-                review.path, assessment.path
-            )));
+        )? {
+            dependencies.push((index, dependency));
         }
-        dependencies.push((index, dependency));
     }
     Ok(dependencies)
 }
@@ -4095,10 +4225,70 @@ pub fn record_with_guard_controlled(
         assessments,
         reviews: submitted,
     } = results;
+    let follow_ups = assessments
+        .iter()
+        .filter(|assessment| assessment.disposition == AuditDisposition::FollowUp)
+        .map(|assessment| assessment.path.clone())
+        .collect::<Vec<_>>();
+    let mut plan = MutationPlan::default();
+    let mut whole_inputs = Vec::new();
+    let mut recorded = BTreeSet::new();
+    let mut guarded = Vec::new();
+    // The assessments each submitted review names, by its index.
+    let mut recording_with = BTreeMap::<usize, Vec<String>>::new();
+    for (mut assessment, candidate) in assessments.into_iter().zip(selected.iter().copied()) {
+        if !recorded.insert(assessment.path.clone()) || assessment.reason.trim().is_empty() {
+            return Err(error(
+                "audit assessments require distinct paths and a substantive reason",
+            ));
+        }
+        let naming = published_review_dependencies(root, dirs, &assessment, &submitted, read)?
+            .into_iter()
+            .map(|(index, _)| index)
+            .collect::<Vec<_>>();
+        for index in &naming {
+            recording_with
+                .entry(*index)
+                .or_default()
+                .push(assessment.path.clone());
+        }
+        // The guard checks the assessment as it was read: its scope before its reviews publish.
+        let submitted_reviews = std::mem::replace(
+            &mut assessment.reviews,
+            candidate
+                .reviews
+                .iter()
+                .map(|review| review.path.clone())
+                .collect(),
+        );
+        selection::guard_ready(root, dirs, candidate, &mut plan, read)?;
+        if let Some(reference) = selection::state_reference(candidate)? {
+            receipts
+                .selection_assessments
+                .insert(assessment.path.clone(), reference);
+        } else {
+            receipts.selection_assessments.remove(&assessment.path);
+        }
+        let submitted_naming = naming
+            .iter()
+            .map(|index| submitted[*index].clone())
+            .collect::<Vec<_>>();
+        let coverage = guard(&assessment, &submitted_naming, &mut plan);
+        read.check().map_err(GraphError::from)?;
+        if coverage? == AuditReadCoverage::WholeInput {
+            whole_inputs.push(candidate);
+        }
+        guard_candidate_controlled(&mut plan, root, candidate, read)?;
+        guarded.push((assessment, candidate, submitted_reviews));
+    }
+    // The reviews take addresses no step of this recording reaches, so an absence it guards stays
+    // absent, and are judged where they publish.
     let (publication, addresses) = if submitted.is_empty() {
         (MutationPlan::default(), Vec::new())
     } else {
-        lk_vault::plan_review_publications(root, dirs, &submitted)?
+        plan_review_publications(root, dirs, &submitted, &plan, |index| {
+            recording_with.get(&index).cloned().unwrap_or_default()
+        })?
     };
     let published = submitted
         .iter()
@@ -4108,49 +4298,30 @@ pub fn record_with_guard_controlled(
             content: review.content.clone(),
         })
         .collect::<Vec<_>>();
-    let mut claimed = vec![false; submitted.len()];
-    let mut plan = MutationPlan::default();
-    let mut whole_inputs = Vec::new();
-    let mut recorded = BTreeSet::new();
-    for (mut assessment, candidate) in assessments.into_iter().zip(selected.iter().copied()) {
-        if !recorded.insert(assessment.path.clone()) || assessment.reason.trim().is_empty() {
-            return Err(error(
-                "audit assessments require distinct paths and a substantive reason",
-            ));
-        }
+    validate_review_publications(
+        root,
+        dirs,
+        &follow_ups.iter().map(String::as_str).collect::<Vec<_>>(),
+        &published,
+        read,
+    )?;
+    for (mut assessment, candidate, submitted_reviews) in guarded {
         let mut reviews = candidate.reviews.clone();
-        let mut naming = Vec::new();
-        for (index, dependency) in
-            published_review_dependencies(root, dirs, &assessment, &published, read)?
-        {
-            rests_on_reads(candidate, dirs, &dependency)?;
-            claimed[index] = true;
-            reviews.push(dependency);
-            naming.push(submitted[index].clone());
+        let read_pages = candidate.read_pages();
+        let published_here =
+            published_review_dependencies(root, dirs, &assessment, &published, read)?;
+        for (_, dependency) in &published_here {
+            check_review_evidence(root, &read_pages, &candidate.evidence, dirs, dependency)?;
+            reviews.push(dependency.clone());
         }
         reviews.sort_by(|a, b| a.path.cmp(&b.path));
-        validate_assessment_reviews(&reviews, &assessment)?;
-        // The guard checks the assessment as it was read: its scope before its reviews publish.
-        assessment.reviews = candidate
-            .reviews
-            .iter()
-            .map(|review| review.path.clone())
-            .collect();
-        selection::guard_ready(root, dirs, candidate, &mut plan, read)?;
-        if let Some(reference) = selection::state_reference(candidate)? {
-            receipts
-                .selection_assessments
-                .insert(assessment.path.clone(), reference);
-        } else {
-            receipts.selection_assessments.remove(&assessment.path);
-        }
-        let coverage = guard(&assessment, &naming, &mut plan);
-        read.check().map_err(GraphError::from)?;
-        if coverage? == AuditReadCoverage::WholeInput {
-            whole_inputs.push(candidate);
-        }
-        assessment.reviews = reviews.iter().map(|review| review.path.clone()).collect();
-        guard_candidate_controlled(&mut plan, root, candidate, read)?;
+        validate_assessment_reviews(
+            &reviews,
+            &AuditAssessment {
+                reviews: submitted_reviews,
+                ..assessment.clone()
+            },
+        )?;
         receipts.next_class = if receipts.entries.contains_key(&assessment.path) {
             AuditClass::Unreviewed
         } else {
@@ -4159,7 +4330,7 @@ pub fn record_with_guard_controlled(
         receipts
             .scopes
             .insert(assessment.path.clone(), candidate.scope.clone());
-        let currency = if naming.is_empty() {
+        let currency = if published_here.is_empty() {
             candidate.currency_revision.clone()
         } else {
             candidate.currency.revision(
@@ -4169,13 +4340,8 @@ pub fn record_with_guard_controlled(
             )?
         };
         receipts.currency.insert(assessment.path.clone(), currency);
+        assessment.reviews = reviews.iter().map(|review| review.path.clone()).collect();
         receipts.entries.insert(assessment.path.clone(), assessment);
-    }
-    if let Some(index) = claimed.iter().position(|claimed| !claimed) {
-        return Err(error(format!(
-            "the review {} names no subject whose follow-up this recording records",
-            submitted[index].path
-        )));
     }
     if whole_inputs.len() == selected.len() {
         complete.ensure_ready()?;
@@ -5883,13 +6049,22 @@ mod tests {
         };
         let mut follow_up = assessment(&selected().candidates[0]);
         follow_up.disposition = AuditDisposition::FollowUp;
-        let review = |subject: &str| lk_vault::ReviewPublication {
-            path: "wiki/explorations/retry-policy.md".into(),
-            content: format!(
-                "---\ntype: exploration\ntitle: \"Retry policy\"\nreview: {}\n---\nNo source supports the retry policy.\n",
-                json!({"status":"open","kind":"evidence-gap","subjects":[subject],"resolution":null,
-                    "evidence":[{"path":path,"revision":source_revision(&lk_vault::parse_page(body).unwrap())}]})
-            ),
+        let evidence = |page: &str| {
+            let raw = std::fs::read_to_string(root.path().join(page)).unwrap();
+            json!([{"path":page,"revision":source_revision(&lk_vault::parse_page(&raw).unwrap())}])
+        };
+        let review = |fields: serde_json::Value| {
+            let mut metadata = json!({"status":"open","kind":"evidence-gap","subjects":[path],
+                "resolution":null,"evidence":evidence(path)});
+            for (key, value) in fields.as_object().unwrap() {
+                metadata[key] = value.clone();
+            }
+            lk_vault::ReviewPublication {
+                path: "wiki/explorations/retry-policy.md".into(),
+                content: format!(
+                    "---\ntype: exploration\ntitle: \"Retry policy\"\nreview: {metadata}\n---\nNo source supports the retry policy.\n"
+                ),
+            }
         };
         let record_with = |reviews: Vec<lk_vault::ReviewPublication>| {
             record(
@@ -5904,40 +6079,141 @@ mod tests {
                 u64::MAX,
             )
         };
-        assert!(
-            record_with(Vec::new()).is_err(),
-            "a follow-up needs an open review"
-        );
-        let mut unread = review(path);
-        unread.content = unread.content.replace(
-            &format!("\"path\":\"{path}\""),
-            &format!("\"path\":\"{other}\""),
-        );
-        unread.content = unread.content.replace(
-            &source_revision(&lk_vault::parse_page(body).unwrap()),
-            &source_revision(
-                &lk_vault::parse_page(&std::fs::read_to_string(root.path().join(other)).unwrap())
-                    .unwrap(),
-            ),
-        );
-        let refused = record_with(vec![unread]).unwrap_err();
-        assert!(refused.to_string().contains("did not read"), "{refused}");
-        let unclaimed = record_with(vec![review(path), review(other)]).unwrap_err();
-        assert!(
-            unclaimed.to_string().contains("names no subject"),
-            "{unclaimed}"
-        );
-        write(
-            root.path(),
-            "wiki/explorations/retry-policy.md",
-            "Taken since.\n",
-        );
-        let recorded = record_with(vec![review(path)]).unwrap();
-        assert_eq!(recorded.reviews, ["wiki/explorations/retry-policy-2.md"]);
+        assert!(matches!(
+            record_with(Vec::new()),
+            Err(GraphError::AuditAssessment(
+                AuditAssessmentError::FollowUpWithoutOpenReview
+            ))
+        ));
+        let refused = |fields| match record_with(vec![review(fields)]) {
+            Err(GraphError::AuditAssessment(refusal)) => refusal,
+            other => panic!("{other:?}"),
+        };
+        assert!(matches!(
+            refused(json!({"status":"resolved","resolution":"A later source settles it."})),
+            AuditAssessmentError::ReviewNotOpen { .. }
+        ));
+        assert!(matches!(
+            refused(json!({"subjects":[path, other]})),
+            AuditAssessmentError::ReviewSubjectNotFollowedUp { subject, .. } if subject == other
+        ));
+        assert!(matches!(
+            refused(json!({"evidence":evidence(other)})),
+            AuditAssessmentError::ReviewEvidenceUnread { evidence, .. } if evidence == other
+        ));
+        for name in std::iter::once("retry-policy.md".to_owned())
+            .chain((2..=64).map(|suffix| format!("retry-policy-{suffix}.md")))
+        {
+            write(
+                root.path(),
+                &format!("wiki/explorations/{name}"),
+                "Taken since.\n",
+            );
+        }
+        assert!(matches!(
+            refused(json!({})),
+            AuditAssessmentError::ReviewAddressTaken { .. }
+        ));
+        std::fs::remove_file(root.path().join("wiki/explorations/retry-policy-2.md")).unwrap();
+        std::fs::remove_file(root.path().join("wiki/explorations/retry-policy-3.md")).unwrap();
+        // An address the recording itself guards as absent is not one its review can take.
+        let guarded = record_with_guard(
+            &MutationSession::acquire(root.path()).unwrap(),
+            &dirs,
+            *ALL,
+            &scan(root.path()),
+            AuditResults {
+                assessments: vec![follow_up.clone()],
+                reviews: vec![review(json!({}))],
+            },
+            u64::MAX,
+            |_, _, plan| {
+                plan.require_absent("wiki/explorations/retry-policy-2.md");
+                Ok(AuditReadCoverage::WholeInput)
+            },
+        )
+        .unwrap();
+        assert_eq!(guarded.reviews, ["wiki/explorations/retry-policy-3.md"]);
         assert_eq!(
             selected().follow_up_current,
             1,
             "the receipt keys the scope its review completes"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn review_evidence_read_under_one_spelling_is_read_under_every_spelling() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = VaultDirs::default();
+        write(
+            root.path(),
+            "wiki/documents/source.md",
+            "---\ntype: document\n---\nText.\n",
+        );
+        write(root.path(), "wiki/documents/unread.md", "Unread.\n");
+        write(
+            root.path(),
+            "wiki/concepts/term.md",
+            "---\ntype: concept\n---\nTerm.\n",
+        );
+        std::os::unix::fs::symlink("documents", root.path().join("wiki/alias")).unwrap();
+        std::os::unix::fs::symlink(
+            "../concepts/term.md",
+            root.path().join("wiki/documents/term.md"),
+        )
+        .unwrap();
+        let citing = |path: &str| AuditReviewDependency {
+            path: "wiki/explorations/gap.md".into(),
+            file_revision: None,
+            source_revision: None,
+            state: AuditReviewState::Open,
+            errors: Vec::new(),
+            evidence: vec![AuditReviewEvidence {
+                recorded: Citation {
+                    path: path.into(),
+                    revision: "r".into(),
+                    rss_event: None,
+                },
+                current: None,
+                archived: None,
+            }],
+        };
+        let read = BTreeSet::from(["wiki/alias/source.md", "wiki/concepts/term.md"]);
+        check_review_evidence(
+            root.path(),
+            &read,
+            &[],
+            &dirs,
+            &citing("wiki/documents/source.md"),
+        )
+        .unwrap();
+        assert!(matches!(
+            check_review_evidence(
+                root.path(),
+                &read,
+                &[],
+                &dirs,
+                &citing("wiki/documents/unread.md")
+            ),
+            Err(GraphError::AuditAssessment(
+                AuditAssessmentError::ReviewEvidenceUnread { .. }
+            ))
+        ));
+        assert!(
+            matches!(
+                check_review_evidence(
+                    root.path(),
+                    &read,
+                    &[],
+                    &dirs,
+                    &citing("wiki/documents/term.md")
+                ),
+                Err(GraphError::AuditAssessment(
+                    AuditAssessmentError::ReviewEvidenceUnread { .. }
+                ))
+            ),
+            "a concept is never review evidence, under any spelling"
         );
     }
 

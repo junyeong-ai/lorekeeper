@@ -3210,7 +3210,7 @@ pub(super) fn audit_processing_hold_controlled(
             Ok(true) => return Ok(None),
             Ok(false) => {}
             Err(error) => {
-                return match super::audit::assessment_blocker(&error) {
+                return match super::audit::recording_hold(&error) {
                     Some(reason) => Ok(Some(AuditProcessingHold::Action(reason))),
                     None => Err(error),
                 };
@@ -4136,7 +4136,7 @@ fn sealed_finalization(
     match is_finished_prepared(root, config, config_revision, work, prepared) {
         Ok(true) => Ok(Some(NativeFinalization::Finished)),
         Ok(false) => Ok(None),
-        Err(error) => match super::audit::assessment_blocker(&error) {
+        Err(error) => match super::audit::recording_hold(&error) {
             Some(reason) => Ok(Some(NativeFinalization::Ready(
                 FinalizationPreparation::NeedsAction(reason),
             ))),
@@ -5950,7 +5950,15 @@ fn plan_finish_completion(
                     "final assessment must list all exact current scoped review dependencies"
                 ));
             }
-            serde_json::to_value(typed).into_diagnostic()?
+            let result = serde_json::to_value(typed).into_diagnostic()?;
+            // A result its recording would refuse is never sealed; a blocker a later review state
+            // can clear seals and holds as before.
+            if let Err(error) = prepared.validate_audit_result(session.root(), &result)
+                && super::audit::assessment_blocker(&error).is_none()
+            {
+                return Err(error);
+            }
+            result
         }
     };
     if serde_json::to_vec(&result).into_diagnostic()?.len() > work.plan.max_result_bytes {
@@ -8026,6 +8034,75 @@ mod tests {
         run(&opts, command()).await.unwrap();
         assert_eq!(work_snapshot(&root, &work.plan.id), before);
         verify_finished_prepared(&root, &work, &prepared).unwrap();
+    }
+
+    #[test]
+    fn a_finish_never_seals_a_review_its_recording_would_refuse() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (work, prepared, mut result) = completed_audit_work(&root);
+        let path = "wiki/documents/subject.md";
+        let raw = std::fs::read_to_string(root.join(path)).unwrap();
+        let review = |status: &str, resolution: Value, body: &str| {
+            let metadata = json!({"status":status,"kind":"evidence-gap","subjects":[path],
+                "resolution":resolution,"evidence":[{"path":path,
+                    "revision":lk_core::concept::source_revision(&lk_vault::parse_page(&raw).unwrap())}]});
+            json!([{"path":"wiki/explorations/gap.md","content":format!(
+                "---\ntype: exploration\ntitle: Gap\nreview: {metadata}\n---\n{body}\n"
+            )}])
+        };
+        result["assessments"][0]["disposition"] = json!("follow-up");
+        result["reviews"] = review(
+            "resolved",
+            json!("A later source settles it."),
+            "No source supports it.",
+        );
+        let session = MutationSession::acquire(&root).unwrap();
+        let refused = finish(&session, &work, &prepared, result.clone()).unwrap_err();
+        assert!(matches!(
+            refused.downcast_ref::<lk_graph::GraphError>(),
+            Some(lk_graph::GraphError::AuditAssessment(
+                lk_graph::audit::AuditAssessmentError::ReviewNotOpen { .. }
+            ))
+        ));
+        let directory = root.join(".lorekeeper/work").join(&work.plan.id);
+        assert!(!directory.join("seal.json").exists());
+        result["reviews"] = review(
+            "open",
+            Value::Null,
+            "No source supports [the term](../concepts/term.md).",
+        );
+        let refused = finish(&session, &work, &prepared, result.clone()).unwrap_err();
+        assert!(
+            matches!(
+                refused.downcast_ref::<lk_graph::GraphError>(),
+                Some(lk_graph::GraphError::AuditAssessment(
+                    lk_graph::audit::AuditAssessmentError::ReviewRefused { .. }
+                ))
+            ),
+            "{refused}"
+        );
+        assert!(!directory.join("seal.json").exists());
+        result["reviews"] = review("open", Value::Null, "No source supports it.");
+        for name in std::iter::once("gap.md".to_owned())
+            .chain((2..=64).map(|suffix| format!("gap-{suffix}.md")))
+        {
+            write(&root, &format!("wiki/explorations/{name}"), "Taken.\n");
+        }
+        let refused = finish(&session, &work, &prepared, result.clone()).unwrap_err();
+        assert!(
+            matches!(
+                refused.downcast_ref::<lk_graph::GraphError>(),
+                Some(lk_graph::GraphError::AuditAssessment(
+                    lk_graph::audit::AuditAssessmentError::ReviewAddressTaken { .. }
+                ))
+            ),
+            "{refused}"
+        );
+        assert!(!directory.join("seal.json").exists());
+        std::fs::remove_file(root.join("wiki/explorations/gap-64.md")).unwrap();
+        finish(&session, &work, &prepared, result).unwrap();
+        assert!(directory.join("seal.json").exists());
     }
 
     #[test]

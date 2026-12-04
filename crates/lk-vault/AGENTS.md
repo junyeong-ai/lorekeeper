@@ -113,9 +113,14 @@ canonical; SQLite navigation is derived.
   never owns synthesis/related/source sections or completion markers.
 - New reviews publish through `plan_review_publications`: one curation plan for a batch, each
   at its chosen address or the next vacant one for its title in the same directory
-  (`review_address`, never onto the file of another of the batch), reported by the address
-  that owns it; its cited evidence is pinned as it reads at planning, and it links no concept,
-  which would make it that concept's citation. `evaluate_review_publication` reports such a
+  (`review_address`), never onto an entry another of the batch or a step of the journal it
+  publishes in (`around`) reaches, judged as preflight judges addresses (`PlannedEntries`: one
+  entry under any spelling, a file/directory overlap), and at its collection address, through
+  no linked directory below the collection, as the review inventory reads it. Its cited
+  evidence is pinned as it reads at planning, and it links no concept, which would make it that
+  concept's citation. A review with no address left is `ReviewAddressTaken` and one that
+  cannot publish as it is `ReviewRefused`. A curation that only adds pages outside the
+  concepts collection reads no concept vocabulary. `evaluate_review_publication` reports such a
   page before it exists, so a caller judges it exactly as a capture reads it once published.
 - Reviews are authored explorations: effective state is invalid on errors, needs
   reassessment on changed evidence, otherwise authored status. Open isn't invalid.

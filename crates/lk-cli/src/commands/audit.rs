@@ -7,7 +7,6 @@ use super::queue::readiness::InputReadiness;
 
 pub(super) mod action;
 
-#[cfg(unix)]
 pub(super) fn assessment_blocker(error: &miette::Report) -> Option<String> {
     use lk_graph::audit::{AuditAssessmentError, AuditReviewState};
 
@@ -19,6 +18,47 @@ pub(super) fn assessment_blocker(error: &miette::Report) -> Option<String> {
             }
             | AuditAssessmentError::FollowUpWithoutOpenReview,
         ) => Some(error.to_string()),
+        _ => None,
+    }
+}
+
+/// Why a follow-up's proposed review would not publish with its assessment: it is not open, names
+/// no subject or one the recording does not follow up, rests on evidence the assessment did not
+/// read, cannot publish as it is, or has no address left for its title.
+#[cfg(unix)]
+pub(super) fn review_refusal(error: &miette::Report) -> Option<String> {
+    use lk_graph::audit::AuditAssessmentError;
+
+    match error.downcast_ref::<lk_graph::GraphError>()? {
+        lk_graph::GraphError::AuditAssessment(
+            AuditAssessmentError::ReviewNotOpen { .. }
+            | AuditAssessmentError::ReviewNamesNoSubject { .. }
+            | AuditAssessmentError::ReviewSubjectNotFollowedUp { .. }
+            | AuditAssessmentError::ReviewEvidenceUnread { .. }
+            | AuditAssessmentError::ReviewRefused { .. }
+            | AuditAssessmentError::ReviewAddressTaken { .. },
+        ) => Some(error.to_string()),
+        _ => None,
+    }
+}
+
+/// Why a sealed assessment cannot record now, holding only its subject: a blocker a later review
+/// state can clear, or a review it publishes that its recording refuses.
+#[cfg(unix)]
+pub(super) fn recording_hold(error: &miette::Report) -> Option<String> {
+    assessment_blocker(error).or_else(|| review_refusal(error))
+}
+
+/// The review a recording found no address for, with the assessments recording with it.
+#[cfg(unix)]
+pub(super) fn review_address_taken(error: &miette::Report) -> Option<(String, Vec<String>)> {
+    match error.downcast_ref::<lk_graph::GraphError>()? {
+        lk_graph::GraphError::AuditAssessment(
+            lk_graph::audit::AuditAssessmentError::ReviewAddressTaken {
+                review,
+                assessments,
+            },
+        ) => Some((review.clone(), assessments.clone())),
         _ => None,
     }
 }

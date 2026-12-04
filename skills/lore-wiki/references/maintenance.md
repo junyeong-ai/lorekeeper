@@ -265,9 +265,10 @@ failed step must be reported, never recorded as a successful read.
 
 A follow-up whose finding no open review records can publish that review with it:
 add `"reviews": [{"path": "wiki/explorations/NAME.md", "content": "COMPLETE PAGE"}]`,
-a new exploration naming the subject in `review.subjects`, citing only non-concept pages
-this assessment read (the subject document, its citations or related pages) and linking
-no concept. It publishes in the recording's journal, at `path` or the next vacant address
+a new open review whose `review.subjects` are all subjects this file records as
+`follow-up`, citing only non-concept pages each of those assessments read (a subject
+document, its citations, related pages or its scoped reviews' evidence) and linking no
+concept. It publishes in the recording's journal, at `path` or the next vacant address
 for its title, so the subject's inputs do not change before the assessment records; the
 output lists its address under `reviews`.
 
@@ -334,7 +335,9 @@ audit-discovery|audit-screening|audit-assessment --path PATH --input-revision HA
 [bounded work](../../lore-process/references/bounded-work.md#native-holds-and-retries)
 describes. An unchanged whole-input `needs-action` stays held until its input or the
 assessment rules change; a valid explicit assessment clears it in the same publication
-journal. Durable open reviews are valid `follow-up` judgments, distinct from
+journal. A follow-up held because every address for its review's title is taken stays held
+after one is freed, since the explorations collection is not its input: free one, then record
+it explicitly. Durable open reviews are valid `follow-up` judgments, distinct from
 unfinished processing.
 
 ## Operating budget and measurement

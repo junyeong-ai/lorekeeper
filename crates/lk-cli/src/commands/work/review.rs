@@ -202,7 +202,8 @@ pub(in crate::commands) fn admit(
     )
 }
 
-/// Check an audit's proposal against the subject it assessed. `Err` is a fault reading the vault.
+/// Check an audit's proposal against the subject it assessed. `Err` is a fault reading the
+/// vault.
 pub(in crate::commands) fn admit_audit(
     root: &Path,
     config: &lk_core::config::Config,
@@ -262,19 +263,6 @@ fn admit_review(
     if proposal.body.trim().is_empty() {
         return refuse("a review needs a judgment body".into());
     }
-    let Some(path) = review_path(
-        root,
-        &config.vault.dirs,
-        title,
-        proposal.kind,
-        &prepared.absent,
-    )?
-    else {
-        return refuse(format!(
-            "every review address for this title is taken in {}",
-            lk_core::vault_path::explorations_dir(&config.vault.dirs).display()
-        ));
-    };
     let concepts = lk_core::vault_path::concepts_dir(&config.vault.dirs);
     let mut evidence = proposal.evidence.clone();
     evidence.sort_unstable();
@@ -359,6 +347,16 @@ fn admit_review(
             undeclared.join(", ")
         ));
     }
+    // Only a proposal that would publish takes an address, one its publication beside what this
+    // Work read can take.
+    let mut around = lk_vault::MutationPlan::default();
+    prepared.guard_pages(&mut around);
+    let Some(path) = review_path(root, &config.vault.dirs, title, proposal.kind, &around)? else {
+        return refuse(format!(
+            "every review address for this title is taken in {}",
+            lk_core::vault_path::explorations_dir(&config.vault.dirs).display()
+        ));
+    };
     let mut metadata = json!({"status":"open","kind":proposal.kind,"subjects":[subject.address],
         "evidence":citations,"resolution":null});
     if let Some(digest) = &subject.judged_citation_digest {
@@ -389,6 +387,7 @@ fn admit_review(
         root,
         &config.vault.dirs,
         std::slice::from_ref(&publication),
+        &around,
     ) {
         Ok((curation, _)) => Ok(Ok(AdmittedReview {
             publication,
@@ -656,23 +655,17 @@ pub(in crate::commands::work) fn record(
     Ok(review.publication.path)
 }
 
-/// The first vacant review address for `title` (`lk_vault::review_address`). An address the
-/// preparation guards as a removed scoped review is not vacant: creating there would contradict
-/// that guard, whatever spelling a filesystem folds onto it.
+/// The first vacant review address for `title` (`lk_vault::review_address`) that no step of
+/// `around` reaches.
 fn review_path(
     root: &Path,
     dirs: &lk_core::config::VaultDirs,
     title: &str,
     kind: lk_vault::ReviewKind,
-    guarded_absent: &std::collections::BTreeSet<PathBuf>,
+    around: &lk_vault::MutationPlan,
 ) -> miette::Result<Option<String>> {
     let directory = lk_core::vault_path::explorations_dir(dirs);
-    lk_vault::review_address(root, &directory, title, Some(kind), |address| {
-        guarded_absent.iter().any(|absent| {
-            lk_core::fs::names_fold_together(&lk_core::vault_path::address(absent), address)
-        })
-    })
-    .into_diagnostic()
+    lk_vault::review_address(root, &directory, title, Some(kind), around).into_diagnostic()
 }
 
 #[cfg(test)]
@@ -790,20 +783,31 @@ mod tests {
     fn a_review_never_takes_a_spelling_of_a_guarded_absence() {
         let root = tempfile::tempdir().unwrap();
         let dirs = lk_core::config::VaultDirs::default();
-        let name = |absent: &std::collections::BTreeSet<PathBuf>| {
+        let name = |absent: &Path| {
+            let mut around = lk_vault::MutationPlan::default();
+            around.require_absent(absent);
             review_path(
                 root.path(),
                 &dirs,
                 "Gap",
                 lk_vault::ReviewKind::Conflict,
-                absent,
+                &around,
             )
             .unwrap()
             .unwrap()
         };
-        let first = name(&Default::default());
+        let first = name(Path::new("wiki/other.md"));
+        assert_ne!(name(Path::new(&first)), first);
         let file = Path::new(&first).file_name().unwrap().to_str().unwrap();
         let folded = Path::new(&first).with_file_name(file.to_uppercase().replace(".MD", ".md"));
-        assert_ne!(name(&[folded].into()), first);
+        std::fs::create_dir_all(root.path().join(&folded).parent().unwrap()).unwrap();
+        std::fs::write(root.path().join(&folded), "").unwrap();
+        let folds = root.path().join(&first).exists();
+        std::fs::remove_file(root.path().join(&folded)).unwrap();
+        assert_eq!(
+            name(&folded) != first,
+            folds,
+            "a spelling is the same absence exactly where the filesystem folds it"
+        );
     }
 }

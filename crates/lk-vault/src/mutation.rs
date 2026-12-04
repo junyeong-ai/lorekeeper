@@ -703,70 +703,144 @@ fn mutation_path(root: &Path, relative: &Path) -> Result<PathBuf, VaultError> {
 }
 
 fn validate_addresses(root: &Path, plan: &MutationPlan) -> Result<(), VaultError> {
-    use std::collections::BTreeSet;
-    let mut owners: std::collections::BTreeMap<PathBuf, (BTreeSet<PathBuf>, bool)> =
-        std::collections::BTreeMap::new();
-    let mut resolver = crate::address::PlannedAddressResolver::default();
-    let validation = (|| {
-        for step in &plan.steps {
-            let (paths, writes): (Vec<&Path>, bool) = match step {
-                Step::RequireAbsent { path } | Step::RequireRetained { path, .. } => {
-                    (vec![path], false)
-                }
-                Step::Edit {
-                    path,
-                    before,
-                    after,
-                } => (vec![path], before != after),
-                Step::Create { path, .. } | Step::Remove { path, .. } => (vec![path], true),
-                Step::Rename { from, to, .. } => (vec![from, to], true),
-            };
-            let mut previous = None;
-            for path in paths {
-                let resolved = resolver.resolve(&mutation_path(root, path)?)?;
-                let ancestor = resolved.ancestors().skip(1).find_map(|parent| {
-                    owners
-                        .get(parent)
-                        .filter(|(_, prior_writes)| writes || *prior_writes)
-                });
-                let descendant = owners
-                    .range(resolved.clone()..)
-                    .take_while(|(candidate, _)| candidate.starts_with(&resolved))
-                    .find_map(|(candidate, owner)| {
-                        (candidate != &resolved && (writes || owner.1)).then_some(owner)
-                    });
-                if let Some((addresses, _)) = ancestor.or(descendant) {
-                    return Err(io::Error::other(format!(
-                        "mutation file paths {} and {} overlap as file and directory",
-                        addresses.first().expect("registered address").display(),
-                        path.display()
-                    ))
-                    .into());
-                }
-                if matches!(step, Step::Rename { .. }) && previous.as_ref() == Some(&resolved) {
-                    let owner = owners.get_mut(&resolved).expect("registered rename source");
-                    owner.0.clear();
-                    owner.0.insert(path.to_owned());
-                    continue;
-                }
-                let (addresses, has_writes) = owners.entry(resolved.clone()).or_default();
-                if let Some(prior) = addresses.iter().find(|prior| prior.as_path() != path)
-                    && (writes || *has_writes)
-                {
-                    return Err(io::Error::other(format!(
-                        "mutation paths {} and {} address the same file entry; use one exact address",
-                        prior.display(), path.display()
-                    )).into());
-                }
-                addresses.insert(path.to_owned());
-                *has_writes |= writes;
-                previous = Some(resolved);
+    let mut entries = PlannedEntries::new(root);
+    let validation = plan.steps.iter().try_for_each(|step| entries.add(step));
+    entries.close()?;
+    validation
+}
+
+/// The file entries a plan's steps address, resolved as the destination filesystem names them,
+/// so that publication refuses two steps that reach one entry under different spellings, or a
+/// file and a directory that overlap.
+pub(crate) struct PlannedEntries {
+    root: PathBuf,
+    /// Each entry with the addresses that reach it and whether a step writes it.
+    owners: std::collections::BTreeMap<PathBuf, (std::collections::BTreeSet<PathBuf>, bool)>,
+    resolver: crate::address::PlannedAddressResolver,
+}
+
+impl PlannedEntries {
+    /// `root` is the vault's canonical root.
+    pub(crate) fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            owners: Default::default(),
+            resolver: Default::default(),
+        }
+    }
+
+    /// Entries planned around `plan`'s steps.
+    pub(crate) fn around(root: &Path, plan: &MutationPlan) -> Result<Self, VaultError> {
+        let mut entries = Self::new(&root.canonicalize()?);
+        match plan.steps.iter().try_for_each(|step| entries.add(step)) {
+            Ok(()) => Ok(entries),
+            Err(error) => {
+                entries.close()?;
+                Err(error)
             }
         }
+    }
+
+    fn add(&mut self, step: &Step) -> Result<(), VaultError> {
+        let (paths, writes): (Vec<&Path>, bool) = match step {
+            Step::RequireAbsent { path } | Step::RequireRetained { path, .. } => {
+                (vec![path], false)
+            }
+            Step::Edit {
+                path,
+                before,
+                after,
+            } => (vec![path], before != after),
+            Step::Create { path, .. } | Step::Remove { path, .. } => (vec![path], true),
+            Step::Rename { from, to, .. } => (vec![from, to], true),
+        };
+        let mut previous = None;
+        for path in paths {
+            let resolved = self.resolve(path)?;
+            if let Some(addresses) = self.overlap(&resolved, writes) {
+                return Err(io::Error::other(format!(
+                    "mutation file paths {} and {} overlap as file and directory",
+                    addresses.first().expect("registered address").display(),
+                    path.display()
+                ))
+                .into());
+            }
+            if matches!(step, Step::Rename { .. }) && previous.as_ref() == Some(&resolved) {
+                let owner = self
+                    .owners
+                    .get_mut(&resolved)
+                    .expect("registered rename source");
+                owner.0.clear();
+                owner.0.insert(path.to_owned());
+                continue;
+            }
+            let (addresses, has_writes) = self.owners.entry(resolved.clone()).or_default();
+            if let Some(prior) = addresses.iter().find(|prior| prior.as_path() != path)
+                && (writes || *has_writes)
+            {
+                return Err(io::Error::other(format!(
+                    "mutation paths {} and {} address the same file entry; use one exact address",
+                    prior.display(),
+                    path.display()
+                ))
+                .into());
+            }
+            addresses.insert(path.to_owned());
+            *has_writes |= writes;
+            previous = Some(resolved);
+        }
         Ok(())
-    })();
-    resolver.close()?;
-    validation
+    }
+
+    /// Plans `path` as an absence a step guards.
+    pub(crate) fn guard_absent(&mut self, path: &Path) -> Result<(), VaultError> {
+        self.add(&Step::RequireAbsent {
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// Whether a new file at `path` reaches no entry a step addresses, under any spelling, and
+    /// overlaps none as file and directory; if so it is planned, so a later file cannot take it.
+    pub(crate) fn admit_new_file(&mut self, path: &Path) -> Result<bool, VaultError> {
+        let resolved = self.resolve(path)?;
+        if self.owners.contains_key(&resolved) || self.overlap(&resolved, true).is_some() {
+            return Ok(false);
+        }
+        self.owners
+            .insert(resolved, ([path.to_owned()].into(), true));
+        Ok(true)
+    }
+
+    fn resolve(&mut self, path: &Path) -> Result<PathBuf, VaultError> {
+        Ok(self.resolver.resolve(&mutation_path(&self.root, path)?)?)
+    }
+
+    /// The addresses of a planned entry that is an ancestor or a descendant of `resolved`, when
+    /// either it or `resolved` is written.
+    fn overlap(
+        &self,
+        resolved: &Path,
+        writes: bool,
+    ) -> Option<&std::collections::BTreeSet<PathBuf>> {
+        let ancestor = resolved.ancestors().skip(1).find_map(|parent| {
+            self.owners
+                .get(parent)
+                .filter(|(_, prior_writes)| writes || *prior_writes)
+        });
+        let descendant = self
+            .owners
+            .range(resolved.to_path_buf()..)
+            .take_while(|(candidate, _)| candidate.starts_with(resolved))
+            .find_map(|(candidate, owner)| {
+                (candidate.as_path() != resolved && (writes || owner.1)).then_some(owner)
+            });
+        ancestor.or(descendant).map(|(addresses, _)| addresses)
+    }
+
+    /// Removes the directory-only probes that resolved missing names.
+    pub(crate) fn close(self) -> Result<(), VaultError> {
+        Ok(self.resolver.close()?)
+    }
 }
 
 fn create_directories(path: &Path, root: &Path) -> io::Result<()> {
