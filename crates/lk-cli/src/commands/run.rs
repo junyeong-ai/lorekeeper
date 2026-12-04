@@ -242,6 +242,8 @@ mod native {
         discovery_recipes: usize,
         /// Open reviews a synthesis finalizer proposed and the run published for its concept.
         synthesis_reviews: usize,
+        /// Open reviews an audit proposed and the run published with its follow-up.
+        audit_reviews: usize,
         action_receipts: usize,
         queue_publication_observed: bool,
     }
@@ -253,6 +255,7 @@ mod native {
                 || self.staged_requests != 0
                 || self.discovery_recipes != 0
                 || self.synthesis_reviews != 0
+                || self.audit_reviews != 0
                 || self.action_receipts != 0
                 || self.queue_publication_observed
         }

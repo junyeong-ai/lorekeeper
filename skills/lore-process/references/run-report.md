@@ -72,7 +72,9 @@ resulting hold as [bounded work](bounded-work.md#native-holds-and-retries) descr
 
 `budget_exhausted` records an actual call-budget refusal rather than an inference from
 the call count. `retained_progress` counts newly recorded `evidence_nodes`,
-`screening_packets`, `staged_requests`, `discovery_recipes` and `action_receipts`.
+`screening_packets`, `staged_requests`, `discovery_recipes` and `action_receipts`, and
+`synthesis_reviews` and `audit_reviews`: open reviews a synthesis or an audit's follow-up
+proposed and the run published.
 Staged requests can contain several task results; actions and discovery remain
 incomplete, and cached or already-complete steps add no progress.
 `queue_publication_observed` is a boolean from an applied report or an exact

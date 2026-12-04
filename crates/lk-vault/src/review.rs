@@ -35,9 +35,9 @@ pub struct KnowledgeReview {
     pub subjects: Vec<String>,
     pub evidence: Vec<Citation>,
     pub resolution: Option<String>,
-    /// For a typed review a synthesis proposed, the digest of the concept's citations it was
-    /// judged against (`lk_core::concept::citation_digest`). Until the citations change, its
-    /// question cannot have been settled by new evidence.
+    /// For a typed review of a concept a synthesis or an audit proposed, the digest of the
+    /// concept's citations it was judged against (`lk_core::concept::citation_digest`). Until the
+    /// citations change, its question cannot have been settled by new evidence.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub judged_citation_digest: Option<String>,
     /// Superseded by `judged_input_digest`: the digest of the other open reviews an earlier
@@ -1307,6 +1307,19 @@ fn load_review_metadata(
     read: &crate::ReadControl,
 ) -> Result<Option<ReviewMetadata>, VaultError> {
     read.check()?;
+    let content = crate::page_path(root, path)
+        .map_err(VaultError::from)
+        .and_then(|path| read.read_to_string(&path));
+    review_metadata(root, path, content, read)
+}
+
+/// The review metadata of the page at `path` holding `content`.
+fn review_metadata(
+    root: &Path,
+    path: &Path,
+    content: Result<String, VaultError>,
+    read: &crate::ReadControl,
+) -> Result<Option<ReviewMetadata>, VaultError> {
     let mut metadata = ReviewMetadata {
         review: None,
         errors: Vec::new(),
@@ -1314,12 +1327,9 @@ fn load_review_metadata(
         linked: Vec::new(),
         is_unedited_publication: false,
     };
-    let page = match crate::page_path(root, path)
-        .map_err(VaultError::from)
-        .and_then(|path| read.read_to_string(&path))
-        .and_then(|content| {
-            parse_page(&content).map_err(|error| VaultError::Frontmatter(error.to_string()))
-        }) {
+    let page = match content.and_then(|content| {
+        parse_page(&content).map_err(|error| VaultError::Frontmatter(error.to_string()))
+    }) {
         Ok(page) => page,
         Err(VaultError::Cancelled) => return Err(VaultError::Cancelled),
         Err(error) => {
@@ -1352,6 +1362,32 @@ fn load_review_metadata(
     }
     read.check()?;
     Ok(Some(metadata))
+}
+
+/// The report the review page `content` gives once published at `path`: its metadata read from
+/// `content`, its evidence as the vault holds it now. `None` when `content` declares no review.
+pub fn evaluate_review_publication(
+    root: &Path,
+    dirs: &VaultDirs,
+    path: &str,
+    content: &str,
+    read: &crate::ReadControl,
+) -> Result<Option<ReviewReport>, VaultError> {
+    read.check()?;
+    let Some(metadata) = review_metadata(root, Path::new(path), Ok(content.to_owned()), read)?
+    else {
+        return Ok(None);
+    };
+    evaluate_review(
+        root,
+        dirs,
+        path,
+        &metadata,
+        &mut BTreeMap::new(),
+        &mut BTreeMap::new(),
+        read,
+    )
+    .map(Some)
 }
 
 fn evaluate_review(

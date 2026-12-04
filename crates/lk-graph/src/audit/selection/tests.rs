@@ -80,15 +80,15 @@ fn a_new_match_keeps_a_screened_receipt_current_and_waits_for_its_screening() {
         ]),
         min_sources: 0,
     };
-    let assessment = |candidate: &AuditCandidate| AuditResults {
-        assessments: vec![AuditAssessment {
+    let assessment = |candidate: &AuditCandidate| {
+        AuditResults::from(vec![AuditAssessment {
             path: SUBJECT.into(),
             file_revision: candidate.file_revision.clone(),
             input_revision: candidate.input_revision.clone(),
             disposition: AuditDisposition::Reviewed,
             reason: "The subject agrees with its screened context.".into(),
             reviews: vec![],
-        }],
+        }])
     };
     crate::audit::record(
         &MutationSession::acquire(&fixture.root).unwrap(),

@@ -749,8 +749,13 @@ pub async fn run(opts: &super::GlobalOptions, cmd: WikiCommand) -> miette::Resul
             let root = config.vault.root_path();
             let session = super::publication::acquire_mutation(&root, wait_for_vault, &pin).await?;
             let recorded =
-                super::audit::record(&session, &config, &config_revision, results, |_, _| Ok(()))?;
-            println!("{}", serde_json::json!({"recorded":recorded}));
+                super::audit::record(&session, &config, &config_revision, results, |_, _, _| {
+                    Ok(())
+                })?;
+            println!(
+                "{}",
+                serde_json::to_string(&recorded).map_err(|error| miette::miette!("{error}"))?
+            );
             Ok(())
         }
         WikiCommand::Curate { file, dry_run } => {

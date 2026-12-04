@@ -184,6 +184,13 @@ and CLI discovery, not a second graph authority.
   A fresh review inventory may be borrowed within one capture; evaluate only scoped
   reviews and retain fresh byte guards. Controlled reads propagate cancellation,
   including cached lookups, instead of classifying it as invalid or missing input.
+- A recording may publish new open reviews beside its assessments (`AuditResults.reviews`):
+  each names a subject whose follow-up the recording records, rests only on non-concept pages
+  or RSS events that assessment read, and publishes in the same journal at its address or the
+  next vacant one for its title (`lk_vault::plan_review_publications`). The assessment's read
+  identity, and the scope its completed Work guard compares, stay what it read;
+  validation, the stored reviews and the currency key read each such review as a capture reads
+  it once published (`published_review_dependencies`), so the receipt is current against it.
 - Audit completion follows native merge receipts from the same workflow to a currently
   assessed survivor. Merge receipts join the page mutation journal and retain only
   the latest merging workflow. A correlation ID never authorizes a lease bypass.

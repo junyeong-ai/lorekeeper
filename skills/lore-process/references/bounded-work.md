@@ -314,9 +314,10 @@ The command procedure below applies when no prepared native request is supplied.
 A queue result cannot publish with unresolved work concerns. A source's explicit
 uncertainty can be a correctly attributed finding; an unresolved work concern is
 a question still preventing the requested interpretation. An audit with such
-concerns requires `follow-up` and a current durable open scoped review. New reviews or
-repairs change the input: replan and read changes before final assessment, rather
-than relabeling an old result. Preserve contrary evidence and resolution criteria.
+concerns requires `follow-up` and a current durable open scoped review. Reviews written
+beforehand and repairs change the input: replan and read changes before final assessment,
+rather than relabeling an old result. A review the result carries in `reviews` publishes
+with its assessment instead ([audit maintenance](../../lore-wiki/references/maintenance.md)). Preserve contrary evidence and resolution criteria.
 
 Native queue extraction and synthesis can also finalize from a complete current set of
 disjoint observations without a recorded reduction; standalone `work finish` still

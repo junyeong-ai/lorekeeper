@@ -273,7 +273,12 @@ else:
     assert all(item['body'] for item in request['contracts'])
     assert all('resources' in subject and 'work' not in subject for subject in request['subjects'])
     (root/'maintain-command').write_text(json.dumps([subject['context']['subject']['path'] for subject in request['subjects']],separators=(',',':')))
-    value={'results':[{'subject_ref':subject['subject_ref'],'status':'complete','disposition':'reviewed','reason':'Read the exact supplied subject and its scoped evidence.'} for subject in request['subjects']]}
+    def review(subject):
+        if not (root/'audit-review').exists():
+            return None
+        evidence=[index for index,resource in enumerate(subject['resources']) if resource['authority']=='subject']
+        return {'kind':'evidence-gap','title':'Unlinked note evidence gap','body':'No source supports the retry policy this subject states.','evidence':evidence,'distinct_from':[]}
+    value={'results':[{'subject_ref':subject['subject_ref'],'status':'complete','disposition':'follow-up' if review(subject) else 'reviewed','reason':'Read the exact supplied subject and its scoped evidence.','review':review(subject)} for subject in request['subjects']]}
 if '--output-last-message' in sys.argv:
     Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(value))
 if '--json-schema' in sys.argv:
@@ -731,6 +736,118 @@ fn knowledge_audit_progresses_before_unrelated_queue_backlog_and_reports_it_unfi
         .unwrap();
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     assert_eq!(status["reviewed_current"], 1);
+}
+
+#[test]
+fn a_follow_up_publishes_the_review_it_proposes_and_records_against_it() {
+    let fixture = Fixture::new("codex", 30, RECORD_AUDIT);
+    let subject = "wiki/documents/report.md";
+    let page = fixture.root().join("vault").join(subject);
+    std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+    std::fs::write(
+        &page,
+        "---\ntype: document\ntitle: Report\n---\nService X publication retries are advisory.\n",
+    )
+    .unwrap();
+    record_discovery(&fixture, subject);
+    let config = std::fs::read_to_string(&fixture.config).unwrap()
+        .replace("  default_profile: primary\n", "  default_profile: primary\n  work: {max_input_bytes: 262144, max_result_bytes: 65536, max_calls: 1}\n")
+        + "graph:\n  audit:\n    subjects: [document]\n";
+    std::fs::write(&fixture.config, config).unwrap();
+    std::fs::write(fixture.root().join("audit-review"), "").unwrap();
+    let (output, result) = fixture.run("knowledge");
+    assert_eq!(result["semantic_calls"], 1, "{result}");
+    assert_eq!(result["retained_progress"]["audit_reviews"], 1, "{result}");
+    assert_eq!(
+        result["audit"][0]["assessed_path"],
+        subject,
+        "{result}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let state: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            fixture
+                .root()
+                .join("vault/.lorekeeper/knowledge-audit.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let entry = &state["entries"][subject];
+    assert_eq!(entry["disposition"], "follow-up", "{state}");
+    let review = entry["reviews"][0].as_str().unwrap();
+    let raw = std::fs::read_to_string(fixture.root().join("vault").join(review)).unwrap();
+    let metadata = &lk_core::frontmatter::parse_page(&raw)
+        .unwrap()
+        .frontmatter
+        .fields["review"];
+    assert_eq!(metadata["status"], "open");
+    assert_eq!(metadata["subjects"], serde_json::json!([subject]));
+    assert!(
+        metadata["publication_digest"].is_null() && metadata["judged_input_digest"].is_null(),
+        "an audit's review is an ordinary review: {raw}"
+    );
+    assert!(
+        metadata["judged_citation_digest"].is_null(),
+        "a document has no citations it was judged against: {raw}"
+    );
+    // The follow-up stays current against the review it published.
+    let plan = fixture
+        .command()
+        .args(["wiki", "audit-plan", "--path", subject])
+        .output()
+        .unwrap();
+    let plan: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+    assert_eq!(plan["follow_up_current"], 1, "{plan}");
+}
+
+#[test]
+fn a_bounded_follow_up_publishes_its_review_with_the_assessment_it_records() {
+    let fixture = Fixture::new("codex", 30, RECORD_BOUNDED_AUDIT);
+    let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
+        "  default_profile: primary\n",
+        "  default_profile: primary\n  work: {max_input_bytes: 8192, max_result_bytes: 1024, max_calls: 64}\n",
+    ) + "graph:\n  audit:\n    batch_size: 1\n    subjects: [document]\n    max_input_bytes: 4096\n";
+    std::fs::write(&fixture.config, config).unwrap();
+    let subject = "wiki/documents/large.md";
+    let page = fixture.root().join("vault").join(subject);
+    std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+    std::fs::write(
+        &page,
+        "---\ntype: document\ntitle: Large\n---\n".to_owned()
+            + &"Evidence clause with Unicode 한🙂 remains source scoped.\n\n".repeat(180),
+    )
+    .unwrap();
+    record_discovery(&fixture, subject);
+    std::fs::write(fixture.root().join("audit-review"), "").unwrap();
+    let (output, result) = fixture.run("knowledge");
+    assert!(
+        output.status.success(),
+        "{result}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(result["retained_progress"]["audit_reviews"], 1, "{result}");
+    assert_eq!(result["audit"][0]["assessed_path"], subject, "{result}");
+    let state: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            fixture
+                .root()
+                .join("vault/.lorekeeper/knowledge-audit.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let entry = &state["entries"][subject];
+    assert_eq!(entry["disposition"], "follow-up", "{state}");
+    let review = entry["reviews"][0].as_str().unwrap();
+    assert!(fixture.root().join("vault").join(review).is_file());
+    let plan = fixture
+        .command()
+        .args(["wiki", "audit-plan", "--path", subject])
+        .output()
+        .unwrap();
+    let plan: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+    assert_eq!(plan["follow_up_current"], 1, "{plan}");
 }
 
 #[test]
@@ -1451,6 +1568,11 @@ def respond(value):
         value={'results':[{'subject_ref':'s0','status':'needs-action','disposition':None,'reason':'Required scoped evidence needs an explicit decision.'}]}
     if mode=='blank-reason':
         value={'results':[{'subject_ref':'s0','status':'complete','disposition':'reviewed','reason':' '}]}
+    for reply in value.get('results', []):
+        reply.setdefault('review', None)
+        if (root/'audit-review').exists() and reply['status']=='complete':
+            reply['disposition']='follow-up'
+            reply['review']={'kind':'evidence-gap','title':'Bounded evidence gap','body':'No source supports the scoped claim this subject states.','evidence':[item['resource'] for item in request.get('evidence',[])][:1] or [0],'distinct_from':[]}
     if '--output-last-message' in sys.argv:
         Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(value))
     if '--json-schema' in sys.argv:
@@ -1547,7 +1669,7 @@ fn reducing_audit_fixture(engine: &str, max_calls: usize, behavior: &str) -> Fix
         + &"\nEvidence clause with Unicode 한🙂 remains source scoped.\n".repeat(360);
     std::fs::write(path, body).unwrap();
     record_discovery(&fixture, "wiki/concepts/large.md");
-    pad_observations(&fixture, 550);
+    pad_observations(&fixture, 150);
     fixture
 }
 
@@ -1922,7 +2044,7 @@ fn native_audit_retains_over_cap_inherited_questions() {
     // whose text may change, so the bound leaves it room.
     let config = std::fs::read_to_string(&fixture.config)
         .unwrap()
-        .replace("max_input_bytes: 8192", "max_input_bytes: 8704")
+        .replace("max_input_bytes: 8192", "max_input_bytes: 9984")
         .replace("max_result_bytes: 1024", "max_result_bytes: 2048");
     std::fs::write(&fixture.config, config).unwrap();
     let (output, result) = fixture.run("knowledge");

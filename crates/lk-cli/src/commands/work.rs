@@ -37,6 +37,8 @@ pub(super) use publication::publication_scope_controlled;
 pub(in crate::commands) use resources::SourceChanged;
 pub(super) use resources::graph_citation_digest;
 #[cfg(unix)]
+pub(in crate::commands) use review::{PROPOSAL_FIELDS, ProposedReview, proposal_properties};
+#[cfg(unix)]
 pub(super) use selection::ScreeningDecision;
 pub(super) use selection::ScreeningRejection;
 pub(super) use selection::retired as retired_selection;
@@ -538,7 +540,7 @@ fn guard_prepared(
         }
     }
     if matches!(prepared.subject, Subject::Audit { .. }) {
-        prepared.validate_audit_result(&result)?;
+        prepared.validate_audit_result(root, &result)?;
     }
     work.plan_publication(mutation, root, &result)?;
     prepared.guard_pages(mutation);
@@ -2024,11 +2026,15 @@ fn load_discovery(path: &Path) -> miette::Result<Vec<lk_core::discovery::Discove
     Ok(value.queries)
 }
 
+/// Guards the completed Work an assessment of its subject records, when its subject has one, and
+/// says whether it does: the Work's sealed result must be this assessment with `reviews`, the
+/// reviews it publishes.
 pub(super) fn guard_audit_controlled(
     root: &Path,
     config: &lk_core::config::Config,
     config_revision: &str,
     assessment: &lk_graph::audit::AuditAssessment,
+    reviews: &[lk_vault::ReviewPublication],
     mutation: &mut lk_vault::MutationPlan,
     read: &lk_vault::ReadControl,
 ) -> miette::Result<bool> {
@@ -2042,15 +2048,20 @@ pub(super) fn guard_audit_controlled(
         prepared.guard_beyond_pages(mutation);
         return Ok(false);
     }
+    let result = lk_graph::audit::AuditResults {
+        assessments: vec![assessment.clone()],
+        reviews: reviews.to_vec(),
+    };
     guard_prepared(
         &root,
         work,
         prepared,
-        json!({"assessments":[assessment]}),
+        serde_json::to_value(result).into_diagnostic()?,
         mutation,
     )
 }
 
+/// Records the assessment a bounded Work staged, with the reviews its follow-up publishes.
 #[cfg(unix)]
 pub(super) fn record_audit_controlled(
     session: &lk_vault::MutationSession,
@@ -2058,7 +2069,7 @@ pub(super) fn record_audit_controlled(
     config_revision: &str,
     id: &str,
     read: &lk_vault::ReadControl,
-) -> miette::Result<Vec<String>> {
+) -> miette::Result<lk_graph::audit::AuditRecordResult> {
     let root = session.root();
     let (work, prepared) = load_unsettled(root, config, config_revision, id, read)?;
     let directory = Path::new(".lorekeeper/work").join(id);
@@ -2079,15 +2090,13 @@ pub(super) fn record_audit_controlled(
         &prepared.resources,
         &result,
     )?;
-    let assessment = prepared.validate_audit_result(&result)?;
+    prepared.validate_audit_result(root, &result)?;
     super::audit::record_controlled(
         session,
         config,
         config_revision,
-        lk_graph::audit::AuditResults {
-            assessments: vec![assessment],
-        },
-        |_, mutation| {
+        serde_json::from_value(result).into_diagnostic()?,
+        |_, _, mutation| {
             prepared.guard_pages(mutation);
             mutation.require(
                 final_path.clone(),
@@ -4630,7 +4639,10 @@ pub(super) fn finish_result(
         };
     let completed = completed.result().clone();
     let (outcome, refused_review) = match &prepared.subject {
-        Subject::Audit { .. } => (audit::assemble(&prepared, reply.clone())?, None),
+        Subject::Audit { .. } => (
+            audit::assemble(root, config, &prepared, reply.clone())?,
+            None,
+        ),
         Subject::Queue { task_id, .. } => generation::assemble_prepared(
             root,
             config,
@@ -5151,7 +5163,7 @@ fn is_finished_prepared(
                                     "staged result differs from the verified sealed result; retained for inspection"
                                 ));
                             }
-                            prepared.validate_audit_result(&result)?;
+                            prepared.validate_audit_result(root, &result)?;
                         }
                         Ok(true)
                     }
@@ -5268,7 +5280,7 @@ pub(super) fn restage_finished(
         ));
     }
     if matches!(prepared.subject, Subject::Audit { .. }) {
-        prepared.validate_audit_result(&result)?;
+        prepared.validate_audit_result(root, &result)?;
     }
     if existing.is_some() {
         return Ok(Restaged::Staged);
@@ -5938,7 +5950,7 @@ fn plan_finish_completion(
                     "final assessment must list all exact current scoped review dependencies"
                 ));
             }
-            json!({"assessments":typed.assessments})
+            serde_json::to_value(typed).into_diagnostic()?
         }
     };
     if serde_json::to_vec(&result).into_diagnostic()?.len() > work.plan.max_result_bytes {
@@ -6543,7 +6555,7 @@ mod tests {
         std::fs::write(
             &config_path,
             format!(
-                "vault:\n  root: {}\n  locale: en\nidentity: {{name: Tester, email: tester@example.com}}\nsources:\n  notes:\n    type: manual\n    params: {{inbox_dir: inbox}}\nexecution:\n  work: {{max_input_bytes: 8192, max_result_bytes: 2048}}\n",
+                "vault:\n  root: {}\n  locale: en\nidentity: {{name: Tester, email: tester@example.com}}\nsources:\n  notes:\n    type: manual\n    params: {{inbox_dir: inbox}}\nexecution:\n  work: {{max_input_bytes: 12288, max_result_bytes: 2048}}\n",
                 serde_json::to_string(root).unwrap()
             ),
         )
@@ -6649,8 +6661,8 @@ mod tests {
             )
             .unwrap();
             let changed = original.replace(
-                "max_input_bytes: 8192",
-                "max_calls: 9, max_parallel: 3, max_screening_batches: 1, max_input_bytes: 8192",
+                "max_input_bytes: 12288",
+                "max_calls: 9, max_parallel: 3, max_screening_batches: 1, max_input_bytes: 12288",
             );
             std::fs::write(&config_path, changed).unwrap();
             let (config, revision) =
@@ -6898,6 +6910,7 @@ mod tests {
                 &config,
                 &revision,
                 &assessment,
+                &[],
                 &mut plan,
                 &lk_vault::ReadControl::default(),
             )

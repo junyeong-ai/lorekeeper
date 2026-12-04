@@ -46,7 +46,7 @@ if '\nNative request:\n' in prompt:
     for subject in request['subjects']:
         target=subject['context']['subject']['path']
         record({'role':'audit','target':target})
-        output['results'].append({'subject_ref':subject['subject_ref'],'status':'complete','disposition':'reviewed','reason':'Read the supplied independent authored subject and its complete guarded resources.'})
+        output['results'].append({'subject_ref':subject['subject_ref'],'status':'complete','disposition':'reviewed','reason':'Read the supplied independent authored subject and its complete guarded resources.','review':None})
     if engine=='codex':
         Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(output))
     else:

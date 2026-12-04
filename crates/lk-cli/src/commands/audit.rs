@@ -84,9 +84,10 @@ pub(super) fn record(
     results: lk_graph::audit::AuditResults,
     guard: impl FnMut(
         &lk_graph::audit::AuditAssessment,
+        &[lk_vault::ReviewPublication],
         &mut lk_vault::MutationPlan,
     ) -> miette::Result<()>,
-) -> miette::Result<Vec<String>> {
+) -> miette::Result<lk_graph::audit::AuditRecordResult> {
     record_controlled(
         session,
         config,
@@ -108,10 +109,11 @@ pub(super) fn record_controlled(
     results: lk_graph::audit::AuditResults,
     mut guard: impl FnMut(
         &lk_graph::audit::AuditAssessment,
+        &[lk_vault::ReviewPublication],
         &mut lk_vault::MutationPlan,
     ) -> miette::Result<()>,
     read: &lk_vault::ReadControl,
-) -> miette::Result<Vec<String>> {
+) -> miette::Result<lk_graph::audit::AuditRecordResult> {
     read.check().map_err(super::typed_error)?;
     let root = session.root();
     let pages = lk_graph::scan::scan_vault_controlled(root, config.graph.scope.follow_links, read)
@@ -155,13 +157,13 @@ pub(super) fn record_controlled(
         &pages,
         results,
         config.graph.audit.max_input_bytes,
-        |assessment, mutation| {
+        |assessment, reviews, mutation| {
             if let Some(readiness) = readiness.take() {
                 let guarded = readiness.guard(root, mutation);
                 read.check().map_err(lk_graph::GraphError::from)?;
                 guarded.map_err(|error| carried.carry(error))?;
             }
-            guard(assessment, mutation).map_err(|error| carried.carry(error))?;
+            guard(assessment, reviews, mutation).map_err(|error| carried.carry(error))?;
             super::work::preparation::plan_retire(
                 root,
                 &super::work::preparation::Key::AuditAssessment {
@@ -177,6 +179,7 @@ pub(super) fn record_controlled(
                 config,
                 config_revision,
                 assessment,
+                reviews,
                 mutation,
                 read,
             )

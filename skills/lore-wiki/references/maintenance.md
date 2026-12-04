@@ -263,6 +263,14 @@ evidence alone does not make a page the assessed subject. Keep its evidence, res
 contrary observations concrete. Open is a valid judgment; unreadable evidence or a
 failed step must be reported, never recorded as a successful read.
 
+A follow-up whose finding no open review records can publish that review with it:
+add `"reviews": [{"path": "wiki/explorations/NAME.md", "content": "COMPLETE PAGE"}]`,
+a new exploration naming the subject in `review.subjects`, citing only non-concept pages
+this assessment read (the subject document, its citations or related pages) and linking
+no concept. It publishes in the recording's journal, at `path` or the next vacant address
+for its title, so the subject's inputs do not change before the assessment records; the
+output lists its address under `reviews`.
+
 Receipts in `.lorekeeper/knowledge-audit.json` track the latest completed inputs and
 pending order, not truth or confidence. What the audit owns reopens work: a changed
 subject, evidence, scoped reviews and their evidence, the pages the subject links (and
@@ -304,6 +312,13 @@ and resolution conditions; unchanged current findings may remain follow-up. Miss
 support calls for recovery, an evidence-gap review or `needs-action`, never invented
 support, falsehood claims or automatic retirement. Unreadable evidence and failed
 steps cannot complete an assessment.
+
+A `follow-up` whose material conflict or evidence gap no open review naming this subject
+records proposes that review in `review`; Rust publishes it and records the follow-up
+against it, so never write it with a tool. `body` is its Markdown judgment, linking no
+concept; `evidence` lists the resource indices it rests on, never a concept or review;
+`distinct_from` states how it differs from each open review of its kind naming this
+subject. Otherwise `review` is null.
 
 Targeted evidence reads and supported repairs remain available; read the repair procedure.
 Input-changing repairs require fresh guarded reads. Source collection, restarting paid

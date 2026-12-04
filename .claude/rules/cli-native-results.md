@@ -58,11 +58,11 @@ paths:
   (`execution/observation.rs`); bounded single-section finalization uses
   `execution/finalization.rs`. Rust selects applicable shared generation rules through
   typed task/target kinds. Extraction/synthesis use tool-enabled final-schema responses;
-  bounded audits return structured judgments with supported review/repair tools. Native Rust assembles
+  bounded audits return structured judgments with supported repair tools. Native Rust assembles
   TaskResult/SynthesisResult/assessment metadata from the exact prepared scope, reserves envelope
   bytes and owns finish/staging. Models return semantic values, needs-action,
-  extraction-only needs-discovery with explicit DiscoveryQuery values, or synthesis-only
-  needs-review with one review proposal.
+  extraction-only needs-discovery with explicit DiscoveryQuery values, synthesis-only
+  needs-review with one review proposal, or an audit follow-up with the review it proposes.
 - Section instructions follow the typed input form: whole-input requests read retained
   resources directly; bounded finalizers compose completed observations and their evidence
   mapping. Neither representation may claim the other is supplied. Both retain complete
@@ -117,6 +117,18 @@ paths:
   `rejections.json`). Reasons obey compact UTF-8 JSON string bytes, including
   quotes/escapes, not character count. Cleanup errors and failed fresh scope validation
   stay fatal.
+- A native audit's `follow-up` whose material conflict or evidence gap no open review of its
+  subject records carries that review's proposal (`review`: the synthesis proposal's fields
+  without a carried synthesis). Rust admits it as below (`review::admit_audit`), with the
+  subject's read resources as evidence (the subject document, citations, RSS events and
+  non-concept related pages, never a review), and carries it in the result's
+  `AuditResults.reviews`: the recording publishes it in its own journal (crates/lk-graph/AGENTS.md),
+  on the bounded route from the sealed result, so a review never lands without the judgment it
+  completes. It is an ordinary review; only a concept's records `judged_citation_digest`. A
+  proposal repeating an open scoped review leaves the judgment to that review; any other refusal,
+  a repeat of a closed review or a result it would take past `max_result_bytes` included, holds
+  the subject as an action naming the proposed review and the refusal, since no review records
+  that finding. Runs count published reviews in `retained_progress.audit_reviews`.
 - A native synthesis finalizer may return `needs-review` with one review proposal
   (`work/review.rs`): its kind (`conflict`, `evidence-gap`), title, Markdown judgment and
   the inspected source pages it rests on, by roster index. It takes the coordinator's part
@@ -124,7 +136,7 @@ paths:
   yet it never writes the vault: Rust maps the indices to the Work's read source pages and
   their current revisions, refuses concept evidence and concept links in the body, and
   publishes an open review naming the concept in `subjects` through
-  `lk_vault::plan_curation`, journaled with the Work's read guards. Admission plans that
+  `lk_vault::plan_review_publications`, journaled with the Work's read guards. Admission plans that
   curation, judges concept links through the filesystem and bounds the file stem in bytes;
   a refusal, including a curation the vault refuses, never holds the synthesis, while I/O
   stays a fault: every `needs-review` reply carries `synthesis`, the complete synthesis value

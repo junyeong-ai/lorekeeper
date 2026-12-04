@@ -111,6 +111,12 @@ canonical; SQLite navigation is derived.
   and an explicit empty tags list clears tags. Tags describe the concept, not all its sources.
   Retired concepts keep addresses and evidence; normal discovery excludes them. Curation
   never owns synthesis/related/source sections or completion markers.
+- New reviews publish through `plan_review_publications`: one curation plan for a batch, each
+  at its chosen address or the next vacant one for its title in the same directory
+  (`review_address`, never onto the file of another of the batch), reported by the address
+  that owns it; its cited evidence is pinned as it reads at planning, and it links no concept,
+  which would make it that concept's citation. `evaluate_review_publication` reports such a
+  page before it exists, so a caller judges it exactly as a capture reads it once published.
 - Reviews are authored explorations: effective state is invalid on errors, needs
   reassessment on changed evidence, otherwise authored status. Open isn't invalid.
   Evidence pins the current assessment, not a union of all historical revisions.

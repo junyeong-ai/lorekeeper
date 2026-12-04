@@ -142,7 +142,10 @@ pub(super) fn request(
     Ok(request)
 }
 
+/// The bounded finalizer's judgment of its subject, carrying the review its follow-up publishes.
 pub(super) fn assemble(
+    root: &std::path::Path,
+    config: &lk_core::config::Config,
     prepared: &Prepared,
     reply: Value,
 ) -> miette::Result<super::generation::Outcome> {
@@ -155,24 +158,88 @@ pub(super) fn assemble(
             ));
         }
     };
-    match judgment {
-        Judgment::NeedsAction(reason) => Ok(super::generation::Outcome::NeedsAction(reason)),
+    Ok(match judgment {
+        Judgment::NeedsAction(reason) => super::generation::Outcome::NeedsAction(reason),
         Judgment::Complete {
             disposition,
             reason,
-        } => {
-            let mut assessment = assessment(prepared)?;
-            assessment.disposition = disposition;
-            assessment.reason = reason;
-            let result = json!({"assessments":[assessment]});
-            match prepared.validate_audit_result(&result) {
-                Ok(_) => Ok(super::generation::Outcome::Complete(result)),
-                Err(error) => match crate::commands::audit::assessment_blocker(&error) {
-                    Some(reason) => Ok(super::generation::Outcome::NeedsAction(reason)),
-                    None => Err(error),
-                },
+            review,
+        } => match judge(root, config, prepared, disposition, reason, review)? {
+            Judged::Assessed(assessment, review) => super::generation::Outcome::Complete(
+                serde_json::to_value(lk_graph::audit::AuditResults {
+                    assessments: vec![assessment],
+                    reviews: review.into_iter().collect(),
+                })
+                .into_diagnostic()?,
+            ),
+            Judged::NeedsAction(reason) => super::generation::Outcome::NeedsAction(reason),
+        },
+    })
+}
+
+/// A completed judgment of an audit subject: its assessment with the review its follow-up
+/// publishes, or the action that holds the subject.
+pub(in crate::commands) enum Judged {
+    Assessed(
+        lk_graph::audit::AuditAssessment,
+        Option<lk_vault::ReviewPublication>,
+    ),
+    NeedsAction(String),
+}
+
+/// Judge `prepared`'s subject complete, with the review a follow-up proposes once Rust admits it
+/// and the result carrying it fits `max_result_bytes`. A proposal repeating an open scoped review
+/// leaves the judgment to that review. Any other refused proposal holds the subject as an action
+/// naming the proposed review and the refusal: its finding is recorded nowhere else, so no
+/// follow-up records against another open review in its place.
+fn judge(
+    root: &std::path::Path,
+    config: &lk_core::config::Config,
+    prepared: &Prepared,
+    disposition: lk_graph::audit::AuditDisposition,
+    reason: String,
+    review: Option<super::ProposedReview>,
+) -> miette::Result<Judged> {
+    let assessment = lk_graph::audit::AuditAssessment {
+        disposition,
+        reason,
+        ..assessment(prepared)?
+    };
+    let mut result = lk_graph::audit::AuditResults::from(vec![assessment]);
+    if let Some(proposal) = review {
+        let refusal = match super::review::admit_audit(root, config, prepared, &proposal)? {
+            Ok(admitted) => {
+                result.reviews.push(admitted.into_publication());
+                let bytes = serde_json::to_vec(&result).into_diagnostic()?.len();
+                let limit = super::limits(config)?.max_result_bytes;
+                (bytes > limit).then(|| {
+                    result.reviews.clear();
+                    format!(
+                        "the result carrying it takes {bytes} bytes, above max_result_bytes {limit}"
+                    )
+                })
             }
+            Err(super::review::Refusal::Repeats(_)) => None,
+            Err(refusal) => Some(refusal.to_string()),
+        };
+        if let Some(refusal) = refusal {
+            return Ok(Judged::NeedsAction(format!(
+                "{}; its proposed {} review \"{}\" was refused: {refusal}",
+                result.assessments[0].reason,
+                serde_json::to_value(proposal.kind)
+                    .into_diagnostic()?
+                    .as_str()
+                    .unwrap_or_default(),
+                proposal.title.trim(),
+            )));
         }
+    }
+    match prepared.validate_audit_result(root, &serde_json::to_value(&result).into_diagnostic()?) {
+        Ok(assessment) => Ok(Judged::Assessed(assessment, result.reviews.pop())),
+        Err(error) => match crate::commands::audit::assessment_blocker(&error) {
+            Some(reason) => Ok(Judged::NeedsAction(reason)),
+            None => Err(error),
+        },
     }
 }
 
@@ -261,18 +328,16 @@ impl WholeSubject {
         self.prepared.guard_pages(mutation);
     }
 
-    pub fn assessment(
+    /// This subject's completed judgment, as `judge` assembles it.
+    pub fn judge(
         &self,
+        root: &std::path::Path,
+        config: &lk_core::config::Config,
         disposition: lk_graph::audit::AuditDisposition,
         reason: String,
-    ) -> miette::Result<lk_graph::audit::AuditAssessment> {
-        let assessment = lk_graph::audit::AuditAssessment {
-            disposition,
-            reason,
-            ..assessment(&self.prepared)?
-        };
-        self.prepared
-            .validate_audit_result(&json!({"assessments":[assessment]}))
+        review: Option<super::ProposedReview>,
+    ) -> miette::Result<Judged> {
+        judge(root, config, &self.prepared, disposition, reason, review)
     }
 
     pub fn plan_hold(

@@ -710,10 +710,283 @@ pub fn plan_curation(
     ))
 }
 
+/// A new knowledge review: its complete page and the explorations address its author chose.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReviewPublication {
+    pub path: String,
+    pub content: String,
+}
+
+/// Review file stems stay well inside common filename byte limits, whatever the title's script.
+const MAX_REVIEW_STEM_BYTES: usize = 120;
+
+/// The first vacant address in `directory` for a review titled `title`: the title's slug (its
+/// kind's name when the title has none), suffixed while taken, within a filename byte bound.
+/// `reserved` refuses addresses the caller holds for something else, such as an earlier review
+/// of the same batch. `None` when every candidate is taken.
+pub fn review_address(
+    root: &Path,
+    directory: &Path,
+    title: &str,
+    kind: Option<crate::ReviewKind>,
+    reserved: impl Fn(&str) -> bool,
+) -> Result<Option<String>, VaultError> {
+    let mut stem = slugify(title).unwrap_or_else(|| {
+        match kind {
+            Some(crate::ReviewKind::Conflict) => "conflict-review",
+            Some(crate::ReviewKind::EvidenceGap) => "evidence-gap-review",
+            None => "review",
+        }
+        .into()
+    });
+    let bound = MAX_REVIEW_STEM_BYTES - "-64".len();
+    if stem.len() > bound {
+        let mut end = bound;
+        while !stem.is_char_boundary(end) {
+            end -= 1;
+        }
+        stem.truncate(end);
+        stem = stem.trim_end_matches('-').to_owned();
+    }
+    for attempt in 1..=64 {
+        let name = if attempt == 1 {
+            format!("{stem}.md")
+        } else {
+            format!("{stem}-{attempt}.md")
+        };
+        let path = directory.join(name);
+        let address = lk_core::vault_path::address(&path);
+        if reserved(&address) {
+            continue;
+        }
+        match std::fs::symlink_metadata(root.join(&path)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Some(address));
+            }
+            Err(error) => return Err(error.into()),
+            Ok(_) => {}
+        }
+    }
+    Ok(None)
+}
+
+/// Plan publishing `reviews` together: each at its address, or at the first vacant address for
+/// its title in the same directory when another page, or an earlier review of `reviews`, took
+/// that address since its author chose it. A new review links no concept: the link would make it
+/// that concept's citation, changing what the concept's synthesis and audit read the moment it
+/// publishes. Each evidence page a review cites is pinned at the bytes it holds now, and
+/// `plan_curation` checks every citation against them as it checks a curator's. Returns the plan
+/// and each review's address, as the page it publishes is owned.
+pub fn plan_review_publications(
+    root: &Path,
+    dirs: &VaultDirs,
+    reviews: &[ReviewPublication],
+) -> Result<(MutationPlan, Vec<String>), VaultError> {
+    let explorations = lk_core::vault_path::explorations_dir(dirs);
+    let concepts = lk_core::vault_path::concepts_dir(dirs);
+    let mut published: Vec<PathBuf> = Vec::new();
+    let mut owners: Vec<String> = Vec::new();
+    let mut evidence = BTreeMap::new();
+    for review in reviews {
+        let page = crate::parse_page(&review.content).map_err(invalid)?;
+        let metadata: KnowledgeReview = serde_json::from_value(
+            page.frontmatter
+                .get("review")
+                .cloned()
+                .ok_or_else(|| invalid("a review publication requires review metadata"))?,
+        )
+        .map_err(|error| invalid(error.to_string()))?;
+        // An address is taken by a page at it or by an earlier review whose page folds onto the
+        // same file.
+        let reserved = |candidate: &str| match resolve_page_owner(root, Path::new(candidate)) {
+            Ok(owner) => {
+                let owner = lk_core::vault_path::address(&owner);
+                owners
+                    .iter()
+                    .any(|taken| lk_core::fs::names_fold_together(taken, &owner))
+            }
+            Err(_) => true,
+        };
+        let preferred = address(&review.path, Some(&explorations))?;
+        let vacant = !reserved(&review.path)
+            && match std::fs::symlink_metadata(root.join(&preferred)) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+                Err(error) => return Err(error.into()),
+                Ok(_) => false,
+            };
+        let path = if vacant {
+            preferred
+        } else {
+            let title = page
+                .frontmatter
+                .get("title")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let directory = preferred.parent().unwrap_or(&explorations);
+            review_address(root, directory, title, metadata.kind, reserved)?
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "every review address for this title is taken: {}",
+                        review.path
+                    ))
+                })?
+        };
+        for destination in lk_core::link::extract_dests(&page.body) {
+            if let Some(linked) = lk_core::link::resolve_dest(&path, &destination)
+                && reaches(root, &linked, &concepts)?
+            {
+                return Err(invalid(format!(
+                    "a new review cannot link a concept: the link would make the review that concept's citation: {}",
+                    review.path
+                )));
+            }
+        }
+        owners.push(lk_core::vault_path::address(&resolve_page_owner(
+            root, &path,
+        )?));
+        published.push(path);
+        for citation in &metadata.evidence {
+            let path = address(&citation.path, None)?;
+            match std::fs::read_to_string(crate::page_path(root, &path)?) {
+                Ok(raw) => {
+                    evidence
+                        .entry(citation.path.clone())
+                        .or_insert_with(|| file_revision(&raw));
+                }
+                // What a missing evidence page needs is `plan_curation`'s to judge.
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+    }
+    let (plan, _) = plan_curation(
+        root,
+        dirs,
+        &[],
+        CurationPlan {
+            evidence: evidence
+                .into_iter()
+                .map(|(path, revision)| PageRevision { path, revision })
+                .collect(),
+            concepts: Vec::new(),
+            reviews: reviews
+                .iter()
+                .zip(&published)
+                .map(|(review, path)| ReviewCuration {
+                    path: lk_core::vault_path::address(path),
+                    revision: None,
+                    content: review.content.clone(),
+                })
+                .collect(),
+            pages: Vec::new(),
+        },
+    )?;
+    Ok((plan, owners))
+}
+
+/// Whether a link destination names the concepts collection, by its address or through the
+/// filesystem, so neither a symlinked concept address nor a case or symlink alias of the
+/// collection passes for another directory. A destination that cannot resolve is judged by its
+/// address alone.
+fn reaches(root: &Path, linked: &Path, concepts: &Path) -> Result<bool, VaultError> {
+    if linked.starts_with(concepts) {
+        return Ok(true);
+    }
+    let collection = match std::fs::canonicalize(root.join(concepts)) {
+        Ok(collection) => collection,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let mut probe = root.join(linked);
+    loop {
+        match std::fs::canonicalize(&probe) {
+            Ok(resolved) => return Ok(resolved.starts_with(&collection)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if !probe.pop() || !probe.starts_with(root) {
+                    return Ok(false);
+                }
+            }
+            Err(_) => return Ok(false),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn new_reviews_take_distinct_vacant_addresses_and_link_no_concept() {
+        let root = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            crate::VaultWriter::new(root.path())
+                .write_page_sync(Path::new(path), text)
+                .unwrap();
+        };
+        let source = "---\ntype: document\n---\nService X retries are advisory.\n";
+        write("wiki/documents/source.md", source);
+        write(
+            "wiki/documents/subject.md",
+            "---\ntype: document\n---\nSubject.\n",
+        );
+        write(
+            "wiki/concepts/topic.md",
+            "---\ntype: concept\ntitle: Topic\n---\nTopic.\n",
+        );
+        let review = |body: &str| ReviewPublication {
+            path: "wiki/explorations/gap.md".into(),
+            content: format!(
+                "---\ntype: exploration\ntitle: Gap\nreview: {}\n---\n{body}\n",
+                json!({"status":"open","kind":"evidence-gap","subjects":["wiki/documents/subject.md"],
+                    "evidence":[{"path":"wiki/documents/source.md",
+                        "revision":source_revision(&crate::parse_page(source).unwrap())}],
+                    "resolution":null})
+            ),
+        };
+        let dirs = VaultDirs::default();
+        let (_, addresses) = plan_review_publications(
+            root.path(),
+            &dirs,
+            &[review("No source states it."), review("Nor here.")],
+        )
+        .unwrap();
+        assert_eq!(
+            addresses,
+            ["wiki/explorations/gap.md", "wiki/explorations/gap-2.md"]
+        );
+        assert!(
+            plan_review_publications(
+                root.path(),
+                &dirs,
+                &[review("See [topic](../concepts/topic.md).")]
+            )
+            .is_err(),
+            "the link would make the review the concept's citation"
+        );
+    }
+
+    #[test]
+    fn a_long_title_in_any_script_keeps_the_review_filename_within_its_byte_bound() {
+        let root = tempfile::tempdir().unwrap();
+        let path = review_address(
+            root.path(),
+            &lk_core::vault_path::explorations_dir(&VaultDirs::default()),
+            &"검토".repeat(100),
+            Some(crate::ReviewKind::Conflict),
+            |_| false,
+        )
+        .unwrap()
+        .unwrap();
+        let name = Path::new(&path).file_name().unwrap().to_str().unwrap();
+        assert!(
+            name.len() + "-64".len() <= MAX_REVIEW_STEM_BYTES + ".md".len(),
+            "{name}"
+        );
+        assert!(name.ends_with(".md") && !name.contains("-.md"));
+    }
 
     #[test]
     fn curation_titles_preserve_bare_cr_before_adjacent_headings() {

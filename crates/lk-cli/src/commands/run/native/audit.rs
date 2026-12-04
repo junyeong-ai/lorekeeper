@@ -1,6 +1,6 @@
 use super::*;
 use crate::commands::drift::is_input_drift;
-use crate::commands::work::audit::WholeSubject;
+use crate::commands::work::audit::{Judged, WholeSubject};
 
 impl Runner<'_> {
     /// The current subject of each of `originals`, or none for one a writer removed from the
@@ -167,7 +167,8 @@ impl Runner<'_> {
         );
         drop(session);
         match recorded {
-            Ok(_) => {
+            Ok(recorded) => {
+                self.record_audit_reviews(recorded.reviews);
                 self.record(name, StageState::Completed, None);
                 WorkStep::Staged
             }
@@ -181,6 +182,14 @@ impl Runner<'_> {
                     WorkStep::Failed
                 }
             },
+        }
+    }
+
+    /// Counts the reviews follow-ups published with their assessments.
+    fn record_audit_reviews(&mut self, reviews: Vec<String>) {
+        self.result.work_telemetry.retained_progress.audit_reviews += reviews.len();
+        for review in reviews {
+            self.record("audit review", StageState::Completed, Some(review));
         }
     }
 
@@ -742,26 +751,25 @@ impl Runner<'_> {
                         continue;
                     }
                 };
-                let assessment = match judgment {
+                let judged = match judgment {
                     Judgment::Complete {
                         disposition,
                         reason,
-                    } => match fresh.assessment(disposition, reason) {
-                        Ok(assessment) => Ok(assessment),
-                        Err(error) => match crate::commands::audit::assessment_blocker(&error) {
-                            Some(reason) => Err(reason),
-                            None => {
-                                self.record_work_step(metrics);
-                                self.failure("audit assembly", error);
-                                return;
-                            }
-                        },
+                        review,
+                    } => match fresh.judge(&self.root, &self.config, disposition, reason, review) {
+                        Ok(Judged::Assessed(assessment, review)) => Ok((assessment, review)),
+                        Ok(Judged::NeedsAction(reason)) => Err(reason),
+                        Err(error) => {
+                            self.record_work_step(metrics);
+                            self.failure("audit assembly", error);
+                            return;
+                        }
                     },
                     Judgment::NeedsAction(reason) => Err(reason),
                 };
-                match assessment {
-                    Ok(assessment) => {
-                        completed.push((assessment, fresh, indices));
+                match judged {
+                    Ok((assessment, review)) => {
+                        completed.push((assessment, fresh, indices, review));
                     }
                     Err(reason) => {
                         if let Err(error) = action_readiness.require_ready(&candidate) {
@@ -841,7 +849,11 @@ impl Runner<'_> {
                 let results = lk_graph::audit::AuditResults {
                     assessments: completed
                         .iter()
-                        .map(|(assessment, _, _)| assessment.clone())
+                        .map(|(assessment, _, _, _)| assessment.clone())
+                        .collect(),
+                    reviews: completed
+                        .iter_mut()
+                        .filter_map(|(_, _, _, review)| review.take())
                         .collect(),
                 };
                 let recorded = crate::commands::audit::record_controlled(
@@ -849,10 +861,10 @@ impl Runner<'_> {
                     &self.config,
                     &self.config_revision,
                     results,
-                    |assessment, mutation| {
+                    |assessment, _, mutation| {
                         completed
                             .iter()
-                            .find(|(result, _, _)| result.path == assessment.path)
+                            .find(|(result, _, _, _)| result.path == assessment.path)
                             .expect("assembled assessment belongs to captured input")
                             .1
                             .guard(mutation);
@@ -860,12 +872,15 @@ impl Runner<'_> {
                     },
                     self.supervisor.read_control(),
                 );
-                if let Err(error) = recorded {
-                    self.record_work_step(metrics);
-                    self.failure("whole audit publication", error);
-                    return;
+                match recorded {
+                    Ok(recorded) => self.record_audit_reviews(recorded.reviews),
+                    Err(error) => {
+                        self.record_work_step(metrics);
+                        self.failure("whole audit publication", error);
+                        return;
+                    }
                 }
-                for (_, _, indices) in completed {
+                for (_, _, indices, _) in completed {
                     for index in indices {
                         self.audit_batch
                             .get_or_insert_with(Vec::new)

@@ -142,6 +142,11 @@ pub(super) struct Prepared {
     /// assessment by address and title only. They are outside the Work's context, so they
     /// enter no inspection or Work identity.
     pub(super) audit_context_cards: Vec<lk_graph::audit::AuditContextCard>,
+    /// An audit subject's citations, which map an RSS event the audit read to the citation
+    /// selecting it.
+    pub(super) audit_citations: Vec<lk_core::concept::Citation>,
+    /// The vault layout an audit result's reviews are read under.
+    dirs: lk_core::config::VaultDirs,
     /// Whether an audit subject's current input is assessed (`AuditReason::Current`).
     pub(super) is_assessed: bool,
     pub(super) selected_owners: Option<BTreeSet<String>>,
@@ -331,8 +336,12 @@ impl Prepared {
         Ok(read)
     }
 
+    /// The one assessment `result` holds for this subject, checked against the scoped reviews this
+    /// capture read and the reviews `result` publishes with it, each read as it will be once
+    /// published.
     pub fn validate_audit_result(
         &self,
+        root: &Path,
         result: &Value,
     ) -> miette::Result<lk_graph::audit::AuditAssessment> {
         let Subject::Audit {
@@ -367,11 +376,25 @@ impl Prepared {
                 "final assessment must list all exact current scoped review dependencies"
             ));
         }
-        let reviews = self
+        let mut reviews = self
             .audit_reviews
-            .as_deref()
+            .clone()
             .ok_or_else(|| miette::miette!("audit capture has no scoped review inventory"))?;
-        lk_graph::audit::validate_assessment_reviews(reviews, assessment)
+        let published = lk_graph::audit::published_review_dependencies(
+            root,
+            &self.dirs,
+            assessment,
+            &results.reviews,
+            &self.read,
+        )
+        .map_err(crate::commands::typed_error)?;
+        if published.len() != results.reviews.len() {
+            return Err(miette::miette!(
+                "a review the audit result publishes names no subject it assesses"
+            ));
+        }
+        reviews.extend(published.into_iter().map(|(_, dependency)| dependency));
+        lk_graph::audit::validate_assessment_reviews(&reviews, assessment)
             .map_err(lk_graph::GraphError::from)
             .map_err(miette::Report::msg)?;
         Ok(results.assessments.remove(0))
@@ -745,6 +768,8 @@ impl<'a> Capture<'a> {
             snapshot: None,
             audit_reviews: None,
             audit_context_cards: Vec::new(),
+            audit_citations: Vec::new(),
+            dirs: config.vault.dirs.clone(),
             is_assessed: false,
             selected_owners: None,
             roster: None,
@@ -1586,6 +1611,7 @@ fn capture_audit_scope_controlled(
     let mut prepared = captured.finish(subject, context, config);
     prepared.audit_reviews = Some(candidate.reviews.clone());
     prepared.audit_context_cards = candidate.context_cards.clone();
+    prepared.audit_citations = candidate.evidence.clone();
     prepared.is_assessed = candidate.reason == lk_graph::audit::AuditReason::Current;
     Ok(prepared)
 }
@@ -2157,6 +2183,8 @@ mod tests {
             roster: None,
             graph_citations: None,
             audit_context_cards: Vec::new(),
+            audit_citations: Vec::new(),
+            dirs: Default::default(),
             is_assessed: false,
             audit_reviews: Some(vec![lk_graph::audit::AuditReviewDependency {
                 path: review.into(),
@@ -2172,7 +2200,10 @@ mod tests {
             "path":path, "file_revision":"file", "input_revision":"input",
             "disposition":"reviewed", "reason":"Captured scoped assessment.", "reviews":[]
         }]});
-        let error = prepared.validate_audit_result(&result).err().unwrap();
+        let error = prepared
+            .validate_audit_result(Path::new(""), &result)
+            .err()
+            .unwrap();
         assert!(error.downcast_ref::<lk_graph::GraphError>().is_none());
         assert!(
             error
@@ -2180,7 +2211,10 @@ mod tests {
                 .contains("must list all exact current scoped review dependencies")
         );
         result["assessments"][0]["reviews"] = json!([review]);
-        let error = prepared.validate_audit_result(&result).err().unwrap();
+        let error = prepared
+            .validate_audit_result(Path::new(""), &result)
+            .err()
+            .unwrap();
         assert!(matches!(
             error.downcast_ref::<lk_graph::GraphError>(),
             Some(lk_graph::GraphError::AuditAssessment(

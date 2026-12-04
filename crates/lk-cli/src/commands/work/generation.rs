@@ -69,16 +69,21 @@ pub(in crate::commands) fn schema() -> Value {
         synthesis.clone(),
         {"type":"object","additionalProperties":false,"properties":{"queries":{"type":"array","minItems":1,"maxItems":16,"items":{
             "type":"object","additionalProperties":false,"properties":{"query":{"type":"string","minLength":1},"phrase":{"type":"boolean"},"spacing":{"type":"boolean"}},"required":["query","phrase","spacing"]}}},"required":["queries"]},
-        {"type":"object","additionalProperties":false,"properties":{"kind":{"type":"string","enum":["conflict","evidence-gap"]},
-            "title":{"type":"string","minLength":1},"body":{"type":"string","minLength":1},
-            "evidence":{"type":"array","minItems":1,"items":{"type":"integer","minimum":0}},
-            "distinct_from":{"type":"array","items":{"type":"object","additionalProperties":false,
-                "properties":{"review":{"type":"string"},"difference":{"type":"string","minLength":1}},"required":["review","difference"]}},
-            "synthesis":synthesis},"required":["kind","title","body","evidence","distinct_from","synthesis"]}]});
+        review_proposal(synthesis)]});
     json!({"type":"object","additionalProperties":false,"properties":{"results":{"type":"array","items":{
         "type":"object","additionalProperties":false,"properties":{
             "status":{"type":"string","enum":["complete","needs-action","needs-discovery","needs-review"]},"value":value,"reason":{"type":["string","null"]}},
         "required":["status","value","reason"]}}},"required":["results"]})
+}
+
+/// A synthesis's review proposal: the review's fields beside the synthesis published if Rust
+/// refuses it.
+fn review_proposal(synthesis: Value) -> Value {
+    let mut properties = super::review::proposal_properties();
+    properties.insert("synthesis".into(), synthesis);
+    let mut required = super::review::PROPOSAL_FIELDS.to_vec();
+    required.push("synthesis");
+    json!({"type":"object","additionalProperties":false,"properties":properties,"required":required})
 }
 
 pub(in crate::commands) fn replies(value: Value, count: usize) -> miette::Result<Vec<Value>> {
@@ -142,7 +147,7 @@ pub(super) fn assemble(
         ("needs-review", Some(value), Some(reason))
             if task.kind == TaskKind::SynthesizeConcept && !reason.trim().is_empty() =>
         {
-            let proposal: super::review::ReviewProposal = match serde_json::from_value(value) {
+            let proposal = match super::review::ReviewProposal::from_value(value) {
                 Ok(proposal) => proposal,
                 Err(error) => return invalid_reply(error),
             };
@@ -336,7 +341,7 @@ pub(super) fn assemble_prepared(
     // admissible proposal waits for a later run.
     Ok(match outcome {
         Outcome::NeedsReview(proposal, reason, synthesis) => {
-            match super::review::admit(root, config, task, prepared, proposal)? {
+            match super::review::admit(root, config, task, prepared, &proposal.review)? {
                 Ok(_) if review == ReviewAllowance::Spent => (
                     Outcome::ReviewDeferred(format!(
                         "{reason} (this target already published a review in this run; the proposal waits for a later run)"

@@ -83,10 +83,23 @@ pub struct AuditAssessment {
     pub reviews: Vec<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AuditResults {
     pub assessments: Vec<AuditAssessment>,
+    /// New open reviews the follow-ups among `assessments` record against: each names a subject
+    /// whose follow-up this recording records, and publishes in its journal.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reviews: Vec<lk_vault::ReviewPublication>,
+}
+
+impl From<Vec<AuditAssessment>> for AuditResults {
+    fn from(assessments: Vec<AuditAssessment>) -> Self {
+        Self {
+            assessments,
+            reviews: Vec::new(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -749,6 +762,9 @@ pub struct AuditCandidate {
     /// What decides when the subject is due again: the owned inputs and the owner each
     /// direct link resolves to, without context page revisions or discovery state.
     pub currency_revision: String,
+    /// What `currency_revision` binds beside the scoped reviews, citations and discovery queries.
+    #[serde(skip)]
+    currency: CurrencyBasis,
     pub knowledge_status: KnowledgeStatus,
     pub evidence: Vec<Citation>,
     /// Context pages: direct links, plus for an audit the first `AUDIT_CONTEXT_PAGES` discovery
@@ -766,6 +782,43 @@ pub struct AuditCandidate {
     pub discovery: Option<AuditDiscovery>,
     pub reason: AuditReason,
     pub priority: AuditPriority,
+}
+
+/// What a subject's currency key binds beside its scoped reviews, citations and discovery
+/// queries, kept so that a recording keys the scope its own review publications complete.
+#[derive(Clone)]
+struct CurrencyBasis {
+    policy: &'static str,
+    source_revision: String,
+    /// Each direct link by its address and the verified owner it resolves to.
+    linked_owners: Vec<(String, String)>,
+}
+
+impl CurrencyBasis {
+    /// The currency key (`AuditCandidate::currency_revision`) of a subject with these `citations`,
+    /// `discovery` and scoped `reviews`.
+    fn revision(
+        &self,
+        citations: &[Citation],
+        discovery: Option<&AuditDiscovery>,
+        reviews: &[AuditReviewDependency],
+    ) -> Result<String, GraphError> {
+        Ok(file_revision(
+            &serde_json::to_string(&(
+                self.policy,
+                &self.source_revision,
+                citations,
+                &self.linked_owners,
+                discovery.map(|discovery| &discovery.queries),
+                reviews
+                    .iter()
+                    .map(AuditReviewDependency::identity)
+                    .collect::<Vec<_>>(),
+                (AUDIT_CANDIDATES_PER_QUERY, AUDIT_CONTEXT_PAGES),
+            ))
+            .map_err(error)?,
+        ))
+    }
 }
 
 /// A discovery owner an audit shows without reading it.
@@ -1791,6 +1844,108 @@ fn scoped_reviews(
     Ok(result)
 }
 
+/// Refuses a review an assessment publishes that rests on anything but what the assessment read:
+/// a non-concept page among its subject, citations and related pages, or an RSS event it cites.
+fn rests_on_reads(
+    candidate: &AuditCandidate,
+    dirs: &VaultDirs,
+    review: &AuditReviewDependency,
+) -> Result<(), GraphError> {
+    for evidence in &review.evidence {
+        let cited = &evidence.recorded;
+        let read = if cited.rss_event.is_some() {
+            candidate.evidence.contains(cited)
+        } else {
+            !is_address_of(Path::new(&cited.path), dirs, AuditSubjectKind::Concept)
+                && (cited.path == candidate.path
+                    || candidate
+                        .evidence
+                        .iter()
+                        .chain(&candidate.related_pages)
+                        .any(|page| page.path == cited.path))
+        };
+        if !read {
+            return Err(error(format!(
+                "the review {} cites {}, which its assessment of {} did not read as evidence",
+                review.path, cited.path, candidate.path
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// The dependencies the reviews `reviews` give `assessment`'s subject once published, by their
+/// index in `reviews`: one for each that names the subject, read from its content at its address
+/// as a capture reads it. A published review records a follow-up of each subject it names.
+pub fn published_review_dependencies(
+    root: &Path,
+    dirs: &VaultDirs,
+    assessment: &AuditAssessment,
+    reviews: &[lk_vault::ReviewPublication],
+    read: &lk_vault::ReadControl,
+) -> Result<Vec<(usize, AuditReviewDependency)>, GraphError> {
+    let mut dependencies = Vec::new();
+    for (index, review) in reviews.iter().enumerate() {
+        let Some(dependency) = published_review_dependency(
+            root,
+            dirs,
+            &assessment.path,
+            &review.path,
+            &review.content,
+            read,
+        )?
+        else {
+            continue;
+        };
+        if assessment.disposition != AuditDisposition::FollowUp {
+            return Err(error(format!(
+                "the review {} accompanies a reviewed assessment of {}; a published review records a follow-up",
+                review.path, assessment.path
+            )));
+        }
+        dependencies.push((index, dependency));
+    }
+    Ok(dependencies)
+}
+
+/// The dependency the review page `content` gives the subject at `subject` once published at
+/// `path`, or none when it does not name that subject.
+fn published_review_dependency(
+    root: &Path,
+    dirs: &VaultDirs,
+    subject: &str,
+    path: &str,
+    content: &str,
+    read: &lk_vault::ReadControl,
+) -> Result<Option<AuditReviewDependency>, GraphError> {
+    read.check().map_err(GraphError::from)?;
+    let subject =
+        page_address(&lk_vault::resolve_page_owner(root, Path::new(subject)).map_err(error)?);
+    let Some(report) = lk_vault::evaluate_review_publication(root, dirs, path, content, read)?
+    else {
+        return Ok(None);
+    };
+    let subjects = review_subjects(root, std::slice::from_ref(&report), read)?
+        .remove(&report.path)
+        .unwrap_or_default();
+    if !subjects.contains(&subject) {
+        return Ok(None);
+    }
+    review_dependency_from(
+        root,
+        path,
+        content,
+        page_input(path, content),
+        Some(&report),
+        ReviewDependencyScope::Subject {
+            subject: &subject,
+            subjects: Some(&subjects),
+        },
+        read,
+    )
+    .map(Some)
+}
+
 fn review_dependency(
     root: &Path,
     subject: &str,
@@ -1851,6 +2006,28 @@ fn capture_review_dependency(
             return Ok(result);
         }
     };
+    review_dependency_from(root, path, &raw, document, report, scope, read)
+}
+
+/// The dependency on the review page `raw` at `path`, whose `report` lk-vault evaluated from the
+/// same bytes.
+fn review_dependency_from(
+    root: &Path,
+    path: &str,
+    raw: &str,
+    document: AuditPageInput,
+    report: Option<&lk_vault::ReviewReport>,
+    scope: ReviewDependencyScope<'_>,
+    read: &lk_vault::ReadControl,
+) -> Result<AuditReviewDependency, GraphError> {
+    let mut result = AuditReviewDependency {
+        path: path.into(),
+        file_revision: None,
+        source_revision: None,
+        state: AuditReviewState::Invalid,
+        errors: Vec::new(),
+        evidence: Vec::new(),
+    };
     result.file_revision = Some(document.file_revision);
     result.source_revision = document.source_revision;
     let Some(report) = report else {
@@ -1877,7 +2054,7 @@ fn capture_review_dependency(
     let Some(metadata) = &report.review else {
         return Ok(result);
     };
-    let current_metadata = lk_vault::parse_page(&raw)
+    let current_metadata = lk_vault::parse_page(raw)
         .ok()
         .and_then(|page| page.frontmatter.get("review").cloned())
         .and_then(|value| serde_json::from_value::<lk_vault::KnowledgeReview>(value).ok());
@@ -2671,18 +2848,13 @@ fn inputs_from_evidence(
                 Ok((page.path.clone(), page_address(&owner)))
             })
             .collect::<Result<Vec<_>, GraphError>>()?;
-        let currency_revision = file_revision(
-            &serde_json::to_string(&(
-                currency_policy,
-                &revision,
-                &citations,
-                linked_owners,
-                discovery.as_ref().map(|discovery| &discovery.queries),
-                &review_identity,
-                (AUDIT_CANDIDATES_PER_QUERY, AUDIT_CONTEXT_PAGES),
-            ))
-            .map_err(error)?,
-        );
+        let currency = CurrencyBasis {
+            policy: currency_policy,
+            source_revision: revision.clone(),
+            linked_owners,
+        };
+        let currency_revision =
+            currency.revision(&citations, discovery.as_ref(), &scoped_reviews)?;
         let path = page_address(&page.path);
         let receipt = receipts.entries.get(&path);
         let reason = match receipt {
@@ -2721,6 +2893,7 @@ fn inputs_from_evidence(
             file_revision: file_revision(&raw),
             input_revision,
             currency_revision,
+            currency,
             knowledge_status: parsed.frontmatter.knowledge_status().map_err(error)?,
             evidence: citations,
             related_pages,
@@ -3804,7 +3977,7 @@ pub fn record(
     pages: &[ScannedPage],
     results: AuditResults,
     max_input_bytes: u64,
-) -> Result<Vec<String>, GraphError> {
+) -> Result<AuditRecordResult, GraphError> {
     record_with_guard(
         session,
         dirs,
@@ -3812,7 +3985,7 @@ pub fn record(
         pages,
         results,
         max_input_bytes,
-        |_, _| Ok(AuditReadCoverage::WholeInput),
+        |_, _, _| Ok(AuditReadCoverage::WholeInput),
     )
 }
 
@@ -3826,8 +3999,12 @@ pub fn record_with_guard(
     pages: &[ScannedPage],
     results: AuditResults,
     max_input_bytes: u64,
-    guard: impl FnMut(&AuditAssessment, &mut MutationPlan) -> Result<AuditReadCoverage, GraphError>,
-) -> Result<Vec<String>, GraphError> {
+    guard: impl FnMut(
+        &AuditAssessment,
+        &[lk_vault::ReviewPublication],
+        &mut MutationPlan,
+    ) -> Result<AuditReadCoverage, GraphError>,
+) -> Result<AuditRecordResult, GraphError> {
     record_with_guard_controlled(
         session,
         dirs,
@@ -3840,6 +4017,19 @@ pub fn record_with_guard(
     )
 }
 
+/// What a recording published: the subjects it assessed and the addresses of the reviews their
+/// follow-ups published.
+#[derive(Debug, Serialize)]
+pub struct AuditRecordResult {
+    pub recorded: Vec<String>,
+    pub reviews: Vec<String>,
+}
+
+/// Records `results`, each assessment against the inputs it read. The reviews `results` carries
+/// publish in the same journal, each at its address or the next vacant one for its title, and
+/// complete the scope of the follow-ups naming them: their validation, stored reviews and currency
+/// key read each as a capture reads it once published, while their read identity stays what the
+/// assessment read. `guard` receives each assessment as submitted, with the reviews naming it.
 #[allow(clippy::too_many_arguments)]
 pub fn record_with_guard_controlled(
     session: &MutationSession,
@@ -3848,9 +4038,13 @@ pub fn record_with_guard_controlled(
     pages: &[ScannedPage],
     results: AuditResults,
     max_input_bytes: u64,
-    mut guard: impl FnMut(&AuditAssessment, &mut MutationPlan) -> Result<AuditReadCoverage, GraphError>,
+    mut guard: impl FnMut(
+        &AuditAssessment,
+        &[lk_vault::ReviewPublication],
+        &mut MutationPlan,
+    ) -> Result<AuditReadCoverage, GraphError>,
     read: &lk_vault::ReadControl,
-) -> Result<Vec<String>, GraphError> {
+) -> Result<AuditRecordResult, GraphError> {
     if results.assessments.is_empty() {
         return Err(error("audit results must contain assessments"));
     }
@@ -3897,20 +4091,46 @@ pub fn record_with_guard_controlled(
         .collect::<Result<Vec<_>, _>>()?;
     let complete =
         measure_inputs_controlled(root, selected.iter().copied(), max_input_bytes, read)?;
+    let AuditResults {
+        assessments,
+        reviews: submitted,
+    } = results;
+    let (publication, addresses) = if submitted.is_empty() {
+        (MutationPlan::default(), Vec::new())
+    } else {
+        lk_vault::plan_review_publications(root, dirs, &submitted)?
+    };
+    let published = submitted
+        .iter()
+        .zip(&addresses)
+        .map(|(review, address)| lk_vault::ReviewPublication {
+            path: address.clone(),
+            content: review.content.clone(),
+        })
+        .collect::<Vec<_>>();
+    let mut claimed = vec![false; submitted.len()];
     let mut plan = MutationPlan::default();
     let mut whole_inputs = Vec::new();
     let mut recorded = BTreeSet::new();
-    for (mut assessment, candidate) in results
-        .assessments
-        .into_iter()
-        .zip(selected.iter().copied())
-    {
+    for (mut assessment, candidate) in assessments.into_iter().zip(selected.iter().copied()) {
         if !recorded.insert(assessment.path.clone()) || assessment.reason.trim().is_empty() {
             return Err(error(
                 "audit assessments require distinct paths and a substantive reason",
             ));
         }
-        validate_assessment_reviews(&candidate.reviews, &assessment)?;
+        let mut reviews = candidate.reviews.clone();
+        let mut naming = Vec::new();
+        for (index, dependency) in
+            published_review_dependencies(root, dirs, &assessment, &published, read)?
+        {
+            rests_on_reads(candidate, dirs, &dependency)?;
+            claimed[index] = true;
+            reviews.push(dependency);
+            naming.push(submitted[index].clone());
+        }
+        reviews.sort_by(|a, b| a.path.cmp(&b.path));
+        validate_assessment_reviews(&reviews, &assessment)?;
+        // The guard checks the assessment as it was read: its scope before its reviews publish.
         assessment.reviews = candidate
             .reviews
             .iter()
@@ -3924,11 +4144,12 @@ pub fn record_with_guard_controlled(
         } else {
             receipts.selection_assessments.remove(&assessment.path);
         }
-        let coverage = guard(&assessment, &mut plan);
+        let coverage = guard(&assessment, &naming, &mut plan);
         read.check().map_err(GraphError::from)?;
         if coverage? == AuditReadCoverage::WholeInput {
             whole_inputs.push(candidate);
         }
+        assessment.reviews = reviews.iter().map(|review| review.path.clone()).collect();
         guard_candidate_controlled(&mut plan, root, candidate, read)?;
         receipts.next_class = if receipts.entries.contains_key(&assessment.path) {
             AuditClass::Unreviewed
@@ -3938,10 +4159,23 @@ pub fn record_with_guard_controlled(
         receipts
             .scopes
             .insert(assessment.path.clone(), candidate.scope.clone());
-        receipts
-            .currency
-            .insert(assessment.path.clone(), candidate.currency_revision.clone());
+        let currency = if naming.is_empty() {
+            candidate.currency_revision.clone()
+        } else {
+            candidate.currency.revision(
+                &candidate.evidence,
+                candidate.discovery.as_ref(),
+                &reviews,
+            )?
+        };
+        receipts.currency.insert(assessment.path.clone(), currency);
         receipts.entries.insert(assessment.path.clone(), assessment);
+    }
+    if let Some(index) = claimed.iter().position(|claimed| !claimed) {
+        return Err(error(format!(
+            "the review {} names no subject whose follow-up this recording records",
+            submitted[index].path
+        )));
     }
     if whole_inputs.len() == selected.len() {
         complete.ensure_ready()?;
@@ -3959,11 +4193,16 @@ pub fn record_with_guard_controlled(
     receipts.currency.retain(|path, _| exists(path));
     receipts.pending.retain(|path| !recorded.contains(path));
     let after = serde_json::to_string_pretty(&receipts).map_err(error)? + "\n";
+    // The reviews publish after every guard of what the assessments read.
+    plan.extend(publication);
     plan.publish_expected(root, STATE, before, after)
         .map_err(error)?;
     read.check().map_err(GraphError::from)?;
     session.apply(plan)?;
-    Ok(recorded.into_iter().collect())
+    Ok(AuditRecordResult {
+        recorded: recorded.into_iter().collect(),
+        reviews: addresses,
+    })
 }
 
 #[cfg(test)]
@@ -4247,9 +4486,7 @@ mod tests {
             &dirs,
             *ALL,
             &pages,
-            AuditResults {
-                assessments: vec![assessment(&selected.candidates[0])],
-            },
+            AuditResults::from(vec![assessment(&selected.candidates[0])]),
             u64::MAX,
         )
         .unwrap();
@@ -4850,9 +5087,7 @@ mod tests {
             &dirs,
             *ALL,
             &files,
-            AuditResults {
-                assessments: vec![assessment(&selected.candidates[0])],
-            },
+            AuditResults::from(vec![assessment(&selected.candidates[0])]),
             u64::MAX,
         )
         .unwrap();
@@ -5138,10 +5373,18 @@ mod tests {
         let selected =
             plan_partitioned(root.path(), &dirs, *ALL, &pages, 3, small.len() as u64).unwrap();
         let session = MutationSession::acquire(root.path()).unwrap();
-        let results = || AuditResults {
-            assessments: selected.candidates.iter().map(assessment).collect(),
+        let results = || {
+            AuditResults::from(
+                selected
+                    .candidates
+                    .iter()
+                    .map(assessment)
+                    .collect::<Vec<_>>(),
+            )
         };
-        let coverage = |assessment: &AuditAssessment, plan: &mut MutationPlan| {
+        let coverage = |assessment: &AuditAssessment,
+                        _: &[lk_vault::ReviewPublication],
+                        plan: &mut MutationPlan| {
             if assessment.path == large {
                 plan.require(
                     proof,
@@ -5172,9 +5415,7 @@ mod tests {
             selected.candidates[0].clone(),
             selected.candidates[1].clone(),
         ];
-        let results = || AuditResults {
-            assessments: pair.iter().map(assessment).collect(),
-        };
+        let results = || AuditResults::from(pair.iter().map(assessment).collect::<Vec<_>>());
         let rejected = record_with_guard(
             &session,
             &dirs,
@@ -5182,7 +5423,7 @@ mod tests {
             &pages,
             results(),
             small.len() as u64,
-            |assessment, plan| {
+            |assessment, _, plan| {
                 if assessment.path == large {
                     plan.require(
                         proof,
@@ -5303,9 +5544,7 @@ mod tests {
                 &dirs,
                 *ALL,
                 &scan(root.path()),
-                AuditResults {
-                    assessments: vec![assessment(candidate)],
-                },
+                AuditResults::from(vec![assessment(candidate)]),
                 u64::MAX,
             )
             .unwrap();
@@ -5333,9 +5572,7 @@ mod tests {
                 &dirs,
                 *ALL,
                 &scan(root.path()),
-                AuditResults {
-                    assessments: vec![assessment(&prepared.candidates[0])],
-                },
+                AuditResults::from(vec![assessment(&prepared.candidates[0])]),
                 u64::MAX,
             )
             .unwrap_err();
@@ -5377,9 +5614,7 @@ mod tests {
             &dirs,
             *ALL,
             &scan(root.path()),
-            AuditResults {
-                assessments: vec![assessment(&first)],
-            },
+            AuditResults::from(vec![assessment(&first)]),
             u64::MAX,
         )
         .unwrap();
@@ -5438,9 +5673,7 @@ mod tests {
             &dirs,
             *ALL,
             &scan(root.path()),
-            AuditResults {
-                assessments: vec![assessment(candidate)],
-            },
+            AuditResults::from(vec![assessment(candidate)]),
             u64::MAX,
         )
         .unwrap();
@@ -5462,9 +5695,7 @@ mod tests {
                 &dirs,
                 *ALL,
                 &scan(root.path()),
-                AuditResults {
-                    assessments: vec![assessment(candidate)]
-                },
+                AuditResults::from(vec![assessment(candidate)]),
                 u64::MAX
             )
             .is_err()
@@ -5546,9 +5777,7 @@ mod tests {
             &dirs,
             *ALL,
             &scan(root.path()),
-            AuditResults {
-                assessments: vec![assessment(candidate)],
-            },
+            AuditResults::from(vec![assessment(candidate)]),
             u64::MAX,
         )
         .unwrap();
@@ -5600,9 +5829,7 @@ mod tests {
                     &dirs,
                     *ALL,
                     &scan(root.path()),
-                    AuditResults {
-                        assessments: vec![assessment(candidate)]
-                    },
+                    AuditResults::from(vec![assessment(candidate)]),
                     u64::MAX
                 )
                 .is_err(),
@@ -5630,6 +5857,87 @@ mod tests {
         assert_eq!(
             unchanged.candidates[0].input_revision,
             candidate.input_revision
+        );
+    }
+
+    #[test]
+    fn a_follow_up_publishes_its_review_and_stays_current_against_it() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = VaultDirs::default();
+        let path = "wiki/documents/report.md";
+        let other = "wiki/documents/other.md";
+        let body = "---\ntype: document\n---\nService X publication retries are advisory.\n";
+        write(root.path(), path, body);
+        write(root.path(), other, "---\ntype: document\n---\nUnrelated.\n");
+        let selected = || {
+            plan_selected(
+                root.path(),
+                &dirs,
+                *ALL,
+                &scan(root.path()),
+                1,
+                &[path.into()],
+                u64::MAX,
+            )
+            .unwrap()
+        };
+        let mut follow_up = assessment(&selected().candidates[0]);
+        follow_up.disposition = AuditDisposition::FollowUp;
+        let review = |subject: &str| lk_vault::ReviewPublication {
+            path: "wiki/explorations/retry-policy.md".into(),
+            content: format!(
+                "---\ntype: exploration\ntitle: \"Retry policy\"\nreview: {}\n---\nNo source supports the retry policy.\n",
+                json!({"status":"open","kind":"evidence-gap","subjects":[subject],"resolution":null,
+                    "evidence":[{"path":path,"revision":source_revision(&lk_vault::parse_page(body).unwrap())}]})
+            ),
+        };
+        let record_with = |reviews: Vec<lk_vault::ReviewPublication>| {
+            record(
+                &MutationSession::acquire(root.path()).unwrap(),
+                &dirs,
+                *ALL,
+                &scan(root.path()),
+                AuditResults {
+                    assessments: vec![follow_up.clone()],
+                    reviews,
+                },
+                u64::MAX,
+            )
+        };
+        assert!(
+            record_with(Vec::new()).is_err(),
+            "a follow-up needs an open review"
+        );
+        let mut unread = review(path);
+        unread.content = unread.content.replace(
+            &format!("\"path\":\"{path}\""),
+            &format!("\"path\":\"{other}\""),
+        );
+        unread.content = unread.content.replace(
+            &source_revision(&lk_vault::parse_page(body).unwrap()),
+            &source_revision(
+                &lk_vault::parse_page(&std::fs::read_to_string(root.path().join(other)).unwrap())
+                    .unwrap(),
+            ),
+        );
+        let refused = record_with(vec![unread]).unwrap_err();
+        assert!(refused.to_string().contains("did not read"), "{refused}");
+        let unclaimed = record_with(vec![review(path), review(other)]).unwrap_err();
+        assert!(
+            unclaimed.to_string().contains("names no subject"),
+            "{unclaimed}"
+        );
+        write(
+            root.path(),
+            "wiki/explorations/retry-policy.md",
+            "Taken since.\n",
+        );
+        let recorded = record_with(vec![review(path)]).unwrap();
+        assert_eq!(recorded.reviews, ["wiki/explorations/retry-policy-2.md"]);
+        assert_eq!(
+            selected().follow_up_current,
+            1,
+            "the receipt keys the scope its review completes"
         );
     }
 
@@ -5690,9 +5998,7 @@ mod tests {
             &dirs,
             *ALL,
             &scan(root.path()),
-            AuditResults {
-                assessments: vec![completed],
-            },
+            AuditResults::from(vec![completed]),
             u64::MAX,
         )
         .unwrap();
@@ -5742,9 +6048,7 @@ mod tests {
                 &dirs,
                 *ALL,
                 &scan(root.path()),
-                AuditResults {
-                    assessments: vec![assessment(candidate)]
-                },
+                AuditResults::from(vec![assessment(candidate)]),
                 u64::MAX
             )
             .unwrap_err()
@@ -5782,9 +6086,13 @@ mod tests {
             &dirs,
             *ALL,
             &scan(root.path()),
-            AuditResults {
-                assessments: selected.candidates.iter().map(assessment).collect(),
-            },
+            AuditResults::from(
+                selected
+                    .candidates
+                    .iter()
+                    .map(assessment)
+                    .collect::<Vec<_>>(),
+            ),
             u64::MAX,
         )
         .unwrap();
@@ -5887,9 +6195,7 @@ mod tests {
                     &dirs,
                     *ALL,
                     &pages,
-                    AuditResults {
-                        assessments: vec![assessment(&planned[0])],
-                    },
+                    AuditResults::from(vec![assessment(&planned[0])]),
                     u64::MAX,
                 )
                 .err(),
@@ -5943,9 +6249,7 @@ mod tests {
             &dirs,
             *ALL,
             &scan(root.path()),
-            AuditResults {
-                assessments: vec![assessment(candidate)],
-            },
+            AuditResults::from(vec![assessment(candidate)]),
             u64::MAX,
         )
         .unwrap();
@@ -6046,9 +6350,7 @@ mod tests {
             &dirs,
             *ALL,
             &scan(root.path()),
-            AuditResults {
-                assessments: vec![completed],
-            },
+            AuditResults::from(vec![completed]),
             u64::MAX,
         )
         .unwrap();
@@ -6120,9 +6422,7 @@ mod tests {
             &dirs,
             *ALL,
             &scan(root.path()),
-            AuditResults {
-                assessments: vec![assessment(&stale.candidates[0])],
-            },
+            AuditResults::from(vec![assessment(&stale.candidates[0])]),
             u64::MAX,
         )
         .unwrap_err();
@@ -6195,9 +6495,7 @@ mod tests {
             &dirs,
             *ALL,
             &scan(root.path()),
-            AuditResults {
-                assessments: vec![assessment(&unrelated.candidates[0])],
-            },
+            AuditResults::from(vec![assessment(&unrelated.candidates[0])]),
             u64::MAX,
         )
         .unwrap();
@@ -6226,9 +6524,7 @@ mod tests {
                 &dirs,
                 *ALL,
                 &scan(root.path()),
-                AuditResults {
-                    assessments: vec![assessment(&selected.candidates[0])]
-                },
+                AuditResults::from(vec![assessment(&selected.candidates[0])]),
                 u64::MAX
             )
             .is_err()
@@ -6263,9 +6559,7 @@ mod tests {
                 &dirs,
                 *ALL,
                 &scan(root.path()),
-                AuditResults {
-                    assessments: vec![assessment(&selected.candidates[0])]
-                },
+                AuditResults::from(vec![assessment(&selected.candidates[0])]),
                 u64::MAX
             )
             .is_err()
@@ -6304,9 +6598,7 @@ mod tests {
             &dirs,
             *ALL,
             &pages,
-            AuditResults {
-                assessments: vec![assessment(&selected.candidates[0])],
-            },
+            AuditResults::from(vec![assessment(&selected.candidates[0])]),
             u64::MAX,
         )
         .unwrap();
@@ -6365,9 +6657,7 @@ mod tests {
             &dirs,
             *ALL,
             &scan(root.path()),
-            AuditResults {
-                assessments: vec![assessment(&ready.candidates[0])],
-            },
+            AuditResults::from(vec![assessment(&ready.candidates[0])]),
             u64::MAX,
         )
         .unwrap();
@@ -6384,9 +6674,7 @@ mod tests {
                 &dirs,
                 *ALL,
                 &scan(root.path()),
-                AuditResults {
-                    assessments: vec![assessment(&missing.candidates[0])]
-                },
+                AuditResults::from(vec![assessment(&missing.candidates[0])]),
                 u64::MAX
             )
             .is_err()
@@ -6537,9 +6825,8 @@ mod tests {
         assert_eq!(exact.input.bytes, expected);
         assert_eq!(exact.input.status, AuditInputStatus::Oversized);
         let session = MutationSession::acquire(root.path()).unwrap();
-        let results = || AuditResults {
-            assessments: ready.candidates.iter().map(assessment).collect(),
-        };
+        let results =
+            || AuditResults::from(ready.candidates.iter().map(assessment).collect::<Vec<_>>());
         let rejected = record(&session, &dirs, *ALL, &pages, results(), expected - 1).unwrap_err();
         assert!(rejected.to_string().contains("oversized"));
         assert!(!root.path().join(STATE).exists());
@@ -6577,9 +6864,7 @@ mod tests {
                     &dirs,
                     *ALL,
                     &scan(root.path()),
-                    AuditResults {
-                        assessments: vec![assessment(&initial.candidates[0])],
-                    },
+                    AuditResults::from(vec![assessment(&initial.candidates[0])]),
                     u64::MAX,
                 )
                 .unwrap();
@@ -6611,9 +6896,7 @@ mod tests {
                     &dirs,
                     *ALL,
                     &scan(root.path()),
-                    AuditResults {
-                        assessments: vec![assessment(&selected.candidates[0])],
-                    },
+                    AuditResults::from(vec![assessment(&selected.candidates[0])]),
                     cap,
                 )
                 .unwrap();
@@ -6664,9 +6947,7 @@ mod tests {
                     &dirs,
                     *ALL,
                     &scan(root.path()),
-                    AuditResults {
-                        assessments: vec![assessment(candidate)],
-                    },
+                    AuditResults::from(vec![assessment(candidate)]),
                     u64::MAX,
                 )
                 .unwrap();
@@ -7026,11 +7307,9 @@ mod tests {
             &dirs,
             *ALL,
             &pages,
-            AuditResults {
-                assessments: vec![assessment(&planned.candidates[0])],
-            },
+            AuditResults::from(vec![assessment(&planned.candidates[0])]),
             u64::MAX,
-            |_, mutation| {
+            |_, _, mutation| {
                 mutation.require(
                     guarded,
                     "Bytes the guard read.\n".into(),
@@ -7263,9 +7542,7 @@ mod tests {
             &dirs,
             *ALL,
             &scan(root.path()),
-            AuditResults {
-                assessments: vec![assessment(&first.candidates[0])],
-            },
+            AuditResults::from(vec![assessment(&first.candidates[0])]),
             262_144,
         )
         .unwrap();
@@ -7303,9 +7580,7 @@ mod tests {
                 &dirs,
                 *ALL,
                 &scan(root.path()),
-                AuditResults {
-                    assessments: vec![assessment(&first.candidates[0])]
-                },
+                AuditResults::from(vec![assessment(&first.candidates[0])]),
                 262_144,
             )
             .is_err()
@@ -7329,9 +7604,7 @@ mod tests {
             &dirs,
             *ALL,
             &scan(root.path()),
-            AuditResults {
-                assessments: vec![assessment(&first.candidates[0])],
-            },
+            AuditResults::from(vec![assessment(&first.candidates[0])]),
             262_144,
         )
         .unwrap_err();
@@ -7463,9 +7736,7 @@ mod tests {
             &dirs,
             concepts,
             &scan(root.path()),
-            AuditResults {
-                assessments: vec![assessment(&selected.candidates[0])],
-            },
+            AuditResults::from(vec![assessment(&selected.candidates[0])]),
             u64::MAX,
         )
         .unwrap();
@@ -7474,9 +7745,7 @@ mod tests {
             &dirs,
             concepts,
             &scan(root.path()),
-            AuditResults {
-                assessments: vec![assessment(&automatic.candidates[0])],
-            },
+            AuditResults::from(vec![assessment(&automatic.candidates[0])]),
             u64::MAX,
         )
         .unwrap();
@@ -7612,9 +7881,7 @@ mod tests {
             &dirs,
             *ALL,
             &scan(root.path()),
-            AuditResults {
-                assessments: assessments.into(),
-            },
+            AuditResults::from(assessments.to_vec()),
             u64::MAX,
         )
         .unwrap();
@@ -7718,9 +7985,7 @@ mod tests {
             &dirs,
             corpus,
             &scan(root.path()),
-            AuditResults {
-                assessments: vec![assessment(&first.candidates[1])],
-            },
+            AuditResults::from(vec![assessment(&first.candidates[1])]),
             u64::MAX,
         )
         .unwrap();
@@ -7768,9 +8033,7 @@ mod tests {
                 &dirs,
                 *ALL,
                 &scan(root.path()),
-                AuditResults {
-                    assessments: vec![assessment(candidate)],
-                },
+                AuditResults::from(vec![assessment(candidate)]),
                 262_144,
             )
             .unwrap();
@@ -7848,9 +8111,7 @@ mod tests {
                 &dirs,
                 *ALL,
                 &scan(root.path()),
-                AuditResults {
-                    assessments: vec![assessment(&selected.candidates[0])],
-                },
+                AuditResults::from(vec![assessment(&selected.candidates[0])]),
                 u64::MAX,
             )
             .unwrap();
@@ -7863,9 +8124,7 @@ mod tests {
                 &dirs,
                 *ALL,
                 &scan(root.path()),
-                AuditResults {
-                    assessments: vec![result.clone()],
-                },
+                AuditResults::from(vec![result.clone()]),
                 u64::MAX,
             );
             assert!(
@@ -7924,9 +8183,7 @@ mod tests {
                 &dirs,
                 *ALL,
                 &scan(root.path()),
-                AuditResults {
-                    assessments: vec![result],
-                },
+                AuditResults::from(vec![result]),
                 u64::MAX,
             )
             .unwrap();
@@ -7953,9 +8210,7 @@ mod tests {
                 &dirs,
                 *ALL,
                 &scan(root.path()),
-                AuditResults {
-                    assessments: vec![copy(&result)]
-                },
+                AuditResults::from(vec![copy(&result)]),
                 262_144,
             )
             .is_err()
@@ -7983,9 +8238,7 @@ mod tests {
                 &dirs,
                 *ALL,
                 &scan(root.path()),
-                AuditResults {
-                    assessments: vec![copy(&result)]
-                },
+                AuditResults::from(vec![copy(&result)]),
                 262_144,
             )
             .is_err()
@@ -8000,9 +8253,7 @@ mod tests {
             &dirs,
             *ALL,
             &scan(root.path()),
-            AuditResults {
-                assessments: vec![result],
-            },
+            AuditResults::from(vec![result]),
             262_144,
         )
         .unwrap();

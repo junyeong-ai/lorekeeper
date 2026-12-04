@@ -1423,7 +1423,7 @@ fn a_proposed_synthesis_review_is_published_and_the_synthesis_completes_against_
         let detail = refusal["detail"].as_str().unwrap();
         assert!(
             detail.starts_with(task.target.vault_path.as_str())
-                && detail.contains("would become that concept's citation"),
+                && detail.contains("would make the review that concept's citation"),
             "{detail}"
         );
         let concept =

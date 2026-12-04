@@ -347,8 +347,9 @@ paths:
 - Grant each private temporary result directory (reply schema and result file) to the
   selected host with `--add-dir`; keep it alive through the foreground consumer and
   remove it afterward.
-- A tool-enabled native audit finalizer may legitimately create reviews or repair
-  its inputs. A typed semantic-context refusal still rejects the old submission;
+- A tool-enabled native audit finalizer may legitimately repair its inputs; it proposes the
+  review its follow-up needs instead of writing it (cli-native-results.md). A typed
+  semantic-context refusal still rejects the old submission;
   recapture the remaining selected subjects, refresh missing discovery and prepare
   current Work under the same run budget. Allow one such replan per subject per run;
   repeated drift defers that subject while independent subjects continue, and a subject a
