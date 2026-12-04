@@ -88,7 +88,7 @@ fn invalid(message: impl Into<String>) -> VaultError {
 fn address(value: &str, directory: Option<&Path>) -> Result<PathBuf, VaultError> {
     let path = lk_core::link::resolve_dest(Path::new(""), value)
         .filter(|path| {
-            path.to_string_lossy() == value
+            lk_core::vault_path::address(path) == value
                 && path.extension().is_some_and(|extension| extension == "md")
         })
         .ok_or_else(|| {
