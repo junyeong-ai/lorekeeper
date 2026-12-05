@@ -759,28 +759,34 @@ fn review_stem(title: &str, kind: Option<crate::ReviewKind>) -> String {
 }
 
 /// The first vacant address in `directory` for a review titled `title`: its own address
-/// (`review_address`), then numbered from 2. `None` when an entry `entries` plans is a directory
-/// above them, so none is vacant.
+/// (`review_address`), then numbered from 2. `searched` holds, by each title's own address, the
+/// number its search goes on from, every lower one being taken for `entries`, so each review of
+/// one placement that shares a title searches on from the last instead of from the start. `None`
+/// when an entry `entries` plans is a directory above them, so none is vacant.
 fn first_vacant(
     entries: &mut crate::mutation::PlannedEntries,
     root: &Path,
     directory: &Path,
     title: &str,
     kind: Option<crate::ReviewKind>,
+    searched: &mut BTreeMap<PathBuf, u64>,
 ) -> Result<Option<String>, VaultError> {
     let stem = review_stem(title, kind);
+    let own = directory.join(format!("{stem}.md"));
+    let number = searched.entry(own.clone()).or_insert(1);
     // A page or a planned entry at or below one address takes only that one, so a vacant address
     // comes within one more attempt than there are.
-    let mut number: u64 = 1;
     loop {
-        let path = directory.join(if number == 1 {
-            format!("{stem}.md")
+        let path = if *number == 1 {
+            own.clone()
         } else {
-            format!("{stem}-{number}.md")
-        });
-        match vacancy(entries, root, &path)? {
+            directory.join(format!("{stem}-{number}.md"))
+        };
+        let vacancy = vacancy(entries, root, &path)?;
+        *number += 1;
+        match vacancy {
             Vacancy::Vacant => return Ok(Some(lk_core::vault_path::address(&path))),
-            Vacancy::Taken => number += 1,
+            Vacancy::Taken => {}
             Vacancy::Enclosed => return Ok(None),
         }
     }
@@ -946,10 +952,11 @@ fn place_reviews(
         placements.push((preferred, directory, title, metadata.kind));
     }
     let mut addresses = Vec::new();
+    let mut searched = BTreeMap::new();
     for (review, (preferred, directory, title, kind)) in reviews.iter().zip(placements) {
         let address = match vacancy(entries, root, &preferred)? {
             Vacancy::Vacant => Some(review.path.clone()),
-            Vacancy::Taken => first_vacant(entries, root, &directory, &title, kind)?,
+            Vacancy::Taken => first_vacant(entries, root, &directory, &title, kind, &mut searched)?,
             Vacancy::Enclosed => None,
         }
         .ok_or_else(|| {
