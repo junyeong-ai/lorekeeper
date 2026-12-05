@@ -4981,7 +4981,16 @@ fn progressive_cli_reads_deferred_cards_and_guards_only_selected_owners() {
         "a selected owner's body is evidence the result must have read"
     );
     assert_eq!(std::fs::read_to_string(&target).unwrap(), before);
+    let staged = results.join(format!("{}.json", task.task_id));
+    assert!(!staged.exists(), "the refused result is superseded");
+    assert!(
+        results
+            .join("superseded")
+            .join(format!("{}.json", task.task_id))
+            .exists()
+    );
     std::fs::write(&selected, selected_before).unwrap();
+    std::fs::write(&staged, serde_json::to_vec(&result).unwrap()).unwrap();
     let excluded = root.join("wiki/documents/candidate-005.md");
     let excluded_before = std::fs::read_to_string(&excluded).unwrap();
     std::fs::write(

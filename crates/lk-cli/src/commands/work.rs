@@ -2833,8 +2833,23 @@ fn prepare_task_in_session(
             .join(&work.plan.id)
             .join("frontier-seal.json");
         if state::read_optional(root, &seal)?.is_some() {
-            match verify_finished_prepared(root, &work, &prepared) {
-                Ok(()) => {
+            let reusable = verify_finished_prepared(root, &work, &prepared).and_then(|()| {
+                let path = Path::new(".lorekeeper/work")
+                    .join(&work.plan.id)
+                    .join("final.json");
+                let (_, result) = state::load_result(root, &path)?
+                    .ok_or_else(|| miette::miette!("work final result is missing"))?;
+                Ok(!is_stale_sealed_extraction(
+                    root,
+                    config,
+                    config_revision,
+                    &prepared,
+                    &result,
+                )?)
+            });
+            match reusable {
+                Ok(false) => {}
+                Ok(true) => {
                     preparation.admissions.push(FinalizationAdmission::new(
                         &work,
                         task,
@@ -5105,6 +5120,50 @@ fn verify_finished_prepared(root: &Path, work: &Work, prepared: &Prepared) -> mi
     )
 }
 
+/// Whether apply would refuse the final result a sealed extraction Work holds because an input
+/// it publishes against moved on while the Work stayed current, such as the bookkeeping of a
+/// concept owner it reuses, whose exact bytes the result binds. Such a seal is finalized again,
+/// as one whose observations changed is: restaging it would only be refused again. Any other
+/// outcome leaves the seal to be restaged and judged by apply.
+fn is_stale_sealed_extraction(
+    root: &Path,
+    config: &lk_core::config::Config,
+    config_revision: &str,
+    prepared: &Prepared,
+    result: &Value,
+) -> miette::Result<bool> {
+    let Subject::Queue { task_id, .. } = &prepared.subject else {
+        return Ok(false);
+    };
+    if prepared.context["purpose"]["task_kind"]
+        != serde_json::to_value(lk_queue::TaskKind::ExtractConcepts).into_diagnostic()?
+    {
+        return Ok(false);
+    }
+    match guard_queue_controlled(
+        root,
+        config,
+        config_revision,
+        task_id,
+        result.clone(),
+        None,
+        &mut lk_vault::MutationPlan::default(),
+        prepared.read_control(),
+    ) {
+        Err(error)
+            if error
+                .downcast_ref::<super::queue::application::PublicationRejection>()
+                .is_some_and(|rejection| rejection.kind.is_input_change()) =>
+        {
+            Ok(true)
+        }
+        _ => {
+            prepared.read_control().check().into_diagnostic()?;
+            Ok(false)
+        }
+    }
+}
+
 #[cfg(test)]
 fn is_finished(
     root: &Path,
@@ -5165,7 +5224,13 @@ fn is_finished_prepared(
                             }
                             prepared.validate_audit_result(root, &result)?;
                         }
-                        Ok(true)
+                        Ok(!is_stale_sealed_extraction(
+                            root,
+                            config,
+                            config_revision,
+                            prepared,
+                            &result,
+                        )?)
                     }
                     Err(error)
                         if error
@@ -5260,6 +5325,12 @@ pub(super) fn restage_finished(
         &result,
         &mut mutation,
     )?;
+    if is_stale_sealed_extraction(root, config, config_revision, &prepared, &result)? {
+        return Err(publication_rejection(
+            RejectionKind::SemanticContextChanged,
+            "an input the sealed result publishes against changed; a fresh finalization replaces it",
+        ));
+    }
     prepared.guard_pages(&mut mutation);
     mutation.require(final_path, final_raw, lk_vault::Pin::Retained);
     let path = match &prepared.subject {
@@ -9691,6 +9762,102 @@ mod tests {
             assert!(after.completed > before.completed);
             assert!(!after.ready.contains(node));
         }
+    }
+
+    #[test]
+    fn a_sealed_extraction_whose_reused_owner_was_rewritten_is_finalized_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("config.yaml");
+        std::fs::write(&config_path, "vault:\n  root: vault\n  locale: en\nidentity:\n  name: Tester\n  email: tester@example.com\nsources:\n  notes:\n    type: manual\n    params: {inbox_dir: inbox}\n").unwrap();
+        let (config, config_revision) =
+            lk_core::config::Config::load_with_revision(&config_path).unwrap();
+        std::fs::create_dir_all(directory.path().join("vault")).unwrap();
+        let root = directory.path().join("vault").canonicalize().unwrap();
+        let (owner, target) = ("wiki/concepts/canonical.md", "wiki/documents/source.md");
+        let task = lk_queue::QueueLlmClient::new(root.join(".lorekeeper/queue")).build_task(
+            "ext",
+            lk_queue::TaskKind::ExtractConcepts,
+            lk_queue::ExtractConceptsRequest {
+                concept_policy: lk_core::config::ConceptPolicy::SupportedNew,
+                rss_original: None,
+                text: "Selected Candidate has source-scoped evidence.".into(),
+                source_id: "notes".into(),
+                source_type: lk_core::config::SourceType::Manual,
+                date: jiff::civil::date(2026, 10, 20),
+                focus: None,
+                locale: lk_core::i18n::Locale::En,
+                categories: vec![],
+                target: lk_queue::TaskTarget {
+                    vault_path: target.into(),
+                    kind: lk_queue::TargetKind::DocumentConcepts,
+                    anchor: "## Related Concepts".into(),
+                },
+            },
+        );
+        let source = format!(
+            "---\ntype: document\nllm_inputs:\n  concepts: {}\n---\n## Content\nSelected Candidate has attributed source material.\n\n## Related Concepts\n",
+            task.cache_hash
+        );
+        write(&root, target, &source);
+        let owner_before = "---\ntype: concept\ntitle: Selected Candidate\n---\n## Synthesis\nExisting scoped interpretation.\n";
+        write(&root, owner, owner_before);
+        write(
+            &root,
+            ".lorekeeper/queue/fixture.jsonl",
+            &serde_json::to_string(&task).unwrap(),
+        );
+        let discovery = vec![lk_core::discovery::DiscoveryQuery {
+            query: "Selected Candidate".into(),
+            phrase: true,
+            spacing: false,
+        }];
+        let prepared =
+            resources::task_with_discovery(&root, &config, &task.task_id, &discovery).unwrap();
+        let result = serde_json::to_value(lk_queue::TaskResult {
+            selection: None,
+            concept_policy: lk_core::config::ConceptPolicy::SupportedNew,
+            task_id: task.task_id.clone(),
+            cache_hash: task.cache_hash.clone(),
+            target_revision: file_revision(&source),
+            context_revision: prepared.revision(&config_revision).unwrap(),
+            discovery: discovery.clone(),
+            target: task.target.clone(),
+            date: jiff::civil::date(2026, 10, 20),
+            concepts: vec![lk_queue::ReportedConcept {
+                admission: lk_queue::ConceptAdmission::Reuse {
+                    owner: lk_queue::ConceptOwner {
+                        path: owner.into(),
+                        revision: file_revision(owner_before),
+                    },
+                },
+                concept: lk_core::concept::ExtractedConcept {
+                    name: "Selected Candidate".into(),
+                    category: None,
+                    aliases: vec![],
+                },
+                synthesis: None,
+                rss_evidence: vec![],
+            }],
+        })
+        .unwrap();
+        let stale = || {
+            is_stale_sealed_extraction(&root, &config, &config_revision, &prepared, &result)
+                .unwrap()
+        };
+        assert!(!stale());
+        write(
+            &root,
+            owner,
+            &owner_before.replacen(
+                "title: Selected Candidate\n",
+                "title: Selected Candidate\nsource_count: 3\nupdated: 2026-11-21\n",
+                1,
+            ),
+        );
+        assert!(
+            stale(),
+            "a reused owner's exact bytes moved on, so restaging the sealed result would be refused"
+        );
     }
 
     #[test]

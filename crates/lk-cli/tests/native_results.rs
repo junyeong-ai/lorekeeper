@@ -1836,16 +1836,16 @@ fn generation_batches_split_only_when_resolved_profiles_differ() {
             fixture.add("synthesize", lk_queue::TaskKind::SynthesizeConcept, false);
         let report = fixture.run();
         assert!(fixture.done(&synthesis), "{report}");
-        assert_eq!(fixture.done(&extraction), routed, "{report}");
+        assert!(fixture.done(&extraction), "{report}");
         if !routed {
             assert!(
-                report["queue_application"]["rejected"].as_u64().unwrap() > 0,
+                report["queue_application"]["superseded"].as_u64().unwrap() > 0,
                 "shared read scope must be revalidated after synthesis publication: {report}"
             );
         }
-        let count = if routed { 2 } else { 1 };
-        assert_eq!(fixture.calls(), count, "{report}");
-        assert_eq!(report["semantic_calls"], count);
+        // A shared batch drafts the superseded extraction again; routed profiles split it.
+        assert_eq!(fixture.calls(), 2, "{report}");
+        assert_eq!(report["semantic_calls"], 2);
         if !routed {
             let raw = std::fs::read_to_string(fixture.root().join("calls.jsonl")).unwrap();
             let request: Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();

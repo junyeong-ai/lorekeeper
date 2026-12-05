@@ -1048,6 +1048,56 @@ fn reuse_requires_the_exact_owner_inside_the_captured_discovery_scope() {
 }
 
 #[test]
+fn an_extraction_whose_reused_owner_changed_is_superseded_and_drafted_again() {
+    let ws = Workspace::new();
+    ws.write(PAGE, &daily_page("h"));
+    let owner = "wiki/concepts/canonical.md";
+    let original = "---\ntype: concept\ntitle: Canonical Owner\n---\n## Synthesis\nEstablished scope.\n\n## Sources\n\n## Related\n";
+    ws.write(owner, original);
+    ws.drop_result("owner-changed", PAGE, "h", "Source Term");
+    let path = ".lorekeeper/queue/results/owner-changed.json";
+    let mut result: lk_queue::TaskResult = serde_json::from_str(&ws.read(path)).unwrap();
+    result.concepts[0].admission = lk_queue::ConceptAdmission::Reuse {
+        owner: lk_queue::ConceptOwner {
+            path: owner.into(),
+            revision: lk_core::concept::file_revision(original),
+        },
+    };
+    result.discovery.push(lk_core::discovery::DiscoveryQuery {
+        query: "Canonical Owner".into(),
+        phrase: true,
+        spacing: false,
+    });
+    result.context_revision = ws.capture_extraction_scope(&result.task_id, &result.discovery);
+    ws.write(path, &serde_json::to_string(&result).unwrap());
+    let changed = original.replace("Established scope.", "A synthesis published since.");
+    ws.write(owner, &changed);
+    let before = ws.read(PAGE);
+    let refused = ws.run(&["queue", "apply"]);
+    assert!(!refused.status.success());
+    assert_eq!(ws.read(PAGE), before);
+    assert_eq!(ws.read(owner), changed);
+    assert!(json_files(&results_dir(&ws)).is_empty());
+    assert_eq!(json_files(&results_dir(&ws).join("superseded")).len(), 1);
+    assert!(json_files(&ws.vault().join(".lorekeeper/queue/rejections")).is_empty());
+    assert_eq!(
+        work_json(&ws, &["queue", "count"]).as_u64(),
+        Some(1),
+        "the request is drafted again"
+    );
+    result.concepts[0].admission = lk_queue::ConceptAdmission::Reuse {
+        owner: lk_queue::ConceptOwner {
+            path: owner.into(),
+            revision: lk_core::concept::file_revision(&changed),
+        },
+    };
+    result.context_revision = ws.capture_extraction_scope(&result.task_id, &result.discovery);
+    ws.write(path, &serde_json::to_string(&result).unwrap());
+    ws.apply_expecting(1, 0);
+    assert!(ws.read(PAGE).contains("wiki/concepts/canonical.md"));
+}
+
+#[test]
 fn existing_only_policy_requires_explicit_reuse_after_an_owner_appears() {
     let ws = Workspace::new();
     let mut request = extraction_request("policy-proof");
@@ -1189,7 +1239,13 @@ fn extraction_refuses_a_manual_source_edit_without_a_cache_marker_change() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("target changed"));
     assert_eq!(ws.read(PAGE), revised);
     assert!(!ws.vault().join("wiki/concepts/concept-a.md").exists());
-    assert!(results_dir(&ws).join("ext-1.json").exists());
+    assert!(!results_dir(&ws).join("ext-1.json").exists());
+    assert!(results_dir(&ws).join("superseded/ext-1.json").exists());
+    assert_eq!(
+        work_json(&ws, &["queue", "count"]).as_u64(),
+        Some(1),
+        "the request is drafted again against the edited source"
+    );
 }
 
 #[test]

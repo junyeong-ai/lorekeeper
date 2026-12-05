@@ -630,12 +630,7 @@ pub(super) fn reject_group(
         return Err(error);
     };
     let identity = TaskIdentity::capture(root, task)?;
-    if task.kind == lk_queue::TaskKind::SynthesizeConcept
-        && matches!(
-            rejection.kind,
-            RejectionKind::SemanticContextChanged | RejectionKind::TargetChanged
-        )
-    {
+    if supersedes(task.kind, rejection.kind) {
         let mut plan = lk_vault::MutationPlan::default();
         super::rejections::remove_matching(root, task, &mut plan)?;
         quarantine_group(
@@ -684,6 +679,24 @@ pub(super) fn reject_group(
     Ok(())
 }
 
+/// Whether a result refused for `kind` is set aside so its still-current request is drafted
+/// again, rather than held under a receipt that clears only if its inputs return byte for byte.
+/// An extraction answers its RSS selection, screening decisions, discovery context, target and
+/// the concept owners it reuses or selects, none of which a writer restores, so any input change
+/// supersedes it. A synthesis is superseded by a changed read scope or target; its citation
+/// changes stay held because reconciliation retires the request. Section results keep their
+/// receipts, from which a changed context may be recovered (`recover_sections_controlled`).
+fn supersedes(task: lk_queue::TaskKind, kind: RejectionKind) -> bool {
+    match task {
+        lk_queue::TaskKind::ExtractConcepts => kind.is_input_change(),
+        lk_queue::TaskKind::SynthesizeConcept => matches!(
+            kind,
+            RejectionKind::SemanticContextChanged | RejectionKind::TargetChanged
+        ),
+        _ => false,
+    }
+}
+
 /// A group whose target's own inputs cannot be read stays staged, judged once they are repaired.
 fn hold_group(
     report: &mut Report,
@@ -702,7 +715,7 @@ fn hold_group(
     Ok(())
 }
 
-/// Why a synthesis result whose request's read scope changed is set aside.
+/// Why a result whose request's read scope changed is set aside.
 const SUPERSEDED: &str = "the result answers a read scope or target its pending request no longer has; it is kept under results/superseded and the request is drafted again from its current scope";
 
 /// A results subdirectory that keeps what apply will not publish, beside each reason.

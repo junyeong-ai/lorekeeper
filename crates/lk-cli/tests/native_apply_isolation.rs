@@ -362,7 +362,7 @@ impl Fixture {
 }
 
 #[test]
-fn corrected_source_blocker_is_local_to_staged_extraction_and_keeps_independent_publication() {
+fn a_corrected_source_supersedes_its_staged_extraction_and_keeps_independent_publication() {
     let fixture = Fixture::new("codex");
     let config = std::fs::read_to_string(&fixture.config)
         .unwrap()
@@ -522,7 +522,7 @@ fn corrected_source_blocker_is_local_to_staged_extraction_and_keeps_independent_
     let preview: Value = serde_json::from_slice(&preview.stdout).unwrap();
     assert!(preview["fatal"].is_null(), "{preview}");
     assert_eq!(preview["applied"], 1, "{preview}");
-    assert_eq!(preview["rejected"], 1, "{preview}");
+    assert_eq!(preview["superseded"], 1, "{preview}");
     assert_eq!(fixture.snapshot(), before);
     let applied = fixture
         .command()
@@ -533,21 +533,21 @@ fn corrected_source_blocker_is_local_to_staged_extraction_and_keeps_independent_
     let applied: Value = serde_json::from_slice(&applied.stdout).unwrap();
     assert!(applied["fatal"].is_null(), "{applied}");
     assert_eq!(applied["applied"], 1, "{applied}");
-    assert_eq!(applied["rejected"], 1, "{applied}");
+    assert_eq!(applied["rejected"], 0, "{applied}");
+    assert_eq!(applied["superseded"], 1, "{applied}");
     assert!(fixture.is_completed(&independent));
     assert!(!fixture.is_completed(&rejected));
-    assert_eq!(std::fs::read(&result).unwrap(), original);
-    let (output, report) = fixture.run("process");
-    assert!(!output.status.success(), "{report}");
-    assert_eq!(report["semantic_calls"], 0, "{report}");
-    assert!(fixture.calls().is_empty());
-    std::fs::write(&path, serde_json::to_vec(&source_result["output"]).unwrap()).unwrap();
-    fixture.success(&["work", "record", "--file", path.to_str().unwrap()]);
-    let accepted = fixture.json(&["queue", "apply", "--json"]);
-    assert_eq!(accepted["applied"], 1, "{accepted}");
-    assert!(fixture.is_completed(&rejected));
     assert!(!result.exists());
-    assert!(fixture.calls().is_empty());
+    let superseded = fixture
+        .vault()
+        .join(".lorekeeper/queue/results/superseded")
+        .join(result.file_name().unwrap());
+    assert_eq!(std::fs::read(superseded).unwrap(), original);
+    assert_eq!(
+        fixture.json(&["queue", "count"]).as_u64(),
+        Some(1),
+        "the extraction is drafted again"
+    );
 }
 
 #[test]

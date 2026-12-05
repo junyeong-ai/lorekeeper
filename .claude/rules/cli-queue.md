@@ -168,21 +168,29 @@ paths:
   reason file; the preview validates that plan and the apply journals it. A quarantine
   store (`orphaned/`, `superseded/`, `corrupt/`) whose path below the vault root holds a link or file
   refuses in both modes, and no quarantine replaces an earlier file or reason.
-  A synthesis result refused because its still-current request's read scope or target
-  changed (`semantic-context-changed`, `target-changed`) is `superseded`: the same guarded
+  A result refused because the inputs it was drafted from changed in a way no writer
+  restores is `superseded` (`application::supersedes`): a synthesis whose read scope or
+  target changed (`semantic-context-changed`, `target-changed`), and an extraction refused
+  for any input change (its RSS selection, screening decisions, discovery context, target,
+  or a concept owner it reuses or selects). The same guarded
   plan keeps it under `results/superseded/` with its reason and removes its rejection
-  receipt, the run reports not ok, and the request is drafted again from its current
-  scope (a native run spends that target's one finalization replan, and a selected task
-  superseded this way replans rather than failing completion). Holding it would block the
-  request until the scope returned byte for byte. Citation changes stay held, because
-  reconciliation retires their request; incomplete or unsealed Work, a stored Work that lost its manifest, a
+  receipt, the run reports not ok, and a request still outstanding is drafted again from its
+  current scope (a native run spends that target's one finalization replan, and a selected
+  task superseded this way replans rather than failing completion); a correction answering a
+  request already done is only set aside. A sealed extraction Work whose final result apply
+  would refuse this way while the Work stays current, such as after a reused owner's
+  bookkeeping changed, is finalized again instead of restaged (`is_stale_sealed_extraction`).
+  Holding it would block the request until those inputs returned byte for byte. Citation changes stay held, because
+  reconciliation retires their request, and section results keep their receipts for
+  section recovery; incomplete or unsealed Work, a stored Work that lost its manifest, a
   sealed final result that is missing or differs, an observation its seal rests on that is gone,
   or a sealed roster the store no longer holds (`retained-work-invalid`,
   `RejectionCause::Integrity`, never input drift) stays held for its store to be repaired, and
   it stops the report (`Report::can_continue`), so a native run halts as a fault and a
   scheduled operation pauses; native staging returns it as that failure instead of holding
-  the proposal. An observation recorded again beneath a seal is no damage: the result is refused
-  as changed evidence until the Work is finished again, which replaces it.
+  the proposal. An observation recorded again beneath a seal is no damage: a synthesis result is
+  refused as changed evidence until the Work is finished again, which replaces it, and an
+  extraction result is superseded like its other input changes.
   A synthesis whose concept's own audit assessment or current-revision discovery recipe
   cannot be read is `held`: apply leaves its result staged without a rejection receipt,
   reports the run not ok and continues with independent groups, including when the hold

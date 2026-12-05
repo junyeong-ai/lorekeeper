@@ -41,9 +41,9 @@ rejected, orphaned, superseded and held proposals; each known group carries its 
 and exact proposal file revisions. An orphaned group's exact task id and cache hash
 match no pending task, usually because its request was retired while it was drafted;
 it is moved to `results/orphaned/` with a reason file and independent groups continue.
-A superseded synthesis group answers a read scope or target its pending request no longer has; it
-is moved to `results/superseded/` with a reason file and the request stays pending to be
-drafted again from its current context. A held synthesis group stays staged because its
+A superseded synthesis or extraction group answers inputs that have since changed; it
+is moved to `results/superseded/` with a reason file, and a request still pending is drafted
+again from its current context. A held synthesis group stays staged because its
 concept's own audit assessment or discovery recipe cannot be read; once that record is
 repaired it is validated again, and a changed recipe supersedes it. Rejected groups include their current validation
 scope and receipt. `fatal` reports a failure whose ownership or safety could not be
@@ -66,7 +66,7 @@ storage failures and unknown state (`fatal`) stop further work, as does a
 rejected groups do not. A standalone session reads the same report: on `fatal` it stops and
 reports; `orphaned` groups are already quarantined and need no retry, so it inspects
 them in `results/orphaned/` and continues with remaining tasks; a `superseded` group's
-request is drafted again from its current context; a `held` group is reported with its
+request, while still pending, is drafted again from its current context; a `held` group is reported with its
 reason and left staged; `rejected` groups are
 reported with their task IDs and retained for review.
 
