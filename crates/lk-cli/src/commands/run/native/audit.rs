@@ -185,26 +185,6 @@ impl Runner<'_> {
         }
     }
 
-    /// Holds each subject whose proposed review its recording found no address for, as an action
-    /// naming that review, under the claims an admission's hold takes.
-    fn hold_unplaced_reviews(
-        &self,
-        session: &lk_vault::MutationSession,
-        unplaced: &[(WholeSubject, &Vec<usize>, String)],
-    ) -> miette::Result<()> {
-        let _queue_claim =
-            crate::commands::queue::claim_writer(&self.root.join(".lorekeeper/queue"), false)?;
-        let mut readiness =
-            InputAvailability::load_controlled(&self.root, self.supervisor.read_control())?;
-        let mut holds = lk_vault::MutationPlan::default();
-        for (fresh, _, reason) in unplaced {
-            readiness.require_ready(&fresh.candidate)?;
-            fresh.plan_hold(&self.root, reason.clone(), &mut holds)?;
-        }
-        readiness.guard(&mut holds)?;
-        session.apply(holds).map_err(typed_error)
-    }
-
     /// Counts the reviews follow-ups published with their assessments.
     fn record_audit_reviews(&mut self, reviews: Vec<String>) {
         self.result.work_telemetry.retained_progress.audit_reviews += reviews.len();
@@ -866,120 +846,50 @@ impl Runner<'_> {
                 metrics.outcome = WorkOutcome::NeedsAction;
             }
             if !completed.is_empty() {
-                // A review its recording finds no address for holds only the subjects recording
-                // with it; the rest of the batch records without them.
-                let mut unplaced: Vec<(WholeSubject, &Vec<usize>, String)> = Vec::new();
-                let recorded = loop {
-                    let results = lk_graph::audit::AuditResults {
-                        assessments: completed
-                            .iter()
-                            .map(|(assessment, _, _, _)| assessment.clone())
-                            .collect(),
-                        reviews: completed
-                            .iter()
-                            .filter_map(|(_, _, _, review)| review.clone())
-                            .collect(),
-                    };
-                    let recorded = crate::commands::audit::record_controlled(
-                        &session,
-                        &self.config,
-                        &self.config_revision,
-                        results,
-                        |assessment, _, mutation| {
-                            completed
-                                .iter()
-                                .find(|(result, _, _, _)| result.path == assessment.path)
-                                .expect("assembled assessment belongs to captured input")
-                                .1
-                                .guard(mutation);
-                            // What the subjects held back read stays guarded, so no review takes
-                            // an absence their holds guard.
-                            if completed
-                                .first()
-                                .is_some_and(|(first, _, _, _)| first.path == assessment.path)
-                            {
-                                for (held, _, _) in &unplaced {
-                                    held.guard(mutation);
-                                }
-                            }
-                            Ok(())
-                        },
-                        self.supervisor.read_control(),
-                    );
-                    let error = match recorded {
-                        Ok(recorded) => break Ok(Some(recorded)),
-                        Err(error) => error,
-                    };
-                    let Some((review, assessments)) =
-                        crate::commands::audit::review_address_taken(&error)
-                    else {
-                        break Err(error);
-                    };
-                    let before = completed.len();
-                    completed.retain_mut(|(assessment, fresh, indices, _)| {
-                        if !assessments.contains(&assessment.path) {
-                            return true;
-                        }
-                        unplaced.push((
-                            fresh.clone(),
-                            *indices,
-                            format!(
-                                "{}; its proposed review {review} was refused: {error}",
-                                assessment.reason
-                            ),
-                        ));
-                        false
-                    });
-                    if completed.len() == before {
-                        break Err(error);
-                    }
-                    if completed.is_empty() {
-                        break Ok(None);
-                    }
+                let results = lk_graph::audit::AuditResults {
+                    assessments: completed
+                        .iter()
+                        .map(|(assessment, _, _, _)| assessment.clone())
+                        .collect(),
+                    reviews: completed
+                        .iter_mut()
+                        .filter_map(|(_, _, _, review)| review.take())
+                        .collect(),
                 };
+                let recorded = crate::commands::audit::record_controlled(
+                    &session,
+                    &self.config,
+                    &self.config_revision,
+                    results,
+                    |assessment, _, mutation| {
+                        completed
+                            .iter()
+                            .find(|(result, _, _, _)| result.path == assessment.path)
+                            .expect("assembled assessment belongs to captured input")
+                            .1
+                            .guard(mutation);
+                        Ok(())
+                    },
+                    self.supervisor.read_control(),
+                );
                 match recorded {
-                    Ok(recorded) => {
-                        if let Some(recorded) = recorded {
-                            self.record_audit_reviews(recorded.reviews);
-                        }
-                    }
+                    Ok(recorded) => self.record_audit_reviews(recorded.reviews),
                     Err(error) => {
                         self.record_work_step(metrics);
                         self.failure("whole audit publication", error);
                         return;
                     }
                 }
-                if !completed.is_empty() {
-                    for (_, _, indices, _) in completed {
-                        for index in indices {
-                            self.audit_batch
-                                .get_or_insert_with(Vec::new)
-                                .push(batch[*index].clone());
-                            pending.remove(index);
-                        }
+                for (_, _, indices, _) in completed {
+                    for index in indices {
+                        self.audit_batch
+                            .get_or_insert_with(Vec::new)
+                            .push(batch[*index].clone());
+                        pending.remove(index);
                     }
-                    metrics.outcome = WorkOutcome::Staged;
-                    self.record("whole audit publication", StageState::Completed, None);
                 }
-                if !unplaced.is_empty() {
-                    if let Err(error) = self.hold_unplaced_reviews(&session, &unplaced) {
-                        self.record_work_step(metrics);
-                        self.failure("whole audit action publication", error);
-                        return;
-                    }
-                    self.result.work_telemetry.retained_progress.action_receipts += unplaced.len();
-                    for (fresh, indices, reason) in unplaced {
-                        self.deferred(
-                            "whole audit action",
-                            format!("{}: {reason}", fresh.candidate.path),
-                        );
-                        self.count_audit_deferral(&fresh.candidate.path, None);
-                        for index in indices {
-                            pending.remove(index);
-                        }
-                    }
-                    metrics.outcome = WorkOutcome::NeedsAction;
-                }
+                metrics.outcome = WorkOutcome::Staged;
+                self.record("whole audit publication", StageState::Completed, None);
             }
             metrics.revalidation_record_duration_ms = Some(started.elapsed().as_millis() as u64);
             self.record_work_step(metrics);

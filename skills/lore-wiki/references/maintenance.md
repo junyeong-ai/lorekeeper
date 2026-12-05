@@ -335,10 +335,8 @@ audit-discovery|audit-screening|audit-assessment --path PATH --input-revision HA
 [bounded work](../../lore-process/references/bounded-work.md#native-holds-and-retries)
 describes. An unchanged whole-input `needs-action` stays held until its input or the
 assessment rules change; a valid explicit assessment clears it in the same publication
-journal. A follow-up held because every address for its review's title is taken stays held
-after one is freed, since the explorations collection is not its input: free one, then record
-it explicitly. Durable open reviews are valid `follow-up` judgments, distinct from
-unfinished processing.
+journal. Durable open reviews are valid `follow-up` judgments, distinct from unfinished
+processing.
 
 ## Operating budget and measurement
 

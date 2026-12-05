@@ -811,6 +811,16 @@ impl PlannedEntries {
         Ok(true)
     }
 
+    /// Whether a step addresses a directory above `path`, under any spelling, so that no new file
+    /// beside `path` can be planned either.
+    pub(crate) fn is_enclosed(&mut self, path: &Path) -> Result<bool, VaultError> {
+        let resolved = self.resolve(path)?;
+        Ok(resolved
+            .ancestors()
+            .skip(1)
+            .any(|ancestor| self.owners.contains_key(ancestor)))
+    }
+
     fn resolve(&mut self, path: &Path) -> Result<PathBuf, VaultError> {
         Ok(self.resolver.resolve(&mutation_path(&self.root, path)?)?)
     }

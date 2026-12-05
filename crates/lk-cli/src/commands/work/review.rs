@@ -98,10 +98,11 @@ pub(in crate::commands) const PROPOSAL_FIELDS: [&str; 5] =
 
 const MAX_TITLE_CHARACTERS: usize = 200;
 
-/// A proposal checked against the judged Work: the review it publishes and the curation plan that
-/// publishes it now.
+/// A proposal checked against the judged Work: the review it publishes, at the address its title
+/// names, and the curation plan that publishes it now at `address`.
 pub(in crate::commands) struct AdmittedReview {
     publication: lk_vault::ReviewPublication,
+    address: String,
     curation: MutationPlan,
 }
 
@@ -347,16 +348,6 @@ fn admit_review(
             undeclared.join(", ")
         ));
     }
-    // Only a proposal that would publish takes an address, one its publication beside what this
-    // Work read can take.
-    let mut around = lk_vault::MutationPlan::default();
-    prepared.guard_pages(&mut around);
-    let Some(path) = review_path(root, &config.vault.dirs, title, proposal.kind, &around)? else {
-        return refuse(format!(
-            "every review address for this title is taken in {}",
-            lk_core::vault_path::explorations_dir(&config.vault.dirs).display()
-        ));
-    };
     let mut metadata = json!({"status":"open","kind":proposal.kind,"subjects":[subject.address],
         "evidence":citations,"resolution":null});
     if let Some(digest) = &subject.judged_citation_digest {
@@ -380,17 +371,25 @@ fn admit_review(
         metadata["publication_digest"] = lk_vault::publication_digest(&published).into();
     }
     let publication = lk_vault::ReviewPublication {
-        path,
+        path: lk_vault::review_address(
+            &lk_core::vault_path::explorations_dir(&config.vault.dirs),
+            title,
+            Some(proposal.kind),
+        ),
         content: render(&metadata)?,
     };
+    // Its publication takes an address beside what this Work read.
+    let mut around = lk_vault::MutationPlan::default();
+    prepared.guard_pages(&mut around);
     match lk_vault::plan_review_publications(
         root,
         &config.vault.dirs,
         std::slice::from_ref(&publication),
         &around,
     ) {
-        Ok((curation, _)) => Ok(Ok(AdmittedReview {
+        Ok((curation, mut addresses)) => Ok(Ok(AdmittedReview {
             publication,
+            address: addresses.remove(0),
             curation,
         })),
         Err(lk_vault::VaultError::Io(error)) => Err(error).into_diagnostic(),
@@ -652,20 +651,7 @@ pub(in crate::commands::work) fn record(
     prepared.guard_pages(&mut plan);
     plan.extend(review.curation);
     session.apply(plan).map_err(crate::commands::typed_error)?;
-    Ok(review.publication.path)
-}
-
-/// The first vacant review address for `title` (`lk_vault::review_address`) that no step of
-/// `around` reaches.
-fn review_path(
-    root: &Path,
-    dirs: &lk_core::config::VaultDirs,
-    title: &str,
-    kind: lk_vault::ReviewKind,
-    around: &lk_vault::MutationPlan,
-) -> miette::Result<Option<String>> {
-    let directory = lk_core::vault_path::explorations_dir(dirs);
-    lk_vault::review_address(root, &directory, title, Some(kind), around).into_diagnostic()
+    Ok(review.address)
 }
 
 #[cfg(test)]
@@ -776,38 +762,6 @@ mod tests {
             without_cited_origins(vec![page.clone(), other.clone()]),
             [page, other],
             "a page cited alone stays"
-        );
-    }
-
-    #[test]
-    fn a_review_never_takes_a_spelling_of_a_guarded_absence() {
-        let root = tempfile::tempdir().unwrap();
-        let dirs = lk_core::config::VaultDirs::default();
-        let name = |absent: &Path| {
-            let mut around = lk_vault::MutationPlan::default();
-            around.require_absent(absent);
-            review_path(
-                root.path(),
-                &dirs,
-                "Gap",
-                lk_vault::ReviewKind::Conflict,
-                &around,
-            )
-            .unwrap()
-            .unwrap()
-        };
-        let first = name(Path::new("wiki/other.md"));
-        assert_ne!(name(Path::new(&first)), first);
-        let file = Path::new(&first).file_name().unwrap().to_str().unwrap();
-        let folded = Path::new(&first).with_file_name(file.to_uppercase().replace(".MD", ".md"));
-        std::fs::create_dir_all(root.path().join(&folded).parent().unwrap()).unwrap();
-        std::fs::write(root.path().join(&folded), "").unwrap();
-        let folds = root.path().join(&first).exists();
-        std::fs::remove_file(root.path().join(&folded)).unwrap();
-        assert_eq!(
-            name(&folded) != first,
-            folds,
-            "a spelling is the same absence exactly where the filesystem folds it"
         );
     }
 }

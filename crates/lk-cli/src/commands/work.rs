@@ -8084,23 +8084,6 @@ mod tests {
         );
         assert!(!directory.join("seal.json").exists());
         result["reviews"] = review("open", Value::Null, "No source supports it.");
-        for name in std::iter::once("gap.md".to_owned())
-            .chain((2..=64).map(|suffix| format!("gap-{suffix}.md")))
-        {
-            write(&root, &format!("wiki/explorations/{name}"), "Taken.\n");
-        }
-        let refused = finish(&session, &work, &prepared, result.clone()).unwrap_err();
-        assert!(
-            matches!(
-                refused.downcast_ref::<lk_graph::GraphError>(),
-                Some(lk_graph::GraphError::AuditAssessment(
-                    lk_graph::audit::AuditAssessmentError::ReviewAddressTaken { .. }
-                ))
-            ),
-            "{refused}"
-        );
-        assert!(!directory.join("seal.json").exists());
-        std::fs::remove_file(root.join("wiki/explorations/gap-64.md")).unwrap();
         finish(&session, &work, &prepared, result).unwrap();
         assert!(directory.join("seal.json").exists());
     }

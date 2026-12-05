@@ -112,15 +112,18 @@ canonical; SQLite navigation is derived.
   Retired concepts keep addresses and evidence; normal discovery excludes them. Curation
   never owns synthesis/related/source sections or completion markers.
 - New reviews publish through `plan_review_publications`: one curation plan for a batch, each
-  at its chosen address or the next vacant one for its title in the same directory
-  (`review_address`), never onto an entry another of the batch or a step of the journal it
-  publishes in (`around`) reaches, judged as preflight judges addresses (`PlannedEntries`: one
-  entry under any spelling, a file/directory overlap), and at its collection address, through
-  no linked directory below the collection, as the review inventory reads it. Its cited
-  evidence is pinned as it reads at planning, and it links no concept, which would make it that
-  concept's citation. A review with no address left is `ReviewAddressTaken` and one that
-  cannot publish as it is `ReviewRefused`. A curation that only adds pages outside the
-  concepts collection reads no concept vocabulary. `evaluate_review_publication` reports such a
+  at its chosen address (a title names one through `review_address`) or, while that is taken,
+  the first vacant of its title's address and that address numbered from 2, in the same
+  directory, never onto an entry another of the batch or a step of the journal it publishes in
+  (`around`) reaches, judged as preflight judges addresses (`PlannedEntries`: one entry under any
+  spelling, a file/directory overlap), and at its collection address, through real directories
+  below the collection only, as the review inventory reads it. A page or planned entry at or
+  below one number takes only that number and one above the directory refuses the review, so
+  the numbering needs no bound; a title's stem leaves room for the widest number inside the
+  filename bound. Its cited evidence is pinned as it reads at planning, and it links no concept,
+  which would make it that concept's citation. A review whose page, directory or links cannot
+  publish is `ReviewRefused`; curation's own evidence checks keep their errors. A curation that
+  only adds pages outside the concepts collection reads no concept vocabulary. `evaluate_review_publication` reports such a
   page before it exists, so a caller judges it exactly as a capture reads it once published.
 - Reviews are authored explorations: effective state is invalid on errors, needs
   reassessment on changed evidence, otherwise authored status. Open isn't invalid.

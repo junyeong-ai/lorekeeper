@@ -24,7 +24,7 @@ pub(super) fn assessment_blocker(error: &miette::Report) -> Option<String> {
 
 /// Why a follow-up's proposed review would not publish with its assessment: it is not open, names
 /// no subject or one the recording does not follow up, rests on evidence the assessment did not
-/// read, cannot publish as it is, or has no address left for its title.
+/// read, or cannot publish as it is.
 #[cfg(unix)]
 pub(super) fn review_refusal(error: &miette::Report) -> Option<String> {
     use lk_graph::audit::AuditAssessmentError;
@@ -35,8 +35,7 @@ pub(super) fn review_refusal(error: &miette::Report) -> Option<String> {
             | AuditAssessmentError::ReviewNamesNoSubject { .. }
             | AuditAssessmentError::ReviewSubjectNotFollowedUp { .. }
             | AuditAssessmentError::ReviewEvidenceUnread { .. }
-            | AuditAssessmentError::ReviewRefused { .. }
-            | AuditAssessmentError::ReviewAddressTaken { .. },
+            | AuditAssessmentError::ReviewRefused { .. },
         ) => Some(error.to_string()),
         _ => None,
     }
@@ -47,20 +46,6 @@ pub(super) fn review_refusal(error: &miette::Report) -> Option<String> {
 #[cfg(unix)]
 pub(super) fn recording_hold(error: &miette::Report) -> Option<String> {
     assessment_blocker(error).or_else(|| review_refusal(error))
-}
-
-/// The review a recording found no address for, with the assessments recording with it.
-#[cfg(unix)]
-pub(super) fn review_address_taken(error: &miette::Report) -> Option<(String, Vec<String>)> {
-    match error.downcast_ref::<lk_graph::GraphError>()? {
-        lk_graph::GraphError::AuditAssessment(
-            lk_graph::audit::AuditAssessmentError::ReviewAddressTaken {
-                review,
-                assessments,
-            },
-        ) => Some((review.clone(), assessments.clone())),
-        _ => None,
-    }
 }
 
 /// Carries a caller's typed error through a graph callback whose signature allows only

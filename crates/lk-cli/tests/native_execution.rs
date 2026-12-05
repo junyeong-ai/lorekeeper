@@ -805,7 +805,7 @@ fn a_follow_up_publishes_the_review_it_proposes_and_records_against_it() {
 }
 
 #[test]
-fn a_batch_takes_one_address_per_review_and_holds_only_a_proposal_left_without_one() {
+fn a_batch_takes_one_address_per_review_past_every_address_its_title_took() {
     let fixture = Fixture::new("codex", 30, RECORD_AUDIT);
     let subjects = [
         "wiki/documents/alpha.md",
@@ -823,11 +823,10 @@ fn a_batch_takes_one_address_per_review_and_holds_only_a_proposal_left_without_o
         .unwrap();
         record_discovery(&fixture, subject);
     }
-    // Every address for the proposals' title but its last is taken.
     let explorations = fixture.root().join("vault/wiki/explorations");
     std::fs::create_dir_all(&explorations).unwrap();
     for name in std::iter::once("unlinked-note-evidence-gap.md".to_owned())
-        .chain((2..64).map(|suffix| format!("unlinked-note-evidence-gap-{suffix}.md")))
+        .chain((2..=64).map(|number| format!("unlinked-note-evidence-gap-{number}.md")))
     {
         std::fs::write(
             explorations.join(name),
@@ -840,14 +839,12 @@ fn a_batch_takes_one_address_per_review_and_holds_only_a_proposal_left_without_o
         + "graph:\n  audit:\n    subjects: [document]\n";
     std::fs::write(&fixture.config, config).unwrap();
     std::fs::write(fixture.root().join("audit-review"), "alpha beta").unwrap();
-    // The proposal left without an address holds its own subject; the batch records the rest
-    // and the operation goes on.
     let (_, result) = fixture.run("knowledge");
     assert_eq!(result["halted"], false, "{result}");
     assert_eq!(result["semantic_calls"], 1, "{result}");
-    assert_eq!(result["retained_progress"]["audit_reviews"], 1, "{result}");
+    assert_eq!(result["retained_progress"]["audit_reviews"], 2, "{result}");
     assert_eq!(
-        result["retained_progress"]["action_receipts"], 1,
+        result["retained_progress"]["action_receipts"], 0,
         "{result}"
     );
     let state: serde_json::Value = serde_json::from_slice(
@@ -860,17 +857,19 @@ fn a_batch_takes_one_address_per_review_and_holds_only_a_proposal_left_without_o
     )
     .unwrap();
     let entries = state["entries"].as_object().unwrap();
-    assert_eq!(entries.len(), 2, "{state}");
+    assert_eq!(entries.len(), 3, "{state}");
     assert_eq!(
         entries["wiki/documents/gamma.md"]["disposition"],
         "reviewed"
     );
-    assert!(
-        explorations
-            .join("unlinked-note-evidence-gap-64.md")
-            .is_file(),
-        "the batch's one review took the last address"
-    );
+    for number in [65, 66] {
+        assert!(
+            explorations
+                .join(format!("unlinked-note-evidence-gap-{number}.md"))
+                .is_file(),
+            "{number}"
+        );
+    }
 }
 
 #[test]

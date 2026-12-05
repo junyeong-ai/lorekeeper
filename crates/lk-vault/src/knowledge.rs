@@ -726,34 +726,18 @@ pub struct ReviewPublication {
     pub content: String,
 }
 
-/// Review file stems stay well inside common filename byte limits, whatever the title's script.
+/// Review file names stay well inside common filename byte limits, whatever the title's script
+/// and however far publication numbers them.
 const MAX_REVIEW_STEM_BYTES: usize = 120;
 
-/// The first vacant address in `directory` for a review titled `title`: the title's slug (its
-/// kind's name when the title has none), suffixed while taken, within a filename byte bound. An
-/// address is taken by a page at it, or by an entry a step of `around` addresses (an absence its
-/// journal guards, a file it writes) under any spelling, as publication compares them. `None`
-/// when every candidate is taken.
-pub fn review_address(
-    root: &Path,
-    directory: &Path,
-    title: &str,
-    kind: Option<crate::ReviewKind>,
-    around: &MutationPlan,
-) -> Result<Option<String>, VaultError> {
-    let mut entries = crate::mutation::PlannedEntries::around(root, around)?;
-    let address = first_vacant(&mut entries, root, directory, title, kind);
-    entries.close()?;
-    address
+/// The address a review titled `title` names in `directory`: the title's slug, or its kind's name
+/// when the title has none. Publication numbers it from 2 while it is taken
+/// (`plan_review_publications`).
+pub fn review_address(directory: &Path, title: &str, kind: Option<crate::ReviewKind>) -> String {
+    lk_core::vault_path::address(&directory.join(format!("{}.md", review_stem(title, kind))))
 }
 
-fn first_vacant(
-    entries: &mut crate::mutation::PlannedEntries,
-    root: &Path,
-    directory: &Path,
-    title: &str,
-    kind: Option<crate::ReviewKind>,
-) -> Result<Option<String>, VaultError> {
+fn review_stem(title: &str, kind: Option<crate::ReviewKind>) -> String {
     let mut stem = slugify(title).unwrap_or_else(|| {
         match kind {
             Some(crate::ReviewKind::Conflict) => "conflict-review",
@@ -762,7 +746,7 @@ fn first_vacant(
         }
         .into()
     });
-    let bound = MAX_REVIEW_STEM_BYTES - "-64".len();
+    let bound = MAX_REVIEW_STEM_BYTES - format!("-{}", u64::MAX).len();
     if stem.len() > bound {
         let mut end = bound;
         while !stem.is_char_boundary(end) {
@@ -771,31 +755,64 @@ fn first_vacant(
         stem.truncate(end);
         stem = stem.trim_end_matches('-').to_owned();
     }
-    for attempt in 1..=64 {
-        let name = if attempt == 1 {
-            format!("{stem}.md")
-        } else {
-            format!("{stem}-{attempt}.md")
-        };
-        let path = directory.join(name);
-        if takes_vacant(entries, root, &path)? {
-            return Ok(Some(lk_core::vault_path::address(&path)));
-        }
-    }
-    Ok(None)
+    stem
 }
 
-/// Whether nothing is at `path` and a new file there reaches no entry `entries` plans; if so,
-/// `entries` plans it.
-fn takes_vacant(
+/// The first vacant address in `directory` for a review titled `title`: its own address
+/// (`review_address`), then numbered from 2. `None` when an entry `entries` plans is a directory
+/// above them, so none is vacant.
+fn first_vacant(
+    entries: &mut crate::mutation::PlannedEntries,
+    root: &Path,
+    directory: &Path,
+    title: &str,
+    kind: Option<crate::ReviewKind>,
+) -> Result<Option<String>, VaultError> {
+    let stem = review_stem(title, kind);
+    // A page or a planned entry at or below one address takes only that one, so a vacant address
+    // comes within one more attempt than there are.
+    let mut number: u64 = 1;
+    loop {
+        let path = directory.join(if number == 1 {
+            format!("{stem}.md")
+        } else {
+            format!("{stem}-{number}.md")
+        });
+        match vacancy(entries, root, &path)? {
+            Vacancy::Vacant => return Ok(Some(lk_core::vault_path::address(&path))),
+            Vacancy::Taken => number += 1,
+            Vacancy::Enclosed => return Ok(None),
+        }
+    }
+}
+
+/// What a new file at an address meets.
+enum Vacancy {
+    /// Nothing: the planned entries now include it.
+    Vacant,
+    /// A page, or a planned entry at it or below it.
+    Taken,
+    /// A planned entry that is a directory above it, which every address beside it meets too.
+    Enclosed,
+}
+
+fn vacancy(
     entries: &mut crate::mutation::PlannedEntries,
     root: &Path,
     path: &Path,
-) -> Result<bool, VaultError> {
+) -> Result<Vacancy, VaultError> {
     match std::fs::symlink_metadata(root.join(path)) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => entries.admit_new_file(path),
+        Ok(_) => Ok(Vacancy::Taken),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(if entries.admit_new_file(path)? {
+                Vacancy::Vacant
+            } else if entries.is_enclosed(path)? {
+                Vacancy::Enclosed
+            } else {
+                Vacancy::Taken
+            })
+        }
         Err(error) => Err(error.into()),
-        Ok(_) => Ok(false),
     }
 }
 
@@ -809,7 +826,7 @@ fn takes_vacant(
 /// bytes it holds now, and `plan_curation` checks every citation against them as it checks a
 /// curator's. Returns the plan and each review's address; a review that cannot publish as it is
 /// (its page, its address's collection or directory, a link to a concept) is
-/// `VaultError::ReviewRefused`, and one no address is left for `VaultError::ReviewAddressTaken`.
+/// `VaultError::ReviewRefused`.
 pub fn plan_review_publications(
     root: &Path,
     dirs: &VaultDirs,
@@ -892,7 +909,7 @@ fn place_reviews(
         if !is_collection_directory(root, &explorations, &directory)? {
             return Err(refused(
                 review,
-                &"a review publishes at its collection address, through no linked directory",
+                &"a review publishes at its collection address, through real directories only",
             ));
         }
         for destination in lk_core::link::extract_dests(&page.body) {
@@ -929,26 +946,25 @@ fn place_reviews(
         placements.push((preferred, directory, title, metadata.kind));
     }
     let mut addresses = Vec::new();
-    for (index, (review, (preferred, directory, title, kind))) in
-        reviews.iter().zip(placements).enumerate()
-    {
-        let address = if takes_vacant(entries, root, &preferred)? {
-            review.path.clone()
-        } else {
-            first_vacant(entries, root, &directory, &title, kind)?.ok_or_else(|| {
-                VaultError::ReviewAddressTaken {
-                    index,
-                    review: review.path.clone(),
-                }
-            })?
-        };
+    for (review, (preferred, directory, title, kind)) in reviews.iter().zip(placements) {
+        let address = match vacancy(entries, root, &preferred)? {
+            Vacancy::Vacant => Some(review.path.clone()),
+            Vacancy::Taken => first_vacant(entries, root, &directory, &title, kind)?,
+            Vacancy::Enclosed => None,
+        }
+        .ok_or_else(|| {
+            refused(
+                review,
+                &"an entry the journal it publishes in addresses is its directory or above it",
+            )
+        })?;
         addresses.push(address);
     }
     Ok((addresses, evidence))
 }
 
-/// Whether `directory`, at or below the collection `explorations`, is reached through no linked
-/// directory below the collection: an inventory walks real directories and reads an alias's
+/// Whether `directory`, at or below the collection `explorations`, is reached through real
+/// directories below the collection: an inventory walks real directories and reads an alias's
 /// pages at the directory it names.
 fn is_collection_directory(
     root: &Path,
@@ -962,8 +978,8 @@ fn is_collection_directory(
     for component in below.components() {
         current.push(component);
         match std::fs::symlink_metadata(root.join(&current)) {
-            Ok(metadata) if metadata.file_type().is_symlink() => return Ok(false),
-            Ok(_) => {}
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => return Ok(false),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
             Err(error) => return Err(error.into()),
         }
@@ -1062,26 +1078,67 @@ mod tests {
                 .is_err_and(|error| matches!(error, VaultError::ReviewRefused(_))),
             "a review publishes in the explorations collection"
         );
+        let explorations = root.path().join("wiki/explorations");
+        std::fs::create_dir_all(&explorations).unwrap();
+        for name in std::iter::once("gap.md".to_owned())
+            .chain((2..=64).map(|number| format!("gap-{number}.md")))
+        {
+            std::fs::write(explorations.join(name), "Taken.\n").unwrap();
+        }
+        let place = |around: &MutationPlan| {
+            plan_review_publications(
+                root.path(),
+                &dirs,
+                &[review("No source states it."), review("Nor here.")],
+                around,
+            )
+            .map(|(_, addresses)| addresses)
+        };
+        assert_eq!(
+            place(&MutationPlan::default()).unwrap(),
+            ["wiki/explorations/gap-65.md", "wiki/explorations/gap-66.md"]
+        );
+        std::fs::write(explorations.join("GAP-65.md"), "").unwrap();
+        let folds = explorations.join("gap-65.md").exists();
+        std::fs::remove_file(explorations.join("GAP-65.md")).unwrap();
+        let mut around = MutationPlan::default();
+        around.require_absent("wiki/explorations/GAP-65.md");
+        assert_eq!(
+            place(&around).unwrap()[0] != "wiki/explorations/gap-65.md",
+            folds,
+            "a spelling is the same absence exactly where the filesystem folds it"
+        );
+        let mut around = MutationPlan::default();
+        around.require_absent("wiki/explorations");
+        assert!(
+            place(&around).is_err_and(|error| matches!(error, VaultError::ReviewRefused(_))),
+            "no address below an entry the journal addresses is vacant"
+        );
+        std::fs::write(explorations.join("sub"), "").unwrap();
+        let nested = ReviewPublication {
+            path: "wiki/explorations/sub/gap.md".into(),
+            ..review("No source states it.")
+        };
+        assert!(
+            plan_review_publications(root.path(), &dirs, &[nested], &MutationPlan::default())
+                .is_err_and(|error| matches!(error, VaultError::ReviewRefused(_))),
+            "a review publishes through real directories only"
+        );
     }
 
     #[test]
-    fn a_long_title_in_any_script_keeps_the_review_filename_within_its_byte_bound() {
-        let root = tempfile::tempdir().unwrap();
+    fn a_long_title_in_any_script_keeps_every_numbered_review_filename_within_its_byte_bound() {
         let path = review_address(
-            root.path(),
             &lk_core::vault_path::explorations_dir(&VaultDirs::default()),
             &"검토".repeat(100),
             Some(crate::ReviewKind::Conflict),
-            &MutationPlan::default(),
-        )
-        .unwrap()
-        .unwrap();
-        let name = Path::new(&path).file_name().unwrap().to_str().unwrap();
-        assert!(
-            name.len() + "-64".len() <= MAX_REVIEW_STEM_BYTES + ".md".len(),
-            "{name}"
         );
-        assert!(name.ends_with(".md") && !name.contains("-.md"));
+        let stem = Path::new(&path).file_stem().unwrap().to_str().unwrap();
+        assert!(
+            format!("{stem}-{}", u64::MAX).len() <= MAX_REVIEW_STEM_BYTES,
+            "{stem}"
+        );
+        assert!(!stem.ends_with('-'));
     }
 
     #[test]

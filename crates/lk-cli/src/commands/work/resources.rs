@@ -389,15 +389,9 @@ impl Prepared {
         } else {
             let mut around = lk_vault::MutationPlan::default();
             self.guard_pages(&mut around);
-            lk_graph::audit::plan_review_publications(
-                root,
-                &self.dirs,
-                &results.reviews,
-                &around,
-                |_| vec![path.clone()],
-            )
-            .map_err(crate::commands::typed_error)?
-            .1
+            lk_graph::audit::plan_review_publications(root, &self.dirs, &results.reviews, &around)
+                .map_err(crate::commands::typed_error)?
+                .1
         };
         let published = results
             .reviews

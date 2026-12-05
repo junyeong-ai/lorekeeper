@@ -123,12 +123,6 @@ pub enum AuditAssessmentError {
     ReviewSubjectNotFollowedUp { review: String, subject: String },
     #[error("the review {review} cites {evidence}, which its assessment did not read as evidence")]
     ReviewEvidenceUnread { review: String, evidence: String },
-    /// Holds the `assessments` recording with the review.
-    #[error("every review address for the title of {review} is taken")]
-    ReviewAddressTaken {
-        review: String,
-        assessments: Vec<String>,
-    },
     #[error("review publication refused: {reason}")]
     ReviewRefused { reason: String },
 }
@@ -1934,25 +1928,16 @@ pub fn check_review_evidence(
 }
 
 /// Plans publishing the reviews a recording carries beside the steps of `around`, its journal
-/// (`lk_vault::plan_review_publications`). A review that cannot publish is the assessment error
-/// that holds the assessments recording with it, which `recording_with` gives by the review's
-/// index: one no address is left for, or one refused as it is.
+/// (`lk_vault::plan_review_publications`); a review that cannot publish as it is refuses the
+/// recording as `AuditAssessmentError::ReviewRefused`.
 pub fn plan_review_publications(
     root: &Path,
     dirs: &VaultDirs,
     reviews: &[lk_vault::ReviewPublication],
     around: &MutationPlan,
-    recording_with: impl Fn(usize) -> Vec<String>,
 ) -> Result<(MutationPlan, Vec<String>), GraphError> {
     lk_vault::plan_review_publications(root, dirs, reviews, around).map_err(|failure| match failure
     {
-        lk_vault::VaultError::ReviewAddressTaken { index, review } => {
-            AuditAssessmentError::ReviewAddressTaken {
-                review,
-                assessments: recording_with(index),
-            }
-            .into()
-        }
         lk_vault::VaultError::ReviewRefused(reason) => {
             AuditAssessmentError::ReviewRefused { reason }.into()
         }
@@ -4234,8 +4219,6 @@ pub fn record_with_guard_controlled(
     let mut whole_inputs = Vec::new();
     let mut recorded = BTreeSet::new();
     let mut guarded = Vec::new();
-    // The assessments each submitted review names, by its index.
-    let mut recording_with = BTreeMap::<usize, Vec<String>>::new();
     for (mut assessment, candidate) in assessments.into_iter().zip(selected.iter().copied()) {
         if !recorded.insert(assessment.path.clone()) || assessment.reason.trim().is_empty() {
             return Err(error(
@@ -4246,12 +4229,6 @@ pub fn record_with_guard_controlled(
             .into_iter()
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
-        for index in &naming {
-            recording_with
-                .entry(*index)
-                .or_default()
-                .push(assessment.path.clone());
-        }
         // The guard checks the assessment as it was read: its scope before its reviews publish.
         let submitted_reviews = std::mem::replace(
             &mut assessment.reviews,
@@ -4286,9 +4263,7 @@ pub fn record_with_guard_controlled(
     let (publication, addresses) = if submitted.is_empty() {
         (MutationPlan::default(), Vec::new())
     } else {
-        plan_review_publications(root, dirs, &submitted, &plan, |index| {
-            recording_with.get(&index).cloned().unwrap_or_default()
-        })?
+        plan_review_publications(root, dirs, &submitted, &plan)?
     };
     let published = submitted
         .iter()
@@ -6101,21 +6076,11 @@ mod tests {
             refused(json!({"evidence":evidence(other)})),
             AuditAssessmentError::ReviewEvidenceUnread { evidence, .. } if evidence == other
         ));
-        for name in std::iter::once("retry-policy.md".to_owned())
-            .chain((2..=64).map(|suffix| format!("retry-policy-{suffix}.md")))
-        {
-            write(
-                root.path(),
-                &format!("wiki/explorations/{name}"),
-                "Taken since.\n",
-            );
-        }
-        assert!(matches!(
-            refused(json!({})),
-            AuditAssessmentError::ReviewAddressTaken { .. }
-        ));
-        std::fs::remove_file(root.path().join("wiki/explorations/retry-policy-2.md")).unwrap();
-        std::fs::remove_file(root.path().join("wiki/explorations/retry-policy-3.md")).unwrap();
+        write(
+            root.path(),
+            "wiki/explorations/retry-policy.md",
+            "Taken since.\n",
+        );
         // An address the recording itself guards as absent is not one its review can take.
         let guarded = record_with_guard(
             &MutationSession::acquire(root.path()).unwrap(),
