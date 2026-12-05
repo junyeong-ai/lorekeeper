@@ -1231,14 +1231,13 @@ impl InputResources {
     ) -> Result<(), GraphError> {
         self.read.check().map_err(GraphError::from)?;
         let payload = lk_vault::load_retained_rss_payload_controlled(root, citation, &self.read)
-            .map_err(GraphError::from)?
-            .filter(|payload| file_revision(payload) == archived.file_revision)
-            .ok_or_else(|| {
-                error(format!(
-                    "audit dependency changed during input measurement: {}",
-                    archived.path
-                ))
-            })?;
+            .map_err(GraphError::from)?;
+        if file_revision(&payload) != archived.file_revision {
+            return Err(error(format!(
+                "audit dependency changed during input measurement: {}",
+                archived.path
+            )));
+        }
         self.rss_payloads.insert(
             (selector.event_id.clone(), citation.revision.clone()),
             payload.len() as u64,
@@ -2262,13 +2261,13 @@ fn review_dependency_from(
         });
         let archived = if rss {
             match lk_vault::load_retained_rss_payload_controlled(root, citation, read) {
-                Ok(payload) => payload.map(|payload| {
-                    page_input(
-                        &lk_core::rss_original::event_payload_path(&citation.revision),
-                        &payload,
-                    )
-                }),
+                Ok(payload) => Some(page_input(
+                    &lk_core::rss_original::event_payload_path(&citation.revision),
+                    &payload,
+                )),
                 Err(lk_vault::VaultError::Cancelled) => return Err(GraphError::Cancelled),
+                // A lost payload is the report's hold to name, not this dependency's failure.
+                Err(lk_vault::VaultError::RetainedCaptureChanged(_)) => None,
                 Err(failure) => {
                     result.state = AuditReviewState::Invalid;
                     result.errors.push(failure.to_string());
@@ -8134,7 +8133,10 @@ mod tests {
             planned.held.keys().cloned().collect::<Vec<_>>(),
             ["wiki/concepts/a.md", "wiki/concepts/b.md"]
         );
-        assert_eq!(planned.held["wiki/concepts/a.md"], BTreeSet::from([hold]));
+        assert_eq!(
+            planned.held["wiki/concepts/a.md"],
+            BTreeSet::from([hold.clone()])
+        );
         let covered = coverage(
             root.path(),
             &dirs,
@@ -8149,6 +8151,18 @@ mod tests {
             load_selected_inputs(root.path(), &dirs, &pages, &["wiki/concepts/a.md".into()]),
             Err(GraphError::EvidenceHeld { subject, .. }) if subject == Path::new("wiki/concepts/a.md")
         ));
+
+        // The payload stands in for a removed origin, and a link at its address is no capture.
+        std::fs::remove_file(root.path().join(origin)).unwrap();
+        let held = || lk_vault::list_reviews(root.path(), &dirs).unwrap()[0].effective_state;
+        assert_eq!(held(), lk_vault::ReviewEffectiveState::Held);
+        #[cfg(unix)]
+        {
+            let capture = root.path().join(&hold.capture);
+            std::fs::remove_file(&capture).unwrap();
+            std::os::unix::fs::symlink(root.path().join("wiki/concepts/a.md"), &capture).unwrap();
+            assert_eq!(held(), lk_vault::ReviewEffectiveState::Held);
+        }
     }
 
     #[test]

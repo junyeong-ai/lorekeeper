@@ -583,13 +583,7 @@ pub fn plan_curation(
                             root,
                             citation,
                             &crate::ReadControl::default(),
-                        )?
-                        .ok_or_else(|| {
-                            invalid(format!(
-                                "missing RSS review evidence without its retained event payload: {}",
-                                citation.path
-                            ))
-                        })?;
+                        )?;
                         if absent_origins.insert(path.clone()) {
                             plan.require_absent(path);
                         }

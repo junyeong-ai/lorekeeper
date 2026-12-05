@@ -139,10 +139,12 @@ paths:
   concept whose recorded open reviews changed since its synthesis (cli-native-results.md). A concept page reconciliation skips and a lint
   violation name their pages: they keep completion nonzero without halting or pausing.
   So does a concept whose evidence is held (an RSS original a citing page binds is gone or
-  altered, `backlinks::EvidenceHold`): reconciliation and audit planning (`audit evidence
+  altered, `lk_vault::EvidenceHold`): reconciliation and audit planning (`audit evidence
   holds`) name it, it keeps its recorded state and stays out of plans and coverage counts
   (`held`), and only its own work waits for the original's restoration. A selected subject
-  held after it was planned is input drift.
+  held after it was planned is input drift. Holds are judged where a derivation or a queue
+  classification meets the damage; damage that appears after it, under a publication's own
+  guard or a pending journal's replay, stays that guard's integrity fault.
   Failed reads, publication conflicts and checks that could not complete stay fatal.
   Navigation refresh stays a child process so cancellation can stop its capture; its
   capture-changed exit (`wiki refresh`, 75: the vault changed during its capture, the search

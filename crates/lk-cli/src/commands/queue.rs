@@ -448,8 +448,9 @@ impl miette::Diagnostic for SynthesisHeld {}
 pub(in crate::commands) struct ResultHeld {
     target: String,
     repair: &'static str,
-    /// Whether the retained request passes its own validation, which a task identity needs.
-    valid_request: bool,
+    /// Whether a task identity is provable: an invalid request or an unreadable target proves
+    /// none.
+    identified: bool,
 }
 
 impl ResultHeld {
@@ -462,7 +463,8 @@ impl ResultHeld {
         Some(Self {
             target: task.target.vault_path.clone(),
             repair,
-            valid_request: task.validate_retained_input().is_ok()
+            identified: status != TaskStatus::Unreadable
+                && task.validate_retained_input().is_ok()
                 && task.generation_policy().is_ok(),
         })
     }
@@ -472,17 +474,17 @@ impl ResultHeld {
         Self {
             target: task.target.vault_path.clone(),
             repair: "the RSS original its page binds",
-            valid_request: true,
+            identified: true,
         }
     }
 
-    /// The held group's task identity; a request failing its own validation proves none.
+    /// The held group's task identity, where it is provable.
     pub(in crate::commands) fn identity(
         &self,
         root: &Path,
         task: &QueueTask,
     ) -> miette::Result<Option<application::TaskIdentity>> {
-        self.valid_request
+        self.identified
             .then(|| application::TaskIdentity::capture(root, task))
             .transpose()
     }
@@ -2609,29 +2611,47 @@ fn retained_citations(task: &QueueTask) -> Option<Vec<(PathBuf, lk_core::concept
         .collect()
 }
 
-/// Whether an extraction's retained RSS capture still holds every payload it names. Its payloads
-/// are immutable captures: one that is gone or altered leaves the request invalid, judged over
-/// all of them so a payload that merely could not be read never hides one that is lost.
-fn retained_capture_status(
+/// Whether an extraction's RSS captures stand. The payloads its retained capture names are
+/// immutable: one that is gone or altered leaves the request invalid, judged over all of them so
+/// a payload that merely could not be read never hides one that is lost. The originals its target
+/// page already binds are that page's evidence: one that cannot be read leaves the target
+/// unreadable, since publication rereads them.
+fn rss_capture_status(
     root: &Path,
     task: &QueueTask,
+    target: &Path,
+    raw: &str,
     control: &lk_vault::ReadControl,
 ) -> miette::Result<Option<TaskStatus>> {
-    let Some(value) = task.input.get("rss_original") else {
-        return Ok(None);
-    };
-    let Ok(manifest) =
-        serde_json::from_value::<lk_core::rss_original::RssOriginalManifest>(value.clone())
-    else {
-        return Ok(Some(TaskStatus::InvalidRequest));
-    };
+    if let Some(value) = task.input.get("rss_original") {
+        let manifest =
+            serde_json::from_value::<lk_core::rss_original::RssOriginalManifest>(value.clone())
+                .into_diagnostic()?;
+        if let Some(status) = retained_payload_status(root, &manifest, control)? {
+            return Ok(Some(status));
+        }
+    }
+    match lk_vault::rss_concept_citations_controlled(root, target, raw, control) {
+        Ok(_) => Ok(None),
+        Err(lk_vault::VaultError::Cancelled) => {
+            Err(lk_vault::VaultError::Cancelled).into_diagnostic()
+        }
+        Err(_) => Ok(Some(TaskStatus::Unreadable)),
+    }
+}
+
+fn retained_payload_status(
+    root: &Path,
+    manifest: &lk_core::rss_original::RssOriginalManifest,
+    control: &lk_vault::ReadControl,
+) -> miette::Result<Option<TaskStatus>> {
     let mut undecided = false;
     for event in &manifest.events {
         let selection = lk_core::rss_evidence::RssEventSelection {
             event_id: event.event_id.clone(),
             revision: event.revision.clone(),
         };
-        match lk_vault::load_rss_selected_payload_controlled(root, &manifest, &selection, control) {
+        match lk_vault::load_rss_selected_payload_controlled(root, manifest, &selection, control) {
             Ok(_) => {}
             Err(lk_vault::VaultError::Cancelled) => {
                 return Err(lk_vault::VaultError::Cancelled).into_diagnostic();
@@ -2712,7 +2732,7 @@ fn classify_with_reader_controlled(
         };
         if status == TaskStatus::Current
             && task.kind == lk_queue::TaskKind::ExtractConcepts
-            && let Some(status) = retained_capture_status(root, task, control)?
+            && let Some(status) = rss_capture_status(root, task, &target, &raw, control)?
         {
             return Ok(status);
         }
@@ -3491,6 +3511,56 @@ mod tests {
         )
         .unwrap();
         (task, raw)
+    }
+
+    /// Publication rereads the originals an extraction target already binds, so one that is lost
+    /// leaves the target unreadable rather than current work.
+    #[test]
+    fn an_extraction_whose_target_binds_a_lost_original_is_unreadable() {
+        let directory = TempDir::new().unwrap();
+        let root = directory.path();
+        let (_, raw) = rss_synthesis_task(root);
+        let task = lk_queue::QueueLlmClient::new(root.join(".lorekeeper/queue")).build_task(
+            "ext",
+            TaskKind::ExtractConcepts,
+            lk_queue::ExtractConceptsRequest {
+                concept_policy: lk_core::config::ConceptPolicy::SupportedNew,
+                rss_original: None,
+                text: "Report".into(),
+                source_id: "notes".into(),
+                source_type: lk_core::config::SourceType::Manual,
+                date: jiff::civil::date(2026, 10, 18),
+                focus: None,
+                locale: lk_core::i18n::Locale::En,
+                categories: vec![],
+                target: TaskTarget {
+                    vault_path: RSS_ORIGIN.into(),
+                    kind: TargetKind::DailyConcepts,
+                    anchor: "## Related Concepts".into(),
+                },
+            },
+        );
+        std::fs::write(
+            root.join(RSS_ORIGIN),
+            raw.replacen(
+                "---\ntype: daily\n",
+                &format!(
+                    "---\ntype: daily\nllm_inputs: {{concepts: {}}}\n",
+                    task.cache_hash
+                ),
+                1,
+            ),
+        )
+        .unwrap();
+        let classified = || classify_task(root, &task).unwrap();
+        assert_eq!(classified(), TaskStatus::Current);
+        let events = root
+            .join(lk_core::rss_original::RSS_ORIGINAL_STORE)
+            .join("events");
+        for entry in std::fs::read_dir(events).unwrap() {
+            std::fs::write(entry.unwrap().path(), "corrupt").unwrap();
+        }
+        assert_eq!(classified(), TaskStatus::Unreadable);
     }
 
     #[test]

@@ -145,9 +145,10 @@ paths:
   Classify retained rejected tasks before capturing current semantic scope. Done,
   stale, missing-target, unreadable and invalid-request tasks receive no new host admission;
   deterministic apply still owns reapplication or retirement, and an unreadable or
-  invalid-request row keeps its rejection. A result staged for one is `held` (`ResultHeld`),
-  as is an extraction result whose target page binds an RSS original that is gone or
-  altered: apply leaves it staged and continues, and the repair validates it again. A native run's report lists each such target in
+  invalid-request row keeps its rejection. A result staged for one is `held` (`ResultHeld`):
+  apply leaves it staged and continues, and the repair validates it again. An extraction
+  whose target page binds an RSS original that is gone or altered is unreadable, since
+  publication rereads that evidence. A native run's report lists each such target in
   `queue_deferred` with the task and the repair it awaits, and its queue check reports both
   as held without pausing, since each names the target it keeps back. An `invalid-request` row's
   retained request fails its own validation (generation policy, retained input, or synthesis

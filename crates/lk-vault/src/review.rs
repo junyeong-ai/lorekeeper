@@ -127,38 +127,36 @@ fn deserialize_evidence<'de, D: serde::Deserializer<'de>>(
     Ok(citations)
 }
 
-/// The exact payload of the RSS event `citation` selects, when the original store retains it.
-/// The payload is immutable, so it is the archive of RSS review evidence; bytes that are not
-/// that event's canonical payload are not retained evidence.
+/// The exact payload of the RSS event the RSS citation `citation` selects, the archive of RSS
+/// review evidence. The payload is an immutable capture the original store always retains, so
+/// one that is gone, not a regular file or not that revision's canonical payload is
+/// `VaultError::RetainedCaptureChanged`; an intact payload of another event is the citation's
+/// error.
 pub fn load_retained_rss_payload_controlled(
     root: &Path,
     citation: &Citation,
     read: &crate::ReadControl,
-) -> Result<Option<String>, VaultError> {
-    let Some(selector) = &citation.rss_event else {
-        return Ok(None);
-    };
-    let store = lk_core::rss_original::RSS_ORIGINAL_STORE;
-    let relative = lk_core::rss_original::event_payload_path(&citation.revision);
-    let bytes = match crate::original_io::store_path(root, Path::new(&relative), store, false)
-        .and_then(|path| {
-            crate::original_io::read_bytes_controlled(
-                &path,
-                lk_core::rss_original::MAX_RSS_EVENT_BYTES,
-                read,
-            )
-        }) {
-        Ok(bytes) => bytes,
-        Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(error) => return Err(error),
-    };
-    Ok(
-        lk_core::rss_original::verify_event_payload(&bytes, &citation.revision, &selector.event_id)
-            .ok()
-            .and_then(|_| String::from_utf8(bytes).ok()),
-    )
+) -> Result<String, VaultError> {
+    let selector = citation
+        .rss_event
+        .as_ref()
+        .ok_or_else(|| VaultError::Original("not an RSS citation".into()))?;
+    let (payload, bytes) = crate::rss_original::read_capture_controlled(
+        root,
+        &lk_core::rss_original::event_payload_path(&citation.revision),
+        lk_core::rss_original::MAX_RSS_EVENT_BYTES,
+        read,
+        |bytes| {
+            let payload = lk_core::rss_original::decode_event_payload(&bytes, &citation.revision)?;
+            Ok((payload, bytes))
+        },
+    )?;
+    if payload.event_id != selector.event_id {
+        return Err(VaultError::Original(
+            "RSS event differs from its selector".into(),
+        ));
+    }
+    String::from_utf8(bytes).map_err(|error| VaultError::Original(error.to_string()))
 }
 
 /// The capture proving that `raw`, the current origin page, binds the RSS event `citation`
@@ -359,12 +357,15 @@ impl KnowledgeReview {
                 }
                 let archived = || -> Result<bool, VaultError> {
                     if citation.rss_event.is_some() {
-                        load_retained_rss_payload_controlled(
+                        match load_retained_rss_payload_controlled(
                             root,
                             &citation,
                             &crate::ReadControl::default(),
-                        )
-                        .map(|payload| payload.is_some())
+                        ) {
+                            Ok(_) => Ok(true),
+                            Err(VaultError::RetainedCaptureChanged(_)) => Ok(false),
+                            Err(error) => Err(error),
+                        }
                     } else {
                         Ok(load_archived_evidence(root, &citation.revision)?.is_some())
                     }
@@ -1529,12 +1530,19 @@ fn evaluate_rss_evidence(
     read: &crate::ReadControl,
 ) -> Result<(), VaultError> {
     let retained = match load_retained_rss_payload_controlled(root, citation, read) {
+        Ok(_) => true,
         Err(VaultError::Cancelled) => return Err(VaultError::Cancelled),
+        Err(VaultError::RetainedCaptureChanged(capture)) => {
+            report.held_evidence.insert(crate::EvidenceHold {
+                origin: citation.path.clone().into(),
+                capture,
+            });
+            false
+        }
         Err(error) => {
             report.errors.push(format!("{}: {error}", citation.path));
             false
         }
-        Ok(payload) => payload.is_some(),
     };
     if retained {
         report.archived_evidence.push(citation.path.clone());
@@ -1553,14 +1561,10 @@ fn evaluate_rss_evidence(
             }
             Err(error) => report.errors.push(format!("{}: {error}", citation.path)),
         },
+        // The retained payload stands in for a removed origin; one that is not retained was
+        // already reported held or failed above.
         Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             report.missing_evidence.push(citation.path.clone());
-            if !retained {
-                report.errors.push(format!(
-                    "{}: RSS evidence missing without a retained event payload",
-                    citation.path
-                ));
-            }
         }
         Err(error) => report.errors.push(format!("{}: {error}", citation.path)),
     }
@@ -1831,10 +1835,11 @@ mod tests {
         let swapped = report_of(review_of("wiki/concepts/topic.md", &swapped));
         assert!(
             swapped.archived_evidence.is_empty()
+                && swapped.held_evidence.is_empty()
                 && swapped
                     .errors
                     .iter()
-                    .all(|error| error.contains("without a retained event payload"))
+                    .all(|error| error.contains("RSS event differs from its selector"))
                 && swapped.errors.len() == 2,
             "a payload of another event is no archive of this selector: {:?}",
             swapped.errors

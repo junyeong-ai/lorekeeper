@@ -9216,7 +9216,7 @@ mod native {
                     "audit evidence holds",
                     StageState::Failed,
                     Some(format!(
-                        "{} concept(s) whose evidence is held are not planned until the RSS originals they cite are restored: {}",
+                        "{} subject(s) whose evidence is held are not planned until the RSS originals it rests on are restored: {}",
                         plan.held.len(),
                         plan.held.keys().take(3).cloned().collect::<Vec<_>>().join(", ")
                     )),

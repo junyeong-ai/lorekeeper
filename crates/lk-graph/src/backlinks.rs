@@ -843,6 +843,7 @@ pub fn capture_concept_citations(
         &resolutions,
         &concepts,
         &held,
+        &graph.lost,
     ))
     .map_err(|error| GraphError::Io(error.to_string()))?;
     Ok(CapturedConceptCitations {
