@@ -321,11 +321,12 @@ concept; `evidence` lists the resource indices it rests on, never a concept or r
 `distinct_from` states how it differs from each open review of its kind naming this
 subject. Otherwise `review` is null.
 
-Targeted evidence reads and supported repairs remain available; read the repair procedure.
-Input-changing repairs require fresh guarded reads. Source collection, restarting paid
-inspections, unrelated work and batch expansion are outside scope. Rust supplies metadata
-and owns result files, replanning, publication and final checks. Return judgments only:
-no repeated intake, reconstructed guards, result-file writes, `work finish` or `audit-record`.
+Targeted evidence reads and supported repairs remain available; read the repair procedure
+in curation.md when a repair is needed. Input-changing repairs require fresh guarded reads.
+Source collection, restarting paid inspections, unrelated work and batch expansion are outside
+scope. Rust supplies metadata and owns result files, replanning, publication and final checks.
+Return judgments only: no repeated intake, reconstructed guards, result-file writes,
+`work finish` or `audit-record`.
 
 ## Native processing state
 

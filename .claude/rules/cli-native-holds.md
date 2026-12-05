@@ -149,10 +149,14 @@ paths:
   node without invoking a host or granting refinement. Both use fresh Work/input guards; dry
   runs publish/recover nothing and invoke no host.
 - Whole-input audit holds bind per-subject semantic context and assessment rules, excluding
-  batch peers/order. A bounded assessment's hold also binds the completion its request reads
-  (the reduced root's output or the frontier's proof), so observations recorded since, such
-  as the reductions a held frontier leaves its Work to make, are a fresh judgment rather than
-  held by it. A whole assessment's attempt holds a subject only while its selected Work has recorded
+  batch peers/order. The rules a hold binds are the reply schema, the instructions, the
+  lore-wiki sections the request supplies and the curation repair procedures its supplied
+  section names (`execution::audit::{contracts, repair_procedures}`): an edit elsewhere in those
+  two references, such as an operating note, leaves the hold standing, and guidance those
+  procedures point to is outside the binding. A bounded assessment's hold also binds the
+  completion its request reads (the reduced root's output or the frontier's proof), so
+  observations recorded since, such as the reductions a held frontier leaves its Work to make,
+  are a fresh judgment rather than held by it. A whole assessment's attempt holds a subject only while its selected Work has recorded
   no progress (`Work::has_recorded_progress`), the predicate that forces the bounded route:
   admission and the whole capture then leave the subject to the holds of its bounded
   requests, while a whole semantic action, a judgment of its context under the assessment

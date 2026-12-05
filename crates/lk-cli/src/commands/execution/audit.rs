@@ -153,24 +153,51 @@ pub(in crate::commands) fn response_limit(
         .ok_or_else(|| miette::miette!("audit assessment identity exceeds max_result_bytes"))
 }
 
+/// The lore-wiki sections a native assessment's request supplies.
+const SUPPLIED: [(&str, &str); 2] = [
+    ("references/maintenance.md", "## Native assessment"),
+    ("references/curation.md", "## Curation criteria"),
+];
+
+/// The lore-wiki sections a native assessment reads when it needs a repair, which its supplied
+/// section names. With the supplied sections, the reply schema and the instructions they are the
+/// contract a held judgment is bound to; the rest of these references (operating notes, the manual
+/// workflow) is outside it, as is guidance the procedures point to.
+const REPAIR_PROCEDURES: [(&str, &str); 3] = [
+    (
+        "references/curation.md",
+        "## Metadata and review corrections",
+    ),
+    (
+        "references/curation.md",
+        "## Repair a broken concept address",
+    ),
+    ("references/curation.md", "## Merge equivalent concepts"),
+];
+
 pub(in crate::commands) fn contracts() -> miette::Result<Vec<Value>> {
+    sections(&SUPPLIED)
+}
+
+pub(in crate::commands) fn repair_procedures() -> miette::Result<Vec<Value>> {
+    sections(&REPAIR_PROCEDURES)
+}
+
+fn sections(sections: &[(&str, &str)]) -> miette::Result<Vec<Value>> {
     let files = lk_dist::skill_files_for(lk_core::execution::AgentEngine::Codex, "lore-wiki");
-    [
-        ("references/maintenance.md", "## Native assessment"),
-        ("references/curation.md", "## Curation criteria"),
-    ]
-    .into_iter()
-    .map(|(path, heading)| {
-        let file = files
-            .iter()
-            .find(|file| file.relative == path)
-            .ok_or_else(|| miette::miette!("missing native audit contract: {path}"))?;
-        Ok(json!({
-            "source":format!("lore-wiki/{path}"), "heading":heading,
-            "body":super::finalization::instruction_section(file.contents, heading)?,
-        }))
-    })
-    .collect()
+    sections
+        .iter()
+        .map(|(path, heading)| {
+            let file = files
+                .iter()
+                .find(|file| file.relative == *path)
+                .ok_or_else(|| miette::miette!("missing native audit contract: {path}"))?;
+            Ok(json!({
+                "source":format!("lore-wiki/{path}"), "heading":heading,
+                "body":super::finalization::instruction_section(file.contents, heading)?,
+            }))
+        })
+        .collect()
 }
 
 pub(in crate::commands) fn instructions() -> &'static str {
