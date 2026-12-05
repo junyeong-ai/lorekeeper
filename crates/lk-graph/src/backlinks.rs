@@ -344,9 +344,9 @@ fn incoming_citations(
     incoming
 }
 
-fn rss_evidence(
+fn rss_evidence<'s>(
     pages: &[ScannedPage],
-    sources: &[CitationSource<'_>],
+    sources: impl Iterator<Item = &'s ScannedPage>,
     root: &Path,
     dirs: &VaultDirs,
     target_owners: &BTreeMap<&str, PathBuf>,
@@ -360,11 +360,7 @@ fn rss_evidence(
         .map(|page| &target_owners[page.id.as_str()])
         .collect();
     let mut result = BTreeMap::new();
-    for source in sources
-        .iter()
-        .map(|source| source.page)
-        .filter(|page| page.rss_evidence)
-    {
+    for source in sources.filter(|page| page.rss_evidence) {
         read.check().map_err(GraphError::from)?;
         let raw = read
             .read_to_string(
@@ -421,6 +417,24 @@ fn citations_for(
         .collect()
 }
 
+/// The concepts a backlink derivation answers.
+#[derive(Clone, Copy)]
+pub enum ConceptScope<'s> {
+    All,
+    /// The concept pages at these scanned paths. Only the RSS originals of the pages citing
+    /// them are read, so no other concept's citations are derived.
+    Only(&'s BTreeSet<&'s Path>),
+}
+
+impl ConceptScope<'_> {
+    fn contains(self, path: &Path) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(concepts) => concepts.contains(path),
+        }
+    }
+}
+
 /// The shared derivation used by reconciliation, resynthesis, audit and prepared discovery.
 struct CitationGraph<'a> {
     incoming: BTreeMap<PathBuf, BTreeSet<String>>,
@@ -443,7 +457,19 @@ impl<'a> CitationGraph<'a> {
     ) -> Result<Self, GraphError> {
         read.check().map_err(GraphError::from)?;
         let existence = VaultExistence::build_at(root, pages, dirs)?;
-        let sources = citation_sources(pages, root, dirs, &existence)?;
+        Self::build_at(pages, root, dirs, &existence, ConceptScope::All, read)
+    }
+
+    /// The graph whose links `existence` resolves, answering the concepts `scope` holds.
+    fn build_at(
+        pages: &'a [ScannedPage],
+        root: &Path,
+        dirs: &VaultDirs,
+        existence: &VaultExistence,
+        scope: ConceptScope<'_>,
+        read: &lk_vault::ReadControl,
+    ) -> Result<Self, GraphError> {
+        let sources = citation_sources(pages, root, dirs, existence)?;
         read.check().map_err(GraphError::from)?;
         // Link occurrences keep their exact addresses. Evidence belongs to the verified
         // target entry, shared by symlink spellings but not distinct hard-link entries.
@@ -456,9 +482,39 @@ impl<'a> CitationGraph<'a> {
                 (page.id.as_str(), owner.to_path_buf())
             })
             .collect::<BTreeMap<_, _>>();
+        let incoming = incoming_citations(&sources, existence, &target_owners);
+        let rss = match scope {
+            ConceptScope::All => rss_evidence(
+                pages,
+                sources.iter().map(|source| source.page),
+                root,
+                dirs,
+                &target_owners,
+                read,
+            )?,
+            ConceptScope::Only(concepts) => {
+                let citing = pages
+                    .iter()
+                    .filter(|page| concepts.contains(page.path.as_path()))
+                    .filter_map(|page| incoming.get(&target_owners[page.id.as_str()]))
+                    .flatten()
+                    .collect::<BTreeSet<_>>();
+                rss_evidence(
+                    pages,
+                    sources
+                        .iter()
+                        .map(|source| source.page)
+                        .filter(|page| citing.contains(&page.id)),
+                    root,
+                    dirs,
+                    &target_owners,
+                    read,
+                )?
+            }
+        };
         Ok(Self {
-            incoming: incoming_citations(&sources, &existence, &target_owners),
-            rss: rss_evidence(pages, &sources, root, dirs, &target_owners, read)?,
+            incoming,
+            rss,
             target_owners,
             by_id: pages.iter().map(|page| (page.id.as_str(), page)).collect(),
             sources: sources
@@ -491,11 +547,14 @@ impl<'a> CitationGraph<'a> {
         &self,
         pages: &[ScannedPage],
         dirs: &VaultDirs,
+        scope: ConceptScope<'_>,
     ) -> Vec<lk_vault::ConceptCitationSet> {
         pages
             .iter()
             .filter(|page| {
-                is_concept_page(&page.path, dirs) && page.format.as_deref() == Some("concept")
+                is_concept_page(&page.path, dirs)
+                    && page.format.as_deref() == Some("concept")
+                    && scope.contains(&page.path)
             })
             .map(|page| {
                 let sources = self.sources_for(page);
@@ -515,17 +574,30 @@ pub fn concept_evidence(
     root: &Path,
     dirs: &VaultDirs,
 ) -> Result<BTreeMap<PathBuf, Vec<Citation>>, GraphError> {
-    concept_evidence_controlled(pages, root, dirs, &lk_vault::ReadControl::default())
+    let existence = VaultExistence::build_at(root, pages, dirs)?;
+    concept_evidence_at(
+        pages,
+        root,
+        dirs,
+        &existence,
+        ConceptScope::All,
+        &lk_vault::ReadControl::default(),
+    )
 }
 
-pub fn concept_evidence_controlled(
+/// The current evidence of each concept `scope` holds, including empty sets, from one graph
+/// pass whose links `existence` resolves.
+pub fn concept_evidence_at(
     pages: &[ScannedPage],
     root: &Path,
     dirs: &VaultDirs,
+    existence: &VaultExistence,
+    scope: ConceptScope<'_>,
     read: &lk_vault::ReadControl,
 ) -> Result<BTreeMap<PathBuf, Vec<Citation>>, GraphError> {
-    let result = CitationGraph::build_controlled(pages, root, dirs, read)?
-        .concepts(pages, dirs)
+    read.check().map_err(GraphError::from)?;
+    let result = CitationGraph::build_at(pages, root, dirs, existence, scope, read)?
+        .concepts(pages, dirs, scope)
         .into_iter()
         .map(|concept| (concept.path, concept.citations))
         .collect();
@@ -628,8 +700,11 @@ pub fn capture_concept_citations(
         .canonicalize()
         .map_err(|error| GraphError::Io(error.to_string()))?;
     let scanned = crate::scan::scan_vault_with_revisions(&root, follow_links)?;
-    let concepts =
-        CitationGraph::build(&scanned.pages, &root, dirs)?.concepts(&scanned.pages, dirs);
+    let concepts = CitationGraph::build(&scanned.pages, &root, dirs)?.concepts(
+        &scanned.pages,
+        dirs,
+        ConceptScope::All,
+    );
     let mut addresses = BTreeSet::new();
     for page in &scanned.pages {
         addresses.insert(page.path.clone());

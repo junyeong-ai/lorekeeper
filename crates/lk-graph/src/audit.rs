@@ -2681,9 +2681,23 @@ fn inputs_controlled(
     read: &lk_vault::ReadControl,
 ) -> Result<Vec<AuditCandidate>, GraphError> {
     read.check().map_err(GraphError::from)?;
-    let evidence = crate::backlinks::concept_evidence_controlled(pages, root, dirs, read)?;
+    let existence = crate::scan::VaultExistence::build_at(root, pages, dirs)?;
+    let kinds = subject_kinds(pages, dirs);
+    let concepts = kinds
+        .iter()
+        .filter(|(path, kind)| **kind == AuditSubjectKind::Concept && scope.contains(path, **kind))
+        .map(|(path, _)| path.as_path())
+        .collect::<BTreeSet<_>>();
+    let evidence = crate::backlinks::concept_evidence_at(
+        pages,
+        root,
+        dirs,
+        &existence,
+        crate::backlinks::ConceptScope::Only(&concepts),
+        read,
+    )?;
     inputs_from_evidence(
-        root, dirs, pages, receipts, input_use, scope, &evidence, read,
+        root, dirs, pages, receipts, input_use, scope, &existence, &evidence, read,
     )
 }
 
@@ -2715,6 +2729,7 @@ fn inputs_from_evidence(
     receipts: &Receipts,
     input_use: InputUse,
     scope: &Scope<'_>,
+    existence: &crate::scan::VaultExistence,
     evidence: &BTreeMap<PathBuf, Vec<Citation>>,
     read: &lk_vault::ReadControl,
 ) -> Result<Vec<AuditCandidate>, GraphError> {
@@ -2733,7 +2748,6 @@ fn inputs_from_evidence(
         .iter()
         .map(|page| (page.path.as_path(), page))
         .collect::<BTreeMap<_, _>>();
-    let existence = crate::scan::VaultExistence::build_at(root, pages, dirs)?;
     let mut queries = Vec::new();
     for (path, plan) in &receipts.discovery {
         if !selected(Path::new(path))
@@ -2775,7 +2789,9 @@ fn inputs_from_evidence(
                 related.require_readable()?;
             }
             let is_context = match kind {
-                AuditSubjectKind::Concept => evidence.contains_key(&related.path),
+                AuditSubjectKind::Concept => {
+                    kinds.get(&related.path) == Some(&AuditSubjectKind::Concept)
+                }
                 AuditSubjectKind::Document => kinds.contains_key(&related.path),
             };
             if related.path != page.path && is_context {
@@ -3337,24 +3353,35 @@ pub fn coverage(
         .map(String::as_str)
         .collect::<BTreeSet<_>>();
     // Receipt holders' inputs and required standing share one backlink derivation.
-    let evidence = if assessed.is_empty() && corpus.min_sources == 0 {
-        BTreeMap::new()
+    let existence = if assessed.is_empty() && corpus.min_sources == 0 {
+        None
     } else {
-        crate::backlinks::concept_evidence_controlled(pages, root, dirs, read)?
+        Some(crate::scan::VaultExistence::build_at(root, pages, dirs)?)
     };
-    let candidates = if assessed.is_empty() {
-        Vec::new()
-    } else {
-        inputs_from_evidence(
+    let evidence = match &existence {
+        Some(existence) => crate::backlinks::concept_evidence_at(
+            pages,
+            root,
+            dirs,
+            existence,
+            crate::backlinks::ConceptScope::All,
+            read,
+        )?,
+        None => BTreeMap::new(),
+    };
+    let candidates = match &existence {
+        Some(existence) if !assessed.is_empty() => inputs_from_evidence(
             root,
             dirs,
             pages,
             &receipts,
             InputUse::Audit,
             &Scope::Selection(assessed),
+            existence,
             &evidence,
             read,
-        )?
+        )?,
+        _ => Vec::new(),
     };
     let requires = |path: &PathBuf, kind: AuditSubjectKind| {
         let sources = evidence.get(path).map_or(0, |citations| {
@@ -7502,6 +7529,68 @@ mod tests {
             .remove(0);
         assert!(candidate.evidence[0].rss_event.is_some());
         (candidate, source)
+    }
+
+    #[test]
+    fn a_selected_subject_reads_only_the_rss_originals_of_pages_citing_it() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = VaultDirs::default();
+        let (planned, _) = rss_cited_concept(root.path());
+        let event: lk_core::event::Event = serde_json::from_value(json!({
+            "id":"rss:2026-10-18:0000000000000002", "source_id":"rss", "source_type":"rss",
+            "timestamp":"2026-10-18T00:00:00Z", "date":"2026-10-18", "title":"Other", "body":"Another report.",
+            "url":"https://example.test/other", "author":null, "labels":[], "category":null,
+            "performance_category":null, "is_self":false, "is_personal":false, "metadata":{}
+        }))
+        .unwrap();
+        let capture = lk_core::rss_original::RssOriginalCapture::from_events(&[&event]).unwrap();
+        let reference = lk_vault::publish_rss_original(
+            &MutationSession::acquire(root.path()).unwrap(),
+            &capture,
+        )
+        .unwrap();
+        let other = &capture.manifest.events[0];
+        let binding = json!([{
+            "schema":lk_core::rss_evidence::RSS_EVIDENCE_SCHEMA,
+            "concept":"wiki/concepts/b.md", "manifest":reference,
+            "events":[{"event_id":other.event_id, "revision":other.revision}]
+        }]);
+        write(
+            root.path(),
+            "daily/other.md",
+            &format!(
+                "---\ntype: daily\ntitle: Other\nsource: rss\ncreated: 2026-10-18\nsource_record: {}\nconcept_evidence: {}\n---\n## Related Concepts\n- [B](../wiki/concepts/b.md)\n",
+                json!({"rss_original":reference}),
+                binding
+            ),
+        );
+        write(
+            root.path(),
+            "wiki/concepts/b.md",
+            "---\ntype: concept\ntitle: B\n---\n## Synthesis\nAnother claim.\n",
+        );
+        std::fs::write(
+            root.path().join(format!(
+                "{}/events/{}.json",
+                lk_core::rss_original::RSS_ORIGINAL_STORE,
+                other.revision
+            )),
+            "corrupt",
+        )
+        .unwrap();
+        let pages = scan(root.path());
+        assert!(
+            crate::backlinks::concept_evidence(&pages, root.path(), &dirs).is_err(),
+            "the corpus derivation reads the other page's original"
+        );
+        let selected = load_selected_inputs(
+            root.path(),
+            &dirs,
+            &pages,
+            std::slice::from_ref(&planned.path),
+        )
+        .unwrap();
+        assert_eq!(selected[0].evidence, planned.evidence);
     }
 
     #[test]
