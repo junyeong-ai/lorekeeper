@@ -73,6 +73,13 @@ pub enum GraphError {
     },
     #[error(transparent)]
     Unresynthesizable(#[from] backlinks::Unresynthesizable),
+    /// The evidence of `concept` cannot be derived while `holds` stand; only that concept waits
+    /// for the originals' restoration.
+    #[error("evidence of {} is held: {}", .concept.display(), backlinks::describe_holds(.holds))]
+    ConceptEvidenceHeld {
+        concept: PathBuf,
+        holds: std::collections::BTreeSet<backlinks::EvidenceHold>,
+    },
     /// A callback its caller supplied failed with an error the caller keeps; `token`, which
     /// the caller chose, tells it which. `detail` is that error's message.
     #[error("{detail}")]

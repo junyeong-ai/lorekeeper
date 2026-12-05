@@ -137,6 +137,119 @@ fn an_unrecordable_concept_defers_graph_stages_and_unreadable_pages_remain_fatal
     }
 }
 
+/// A lost RSS original holds only the concepts its page binds: the scheduled run reports them,
+/// independent synthesis proceeds and no run pauses, while the held concept keeps what it recorded.
+#[test]
+fn a_lost_rss_original_holds_its_concepts_without_pausing_independent_work() {
+    let fixture = Fixture::new("codex", 30, "exit 91");
+    configure(&fixture, Some(20), 60);
+    let vault = fixture.root().join("vault");
+    let wiki = vault.join("wiki");
+    std::fs::create_dir_all(wiki.join("concepts")).unwrap();
+    std::fs::create_dir_all(wiki.join("documents")).unwrap();
+    std::fs::create_dir_all(vault.join("daily")).unwrap();
+    for stem in ["owed", "held"] {
+        std::fs::write(
+            wiki.join(format!("concepts/{stem}.md")),
+            format!("---\ntype: concept\ntitle: {stem}\n---\n# {stem}\n\n## Synthesis\n\n## Sources\n\n## Related\n"),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        wiki.join("documents/source.md"),
+        "---\ntype: document\ntitle: Source\n---\nSee [Owed](../concepts/owed.md).\n",
+    )
+    .unwrap();
+    let event: lk_core::event::Event = serde_json::from_value(serde_json::json!({
+        "id":"rss:2026-10-18:0000000000000001", "source_id":"rss", "source_type":"rss",
+        "timestamp":"2026-10-18T00:00:00Z", "date":"2026-10-18", "title":"Report",
+        "body":"Original report.", "url":"https://example.test/report", "author":null,
+        "labels":[], "category":null, "performance_category":null, "is_self":false,
+        "is_personal":false, "metadata":{}
+    }))
+    .unwrap();
+    let capture = lk_core::rss_original::RssOriginalCapture::from_events(&[&event]).unwrap();
+    let session = lk_vault::MutationSession::acquire(&vault).unwrap();
+    let reference = lk_vault::publish_rss_original(&session, &capture).unwrap();
+    drop(session);
+    let selected = &capture.manifest.events[0];
+    let binding = serde_json::json!([{
+        "schema": lk_core::rss_evidence::RSS_EVIDENCE_SCHEMA,
+        "concept": "wiki/concepts/held.md", "manifest": reference,
+        "events": [{"event_id": selected.event_id, "revision": selected.revision}]
+    }]);
+    std::fs::write(
+        vault.join("daily/2026-10-18-rss.md"),
+        format!(
+            "---\ntype: daily\ntitle: Report\nsource: rss\ncreated: 2026-10-18\nsource_record: {}\nconcept_evidence: {binding}\n---\n## Related Concepts\n- [held](../wiki/concepts/held.md)\n",
+            serde_json::json!({"rss_original": reference})
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        vault.join(lk_core::rss_original::event_payload_path(
+            &selected.revision,
+        )),
+        "corrupt",
+    )
+    .unwrap();
+    let held = std::fs::read(wiki.join("concepts/held.md")).unwrap();
+
+    let report = run(&fixture, "process", false);
+    assert_eq!(report["ok"], false, "{report}");
+    assert_eq!(report["runs"][0]["halted"], false, "{report}");
+    assert_eq!(
+        calls(&report),
+        1,
+        "independent synthesis must proceed: {report}"
+    );
+    let stages = report["runs"][0]["stages"].as_array().unwrap();
+    assert!(
+        stages.iter().any(|stage| stage["name"] == "backlinks-sync"
+            && stage["state"] == "failed"
+            && stage["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("wiki/concepts/held.md"))),
+        "{report}"
+    );
+    assert!(
+        stages
+            .iter()
+            .any(|stage| stage["name"] == "wiki refresh" && stage["state"] == "completed"),
+        "{report}"
+    );
+    let owed = std::fs::read_to_string(wiki.join("concepts/owed.md")).unwrap();
+    assert!(owed.contains("source_count: 1"), "{owed}");
+    assert_eq!(std::fs::read(wiki.join("concepts/held.md")).unwrap(), held);
+    assert!(usage(&fixture)["paused"].as_object().unwrap().is_empty());
+    let repeated = run(&fixture, "process", false);
+    assert_eq!(repeated["runs"][0]["halted"], false, "{repeated}");
+    assert!(usage(&fixture)["paused"].as_object().unwrap().is_empty());
+
+    let knowledge = run(&fixture, "knowledge", false);
+    let run = &knowledge["runs"][0];
+    assert_eq!(run["halted"], false, "{knowledge}");
+    assert_eq!(run["audit_progress"]["before"]["held"], 1, "{knowledge}");
+    let stages = run["stages"].as_array().unwrap();
+    let held = stages.iter().position(|stage| {
+        stage["name"] == "audit evidence holds"
+            && stage["state"] == "failed"
+            && stage["detail"]
+                .as_str()
+                .is_some_and(|detail| detail.contains("wiki/concepts/held.md"))
+    });
+    let refreshed = stages
+        .iter()
+        .position(|stage| stage["name"] == "wiki refresh" && stage["state"] == "completed");
+    assert!(
+        refreshed
+            .zip(held)
+            .is_some_and(|(refreshed, held)| refreshed < held),
+        "navigation refreshes before audit planning reports the hold: {knowledge}"
+    );
+    assert!(usage(&fixture)["paused"].as_object().unwrap().is_empty());
+}
+
 /// A task whose target is known keeps back only itself, whatever its repair: a marker of its
 /// page, or its own retained request. The rest of the queue is published without a pause, and
 /// the repair alone releases it.

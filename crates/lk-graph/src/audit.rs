@@ -11,6 +11,7 @@ use lk_core::vault_path::address as page_address;
 use lk_vault::{MutationPlan, MutationSession};
 use serde::{Deserialize, Serialize};
 
+use crate::backlinks::EvidenceHold;
 use crate::{GraphError, scan::ScannedPage};
 
 /// What automatic plans and corpus coverage include: the subject kinds, and the fewest
@@ -553,6 +554,7 @@ pub fn resolve_batch_subjects_controlled(
     let scope = Scope::Selection(paths.iter().flatten().map(String::as_str).collect());
     let candidates =
         inputs_controlled(root, dirs, pages, &receipts, InputUse::Audit, &scope, read)?
+            .into_selected()?
             .into_iter()
             .map(|candidate| (candidate.path.clone(), candidate))
             .collect::<BTreeMap<_, _>>();
@@ -617,6 +619,7 @@ pub fn verify_batch_with_readiness_controlled(
     let scope = Scope::Selection(paths.iter().flatten().map(String::as_str).collect());
     let candidates =
         inputs_controlled(root, dirs, pages, &receipts, InputUse::Audit, &scope, read)?
+            .into_selected()?
             .into_iter()
             .map(|candidate| (candidate.path.clone(), candidate))
             .collect::<BTreeMap<_, _>>();
@@ -954,6 +957,10 @@ pub struct AuditPlan {
     /// Concepts with fewer distinct citing pages: planned after every required subject
     /// and left out of `total` and the other counts above.
     pub below_min_sources: AuditCounts,
+    /// Concepts whose evidence is held, with what holds each: neither planned nor in any count
+    /// above until the originals are restored, while they keep their pending position. Empty
+    /// for an exact selection, which refuses a held subject.
+    pub held: BTreeMap<String, BTreeSet<EvidenceHold>>,
     pub limit: usize,
     pub input: AuditInputBound,
 }
@@ -995,6 +1002,8 @@ pub struct AuditCoverage {
     pub excluded_by_kind: BTreeMap<AuditSubjectKind, usize>,
     pub min_sources: usize,
     pub below_min_sources: AuditCounts,
+    /// Counted concepts whose evidence is held: in no count above.
+    pub held: usize,
 }
 
 impl AuditCoverage {
@@ -1002,6 +1011,7 @@ impl AuditCoverage {
         counts_by_kind: BTreeMap<AuditSubjectKind, AuditCounts>,
         excluded_by_kind: BTreeMap<AuditSubjectKind, usize>,
         (min_sources, below_min_sources): (usize, AuditCounts),
+        held: usize,
         coverage_scope: AuditCoverageScope,
     ) -> Self {
         Self {
@@ -1021,6 +1031,7 @@ impl AuditCoverage {
             excluded_by_kind,
             min_sources,
             below_min_sources,
+            held,
         }
     }
 }
@@ -1044,6 +1055,7 @@ impl AuditPlan {
             excluded_by_kind: BTreeMap::new(),
             min_sources: 0,
             below_min_sources: AuditCounts::default(),
+            held: BTreeMap::new(),
             limit,
             input: InputResources::default().bound(max_input_bytes)?,
         })
@@ -1054,6 +1066,7 @@ impl AuditPlan {
             self.counts_by_kind.clone(),
             self.excluded_by_kind.clone(),
             (self.min_sources, self.below_min_sources.clone()),
+            self.held.len(),
             self.coverage_scope,
         )
     }
@@ -2639,7 +2652,7 @@ fn inputs(
     pages: &[ScannedPage],
     receipts: &Receipts,
 ) -> Result<Vec<AuditCandidate>, GraphError> {
-    inputs_controlled(
+    Ok(inputs_controlled(
         root,
         dirs,
         pages,
@@ -2650,7 +2663,34 @@ fn inputs(
             min_sources: 0,
         }),
         &lk_vault::ReadControl::default(),
-    )
+    )?
+    .candidates)
+}
+
+/// The inputs one evaluation derives, and the concepts in its scope whose evidence is held (by
+/// subject address), which have no candidate.
+struct ScopedInputs {
+    candidates: Vec<AuditCandidate>,
+    held: BTreeMap<String, BTreeSet<EvidenceHold>>,
+}
+
+impl ScopedInputs {
+    /// Refuses a scope holding a subject whose evidence is held, as an exact selection must.
+    fn require_derived(&self) -> Result<(), GraphError> {
+        match self.held.first_key_value() {
+            Some((concept, holds)) => Err(GraphError::ConceptEvidenceHeld {
+                concept: concept.into(),
+                holds: holds.clone(),
+            }),
+            None => Ok(()),
+        }
+    }
+
+    /// The candidates of an exact selection, every subject of which must derive.
+    fn into_selected(self) -> Result<Vec<AuditCandidate>, GraphError> {
+        self.require_derived()?;
+        Ok(self.candidates)
+    }
 }
 
 fn inputs_controlled(
@@ -2661,7 +2701,7 @@ fn inputs_controlled(
     input_use: InputUse,
     scope: &Scope<'_>,
     read: &lk_vault::ReadControl,
-) -> Result<Vec<AuditCandidate>, GraphError> {
+) -> Result<ScopedInputs, GraphError> {
     read.check().map_err(GraphError::from)?;
     let existence = crate::scan::VaultExistence::build_at(root, pages, dirs)?;
     let kinds = subject_kinds(pages, dirs);
@@ -2678,9 +2718,16 @@ fn inputs_controlled(
         crate::backlinks::ConceptScope::Only(&concepts),
         read,
     )?;
-    inputs_from_evidence(
-        root, dirs, pages, receipts, input_use, scope, &existence, &evidence, read,
-    )
+    Ok(ScopedInputs {
+        candidates: inputs_from_evidence(
+            root, dirs, pages, receipts, input_use, scope, &existence, &evidence, read,
+        )?,
+        held: evidence
+            .held
+            .into_iter()
+            .map(|(path, holds)| (page_address(&path), holds))
+            .collect(),
+    })
 }
 
 /// The subject at `path`, which the scan holds.
@@ -2712,7 +2759,7 @@ fn inputs_from_evidence(
     input_use: InputUse,
     scope: &Scope<'_>,
     existence: &crate::scan::VaultExistence,
-    evidence: &BTreeMap<PathBuf, Vec<Citation>>,
+    evidence: &crate::backlinks::DerivedEvidence,
     read: &lk_vault::ReadControl,
 ) -> Result<Vec<AuditCandidate>, GraphError> {
     let mut inventory =
@@ -2724,6 +2771,7 @@ fn inputs_from_evidence(
         kinds
             .get(path)
             .is_some_and(|kind| scope.contains(path, *kind))
+            && !evidence.held.contains_key(path)
     };
     let by_id: BTreeMap<_, _> = pages.iter().map(|page| (page.id.as_str(), page)).collect();
     let by_path = pages
@@ -2792,7 +2840,7 @@ fn inputs_from_evidence(
         // A document is the subject being read, not evidence for itself. Its outgoing
         // links supply context only; concepts retain the shared backlink authority.
         let citations = match kind {
-            AuditSubjectKind::Concept => evidence[&page.path].clone(),
+            AuditSubjectKind::Concept => evidence.citations[&page.path].clone(),
             AuditSubjectKind::Document => Vec::new(),
         };
         let scoped_reviews =
@@ -3059,7 +3107,8 @@ pub fn load_selected_inputs_controlled(
         InputUse::Audit,
         &receipts,
         read,
-    )?;
+    )?
+    .into_selected()?;
     measure_inputs_controlled(root, &selected, u64::MAX, read)?;
     Ok(selected)
 }
@@ -3097,7 +3146,7 @@ pub fn load_synthesis_inputs_controlled(
         .filter(|concept| !unavailable.contains_key(*concept))
         .cloned()
         .collect::<Vec<_>>();
-    let candidates = load_inputs(
+    let ScopedInputs { candidates, held } = load_inputs(
         root,
         dirs,
         pages,
@@ -3106,6 +3155,13 @@ pub fn load_synthesis_inputs_controlled(
         &receipts,
         read,
     )?;
+    for (concept, holds) in held {
+        let reason = GraphError::ConceptEvidenceHeld {
+            concept: concept.clone().into(),
+            holds,
+        };
+        unavailable.insert(concept, reason.to_string());
+    }
     measure_inputs_controlled(root, &candidates, u64::MAX, read)?;
     Ok(SynthesisInputs {
         candidates,
@@ -3227,7 +3283,7 @@ fn load_inputs(
     input_use: InputUse,
     receipts: &Receipts,
     read: &lk_vault::ReadControl,
-) -> Result<Vec<AuditCandidate>, GraphError> {
+) -> Result<ScopedInputs, GraphError> {
     read.check().map_err(GraphError::from)?;
     let unique = selection
         .iter()
@@ -3237,9 +3293,12 @@ fn load_inputs(
         return Err(error("audit selection requires distinct paths"));
     }
     if selection.is_empty() {
-        return Ok(Vec::new());
+        return Ok(ScopedInputs {
+            candidates: Vec::new(),
+            held: BTreeMap::new(),
+        });
     }
-    let candidates = inputs_controlled(
+    let inputs = inputs_controlled(
         root,
         dirs,
         pages,
@@ -3248,7 +3307,15 @@ fn load_inputs(
         &Scope::Selection(unique),
         read,
     )?;
-    select_candidates(&candidates, selection)
+    let derived = selection
+        .iter()
+        .filter(|path| !inputs.held.contains_key(*path))
+        .cloned()
+        .collect::<Vec<_>>();
+    Ok(ScopedInputs {
+        candidates: select_candidates(&inputs.candidates, &derived)?,
+        held: inputs.held,
+    })
 }
 
 /// The candidates of an exact `selection`, in its order.
@@ -3311,7 +3378,8 @@ fn pending(candidates: Vec<AuditCandidate>, receipts: &Receipts) -> Vec<AuditCan
 
 /// Current receipt coverage of the automatic subject kinds, without planning a batch.
 /// Inputs are derived only for subjects that hold a receipt; every other subject of an
-/// automatic kind is unreviewed. The result equals an automatic plan's coverage.
+/// automatic kind is unreviewed. Counted concepts' evidence is derived for their standing and
+/// holds. The result equals an automatic plan's coverage.
 pub fn coverage(
     root: &Path,
     dirs: &VaultDirs,
@@ -3334,8 +3402,13 @@ pub fn coverage(
         })
         .map(String::as_str)
         .collect::<BTreeSet<_>>();
-    // Receipt holders' inputs and required standing share one backlink derivation.
-    let existence = if assessed.is_empty() && corpus.min_sources == 0 {
+    let concepts = kinds
+        .iter()
+        .filter(|(path, kind)| **kind == AuditSubjectKind::Concept && scope.contains(path, **kind))
+        .map(|(path, _)| path.as_path())
+        .collect::<BTreeSet<_>>();
+    // Receipt holders' inputs, required standing and holds share one backlink derivation.
+    let existence = if assessed.is_empty() && concepts.is_empty() {
         None
     } else {
         Some(crate::scan::VaultExistence::build_at(root, pages, dirs)?)
@@ -3346,10 +3419,10 @@ pub fn coverage(
             root,
             dirs,
             existence,
-            crate::backlinks::ConceptScope::All,
+            crate::backlinks::ConceptScope::Only(&concepts),
             read,
         )?,
-        None => BTreeMap::new(),
+        None => crate::backlinks::DerivedEvidence::default(),
     };
     let candidates = match &existence {
         Some(existence) if !assessed.is_empty() => inputs_from_evidence(
@@ -3366,7 +3439,7 @@ pub fn coverage(
         _ => Vec::new(),
     };
     let requires = |path: &PathBuf, kind: AuditSubjectKind| {
-        let sources = evidence.get(path).map_or(0, |citations| {
+        let sources = evidence.citations.get(path).map_or(0, |citations| {
             citations
                 .iter()
                 .map(|citation| citation.path.as_str())
@@ -3375,9 +3448,13 @@ pub fn coverage(
         });
         scope.requires(kind, sources)
     };
+    let derivable = kinds
+        .iter()
+        .filter(|(path, _)| !evidence.held.contains_key(*path))
+        .collect::<Vec<_>>();
     let mut counts = scope.counts(&candidates);
     for (kind, count) in &mut counts {
-        let total = kinds
+        let total = derivable
             .iter()
             .filter(|(path, subject)| *subject == kind && requires(path, *kind))
             .count();
@@ -3385,7 +3462,7 @@ pub fn coverage(
         count.total = total;
     }
     let mut below = scope.below_min_sources(&candidates);
-    let below_total = kinds
+    let below_total = derivable
         .iter()
         .filter(|(path, kind)| scope.counts_kind(**kind) && !requires(path, **kind))
         .count();
@@ -3395,6 +3472,7 @@ pub fn coverage(
         counts,
         scope.excluded(&kinds),
         (scope.min_sources(), below),
+        evidence.held.len(),
         scope.coverage_scope(),
     ))
 }
@@ -3717,8 +3795,11 @@ fn plan_selected_inner(
     } else {
         Scope::Selection(unique)
     };
-    let candidates =
-        inputs_controlled(root, dirs, pages, &receipts, InputUse::Audit, &scope, read)?;
+    let inputs = inputs_controlled(root, dirs, pages, &receipts, InputUse::Audit, &scope, read)?;
+    if !selection.is_empty() {
+        inputs.require_derived()?;
+    }
+    let ScopedInputs { candidates, held } = inputs;
     let mut unavailable = BTreeSet::new();
     if let Planning::Available(available) = &mut planning {
         for candidate in &candidates {
@@ -3736,9 +3817,26 @@ fn plan_selected_inner(
     let counts_by_kind = scope.counts(&candidates);
     let excluded_by_kind = scope.excluded(&subject_kinds(pages, dirs));
     let pending = pending(candidates, &receipts);
-    receipts.pending = pending
+    // A held subject keeps, or first takes, its place in first-discovery order for when it
+    // derives again.
+    let listed = receipts.pending.iter().cloned().collect::<BTreeSet<_>>();
+    let planned = pending
         .iter()
-        .map(|candidate| candidate.path.clone())
+        .map(|candidate| candidate.path.as_str())
+        .collect::<BTreeSet<_>>();
+    let discovered = pending
+        .iter()
+        .map(|candidate| candidate.path.as_str())
+        .chain(held.keys().map(String::as_str))
+        .filter(|path| !listed.contains(*path))
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    receipts.pending = receipts
+        .pending
+        .iter()
+        .filter(|path| planned.contains(path.as_str()) || held.contains_key(*path))
+        .cloned()
+        .chain(discovered)
         .collect();
     let reviewed_current = counts_by_kind
         .values()
@@ -3893,6 +3991,7 @@ fn plan_selected_inner(
             excluded_by_kind,
             min_sources: scope.min_sources(),
             below_min_sources,
+            held,
             limit,
             input,
         },
@@ -4186,6 +4285,7 @@ pub fn record_with_guard_controlled(
     );
     let candidates: BTreeMap<_, _> =
         inputs_controlled(root, dirs, pages, &receipts, InputUse::Audit, &scope, read)?
+            .into_selected()?
             .into_iter()
             .map(|candidate| (candidate.path.clone(), candidate))
             .collect();
@@ -7542,7 +7642,7 @@ mod tests {
     }
 
     #[test]
-    fn another_concepts_corrupt_rss_original_fails_coverage_not_a_selected_subject() {
+    fn another_concepts_lost_rss_original_holds_that_concept_and_no_selected_subject() {
         let root = tempfile::tempdir().unwrap();
         let dirs = VaultDirs::default();
         let (planned, _) = rss_cited_concept(root.path());
@@ -7579,20 +7679,68 @@ mod tests {
             "wiki/concepts/b.md",
             "---\ntype: concept\ntitle: B\n---\n## Synthesis\nAnother claim.\n",
         );
-        std::fs::write(
-            root.path().join(format!(
-                "{}/events/{}.json",
-                lk_core::rss_original::RSS_ORIGINAL_STORE,
-                other.revision
-            )),
-            "corrupt",
+        let admit = |pages: &[ScannedPage]| {
+            admit_available_partitioned(
+                &MutationSession::acquire(root.path()).unwrap(),
+                &dirs,
+                *ALL,
+                pages,
+                1,
+                u64::MAX,
+                &mut |_| Ok(false),
+                &mut |_| Ok(false),
+                |_, _| Ok(()),
+            )
+            .unwrap()
+        };
+        admit(&scan(root.path()));
+        let pending = || {
+            load_controlled(root.path(), &lk_vault::ReadControl::default())
+                .unwrap()
+                .1
+                .pending
+        };
+        assert!(pending().contains(&"wiki/concepts/b.md".to_owned()));
+        let capture = PathBuf::from(lk_core::rss_original::event_payload_path(&other.revision));
+        std::fs::write(root.path().join(&capture), "corrupt").unwrap();
+        let held = BTreeMap::from([(
+            "wiki/concepts/b.md".to_owned(),
+            BTreeSet::from([EvidenceHold {
+                origin: "daily/other.md".into(),
+                capture,
+            }]),
+        )]);
+        let pages = scan(root.path());
+        assert_eq!(
+            crate::backlinks::concept_evidence(&pages, root.path(), &dirs)
+                .unwrap()
+                .held
+                .into_iter()
+                .map(|(path, holds)| (page_address(&path), holds))
+                .collect::<BTreeMap<_, _>>(),
+            held
+        );
+        let before = pending();
+        assert_eq!(admit(&pages).held, held);
+        assert_eq!(
+            pending(),
+            before,
+            "the held subject keeps its pending position"
+        );
+        assert!(matches!(
+            load_selected_inputs(root.path(), &dirs, &pages, &["wiki/concepts/b.md".into()]),
+            Err(GraphError::ConceptEvidenceHeld { concept, .. }) if concept == Path::new("wiki/concepts/b.md")
+        ));
+        let synthesis = load_synthesis_inputs_controlled(
+            root.path(),
+            &dirs,
+            &pages,
+            &["wiki/concepts/b.md".into()],
+            &lk_vault::ReadControl::default(),
         )
         .unwrap();
-        let pages = scan(root.path());
-        assert!(
-            crate::backlinks::concept_evidence(&pages, root.path(), &dirs).is_err(),
-            "the corpus derivation reads the other page's original"
-        );
+        assert!(synthesis.candidates.is_empty());
+        assert!(synthesis.unavailable.contains_key("wiki/concepts/b.md"));
         let selected = load_selected_inputs(
             root.path(),
             &dirs,
@@ -7613,16 +7761,17 @@ mod tests {
         let workflow = lk_core::execution::WorkflowId::from_bytes([7; 16]);
         let verified = verify_batch(root.path(), &dirs, &pages, &selected, &workflow).unwrap();
         assert_eq!(verified.completed.len(), 1);
-        assert!(
-            coverage(
-                root.path(),
-                &dirs,
-                *ALL,
-                &pages,
-                &lk_vault::ReadControl::default()
-            )
-            .is_err(),
-            "the vault's coverage reports the other original"
+        let covered = coverage(
+            root.path(),
+            &dirs,
+            *ALL,
+            &pages,
+            &lk_vault::ReadControl::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            (covered.held, covered.total, covered.reviewed_current),
+            (1, 1, 1)
         );
     }
 
@@ -8074,6 +8223,7 @@ mod tests {
                     "total": 0, "reviewed_current": 0, "follow_up_current": 0,
                     "unreviewed": 0, "changed": 0,
                 },
+                "held": 0,
             })
         );
         assert_eq!(load(root.path()).unwrap().1.pending, [concept]);

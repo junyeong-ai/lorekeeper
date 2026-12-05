@@ -374,6 +374,9 @@ impl Runner<'_> {
                         ) => subjects
                             .iter()
                             .position(|planned| planned.candidate.path == *subject),
+                        Some(lk_graph::GraphError::ConceptEvidenceHeld { concept, .. }) => subjects
+                            .iter()
+                            .position(|planned| Path::new(&planned.candidate.path) == concept),
                         _ => None,
                     };
                     let Some(position) = changed else {

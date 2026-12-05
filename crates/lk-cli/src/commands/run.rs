@@ -2293,34 +2293,48 @@ mod native {
                         .join(", ")
                 ));
             }
-            let skipped = &report.sync.skipped;
-            if skipped.is_empty() {
-                let state = if review_callouts.invalid.is_empty() && review_callouts.held.is_empty()
-                {
-                    StageState::Completed
-                } else {
-                    StageState::Failed
-                };
-                return self.record(name, state, Some(detail));
+            if !report.sync.held.is_empty() {
+                detail.push_str(&format!(
+                    "; {} concept(s) whose evidence is held keep their recorded state until the RSS originals they cite are restored: {}",
+                    report.sync.held.len(),
+                    report
+                        .sync
+                        .held
+                        .keys()
+                        .take(3)
+                        .map(|path| path.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ));
             }
-            let shown = skipped
-                .iter()
-                .take(3)
-                .map(|path| path.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ");
-            let more = match skipped.len().saturating_sub(3) {
-                0 => String::new(),
-                more => format!(" and {more} more"),
-            };
-            self.record(
-                name,
-                StageState::Failed,
-                Some(format!(
-                    "{detail}; {} concept page(s) cannot record derived evidence: {shown}{more}; inspect `lore graph backlinks-sync --dry-run`",
+            let skipped = &report.sync.skipped;
+            if !skipped.is_empty() {
+                let shown = skipped
+                    .iter()
+                    .take(3)
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let more = match skipped.len().saturating_sub(3) {
+                    0 => String::new(),
+                    more => format!(" and {more} more"),
+                };
+                detail.push_str(&format!(
+                    "; {} concept page(s) cannot record derived evidence: {shown}{more}; inspect `lore graph backlinks-sync --dry-run`",
                     skipped.len()
-                )),
-            );
+                ));
+            }
+            let state = if skipped.is_empty()
+                && report.sync.held.is_empty()
+                && review_callouts.invalid.is_empty()
+                && review_callouts.held.is_empty()
+            {
+                StageState::Completed
+            } else {
+                StageState::Failed
+            };
+            // The pages it names keep completion nonzero; the stages after it still run.
+            self.record(name, state, Some(detail));
             true
         }
 
@@ -7966,6 +7980,13 @@ mod native {
                     {
                         self.defer_removed_audit_subject(&path, None);
                     }
+                    Err(
+                        ref held @ lk_graph::GraphError::ConceptEvidenceHeld { ref concept, .. },
+                    ) if selection.contains(&lk_core::vault_path::address(concept)) => {
+                        let subject = lk_core::vault_path::address(concept);
+                        self.defer_for_drift("audit inputs changed", format!("{subject}: {held}"));
+                        self.defer_audit_subject(&subject, held.to_string(), None);
+                    }
                     Err(e) => return Err(typed_error(e)),
                 }
             };
@@ -8367,6 +8388,10 @@ mod native {
                             self.defer_removed_audit_subject(&candidate.path, Some(&candidate));
                             None
                         }
+                        Err(held @ lk_graph::GraphError::ConceptEvidenceHeld { .. }) => {
+                            self.defer_audit_inputs(&candidate, held.to_string());
+                            None
+                        }
                         Err(
                             lk_graph::GraphError::AuditScreeningChanged
                             | lk_graph::GraphError::AuditInputChanged(_),
@@ -8628,6 +8653,11 @@ mod native {
                     Err(lk_graph::GraphError::AuditSubjectRemoved(_)) => {
                         metrics.outcome = WorkOutcome::InputsChanged;
                         self.defer_removed_audit_subject(&candidate.path, Some(&candidate));
+                        None
+                    }
+                    Err(held @ lk_graph::GraphError::ConceptEvidenceHeld { .. }) => {
+                        metrics.outcome = WorkOutcome::InputsChanged;
+                        self.defer_audit_inputs(&candidate, held.to_string());
                         None
                     }
                     Err(error) => {
@@ -9178,6 +9208,17 @@ mod native {
                 before: plan.coverage(),
                 after: None,
             });
+            if !plan.held.is_empty() {
+                self.record(
+                    "audit evidence holds",
+                    StageState::Failed,
+                    Some(format!(
+                        "{} concept(s) whose evidence is held are not planned until the RSS originals they cite are restored: {}",
+                        plan.held.len(),
+                        plan.held.keys().take(3).cloned().collect::<Vec<_>>().join(", ")
+                    )),
+                );
+            }
             self.result.audit_blocked = plan.blocked;
             self.result.audit_blocked_count = plan.blocked_count;
             if plan.blocked_count > 0 {

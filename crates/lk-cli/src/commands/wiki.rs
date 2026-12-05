@@ -1364,6 +1364,12 @@ fn prepare_discovery_snapshot(
     let captured =
         lk_graph::backlinks::capture_concept_citations(session.root(), dirs, follow_links)
             .map_err(lk_graph::GraphError::into_vault_error)?;
+    if !captured.held().is_empty() {
+        eprintln!(
+            "Warning: {} concept(s) whose evidence is held are not captured until the RSS originals they cite are restored; `lore graph backlinks-sync` names them",
+            captured.held().len()
+        );
+    }
     lk_vault::prepare_search_with_verified_citations(
         session,
         dirs,

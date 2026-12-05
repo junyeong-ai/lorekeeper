@@ -332,4 +332,5 @@ Cards and guard bytes exist only for roster members; `discover_queries` stays co
 - Journal guards bind verified canonical originals and recheck preserved dependencies
   during recovery, not a fresh unverified baseline. Review evidence may carry an
   event selector under the review contract above. SQLite link previews show ≤20 selected pairs plus explicit
-  total/truncation; full inventory is separate, not an event fulltext index.
+  total/truncation; full inventory is separate, not an event fulltext index. A page whose
+  bound original is gone or altered previews none, and the snapshot still prepares.

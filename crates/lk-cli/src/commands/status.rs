@@ -181,6 +181,7 @@ pub async fn run(opts: &super::GlobalOptions, json: bool) -> miette::Result<()> 
         Ok(coverage)
             if coverage.total
                 + coverage.below_min_sources.total
+                + coverage.held
                 + coverage.excluded_by_kind.values().sum::<usize>()
                 == 0 => {}
         Ok(coverage) => subsystems.push(Subsystem {
@@ -326,6 +327,9 @@ fn audit_state(coverage: &lk_graph::audit::AuditCoverage) -> String {
             " · {} under {} sources",
             coverage.below_min_sources.total, coverage.min_sources
         );
+    }
+    if coverage.held > 0 {
+        let _ = write!(state, " · {} held", coverage.held);
     }
     let excluded = coverage.excluded_by_kind.values().sum::<usize>();
     if excluded > 0 {
@@ -486,7 +490,7 @@ mod tests {
     }
 
     #[test]
-    fn audit_coverage_names_current_changed_unrequired_and_excluded_subjects() {
+    fn audit_coverage_names_current_changed_unrequired_held_and_excluded_subjects() {
         use lk_graph::audit::{AuditCounts, AuditCoverage, AuditCoverageScope, AuditSubjectKind};
         let mut coverage = AuditCoverage {
             coverage_scope: AuditCoverageScope::Corpus,
@@ -502,14 +506,16 @@ mod tests {
                 total: 3702,
                 ..AuditCounts::default()
             },
+            held: 2,
         };
         assert_eq!(
             super::audit_state(&coverage),
-            "87/1257 current · 61 changed · 3702 under 3 sources · 2318 excluded"
+            "87/1257 current · 61 changed · 3702 under 3 sources · 2 held · 2318 excluded"
         );
         coverage.changed = 0;
         coverage.excluded_by_kind.clear();
         coverage.below_min_sources = AuditCounts::default();
+        coverage.held = 0;
         assert_eq!(super::audit_state(&coverage), "87/1257 current");
     }
 

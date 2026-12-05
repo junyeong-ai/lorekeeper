@@ -29,6 +29,7 @@ exit: 0
         "document": 0
       },
       "follow_up_current": 0,
+      "held": 0,
       "min_sources": 0,
       "reviewed_current": 0,
       "total": 4,

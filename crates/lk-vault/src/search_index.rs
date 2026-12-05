@@ -376,6 +376,8 @@ fn prepare_search_inner(
             let path_rank = integer(path_ranks[&page.rel_path])?;
             // Immutable RSS payloads must still verify on a changed snapshot even
             // when their origin page's exact bytes and lexical projection are retained.
+            // A page whose original is lost previews no evidence: graph evidence holds the
+            // concepts it binds until the original is restored.
             let evidence_previews = if page
                 .page
                 .frontmatter
@@ -383,8 +385,11 @@ fn prepare_search_inner(
                 .is_some()
             {
                 let raw = reread_page(root, &page.rel_path, &page.file_revision)?;
-                crate::rss_concept_citations(root, &page.rel_path, &raw)?;
-                crate::rss_link_previews(root, &page.rel_path, &raw)?
+                match crate::rss_concept_citations(root, &page.rel_path, &raw) {
+                    Ok(_) => crate::rss_link_previews(root, &page.rel_path, &raw)?,
+                    Err(VaultError::RetainedCaptureChanged(_)) => BTreeMap::new(),
+                    Err(error) => return Err(error),
+                }
             } else {
                 BTreeMap::new()
             };
@@ -4447,7 +4452,8 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn unchanged_rss_origin_refreshes_alias_previews_and_still_verifies_immutable_payloads() {
+    fn unchanged_rss_origin_refreshes_alias_previews_and_previews_nothing_once_its_payload_is_lost()
+    {
         let root = tempfile::tempdir().unwrap();
         let dirs = VaultDirs::default();
         for name in ["a", "b"] {
@@ -4527,7 +4533,13 @@ mod tests {
             "wiki/concepts/b.md",
             "---\ntype: concept\ntitle: Changed\n---\nNew evidence.\n",
         );
-        assert!(prepare_search(&session, &dirs).is_err());
-        assert!(links(&refreshed.snapshot).links[1].rss_evidence.is_none());
+        let lost = prepare_search(&session, &dirs).unwrap();
+        assert!(
+            links(&lost.snapshot)
+                .links
+                .iter()
+                .all(|link| link.rss_evidence.is_none()),
+            "a page whose original is lost previews no evidence"
+        );
     }
 }

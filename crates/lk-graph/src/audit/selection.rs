@@ -1255,7 +1255,8 @@ pub fn record_with_guard(
         super::InputUse::Audit,
         &super::Scope::Selection(BTreeSet::from([path.as_str()])),
         read,
-    )?;
+    )?
+    .into_selected()?;
     // A reply is issued only for a current audit subject. An unreadable one refused above.
     let candidate = selected
         .pop()

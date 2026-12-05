@@ -260,6 +260,16 @@ belong to exploration reviews, not a machine-persisted callout inferred by locat
   occurrences or declared RSS selections; hard-link targets remain distinct.
   Refuse differing alias-relative citation contexts rather than choosing or unioning them.
   Report discarded anchor sections rather than pretending their evidence remained.
+- An RSS page whose bound original is gone or altered (`RetainedCaptureChanged`) holds every
+  concept it binds and cites (`EvidenceHold`) and contributes no RSS citations; every other
+  concept, one the page only links included, derives as before, so a scoped derivation
+  reaches the same holds as a full one. Other I/O on originals proves neither and stays an
+  error. A held concept is not one without evidence: reconciliation leaves it as recorded
+  (`held`) and does not guard the lost originals, resynthesis and exact audit selections
+  refuse it (`ConceptEvidenceHeld`), corpus plans and coverage leave it out of every count
+  while it keeps or first takes its pending position, synthesis inputs report it
+  unavailable, and the citation projection does not capture it (its identity covers the
+  holds).
 - Generated Sources is a bounded, stable discovery instruction; complete citations
   live in the rebuildable prepared SQLite view. Migrate only exact legacy generated
   lists recognized by `lk-core::concept_sources`; retain/report custom Sources

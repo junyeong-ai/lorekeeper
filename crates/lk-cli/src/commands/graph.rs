@@ -490,6 +490,8 @@ fn review_callouts(
                 callouts.unresynthesizable.push(path);
                 continue;
             }
+            // Reconciliation reports the hold; the review waits for the originals' restoration.
+            Err(lk_graph::GraphError::ConceptEvidenceHeld { .. }) => continue,
             Err(error) => return Err(super::typed_error(error)),
         };
         let response = resynthesize::request_for(rc, evidence, false, Some(session))
@@ -604,7 +606,7 @@ fn run_resolved(
     if let GraphCommand::BacklinksSync { dry_run, .. } = &cmd {
         let report = synchronize_backlinks(&rc, &views.scanned, *dry_run, mutation.as_ref(), &read)
             .map_err(|error| error.to_string())?;
-        let violated = !report.sync.skipped.is_empty();
+        let violated = !report.sync.skipped.is_empty() || !report.sync.held.is_empty();
         if json {
             output::print_json(&report, violated)?;
         } else {

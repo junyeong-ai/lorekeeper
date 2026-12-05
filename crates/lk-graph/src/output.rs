@@ -673,6 +673,22 @@ pub fn print_backlinks(r: &BacklinksSyncReport) {
             println!("  {}", path.display());
         }
     }
+
+    if !r.sync.held.is_empty() {
+        println!(
+            "\nHeld: {} concept page(s) cite an RSS page whose bound original is gone or altered. \
+             Their sources, count and synthesis input stay as recorded until the original is \
+             restored from a backup; every other concept reconciled",
+            r.sync.held.len()
+        );
+        for (path, holds) in &r.sync.held {
+            println!(
+                "  {} — {}",
+                path.display(),
+                crate::backlinks::describe_holds(holds)
+            );
+        }
+    }
 }
 
 /// Said when a rename's two sides LOOK identical.

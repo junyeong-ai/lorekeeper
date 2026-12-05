@@ -150,7 +150,9 @@ lore graph backlinks-sync
 
 If reconciliation queues current synthesis work, process it and repeat these stages
 until reconciliation leaves no current tasks. Stop and report blocked work rather
-than claiming success. Then run:
+than claiming success. Reconciliation also exits non-zero while a concept's evidence is
+held (an RSS original a citing page binds is gone or altered): report those concepts for
+restoring the original from a backup; they need no other action. Then run:
 
 ```bash
 lore wiki refresh
