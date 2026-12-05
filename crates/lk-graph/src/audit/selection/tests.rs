@@ -321,21 +321,32 @@ fn a_subject_that_no_longer_reads_as_a_page_changes_its_packet() {
 }
 
 #[test]
-fn a_candidate_edited_before_its_packet_records_is_found_by_the_recording() {
-    let fixture = Fixture::new(2);
-    let packet = fixture.packet(20, false);
-    let request = packet.request.as_ref().unwrap();
-    let address = &request.candidates[0].input.path;
-    let raw = std::fs::read_to_string(fixture.root.join(address)).unwrap();
-    fixture.write(address, &(raw + "\nAn authored change.\n"));
-    assert!(matches!(
-        recorded_packet_status(&fixture.root, request, &ReadControl::default()).unwrap(),
-        PacketStatus::Unrecorded
-    ));
-    assert!(matches!(
-        fixture.record(output(&packet, ScreeningDecision::Inspect)),
-        Err(GraphError::AuditScreeningChanged)
-    ));
+fn an_edited_removed_or_unreadable_candidate_changes_its_unrecorded_packet() {
+    for change in ["edited", "removed", "unreadable"] {
+        let fixture = Fixture::new(2);
+        let packet = fixture.packet(20, false);
+        let request = packet.request.as_ref().unwrap();
+        let status = || recorded_packet_status(&fixture.root, request, &ReadControl::default());
+        assert!(matches!(status().unwrap(), PacketStatus::Unrecorded));
+        let path = fixture.root.join(&request.candidates[0].candidate.owner);
+        match change {
+            "edited" => {
+                let raw = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(&path, raw + "\nAn authored change.\n").unwrap();
+            }
+            "removed" => std::fs::remove_file(&path).unwrap(),
+            _ => std::fs::write(&path, [0xff]).unwrap(),
+        }
+        assert!(
+            matches!(status().unwrap(), PacketStatus::Changed),
+            "{change}"
+        );
+        assert!(
+            fixture
+                .record(output(&packet, ScreeningDecision::Inspect))
+                .is_err()
+        );
+    }
 }
 
 #[test]

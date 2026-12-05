@@ -993,12 +993,13 @@ pub enum PacketStatus {
     Unrecorded,
 }
 
-/// How the screening packet `expected` stands by its subject's revision and screening records
-/// alone: answered by its own record, changed by a new subject revision or by a record that
-/// decided one of its rows otherwise, and otherwise unrecorded. Its candidates are not read: one
-/// edited since the packet was prepared is found when its decisions are recorded
-/// (`record_with_guard`), as is a subject renamed to another spelling of its address that the
-/// filesystem still opens.
+/// How the screening packet `expected` stands by its subject's revision, its screening records
+/// and the files its cards were captured from: answered by its own record, changed by a new
+/// subject revision, by a record that decided one of its rows otherwise or by a candidate file
+/// that no longer holds its card's bytes, and otherwise unrecorded. The vault is not derived: a
+/// change that reaches a card only through derivation (a candidate's reviews or matches) is found
+/// when its decisions are recorded (`record_with_guard`), as is a subject renamed to another
+/// spelling of its address that the filesystem still opens.
 pub fn recorded_packet_status(
     root: &Path,
     expected: &ScreeningRequest,
@@ -1065,7 +1066,35 @@ pub fn recorded_packet_status(
     {
         return Ok(PacketStatus::Changed);
     }
+    // A card's bytes are part of the request its decisions are recorded against, so a packet
+    // whose candidate was edited would be refused after its call.
+    for card in &expected.candidates {
+        if !holds_card_bytes(root, &card.candidate, read)? {
+            return Ok(PacketStatus::Changed);
+        }
+    }
     Ok(PacketStatus::Unrecorded)
+}
+
+/// Whether `candidate`'s owner still holds the file its card was captured from. An owner that no
+/// longer resolves to a readable page does not: the replan that follows derives the roster again
+/// and reports what it finds there.
+fn holds_card_bytes(
+    root: &Path,
+    candidate: &lk_vault::DiscoveryCandidate,
+    read: &ReadControl,
+) -> Result<bool, GraphError> {
+    let Ok(path) = lk_vault::page_path(root, Path::new(&candidate.owner)) else {
+        return Ok(false);
+    };
+    if !path.is_file() {
+        return Ok(false);
+    }
+    match read.read_to_string(&path) {
+        Ok(raw) => Ok(lk_core::concept::file_revision(&raw) == candidate.file_revision),
+        Err(lk_vault::VaultError::Cancelled) => Err(GraphError::Cancelled),
+        Err(_) => Ok(false),
+    }
 }
 
 /// How the screening packet `expected` stands against `candidate`'s current inputs, guarding
