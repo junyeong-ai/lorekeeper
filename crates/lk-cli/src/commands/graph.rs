@@ -491,7 +491,7 @@ fn review_callouts(
                 continue;
             }
             // Reconciliation reports the hold; the review waits for the originals' restoration.
-            Err(lk_graph::GraphError::ConceptEvidenceHeld { .. }) => continue,
+            Err(lk_graph::GraphError::EvidenceHeld { .. }) => continue,
             Err(error) => return Err(super::typed_error(error)),
         };
         let response = resynthesize::request_for(rc, evidence, false, Some(session))

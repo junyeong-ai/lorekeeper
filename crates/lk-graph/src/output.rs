@@ -682,11 +682,7 @@ pub fn print_backlinks(r: &BacklinksSyncReport) {
             r.sync.held.len()
         );
         for (path, holds) in &r.sync.held {
-            println!(
-                "  {} — {}",
-                path.display(),
-                crate::backlinks::describe_holds(holds)
-            );
+            println!("  {} — {}", path.display(), lk_vault::describe_holds(holds));
         }
     }
 }

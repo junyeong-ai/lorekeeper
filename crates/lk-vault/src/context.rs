@@ -47,6 +47,7 @@ pub struct ReviewCounts {
     pub open: usize,
     pub resolved: usize,
     pub needs_reassessment: usize,
+    pub held: usize,
     pub invalid: usize,
 }
 
@@ -56,12 +57,13 @@ impl ReviewCounts {
             crate::ReviewEffectiveState::Open => self.open += count,
             crate::ReviewEffectiveState::Resolved => self.resolved += count,
             crate::ReviewEffectiveState::NeedsReassessment => self.needs_reassessment += count,
+            crate::ReviewEffectiveState::Held => self.held += count,
             crate::ReviewEffectiveState::Invalid => self.invalid += count,
         }
     }
 
     pub(super) fn total(&self) -> usize {
-        self.open + self.resolved + self.needs_reassessment + self.invalid
+        self.open + self.resolved + self.needs_reassessment + self.held + self.invalid
     }
 }
 

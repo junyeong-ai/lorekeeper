@@ -186,6 +186,24 @@ fn a_lost_rss_original_holds_its_concepts_without_pausing_independent_work() {
         ),
     )
     .unwrap();
+    let citation = lk_core::concept::Citation {
+        path: "daily/2026-10-18-rss.md".into(),
+        revision: selected.revision.clone(),
+        rss_event: Some(lk_core::rss_evidence::RssEventSelector {
+            schema: lk_core::rss_evidence::RSS_EVIDENCE_SCHEMA.into(),
+            event_id: selected.event_id.clone(),
+        }),
+    };
+    let review = serde_json::json!({"status":"open","subjects":["wiki/concepts/held.md"],
+        "evidence":[citation],"resolution":null});
+    std::fs::create_dir_all(wiki.join("explorations")).unwrap();
+    std::fs::write(
+        wiki.join("explorations/finding.md"),
+        format!(
+            "---\ntype: exploration\ntitle: Finding\nreview: {review}\n---\nThe report disagrees.\n"
+        ),
+    )
+    .unwrap();
     std::fs::write(
         vault.join(lk_core::rss_original::event_payload_path(
             &selected.revision,
@@ -229,6 +247,7 @@ fn a_lost_rss_original_holds_its_concepts_without_pausing_independent_work() {
     let knowledge = run(&fixture, "knowledge", false);
     let run = &knowledge["runs"][0];
     assert_eq!(run["halted"], false, "{knowledge}");
+    assert_eq!(run["review_health"]["held"], 1, "{knowledge}");
     assert_eq!(run["audit_progress"]["before"]["held"], 1, "{knowledge}");
     let stages = run["stages"].as_array().unwrap();
     let held = stages.iter().position(|stage| {

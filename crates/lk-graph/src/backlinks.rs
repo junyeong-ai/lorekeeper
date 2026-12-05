@@ -26,6 +26,7 @@ use lk_vault::{
 use serde::Serialize;
 
 use crate::GraphError;
+use lk_vault::EvidenceHold;
 
 mod capture_change;
 use crate::scan::{ScannedPage, VaultExistence};
@@ -148,42 +149,12 @@ pub struct BacklinksSyncResult {
     pub headless: Vec<PathBuf>,
     /// Custom Sources bodies retained verbatim while derived count/input reconcile.
     pub preserved_sources: Vec<PathBuf>,
-    /// Concept pages whose evidence is held (`EvidenceHold`), with what holds each. They stay
+    /// Concept pages whose evidence is held (`lk_vault::EvidenceHold`), with what holds each. They stay
     /// as recorded — sources, count and synthesis input — until the originals are restored,
     /// and the command exits non-zero while any remain. Always serialized, like `skipped`.
     pub held: BTreeMap<PathBuf, BTreeSet<EvidenceHold>>,
     /// Whether this was a dry run (no writes were performed).
     pub dry_run: bool,
-}
-
-/// Why a concept's evidence cannot be derived: `origin`, an RSS page citing the concept, binds
-/// it to the immutable original at `capture` (an RSS original store address), which is gone or
-/// altered (`lk_vault::VaultError::RetainedCaptureChanged`). Every concept the page binds and
-/// cites is held until the original is restored; every other concept's evidence still derives.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
-pub struct EvidenceHold {
-    pub origin: PathBuf,
-    pub capture: PathBuf,
-}
-
-impl std::fmt::Display for EvidenceHold {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "RSS original {} bound by {} is gone or altered",
-            self.capture.display(),
-            self.origin.display()
-        )
-    }
-}
-
-/// `holds` as one line, for a message.
-pub fn describe_holds(holds: &BTreeSet<EvidenceHold>) -> String {
-    holds
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("; ")
 }
 
 /// The evidence one derivation answers for the concepts in its scope, keyed by scanned path.
@@ -910,7 +881,7 @@ pub fn concept_resynthesis(
 }
 
 /// [`concept_resynthesis`] for several concepts from one citation graph: each concept's own
-/// refusal (`Unresynthesizable`, `ConceptEvidenceHeld`, a missing page) stays its own, while
+/// refusal (`Unresynthesizable`, `EvidenceHeld`, a missing page) stays its own, while
 /// building the graph fails all of them.
 pub fn concept_resyntheses(
     pages: &[ScannedPage],
@@ -944,8 +915,8 @@ fn resynthesis_from(
         .filter(|p| is_concept_page(&p.path, dirs) && p.format.as_deref() == Some("concept"))
         .ok_or_else(|| fail("expected an exact existing concept Markdown path"))?;
     if let Some(holds) = evidence.holds_for(page) {
-        return Err(GraphError::ConceptEvidenceHeld {
-            concept: page.path.clone(),
+        return Err(GraphError::EvidenceHeld {
+            subject: page.path.clone(),
             holds: holds.clone(),
         });
     }
@@ -3068,7 +3039,7 @@ mod tests {
 
         assert!(matches!(
             concept_resynthesis(&pages, root.path(), &dirs, &concept("b")),
-            Err(GraphError::ConceptEvidenceHeld { holds, .. }) if holds == BTreeSet::from([hold.clone()])
+            Err(GraphError::EvidenceHeld { holds, .. }) if holds == BTreeSet::from([hold.clone()])
         ));
         concept_resynthesis(&pages, root.path(), &dirs, &concept("c")).unwrap();
 

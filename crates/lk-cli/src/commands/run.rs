@@ -7980,10 +7980,10 @@ mod native {
                     {
                         self.defer_removed_audit_subject(&path, None);
                     }
-                    Err(
-                        ref held @ lk_graph::GraphError::ConceptEvidenceHeld { ref concept, .. },
-                    ) if selection.contains(&lk_core::vault_path::address(concept)) => {
-                        let subject = lk_core::vault_path::address(concept);
+                    Err(ref held @ lk_graph::GraphError::EvidenceHeld { ref subject, .. })
+                        if selection.contains(&lk_core::vault_path::address(subject)) =>
+                    {
+                        let subject = lk_core::vault_path::address(subject);
                         self.defer_for_drift("audit inputs changed", format!("{subject}: {held}"));
                         self.defer_audit_subject(&subject, held.to_string(), None);
                     }
@@ -8388,7 +8388,7 @@ mod native {
                             self.defer_removed_audit_subject(&candidate.path, Some(&candidate));
                             None
                         }
-                        Err(held @ lk_graph::GraphError::ConceptEvidenceHeld { .. }) => {
+                        Err(held @ lk_graph::GraphError::EvidenceHeld { .. }) => {
                             self.defer_audit_inputs(&candidate, held.to_string());
                             None
                         }
@@ -8655,7 +8655,7 @@ mod native {
                         self.defer_removed_audit_subject(&candidate.path, Some(&candidate));
                         None
                     }
-                    Err(held @ lk_graph::GraphError::ConceptEvidenceHeld { .. }) => {
+                    Err(held @ lk_graph::GraphError::EvidenceHeld { .. }) => {
                         metrics.outcome = WorkOutcome::InputsChanged;
                         self.defer_audit_inputs(&candidate, held.to_string());
                         None
@@ -9047,28 +9047,31 @@ mod native {
             }
             let health = lk_vault::ReviewHealth::from_reports(&reports);
             let detail = format!(
-                "open={}, resolved={}, needs_reassessment={}, invalid={}; syntheses of the concepts open reviews name: current={}, owed={}, unrecorded={}, invalid={}; inspect `lore wiki reviews` for details",
+                "open={}, resolved={}, needs_reassessment={}, held={}, invalid={}; syntheses of the concepts open reviews name: current={}, owed={}, unrecorded={}, invalid={}; inspect `lore wiki reviews` for details",
                 health.open,
                 health.resolved,
                 health.needs_reassessment,
+                health.held,
                 health.invalid,
                 syntheses.current,
                 syntheses.owed,
                 syntheses.unrecorded,
                 syntheses.invalid,
             );
-            let valid = health.invalid == 0;
+            let (valid, held) = (health.invalid == 0, health.held);
             self.result.review_health = Some(health);
             self.result.reviewed_syntheses = Some(syntheses);
-            if valid {
-                self.record(
-                    "knowledge review health",
-                    StageState::Completed,
-                    Some(detail),
-                )
-            } else {
-                self.halt("knowledge review health", Some(detail))
+            if !valid {
+                return self.halt("knowledge review health", Some(detail));
             }
+            // A held review waits for its originals with the subjects it scopes; nothing else does.
+            let state = if held == 0 {
+                StageState::Completed
+            } else {
+                StageState::Failed
+            };
+            self.record("knowledge review health", state, Some(detail));
+            true
         }
 
         /// Records review health and answers whether the run may go on to its independent work.

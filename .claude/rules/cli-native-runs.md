@@ -125,7 +125,9 @@ paths:
   rejections and cached refusals earn no progress and cannot sustain continuation.
 - Daily and process classify review health through the shared typed reports.
   Reassessment keeps strict completion nonzero without halting independent queue
-  progress, period settlement or automation; invalid reviews and failed reads remain fatal.
+  progress, period settlement or automation, and so does a held review (RSS evidence it
+  cites is bound to an original that is gone or altered), whose scoped subjects wait for
+  the original; invalid reviews and failed reads remain fatal.
   Daily settles closed periods stage by stage after each drain, whatever work the drain held
   or could not afford, since each intent judges its own inputs; only a halt, a cancellation
   or a yield ends that sweep (`Runner::resume_periods`). A settled quarter or year, retained

@@ -104,7 +104,8 @@ pub use self::review::{
     publish_document_expected, publish_document_expected_with_plan,
 };
 pub use self::rss_evidence::{
-    RssCitationInput, RssEvidenceCapture, RssEvidencePreview, accumulate_rss_evidence,
+    EvidenceHold, RssCitationInput, RssEvidenceCapture, RssEvidencePreview, accumulate_rss_evidence,
+    describe_holds,
     guard_rss_citation, guard_rss_citation_controlled, guard_rss_evidence, has_rss_citation,
     has_rss_citation_in_page, inspect_rss_citation, inspect_rss_evidence_inventory,
     load_rss_manifest, load_rss_manifest_controlled, load_rss_selected_payload,

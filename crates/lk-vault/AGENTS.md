@@ -125,8 +125,10 @@ canonical; SQLite navigation is derived.
   publish is `ReviewRefused`; curation's own evidence checks keep their errors. A curation that
   only adds pages outside the concepts collection reads no concept vocabulary. `evaluate_review_publication` reports such a
   page before it exists, so a caller judges it exactly as a capture reads it once published.
-- Reviews are authored explorations: effective state is invalid on errors, needs
-  reassessment on changed evidence, otherwise authored status. Open isn't invalid.
+- Reviews are authored explorations: effective state is invalid on errors, held when RSS
+  evidence it cites is bound to an original that is gone or altered (`EvidenceHold`, typed
+  from `RetainedCaptureChanged`, never from error text), needs reassessment on changed
+  evidence, otherwise authored status. Open isn't invalid.
   Evidence pins the current assessment, not a union of all historical revisions.
   Associate subjects/evidence by verified page owners while preserving declared
   addresses. Symlink aliases share a review scope; hard-link entries remain distinct.

@@ -1454,7 +1454,7 @@ fn unrelated_review_drift_remains_visible_while_knowledge_campaign_progresses() 
         assert_eq!(
             run["review_health"],
             serde_json::json!({
-                "open":0,"resolved":0,"needs_reassessment":1,"invalid":0,
+                "open":0,"resolved":0,"needs_reassessment":1,"held":0,"invalid":0,
             })
         );
         assert_eq!(

@@ -562,6 +562,9 @@ pub enum ReviewEffectiveState {
     Open,
     Resolved,
     NeedsReassessment,
+    /// Valid, but RSS evidence it cites is bound to an original that is gone or altered: it is
+    /// neither judged nor relied on until the original is restored.
+    Held,
     Invalid,
 }
 
@@ -654,7 +657,7 @@ fn review_associations(
 
 impl ReviewEffectiveState {
     pub fn requires_attention(self) -> bool {
-        matches!(self, Self::NeedsReassessment | Self::Invalid)
+        matches!(self, Self::NeedsReassessment | Self::Held | Self::Invalid)
     }
 }
 
@@ -664,6 +667,7 @@ pub struct ReviewHealth {
     pub open: usize,
     pub resolved: usize,
     pub needs_reassessment: usize,
+    pub held: usize,
     pub invalid: usize,
 }
 
@@ -675,6 +679,7 @@ impl ReviewHealth {
                 ReviewEffectiveState::Open => health.open += 1,
                 ReviewEffectiveState::Resolved => health.resolved += 1,
                 ReviewEffectiveState::NeedsReassessment => health.needs_reassessment += 1,
+                ReviewEffectiveState::Held => health.held += 1,
                 ReviewEffectiveState::Invalid => health.invalid += 1,
             }
         }
@@ -682,7 +687,7 @@ impl ReviewHealth {
     }
 
     pub fn requires_attention(&self) -> bool {
-        self.needs_reassessment > 0 || self.invalid > 0
+        self.needs_reassessment > 0 || self.held > 0 || self.invalid > 0
     }
 }
 
@@ -710,6 +715,8 @@ pub struct ReviewReport {
     pub changed_evidence: Vec<String>,
     pub archived_evidence: Vec<String>,
     pub missing_evidence: Vec<String>,
+    /// RSS evidence bound to an original that is gone or altered.
+    pub held_evidence: std::collections::BTreeSet<crate::EvidenceHold>,
     pub errors: Vec<String>,
     #[serde(skip)]
     scope: ReviewScope,
@@ -737,6 +744,8 @@ impl ReviewReport {
         };
         if !self.errors.is_empty() {
             ReviewEffectiveState::Invalid
+        } else if !self.held_evidence.is_empty() {
+            ReviewEffectiveState::Held
         } else if !self.changed_evidence.is_empty() {
             ReviewEffectiveState::NeedsReassessment
         } else {
@@ -1407,6 +1416,7 @@ fn evaluate_review(
         changed_evidence: Vec::new(),
         archived_evidence: Vec::new(),
         missing_evidence: Vec::new(),
+        held_evidence: std::collections::BTreeSet::new(),
         errors: metadata.errors.clone(),
         scope: metadata.scope.clone(),
         is_unedited_publication: metadata.is_unedited_publication,
@@ -1535,6 +1545,12 @@ fn evaluate_rss_evidence(
             Err(VaultError::Cancelled) => return Err(VaultError::Cancelled),
             Ok(Some(_)) => {}
             Ok(None) => report.changed_evidence.push(citation.path.clone()),
+            Err(VaultError::RetainedCaptureChanged(capture)) => {
+                report.held_evidence.insert(crate::EvidenceHold {
+                    origin: citation.path.clone().into(),
+                    capture,
+                });
+            }
             Err(error) => report.errors.push(format!("{}: {error}", citation.path)),
         },
         Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {

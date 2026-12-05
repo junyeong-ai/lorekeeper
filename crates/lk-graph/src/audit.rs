@@ -11,8 +11,8 @@ use lk_core::vault_path::address as page_address;
 use lk_vault::{MutationPlan, MutationSession};
 use serde::{Deserialize, Serialize};
 
-use crate::backlinks::EvidenceHold;
 use crate::{GraphError, scan::ScannedPage};
+use lk_vault::EvidenceHold;
 
 /// What automatic plans and corpus coverage include: the subject kinds, and the fewest
 /// distinct source pages citing a concept that coverage requires to be assessed.
@@ -678,6 +678,9 @@ enum AuditClass {
 pub enum AuditReviewState {
     Missing,
     Invalid,
+    /// RSS evidence the review cites is bound to an original that is gone or altered: the
+    /// subjects it scopes are held (`GraphError::EvidenceHeld`) until the original is restored.
+    Held,
     NeedsReassessment,
     Open,
     Resolved,
@@ -957,9 +960,9 @@ pub struct AuditPlan {
     /// Concepts with fewer distinct citing pages: planned after every required subject
     /// and left out of `total` and the other counts above.
     pub below_min_sources: AuditCounts,
-    /// Concepts whose evidence is held, with what holds each: neither planned nor in any count
-    /// above until the originals are restored, while they keep their pending position. Empty
-    /// for an exact selection, which refuses a held subject.
+    /// Subjects whose evidence, or that of a review scoped to them, is held, with what holds
+    /// each: neither planned nor in any count above until the originals are restored, while they
+    /// keep their pending position. Empty for an exact selection, which refuses a held subject.
     pub held: BTreeMap<String, BTreeSet<EvidenceHold>>,
     pub limit: usize,
     pub input: AuditInputBound,
@@ -1002,7 +1005,8 @@ pub struct AuditCoverage {
     pub excluded_by_kind: BTreeMap<AuditSubjectKind, usize>,
     pub min_sources: usize,
     pub below_min_sources: AuditCounts,
-    /// Counted concepts whose evidence is held: in no count above.
+    /// Counted subjects whose evidence, or that of a review scoped to them, is held: in no count
+    /// above.
     pub held: usize,
 }
 
@@ -1649,6 +1653,54 @@ impl<'a> ReviewDependencyIndex<'a> {
         Ok(dependency)
     }
 
+    /// What holds the scoped review at `path`, which a `Held` dependency names.
+    fn held_evidence(
+        &mut self,
+        root: &Path,
+        path: &str,
+    ) -> Result<BTreeSet<EvidenceHold>, GraphError> {
+        let owner = lk_vault::find_page_owner(root, Path::new(path)).map_err(error)?;
+        let owner = owner.as_ref().map(|owner| page_address(owner));
+        self.load_report(owner.as_deref().unwrap_or(path))?
+            .map(|report| report.held_evidence)
+            .ok_or_else(|| error(format!("held review has no report: {path}")))
+    }
+
+    /// The subjects, by owner address, that a held review declares, with what holds each.
+    fn held_subjects(
+        &mut self,
+        root: &Path,
+    ) -> Result<BTreeMap<String, BTreeSet<EvidenceHold>>, GraphError> {
+        let mut held = BTreeMap::<String, BTreeSet<EvidenceHold>>::new();
+        let mut reviews = BTreeMap::<String, BTreeSet<EvidenceHold>>::new();
+        for (subject, paths) in self.by_subject.clone() {
+            for path in paths {
+                self.read.check().map_err(GraphError::from)?;
+                let holds = match reviews.get(&path) {
+                    Some(holds) => holds.clone(),
+                    None => {
+                        let owner =
+                            lk_vault::find_page_owner(root, Path::new(&path)).map_err(error)?;
+                        let owner = owner.as_ref().map(|owner| page_address(owner));
+                        let holds = self
+                            .load_report(owner.as_deref().unwrap_or(&path))?
+                            .filter(|report| {
+                                report.effective_state == lk_vault::ReviewEffectiveState::Held
+                            })
+                            .map(|report| report.held_evidence)
+                            .unwrap_or_default();
+                        reviews.insert(path, holds.clone());
+                        holds
+                    }
+                };
+                if !holds.is_empty() {
+                    held.entry(subject.clone()).or_default().extend(holds);
+                }
+            }
+        }
+        Ok(held)
+    }
+
     fn load_report(&mut self, owner: &str) -> Result<Option<lk_vault::ReviewReport>, GraphError> {
         match &mut self.reports {
             ReviewReports::Evaluated(reports) => Ok(reports.get(owner).cloned()),
@@ -2151,6 +2203,7 @@ fn review_dependency_from(
         lk_vault::ReviewEffectiveState::Open => AuditReviewState::Open,
         lk_vault::ReviewEffectiveState::Resolved => AuditReviewState::Resolved,
         lk_vault::ReviewEffectiveState::NeedsReassessment => AuditReviewState::NeedsReassessment,
+        lk_vault::ReviewEffectiveState::Held => AuditReviewState::Held,
         lk_vault::ReviewEffectiveState::Invalid => AuditReviewState::Invalid,
     };
     if let ReviewDependencyScope::Subject { subject, subjects } = scope
@@ -2245,7 +2298,12 @@ fn review_dependency_from(
                 }
             }
         };
-        if report.effective_state != lk_vault::ReviewEffectiveState::Invalid && rss {
+        // A held or invalid report is not relied on, so its evidence is not judged against it.
+        let judged = !matches!(
+            report.effective_state,
+            lk_vault::ReviewEffectiveState::Invalid | lk_vault::ReviewEffectiveState::Held
+        );
+        if judged && rss {
             // The report names evidence by path, so a binding it judged held must still hold
             // in the origin bytes this capture guards; another event of the origin may be the
             // changed one.
@@ -2269,7 +2327,7 @@ fn review_dependency_from(
                     citation.path
                 )));
             }
-        } else if report.effective_state != lk_vault::ReviewEffectiveState::Invalid {
+        } else if judged {
             let changed = current
                 .as_ref()
                 .is_some_and(|page| page.source_revision.as_deref() != Some(&citation.revision));
@@ -2678,8 +2736,8 @@ impl ScopedInputs {
     /// Refuses a scope holding a subject whose evidence is held, as an exact selection must.
     fn require_derived(&self) -> Result<(), GraphError> {
         match self.held.first_key_value() {
-            Some((concept, holds)) => Err(GraphError::ConceptEvidenceHeld {
-                concept: concept.into(),
+            Some((subject, holds)) => Err(GraphError::EvidenceHeld {
+                subject: subject.into(),
                 holds: holds.clone(),
             }),
             None => Ok(()),
@@ -2718,16 +2776,17 @@ fn inputs_controlled(
         crate::backlinks::ConceptScope::Only(&concepts),
         read,
     )?;
-    Ok(ScopedInputs {
-        candidates: inputs_from_evidence(
-            root, dirs, pages, receipts, input_use, scope, &existence, &evidence, read,
-        )?,
-        held: evidence
+    let mut inputs = inputs_from_evidence(
+        root, dirs, pages, receipts, input_use, scope, &existence, &evidence, read,
+    )?;
+    for (path, holds) in evidence.held {
+        inputs
             .held
-            .into_iter()
-            .map(|(path, holds)| (page_address(&path), holds))
-            .collect(),
-    })
+            .entry(page_address(&path))
+            .or_default()
+            .extend(holds);
+    }
+    Ok(inputs)
 }
 
 /// The subject at `path`, which the scan holds.
@@ -2761,7 +2820,7 @@ fn inputs_from_evidence(
     existence: &crate::scan::VaultExistence,
     evidence: &crate::backlinks::DerivedEvidence,
     read: &lk_vault::ReadControl,
-) -> Result<Vec<AuditCandidate>, GraphError> {
+) -> Result<ScopedInputs, GraphError> {
     let mut inventory =
         lk_vault::ReviewInventory::load_controlled(root, dirs, read).map_err(GraphError::from)?;
     require_readable_subjects(pages, dirs, scope)?;
@@ -2795,6 +2854,7 @@ fn inputs_from_evidence(
         .map_err(GraphError::from)?;
     let mut owners = BTreeMap::new();
     let mut result = Vec::new();
+    let mut held = BTreeMap::<String, BTreeSet<EvidenceHold>>::new();
     for page in pages.iter().filter(|page| selected(&page.path)) {
         let kind = kinds[&page.path];
         read.check().map_err(GraphError::from)?;
@@ -2845,6 +2905,18 @@ fn inputs_from_evidence(
         };
         let scoped_reviews =
             scoped_reviews(root, &page.path, &parsed, &mut review_index, receipts)?;
+        let review_holds = scoped_reviews
+            .iter()
+            .filter(|review| review.state == AuditReviewState::Held)
+            .map(|review| review_index.held_evidence(root, &review.path))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !review_holds.is_empty() {
+            held.insert(
+                page_address(&page.path),
+                review_holds.into_iter().flatten().collect(),
+            );
+            continue;
+        }
         let review_identity = scoped_reviews
             .iter()
             .map(AuditReviewDependency::identity)
@@ -3069,7 +3141,10 @@ fn inputs_from_evidence(
     }
     result.sort_by(|a, b| a.path.cmp(&b.path));
     read.check().map_err(GraphError::from)?;
-    Ok(result)
+    Ok(ScopedInputs {
+        candidates: result,
+        held,
+    })
 }
 
 /// Load exact subject inputs together within one planning checkpoint. This does not
@@ -3156,8 +3231,8 @@ pub fn load_synthesis_inputs_controlled(
         read,
     )?;
     for (concept, holds) in held {
-        let reason = GraphError::ConceptEvidenceHeld {
-            concept: concept.clone().into(),
+        let reason = GraphError::EvidenceHeld {
+            subject: concept.clone().into(),
             holds,
         };
         unavailable.insert(concept, reason.to_string());
@@ -3424,20 +3499,56 @@ pub fn coverage(
         )?,
         None => crate::backlinks::DerivedEvidence::default(),
     };
-    let candidates = match &existence {
+    let ScopedInputs {
+        candidates,
+        mut held,
+    } = match &existence {
         Some(existence) if !assessed.is_empty() => inputs_from_evidence(
             root,
             dirs,
             pages,
             &receipts,
             InputUse::Audit,
-            &Scope::Selection(assessed),
+            &Scope::Selection(assessed.clone()),
             existence,
             &evidence,
             read,
         )?,
-        _ => Vec::new(),
+        _ => ScopedInputs {
+            candidates: Vec::new(),
+            held: BTreeMap::new(),
+        },
     };
+    for (path, holds) in &evidence.held {
+        held.entry(page_address(path))
+            .or_default()
+            .extend(holds.iter().cloned());
+    }
+    // A subject without a receipt derives no inputs here; a held review declaring it holds it,
+    // as its plan's scoped reviews would.
+    let mut inventory =
+        lk_vault::ReviewInventory::load_controlled(root, dirs, read).map_err(GraphError::from)?;
+    let declared =
+        ReviewDependencyIndex::from_inventory(root, &mut inventory, read)?.held_subjects(root)?;
+    if !declared.is_empty() {
+        for path in kinds.keys() {
+            let address = page_address(path);
+            if assessed.contains(address.as_str()) {
+                continue;
+            }
+            let owner = page_address(&lk_vault::resolve_page_owner(root, path).map_err(error)?);
+            if let Some(holds) = declared.get(&owner) {
+                held.entry(address)
+                    .or_default()
+                    .extend(holds.iter().cloned());
+            }
+        }
+    }
+    held.retain(|path, _| {
+        kinds
+            .get(Path::new(path))
+            .is_some_and(|kind| scope.counts_kind(*kind))
+    });
     let requires = |path: &PathBuf, kind: AuditSubjectKind| {
         let sources = evidence.citations.get(path).map_or(0, |citations| {
             citations
@@ -3450,7 +3561,7 @@ pub fn coverage(
     };
     let derivable = kinds
         .iter()
-        .filter(|(path, _)| !evidence.held.contains_key(*path))
+        .filter(|(path, _)| !held.contains_key(&page_address(path)))
         .collect::<Vec<_>>();
     let mut counts = scope.counts(&candidates);
     for (kind, count) in &mut counts {
@@ -3472,7 +3583,7 @@ pub fn coverage(
         counts,
         scope.excluded(&kinds),
         (scope.min_sources(), below),
-        evidence.held.len(),
+        held.len(),
         scope.coverage_scope(),
     ))
 }
@@ -7729,7 +7840,7 @@ mod tests {
         );
         assert!(matches!(
             load_selected_inputs(root.path(), &dirs, &pages, &["wiki/concepts/b.md".into()]),
-            Err(GraphError::ConceptEvidenceHeld { concept, .. }) if concept == Path::new("wiki/concepts/b.md")
+            Err(GraphError::EvidenceHeld { subject, .. }) if subject == Path::new("wiki/concepts/b.md")
         ));
         let synthesis = load_synthesis_inputs_controlled(
             root.path(),
@@ -7941,10 +8052,10 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn review_dependencies_supply_the_retained_rss_payload_a_review_pins() {
-        let root = tempfile::tempdir().unwrap();
-        let dirs = VaultDirs::default();
+    /// Concepts `a` and `b`, an RSS page binding an event to `b`, and an open review of both that
+    /// cites that event. Returns the origin page, the event payload's store address and the
+    /// concept text.
+    fn rss_review_fixture(root: &Path) -> (&'static str, String, &'static str) {
         let event: lk_core::event::Event = serde_json::from_value(json!({
             "id":"rss:2026-10-18:0000000000000001", "source_id":"rss", "source_type":"rss",
             "timestamp":"2026-10-18T00:00:00Z", "date":"2026-10-18", "title":"Report", "body":"Complete original report.",
@@ -7952,7 +8063,7 @@ mod tests {
             "performance_category":null, "is_self":false, "is_personal":false, "metadata":{}
         })).unwrap();
         let capture = lk_core::rss_original::RssOriginalCapture::from_events(&[&event]).unwrap();
-        let session = MutationSession::acquire(root.path()).unwrap();
+        let session = MutationSession::acquire(root).unwrap();
         let reference = lk_vault::publish_rss_original(&session, &capture).unwrap();
         drop(session);
         let selected = &capture.manifest.events[0];
@@ -7961,7 +8072,7 @@ mod tests {
             "events":[{"event_id":selected.event_id, "revision":selected.revision}]}]);
         let origin = "daily/report.md";
         write(
-            root.path(),
+            root,
             origin,
             &format!(
                 "---\ntype: daily\ntitle: Report\nsource: rss\ncreated: 2026-10-18\nsource_record: {}\nconcept_evidence: {binding}\n---\n## Related Concepts\n- [B](../wiki/concepts/b.md)\n",
@@ -7970,7 +8081,7 @@ mod tests {
         );
         let concept = "---\ntype: concept\ntitle: Subject\n---\n## Synthesis\nScoped claim.\n";
         for path in ["wiki/concepts/a.md", "wiki/concepts/b.md"] {
-            write(root.path(), path, concept);
+            write(root, path, concept);
         }
         let citation = lk_core::concept::Citation {
             path: origin.into(),
@@ -7983,13 +8094,68 @@ mod tests {
         let metadata = json!({"status":"open","subjects":["wiki/concepts/a.md","wiki/concepts/b.md"],
             "evidence":[citation],"resolution":null});
         write(
-            root.path(),
+            root,
             "wiki/explorations/finding.md",
             &format!(
                 "---\ntype: exploration\ntitle: Finding\nreview: {metadata}\n---\nThe report disagrees.\n"
             ),
         );
-        let payload = lk_core::rss_original::event_payload_path(&selected.revision);
+        (
+            origin,
+            lk_core::rss_original::event_payload_path(&selected.revision),
+            concept,
+        )
+    }
+
+    /// A review whose RSS original is lost holds the subjects it scopes, in plans, coverage and
+    /// exact selections alike, without making the review invalid.
+    #[test]
+    fn a_review_whose_rss_original_is_lost_holds_the_subjects_it_scopes() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = VaultDirs::default();
+        let (origin, payload, _) = rss_review_fixture(root.path());
+        std::fs::write(root.path().join(&payload), "corrupt").unwrap();
+        let reports = lk_vault::list_reviews(root.path(), &dirs).unwrap();
+        let hold = EvidenceHold {
+            origin: origin.into(),
+            capture: payload.into(),
+        };
+        assert_eq!(
+            reports[0].effective_state,
+            lk_vault::ReviewEffectiveState::Held
+        );
+        assert_eq!(reports[0].held_evidence, BTreeSet::from([hold.clone()]));
+        assert!(reports[0].errors.is_empty());
+
+        let pages = scan(root.path());
+        let planned = plan(root.path(), &dirs, *ALL, &pages, 10, u64::MAX).unwrap();
+        assert!(planned.candidates.is_empty());
+        assert_eq!(
+            planned.held.keys().cloned().collect::<Vec<_>>(),
+            ["wiki/concepts/a.md", "wiki/concepts/b.md"]
+        );
+        assert_eq!(planned.held["wiki/concepts/a.md"], BTreeSet::from([hold]));
+        let covered = coverage(
+            root.path(),
+            &dirs,
+            *ALL,
+            &pages,
+            &lk_vault::ReadControl::default(),
+        )
+        .unwrap();
+        assert_eq!(json!(covered), json!(planned.coverage()));
+        assert_eq!((covered.held, covered.total), (2, 0));
+        assert!(matches!(
+            load_selected_inputs(root.path(), &dirs, &pages, &["wiki/concepts/a.md".into()]),
+            Err(GraphError::EvidenceHeld { subject, .. }) if subject == Path::new("wiki/concepts/a.md")
+        ));
+    }
+
+    #[test]
+    fn review_dependencies_supply_the_retained_rss_payload_a_review_pins() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = VaultDirs::default();
+        let (origin, payload, concept) = rss_review_fixture(root.path());
         let supplied = |root: &Path| {
             let pages = BTreeMap::from([(
                 "wiki/concepts/a.md".to_owned(),

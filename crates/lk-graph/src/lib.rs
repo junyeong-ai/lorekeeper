@@ -73,12 +73,12 @@ pub enum GraphError {
     },
     #[error(transparent)]
     Unresynthesizable(#[from] backlinks::Unresynthesizable),
-    /// The evidence of `concept` cannot be derived while `holds` stand; only that concept waits
-    /// for the originals' restoration.
-    #[error("evidence of {} is held: {}", .concept.display(), backlinks::describe_holds(.holds))]
-    ConceptEvidenceHeld {
-        concept: PathBuf,
-        holds: std::collections::BTreeSet<backlinks::EvidenceHold>,
+    /// The evidence of `subject`, its own or that of a review scoped to it, cannot be derived
+    /// or verified while `holds` stand; only that subject waits for the originals' restoration.
+    #[error("evidence of {} is held: {}", .subject.display(), lk_vault::describe_holds(.holds))]
+    EvidenceHeld {
+        subject: PathBuf,
+        holds: std::collections::BTreeSet<lk_vault::EvidenceHold>,
     },
     /// A callback its caller supplied failed with an error the caller keeps; `token`, which
     /// the caller chose, tells it which. `detail` is that error's message.

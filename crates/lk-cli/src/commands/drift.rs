@@ -60,7 +60,7 @@ pub(crate) fn is_input_drift(error: &miette::Report) -> bool {
                 | GraphError::AuditSubjectInputChanged { .. } => true,
                 // A selected subject's evidence became held after it was planned; a later plan
                 // leaves it out until the originals are restored.
-                GraphError::ConceptEvidenceHeld { .. } => true,
+                GraphError::EvidenceHeld { .. } => true,
                 GraphError::Vault(error) => is_vault_drift(error),
                 _ => false,
             })

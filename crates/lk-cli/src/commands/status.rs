@@ -387,6 +387,7 @@ fn queue_row(queue: &super::queue::check::QueueSettlement) -> (String, &'static 
 fn review_state(health: &lk_vault::ReviewHealth) -> String {
     [
         (health.needs_reassessment, "need reassessment"),
+        (health.held, "held"),
         (health.invalid, "invalid"),
         (health.open, "open"),
         (health.resolved, "resolved"),
@@ -480,12 +481,13 @@ mod tests {
             open: 2,
             resolved: 5,
             needs_reassessment: 1,
+            held: 1,
             invalid: 0,
         };
         assert!(health.requires_attention());
         assert_eq!(
             review_state(&health),
-            "1 need reassessment · 2 open · 5 resolved"
+            "1 need reassessment · 1 held · 2 open · 5 resolved"
         );
     }
 

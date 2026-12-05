@@ -269,7 +269,10 @@ belong to exploration reviews, not a machine-persisted callout inferred by locat
   refuse it (`ConceptEvidenceHeld`), corpus plans and coverage leave it out of every count
   while it keeps or first takes its pending position, synthesis inputs report it
   unavailable, and the citation projection does not capture it (its identity covers the
-  holds).
+  holds). A review whose RSS evidence is bound to a lost original is `held`, not invalid: the
+  subjects it scopes are held the same way (`EvidenceHeld`), its evidence is not judged
+  against its report, and coverage holds a subject without a receipt through the held
+  reviews declaring it, as its plan's scoped reviews would.
 - Generated Sources is a bounded, stable discovery instruction; complete citations
   live in the rebuildable prepared SQLite view. Migrate only exact legacy generated
   lists recognized by `lk-core::concept_sources`; retain/report custom Sources

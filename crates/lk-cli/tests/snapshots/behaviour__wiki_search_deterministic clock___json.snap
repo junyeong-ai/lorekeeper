@@ -47,6 +47,7 @@ exit: 0
         "offset": 0,
         "reviews": [],
         "states": {
+          "held": 0,
           "invalid": 0,
           "needs_reassessment": 0,
           "open": 0,

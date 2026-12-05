@@ -9,7 +9,7 @@ use crate::search::{MatchProjection, Page, SearchOptions, SearchResult, fold_nam
 use crate::{MutationSession, VaultError, VerifiedFileRevision};
 
 pub(super) const INDEX_PATH: &str = ".lorekeeper/search.sqlite";
-const VERSION: i32 = 31;
+const VERSION: i32 = 32;
 
 /// Opens the prepared index at `path` for reading. Write-ahead logging reads through a
 /// shared-memory file SQLite creates beside the database; a clean close removes it, and a

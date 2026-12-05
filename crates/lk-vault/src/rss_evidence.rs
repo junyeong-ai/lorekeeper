@@ -17,6 +17,36 @@ use lk_core::{
 mod capture;
 pub use capture::{RssCitationInput, RssEvidenceCapture};
 
+/// Why evidence cannot be derived or verified: `origin`, an RSS page, binds an event to the
+/// immutable original at `capture` (an original store address), which is gone or altered
+/// (`VaultError::RetainedCaptureChanged`). What depends on that binding waits for the original's
+/// restoration; nothing else does.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub struct EvidenceHold {
+    pub origin: std::path::PathBuf,
+    pub capture: std::path::PathBuf,
+}
+
+impl std::fmt::Display for EvidenceHold {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "RSS original {} bound by {} is gone or altered",
+            self.capture.display(),
+            self.origin.display()
+        )
+    }
+}
+
+/// `holds` as one line, for a message.
+pub fn describe_holds(holds: &std::collections::BTreeSet<EvidenceHold>) -> String {
+    holds
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RssEvidencePreview {
     pub events: Vec<RssEventSelection>,
