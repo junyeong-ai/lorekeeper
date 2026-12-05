@@ -448,8 +448,8 @@ impl miette::Diagnostic for SynthesisHeld {}
 pub(in crate::commands) struct ResultHeld {
     target: String,
     repair: &'static str,
-    /// Whether a task identity is provable: an invalid request or an unreadable target proves
-    /// none.
+    /// Whether a task identity is provable: a request that fails its own validation or an
+    /// unreadable target proves none.
     identified: bool,
 }
 
@@ -2611,11 +2611,12 @@ fn retained_citations(task: &QueueTask) -> Option<Vec<(PathBuf, lk_core::concept
         .collect()
 }
 
-/// Whether an extraction's RSS captures stand. The payloads its retained capture names are
-/// immutable: one that is gone or altered leaves the request invalid, judged over all of them so
-/// a payload that merely could not be read never hides one that is lost. The originals its target
-/// page already binds are that page's evidence: one that cannot be read leaves the target
-/// unreadable, since publication rereads them.
+/// Whether an extraction's RSS captures stand. The manifest and payloads its retained capture
+/// names are immutable: one that is gone or altered leaves the request invalid, judged over all
+/// of them so a capture that merely could not be read never hides one that is lost. The originals
+/// its target page already binds are that page's evidence: one that is gone or altered leaves the
+/// target unreadable, since publication rereads them. Any other failure of that evidence, such as
+/// a binding whose link the extraction rewrites, is publication's to judge.
 fn rss_capture_status(
     root: &Path,
     task: &QueueTask,
@@ -2627,25 +2628,39 @@ fn rss_capture_status(
         let manifest =
             serde_json::from_value::<lk_core::rss_original::RssOriginalManifest>(value.clone())
                 .into_diagnostic()?;
-        if let Some(status) = retained_payload_status(root, &manifest, control)? {
+        if let Some(status) = retained_capture_status(root, &manifest, control)? {
             return Ok(Some(status));
         }
     }
     match lk_vault::rss_concept_citations_controlled(root, target, raw, control) {
-        Ok(_) => Ok(None),
         Err(lk_vault::VaultError::Cancelled) => {
             Err(lk_vault::VaultError::Cancelled).into_diagnostic()
         }
-        Err(_) => Ok(Some(TaskStatus::Unreadable)),
+        Err(lk_vault::VaultError::RetainedCaptureChanged(_)) => Ok(Some(TaskStatus::Unreadable)),
+        _ => Ok(None),
     }
 }
 
-fn retained_payload_status(
+fn retained_capture_status(
     root: &Path,
     manifest: &lk_core::rss_original::RssOriginalManifest,
     control: &lk_vault::ReadControl,
 ) -> miette::Result<Option<TaskStatus>> {
     let mut undecided = false;
+    let stored = manifest
+        .reference()
+        .map_err(lk_vault::VaultError::Original)
+        .and_then(|reference| lk_vault::load_rss_manifest_controlled(root, &reference, control));
+    match stored {
+        Ok(_) => {}
+        Err(lk_vault::VaultError::Cancelled) => {
+            return Err(lk_vault::VaultError::Cancelled).into_diagnostic();
+        }
+        Err(lk_vault::VaultError::RetainedCaptureChanged(_)) => {
+            return Ok(Some(TaskStatus::InvalidRequest));
+        }
+        Err(_) => undecided = true,
+    }
     for event in &manifest.events {
         let selection = lk_core::rss_evidence::RssEventSelection {
             event_id: event.event_id.clone(),
@@ -3514,7 +3529,8 @@ mod tests {
     }
 
     /// Publication rereads the originals an extraction target already binds, so one that is lost
-    /// leaves the target unreadable rather than current work.
+    /// leaves the target unreadable rather than current work, while a binding link the extraction
+    /// rewrites leaves it current.
     #[test]
     fn an_extraction_whose_target_binds_a_lost_original_is_unreadable() {
         let directory = TempDir::new().unwrap();
@@ -3554,6 +3570,15 @@ mod tests {
         .unwrap();
         let classified = || classify_task(root, &task).unwrap();
         assert_eq!(classified(), TaskStatus::Current);
+        let stamped = std::fs::read_to_string(root.join(RSS_ORIGIN)).unwrap();
+        let link = "- [Topic](../wiki/concepts/topic.md)";
+        std::fs::write(
+            root.join(RSS_ORIGIN),
+            stamped.replace(link, &link.replacen('-', "*", 1)),
+        )
+        .unwrap();
+        assert_eq!(classified(), TaskStatus::Current);
+        std::fs::write(root.join(RSS_ORIGIN), &stamped).unwrap();
         let events = root
             .join(lk_core::rss_original::RSS_ORIGINAL_STORE)
             .join("events");

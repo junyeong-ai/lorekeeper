@@ -289,40 +289,46 @@ fn an_rss_selection_outside_the_manifest_is_a_local_proposal_rejection() {
     }
 }
 
-/// An extraction whose retained capture lost a payload is an invalid request: its staged result is
-/// held, not fatal, and restoring the payload lets it apply.
+/// An extraction whose retained capture lost its manifest or a payload is an invalid request, even
+/// before its target binds anything: its staged result is held, not fatal, and restoring the
+/// capture lets it apply.
 #[test]
 fn a_staged_extraction_whose_original_is_lost_is_held_until_it_is_restored() {
-    let fixture = Fixture::pending();
-    let before = fixture.raw();
-    let event = &fixture.capture.manifest.events[0];
-    let payload = fixture
-        .root()
-        .join(lk_core::rss_original::event_payload_path(&event.revision));
-    let original = std::fs::read(&payload).unwrap();
-    std::fs::remove_file(&payload).unwrap();
-    let status: serde_json::Value =
-        serde_json::from_slice(&fixture.ok(&["queue", "status", "--json"]).stdout).unwrap();
-    assert!(
-        status["data"]["tasks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|task| task["kind"] == "extract-concepts" && task["status"] == "invalid-request"),
-        "{status}"
-    );
-    let output = fixture.run(&["queue", "apply", "--json"]);
-    assert!(!output.status.success());
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(report["fatal"].is_null(), "{report}");
-    assert_eq!(report["held"], 1, "{report}");
-    assert_eq!(report["applied"], 0);
-    assert_eq!(fixture.raw(), before);
-    assert!(!fixture.root().join("wiki/concepts").exists());
+    for lost in ["manifest", "payload"] {
+        let fixture = Fixture::pending();
+        let before = fixture.raw();
+        let manifest = &fixture.capture.manifest;
+        let capture = fixture.root().join(match lost {
+            "manifest" => manifest.reference().unwrap().manifest_path,
+            _ => lk_core::rss_original::event_payload_path(&manifest.events[0].revision),
+        });
+        let original = std::fs::read(&capture).unwrap();
+        std::fs::remove_file(&capture).unwrap();
+        let status: serde_json::Value =
+            serde_json::from_slice(&fixture.ok(&["queue", "status", "--json"]).stdout).unwrap();
+        assert!(
+            status["data"]["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|task| {
+                    task["kind"] == "extract-concepts" && task["status"] == "invalid-request"
+                }),
+            "{lost}: {status}"
+        );
+        let output = fixture.run(&["queue", "apply", "--json"]);
+        assert!(!output.status.success());
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert!(report["fatal"].is_null(), "{lost}: {report}");
+        assert_eq!(report["held"], 1, "{lost}: {report}");
+        assert_eq!(report["applied"], 0);
+        assert_eq!(fixture.raw(), before);
+        assert!(!fixture.root().join("wiki/concepts").exists());
 
-    std::fs::write(&payload, original).unwrap();
-    fixture.ok(&["queue", "apply"]);
-    assert!(fixture.root().join("wiki/concepts/alpha.md").exists());
+        std::fs::write(&capture, original).unwrap();
+        fixture.ok(&["queue", "apply"]);
+        assert!(fixture.root().join("wiki/concepts/alpha.md").exists());
+    }
 }
 
 #[test]
