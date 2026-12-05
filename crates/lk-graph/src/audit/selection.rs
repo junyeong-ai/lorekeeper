@@ -994,9 +994,9 @@ pub enum PacketStatus {
 }
 
 /// How the screening packet `expected` stands by its subject's revision, its screening records
-/// and the files its cards were captured from: answered by its own record, changed by a new
-/// subject revision, by a record that decided one of its rows otherwise or by a candidate file
-/// that no longer holds its card's bytes, and otherwise unrecorded. The vault is not derived: a
+/// and the files it was captured from: answered by its own record, changed by a new subject
+/// revision, by a record that decided one of its rows otherwise or by a subject or candidate file
+/// that no longer holds the bytes the request was built from, and otherwise unrecorded. The vault is not derived: a
 /// change that reaches a card only through derivation (a candidate's reviews or matches) is found
 /// when its decisions are recorded (`record_with_guard`), as is a subject renamed to another
 /// spelling of its address that the filesystem still opens.
@@ -1066,8 +1066,12 @@ pub fn recorded_packet_status(
     {
         return Ok(PacketStatus::Changed);
     }
-    // A card's bytes are part of the request its decisions are recorded against, so a packet
-    // whose candidate was edited would be refused after its call.
+    // The subject's and each card's exact bytes are part of the request its decisions are
+    // recorded against, so a packet whose subject or candidate was edited, a bookkeeping field
+    // that leaves its purpose unchanged included, would be refused after its call.
+    if lk_core::concept::file_revision(&raw) != expected.subject_file_revision {
+        return Ok(PacketStatus::Changed);
+    }
     for card in &expected.candidates {
         if !holds_card_bytes(root, &card.candidate, read)? {
             return Ok(PacketStatus::Changed);

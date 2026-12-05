@@ -403,9 +403,9 @@ paths:
   candidate awaits its decision (`selection::is_awaiting_decisions`); an audit packet is answered
   by its own record, whatever a later reply decides, and changed by any other that decided one of
   its rows, which defers its subject, by a new subject revision, or, while unrecorded, by a
-  candidate file that no longer holds its card's bytes, which replans it before its call.
-  Reservation and a refused recording judge it from those records, the subject page and those
-  candidate files alone (`selection::recorded_packet_status`), so the vault is not derived again
+  subject or candidate file that no longer holds the bytes its request was built from (a
+  bookkeeping edit included), which replans it before its call. Reservation and a refused
+  recording judge it from those records, the subject page and those candidate files alone (`selection::recorded_packet_status`), so the vault is not derived again
   for each call: a change that reaches a card only through derivation (a candidate's reviews or
   matches) is found when its decisions are recorded, which defers the subject. A failure hold still guards the packet against the subject's derived inputs
   (`guard_packet`). A discovery is answered by a recorded one. An audit subject

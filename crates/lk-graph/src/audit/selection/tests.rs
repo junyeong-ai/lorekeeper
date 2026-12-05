@@ -321,6 +321,34 @@ fn a_subject_that_no_longer_reads_as_a_page_changes_its_packet() {
 }
 
 #[test]
+fn a_bookkeeping_edit_of_the_subject_changes_its_unrecorded_packet() {
+    let fixture = Fixture::new(2);
+    let packet = fixture.packet(20, false);
+    let request = packet.request.as_ref().unwrap();
+    let raw = std::fs::read_to_string(fixture.root.join(SUBJECT)).unwrap();
+    let bookkept = raw.replacen(
+        "title: Subject\n",
+        "title: Subject\nupdated: 2026-12-05\n",
+        1,
+    );
+    assert_eq!(
+        lk_core::concept::source_revision(&lk_vault::parse_page(&bookkept).unwrap()),
+        lk_core::concept::source_revision(&lk_vault::parse_page(&raw).unwrap()),
+        "the edit leaves the packet's purpose unchanged"
+    );
+    fixture.write(SUBJECT, &bookkept);
+    assert!(matches!(
+        recorded_packet_status(&fixture.root, request, &ReadControl::default()).unwrap(),
+        PacketStatus::Changed
+    ));
+    assert!(
+        fixture
+            .record(output(&packet, ScreeningDecision::Inspect))
+            .is_err()
+    );
+}
+
+#[test]
 fn an_edited_removed_or_unreadable_candidate_changes_its_unrecorded_packet() {
     for change in ["edited", "removed", "unreadable"] {
         let fixture = Fixture::new(2);
