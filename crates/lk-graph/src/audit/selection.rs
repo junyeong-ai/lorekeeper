@@ -373,6 +373,16 @@ pub(super) struct SelectionInputs<'a> {
 /// links and the subject's reviews are not shown to a screener; the packet lists the
 /// recipe's queries as context, but a decision keys only the candidate's own matched
 /// queries. All of these stay outside every candidate key.
+/// The purpose that keys every decision on `subject` while it reads at `subject_revision`.
+fn purpose_revision(subject: &str, subject_revision: &str) -> Result<String, GraphError> {
+    revision(&(
+        POLICY,
+        lk_vault::DISCOVERY_CAPTURE_POLICY,
+        subject,
+        subject_revision,
+    ))
+}
+
 pub(super) fn project(
     root: &Path,
     inputs: SelectionInputs<'_>,
@@ -386,12 +396,7 @@ pub(super) fn project(
         subject_revision,
         roster,
     } = inputs;
-    let purpose = revision(&(
-        POLICY,
-        lk_vault::DISCOVERY_CAPTURE_POLICY,
-        subject,
-        subject_revision,
-    ))?;
+    let purpose = purpose_revision(subject, subject_revision)?;
     let rows = roster
         .owners
         .iter()
@@ -988,33 +993,89 @@ pub enum PacketStatus {
     Unrecorded,
 }
 
-pub fn packet_status(
+/// How the screening packet `expected` stands by its subject's revision and screening records
+/// alone: answered by its own record, changed by a new subject revision or by a record that
+/// decided one of its rows otherwise, and otherwise unrecorded. Its candidates are not read: one
+/// edited since the packet was prepared is found when its decisions are recorded
+/// (`record_with_guard`), as is a subject renamed to another spelling of its address that the
+/// filesystem still opens.
+pub fn recorded_packet_status(
     root: &Path,
-    dirs: &lk_core::config::VaultDirs,
-    candidate: &AuditCandidate,
     expected: &ScreeningRequest,
     read: &ReadControl,
 ) -> Result<PacketStatus, GraphError> {
-    capture_packet_status(root, dirs, candidate, expected, None, read)
+    let subject = expected.subject.as_str();
+    // As a scan reads it: no regular file there, or frontmatter that does not parse, holds no
+    // subject, while a present file that cannot be read stays an error.
+    if !lk_vault::page_path(root, Path::new(subject))
+        .map_err(error)?
+        .is_file()
+    {
+        return Ok(PacketStatus::Changed);
+    }
+    let raw = match super::read_subject(root, subject, read) {
+        Ok(raw) => raw,
+        Err(GraphError::AuditSubjectRemoved(_)) => return Ok(PacketStatus::Changed),
+        Err(error) => return Err(error),
+    };
+    let Ok(page) = lk_vault::parse_page(&raw) else {
+        return Ok(PacketStatus::Changed);
+    };
+    let subject_revision = lk_core::concept::source_revision(&page);
+    if purpose_revision(subject, &subject_revision)? != expected.purpose_revision {
+        return Ok(PacketStatus::Changed);
+    }
+    let (_, receipts) = super::load_controlled(root, read)?;
+    let Some(plan) = receipts.current_discovery(subject, &subject_revision) else {
+        return Ok(PacketStatus::Changed);
+    };
+    // Each decided row's key, with its decision and the revision of the request that decided it.
+    let mut decisions = BTreeMap::new();
+    if let Some(reference) = &plan.selection.state {
+        if reference.subject != subject {
+            return Err(error("audit selection belongs to another subject"));
+        }
+        let (_, state): (_, SelectionState) =
+            read_artifact(root, &reference.path()?, &reference.revision, read)?;
+        validate_state(&state)?;
+        if state.purpose_revision == expected.purpose_revision {
+            let packets = load_packets(root, &state, &mut BTreeMap::new(), read)?;
+            for row in state.rows {
+                if let Some(decision) = row.decision {
+                    let request = revision(&packets[&decision.packet_revision].request)?;
+                    decisions.insert(row.input.key(&state.purpose_revision)?, (decision, request));
+                }
+            }
+        }
+    }
+    let assigned = revision(expected)?;
+    let decision = |card: &ScreeningCard| decisions.get(&card.candidate_key);
+    if expected
+        .candidates
+        .iter()
+        .all(|card| decision(card).is_some_and(|(_, request)| *request == assigned))
+    {
+        return Ok(PacketStatus::Recorded);
+    }
+    // A row another packet decided is settled: the assigned packet answers no row it assigned.
+    if expected
+        .candidates
+        .iter()
+        .any(|card| decision(card).map(|(decision, _)| decision) != card.previous.as_ref())
+    {
+        return Ok(PacketStatus::Changed);
+    }
+    Ok(PacketStatus::Unrecorded)
 }
 
+/// How the screening packet `expected` stands against `candidate`'s current inputs, guarding
+/// in `mutation` the bytes an unrecorded packet was judged from.
 pub fn guard_packet(
     root: &Path,
     dirs: &lk_core::config::VaultDirs,
     candidate: &AuditCandidate,
     expected: &ScreeningRequest,
     mutation: &mut MutationPlan,
-    read: &ReadControl,
-) -> Result<PacketStatus, GraphError> {
-    capture_packet_status(root, dirs, candidate, expected, Some(mutation), read)
-}
-
-fn capture_packet_status(
-    root: &Path,
-    dirs: &lk_core::config::VaultDirs,
-    candidate: &AuditCandidate,
-    expected: &ScreeningRequest,
-    mutation: Option<&mut MutationPlan>,
     read: &ReadControl,
 ) -> Result<PacketStatus, GraphError> {
     let Some(progress) = candidate
@@ -1082,17 +1143,14 @@ fn capture_packet_status(
         expected.max_result_bytes,
     )?;
     if revision(&current)? != revision(expected)? {
-        Ok(PacketStatus::Changed)
-    } else {
-        if let Some(mutation) = mutation {
-            captured.guard(root, mutation, read)?;
-            super::guard_candidate_controlled(mutation, root, candidate, read)?;
-            for (path, raw) in &progress.guards {
-                mutation.require(path, raw.as_ref().clone(), lk_vault::Pin::Editable);
-            }
-        }
-        Ok(PacketStatus::Unrecorded)
+        return Ok(PacketStatus::Changed);
     }
+    captured.guard(root, mutation, read)?;
+    super::guard_candidate_controlled(mutation, root, candidate, read)?;
+    for (path, raw) in &progress.guards {
+        mutation.require(path, raw.as_ref().clone(), lk_vault::Pin::Editable);
+    }
+    Ok(PacketStatus::Unrecorded)
 }
 
 pub fn guard_ready(

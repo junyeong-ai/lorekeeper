@@ -398,7 +398,12 @@ paths:
   Work was planned is prepared again as that Work. A queue screening request is open while every
   candidate awaits its decision (`selection::is_awaiting_decisions`); an audit packet is answered
   by its own record, whatever a later reply decides, and changed by any other that decided one of
-  its rows, which defers its subject. A discovery is answered by a recorded one. An audit subject
+  its rows, which defers its subject, or by a new subject revision. Reservation and a refused
+  recording judge it from those records and the subject page alone
+  (`selection::recorded_packet_status`), so the vault is not derived again for each call: a
+  candidate edited since the packet was prepared is found when its decisions are recorded, which
+  defers the subject. A failure hold still guards the packet against the subject's derived inputs
+  (`guard_packet`). A discovery is answered by a recorded one. An audit subject
   whose current input was assessed, by its Work or any other way, is answered on either route and
   leaves its batch (`audit subject settled`) without spending its replan: no Work of it is loaded
   for another request, nor published (`load_unsettled`).

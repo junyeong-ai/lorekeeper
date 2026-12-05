@@ -8472,10 +8472,7 @@ mod native {
                     }
                 }
                 let mut metrics = WorkStepMetrics::new(WorkRole::Screening);
-                let pending = PendingRequest::AuditScreening {
-                    path: &candidate.path,
-                    packet: &request,
-                };
+                let pending = PendingRequest::AuditScreening(&request);
                 let response = self
                     .request_result(&pending, &native, &schema, &mut metrics, Ok)
                     .await;
@@ -8599,7 +8596,7 @@ mod native {
                         Some(pages)
                     }
                     Err(lk_graph::GraphError::AuditScreeningChanged) => {
-                        match self.packet_standing(&candidate.path, &request) {
+                        match self.packet_standing(&request) {
                             // Another writer's decisions of the packet are kept.
                             Ok(Standing::Answered) => {
                                 metrics.outcome = WorkOutcome::AlreadyComplete;

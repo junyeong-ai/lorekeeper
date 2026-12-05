@@ -269,43 +269,72 @@ fn a_dependency_edited_after_its_candidate_was_derived_is_typed_input_drift() {
 }
 
 #[test]
-fn packet_status_requires_the_exact_assigned_receipt_and_distinguishes_input_drift() {
+fn a_packet_is_answered_by_its_own_record_until_its_subject_changes() {
     let fixture = Fixture::new(3);
     let first = fixture.packet(1, false);
     let request = first.request.as_ref().unwrap();
-    let status = |candidate: &AuditCandidate| {
-        packet_status(
-            &fixture.root,
-            &fixture.dirs,
-            candidate,
-            request,
-            &ReadControl::default(),
-        )
-        .unwrap()
+    let status =
+        || recorded_packet_status(&fixture.root, request, &ReadControl::default()).unwrap();
+    let edit = |address: &str| {
+        let raw = std::fs::read_to_string(fixture.root.join(address)).unwrap();
+        fixture.write(address, &(raw + "\nAn authored change.\n"));
     };
-    assert!(matches!(
-        status(&fixture.candidate()),
-        PacketStatus::Unrecorded
-    ));
+    assert!(matches!(status(), PacketStatus::Unrecorded));
     fixture
         .record(output(&first, ScreeningDecision::Defer))
         .unwrap();
-    assert!(matches!(
-        status(&fixture.candidate()),
-        PacketStatus::Recorded
-    ));
+    assert!(matches!(status(), PacketStatus::Recorded));
     let next = fixture.packet(20, false);
     assert_eq!(next.request.as_ref().unwrap().candidates.len(), 2);
     fixture
         .record(output(&next, ScreeningDecision::NotSelected))
         .unwrap();
     assert!(fixture.packet(20, false).request.is_none());
+    edit(&request.candidates[0].input.path);
+    assert!(
+        matches!(status(), PacketStatus::Recorded),
+        "a later edit of its candidate leaves the packet answered"
+    );
+    edit(SUBJECT);
+    assert!(
+        matches!(status(), PacketStatus::Changed),
+        "a new subject revision is another purpose"
+    );
+}
+
+#[test]
+fn a_subject_that_no_longer_reads_as_a_page_changes_its_packet() {
+    let fixture = Fixture::new(1);
+    let packet = fixture.packet(20, false);
+    let request = packet.request.as_ref().unwrap();
+    let status =
+        || recorded_packet_status(&fixture.root, request, &ReadControl::default()).unwrap();
+    fixture.write(
+        SUBJECT,
+        "---\ntype: [document\n---\nAudit the deployment proposal.\n",
+    );
+    assert!(matches!(status(), PacketStatus::Changed));
+    std::fs::remove_file(fixture.root.join(SUBJECT)).unwrap();
+    assert!(matches!(status(), PacketStatus::Changed));
+    std::fs::create_dir(fixture.root.join(SUBJECT)).unwrap();
+    assert!(matches!(status(), PacketStatus::Changed));
+}
+
+#[test]
+fn a_candidate_edited_before_its_packet_records_is_found_by_the_recording() {
+    let fixture = Fixture::new(2);
+    let packet = fixture.packet(20, false);
+    let request = packet.request.as_ref().unwrap();
     let address = &request.candidates[0].input.path;
     let raw = std::fs::read_to_string(fixture.root.join(address)).unwrap();
     fixture.write(address, &(raw + "\nAn authored change.\n"));
     assert!(matches!(
-        status(&fixture.candidate()),
-        PacketStatus::Changed
+        recorded_packet_status(&fixture.root, request, &ReadControl::default()).unwrap(),
+        PacketStatus::Unrecorded
+    ));
+    assert!(matches!(
+        fixture.record(output(&packet, ScreeningDecision::Inspect)),
+        Err(GraphError::AuditScreeningChanged)
     ));
 }
 
@@ -316,16 +345,8 @@ fn a_row_another_packet_decided_settles_the_packet_that_assigned_it() {
     let narrow = fixture.packet(1, false);
     assert_eq!(wide.candidates.len(), 2);
     assert_eq!(narrow.request.as_ref().unwrap().candidates.len(), 1);
-    let status = || {
-        packet_status(
-            &fixture.root,
-            &fixture.dirs,
-            &fixture.candidate(),
-            &wide,
-            &lk_vault::ReadControl::default(),
-        )
-        .unwrap()
-    };
+    let status =
+        || recorded_packet_status(&fixture.root, &wide, &lk_vault::ReadControl::default()).unwrap();
     assert!(matches!(status(), PacketStatus::Unrecorded));
     fixture
         .record(output(&narrow, ScreeningDecision::Inspect))

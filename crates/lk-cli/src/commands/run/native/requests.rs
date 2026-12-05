@@ -24,10 +24,7 @@ pub(super) enum PendingRequest<'a> {
     },
     /// One part per subject.
     AuditDiscovery(&'a [DiscoverySubject]),
-    AuditScreening {
-        path: &'a str,
-        packet: &'a lk_graph::audit::selection::ScreeningRequest,
-    },
+    AuditScreening(&'a lk_graph::audit::selection::ScreeningRequest),
     /// One part per subject, each captured from the candidate at its place.
     Assessments {
         originals: &'a [lk_graph::audit::AuditCandidate],
@@ -94,9 +91,7 @@ impl Runner<'_> {
                 .iter()
                 .map(|subject| subject.standing(session.root(), None, read))
                 .collect(),
-            PendingRequest::AuditScreening { path, packet } => {
-                Ok(vec![self.packet_standing(path, packet)?])
-            }
+            PendingRequest::AuditScreening(packet) => Ok(vec![self.packet_standing(packet)?]),
             PendingRequest::Assessments {
                 originals,
                 subjects,
@@ -137,20 +132,15 @@ impl Runner<'_> {
         }
     }
 
-    /// How the screening `packet` of the audit subject at `path` stands.
+    /// How the screening `packet` stands by its subject's screening records
+    /// (`selection::recorded_packet_status`).
     pub(super) fn packet_standing(
         &self,
-        path: &str,
         packet: &lk_graph::audit::selection::ScreeningRequest,
     ) -> miette::Result<Standing> {
         use lk_graph::audit::selection::PacketStatus;
-        let Some(candidate) = self.load_audit_candidate(path)? else {
-            return Ok(Standing::Changed);
-        };
-        let status = lk_graph::audit::selection::packet_status(
+        let status = lk_graph::audit::selection::recorded_packet_status(
             &self.root,
-            &self.config.vault.dirs,
-            &candidate,
             packet,
             self.supervisor.read_control(),
         )
