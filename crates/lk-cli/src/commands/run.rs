@@ -8883,16 +8883,61 @@ mod native {
             Ok(plan)
         }
 
-        fn verify_audit(
-            &mut self,
-            batch: &[lk_graph::audit::AuditCandidate],
-        ) -> miette::Result<lk_graph::audit::AuditVerification> {
-            let pages = lk_graph::scan::scan_vault_controlled(
+        /// Verifies the batch's completion, then aggregates the vault's coverage from the same scan:
+        /// a subject outside the batch that cannot be derived fails the coverage, not the batch's
+        /// completion.
+        fn complete_audit(&mut self, batch: &[lk_graph::audit::AuditCandidate]) {
+            let pages = match lk_graph::scan::scan_vault_controlled(
                 &self.root,
                 self.config.graph.scope.follow_links,
                 self.supervisor.read_control(),
-            )
-            .map_err(typed_error)?;
+            ) {
+                Ok(pages) => pages,
+                Err(error) => {
+                    self.failure("audit completion", typed_error(error));
+                    return;
+                }
+            };
+            match self.verify_audit(&pages, batch) {
+                Ok(verified) => {
+                    self.result.audit = Some(verified.completed);
+                    if self.result.audit_deferred_count > 0 {
+                        self.deferred("audit completion", format!("{} checked audit subjects require fresh assessment or completed inputs", self.result.audit_deferred_count));
+                    } else {
+                        self.record("audit completion", StageState::Completed, None);
+                    }
+                }
+                Err(error) => {
+                    self.failure("audit completion", error);
+                    return;
+                }
+            }
+            if self.result.audit_progress.is_none() {
+                return;
+            }
+            match lk_graph::audit::coverage(
+                &self.root,
+                &self.config.vault.dirs,
+                lk_graph::audit::AuditCorpus::from(&self.config.graph.audit),
+                &pages,
+                self.supervisor.read_control(),
+            ) {
+                Ok(coverage) => {
+                    if let Some(progress) = &mut self.result.audit_progress {
+                        progress.after = Some(coverage);
+                    }
+                }
+                Err(error) => {
+                    self.failure("audit final coverage", typed_error(error));
+                }
+            }
+        }
+
+        fn verify_audit(
+            &mut self,
+            pages: &[lk_graph::scan::ScannedPage],
+            batch: &[lk_graph::audit::AuditCandidate],
+        ) -> miette::Result<lk_graph::audit::AuditVerification> {
             let workflow = self
                 .lease
                 .as_ref()
@@ -8903,8 +8948,7 @@ mod native {
             let verified = lk_graph::audit::verify_batch_with_readiness_controlled(
                 &self.root,
                 &self.config.vault.dirs,
-                lk_graph::audit::AuditCorpus::from(&self.config.graph.audit),
-                &pages,
+                pages,
                 batch,
                 workflow.id(),
                 |candidate| {
@@ -9049,22 +9093,7 @@ mod native {
                 }
             }
             if let Some(batch) = self.audit_batch.take() {
-                match self.verify_audit(&batch) {
-                    Ok(verified) => {
-                        self.result.audit = Some(verified.completed);
-                        if let Some(progress) = &mut self.result.audit_progress {
-                            progress.after = Some(verified.coverage);
-                        }
-                        if self.result.audit_deferred_count > 0 {
-                            self.deferred("audit completion", format!("{} checked audit subjects require fresh assessment or completed inputs", self.result.audit_deferred_count));
-                        } else {
-                            self.record("audit completion", StageState::Completed, None);
-                        }
-                    }
-                    Err(error) => {
-                        self.failure("audit completion", error);
-                    }
-                }
+                self.complete_audit(&batch);
             } else if self.result.yield_reason.is_none()
                 && self.result.audit.as_ref().is_some_and(Vec::is_empty)
             {

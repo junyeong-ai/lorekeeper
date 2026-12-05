@@ -125,8 +125,15 @@ and CLI discovery, not a second graph authority.
   concept bodies.
 - Exact selected planning evaluates only selected discovery recipes;
   `coverage_scope` distinguishes selection counts from complete corpus accounting.
-  Assessment recording evaluates current corpus inputs to preserve exact pending
-  first-discovery order. Reuse prepared lexical discovery only after verifying its
+  Assessment recording and batch verification derive only their own subjects, so another
+  subject that cannot be derived never refuses them, while reads they share (vault existence,
+  the review inventory, lexical discovery over the knowledge inventory, the RSS originals of
+  pages citing their subjects) still can; corpus
+  coverage is aggregated by `coverage`. A page the scan could not read keeps what is recorded
+  for it. Recording keeps pending first-discovery order without deriving: recorded subjects
+  leave it, and subjects of the automatic kinds without a receipt join it in path order where
+  first seen, while one whose assessed inputs changed joins it when native admission journals
+  the plan that derived it. Reuse prepared lexical discovery only after verifying its
   complete live knowledge inventory and exact file bytes. Missing or stale captures
   use the same complete live matcher without preparing or mutating navigation.
 - Rotate changed and first-time work. Inside each class `AuditPriority` plans by typed

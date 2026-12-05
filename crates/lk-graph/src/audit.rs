@@ -419,7 +419,6 @@ pub(crate) fn record_merge(
 pub fn verify_batch(
     root: &Path,
     dirs: &VaultDirs,
-    corpus: AuditCorpus<'_>,
     pages: &[ScannedPage],
     batch: &[AuditCandidate],
     workflow_id: &lk_core::execution::WorkflowId,
@@ -427,7 +426,6 @@ pub fn verify_batch(
     verify_batch_controlled(
         root,
         dirs,
-        corpus,
         pages,
         batch,
         workflow_id,
@@ -578,7 +576,6 @@ pub fn resolve_batch_subjects_controlled(
 pub fn verify_batch_controlled(
     root: &Path,
     dirs: &VaultDirs,
-    corpus: AuditCorpus<'_>,
     pages: &[ScannedPage],
     batch: &[AuditCandidate],
     workflow_id: &lk_core::execution::WorkflowId,
@@ -587,7 +584,6 @@ pub fn verify_batch_controlled(
     verify_batch_with_readiness_controlled(
         root,
         dirs,
-        corpus,
         pages,
         batch,
         workflow_id,
@@ -596,11 +592,11 @@ pub fn verify_batch_controlled(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Only the batch's subjects are derived: a subject outside it that cannot be derived fails the
+/// vault's coverage (`coverage`), never the batch's completion.
 pub fn verify_batch_with_readiness_controlled(
     root: &Path,
     dirs: &VaultDirs,
-    corpus: AuditCorpus<'_>,
     pages: &[ScannedPage],
     batch: &[AuditCandidate],
     workflow_id: &lk_core::execution::WorkflowId,
@@ -618,11 +614,7 @@ pub fn verify_batch_with_readiness_controlled(
         batch,
         read,
     )?;
-    let scope = Scope::Corpus {
-        kinds: corpus.kinds,
-        min_sources: corpus.min_sources,
-        named: paths.iter().flatten().map(String::as_str).collect(),
-    };
+    let scope = Scope::Selection(paths.iter().flatten().map(String::as_str).collect());
     let candidates =
         inputs_controlled(root, dirs, pages, &receipts, InputUse::Audit, &scope, read)?
             .into_iter()
@@ -666,15 +658,6 @@ pub fn verify_batch_with_readiness_controlled(
         completed: verified,
         pending: pending.into_iter().collect(),
         removed,
-        coverage: AuditCoverage::build(
-            scope.counts(candidates.values()),
-            scope.excluded(&kinds),
-            (
-                scope.min_sources(),
-                scope.below_min_sources(candidates.values()),
-            ),
-            scope.coverage_scope(),
-        ),
     })
 }
 
@@ -1082,7 +1065,6 @@ pub struct AuditVerification {
     pub pending: Vec<String>,
     /// The requested paths of slots whose subject left the vault.
     pub removed: Vec<String>,
-    pub coverage: AuditCoverage,
 }
 
 #[derive(Serialize)]
@@ -4172,6 +4154,8 @@ pub struct AuditRecordResult {
 /// complete the scope of the follow-ups naming them: their validation, stored reviews and currency
 /// key read each as a capture reads it once published, while their read identity stays what the
 /// assessment read. `guard` receives each assessment as submitted, with the reviews naming it.
+/// Only the assessed subjects are derived, so another subject that cannot be derived never
+/// refuses their recording.
 #[allow(clippy::too_many_arguments)]
 pub fn record_with_guard_controlled(
     session: &MutationSession,
@@ -4193,25 +4177,18 @@ pub fn record_with_guard_controlled(
     let root = session.root();
     read.check().map_err(GraphError::from)?;
     let (before, mut receipts) = load_controlled(root, read)?;
-    let scope = Scope::Corpus {
-        kinds: corpus.kinds,
-        min_sources: corpus.min_sources,
-        named: results
+    let scope = Scope::Selection(
+        results
             .assessments
             .iter()
             .map(|assessment| assessment.path.as_str())
             .collect(),
-    };
-    let candidates =
-        inputs_controlled(root, dirs, pages, &receipts, InputUse::Audit, &scope, read)?;
-    receipts.pending = pending(candidates.clone(), &receipts)
-        .into_iter()
-        .map(|candidate| candidate.path)
-        .collect();
-    let candidates: BTreeMap<_, _> = candidates
-        .into_iter()
-        .map(|candidate| (candidate.path.clone(), candidate))
-        .collect();
+    );
+    let candidates: BTreeMap<_, _> =
+        inputs_controlled(root, dirs, pages, &receipts, InputUse::Audit, &scope, read)?
+            .into_iter()
+            .map(|candidate| (candidate.path.clone(), candidate))
+            .collect();
     let selected = results
         .assessments
         .iter()
@@ -4351,7 +4328,14 @@ pub fn record_with_guard_controlled(
         measure_inputs_controlled(root, whole_inputs, max_input_bytes, read)?.ensure_ready()?;
     }
     let kinds = subject_kinds(pages, dirs);
-    let exists = |path: &String| kinds.contains_key(Path::new(path));
+    // A page the scan could not read may still hold a subject, so what is recorded for it stays.
+    let unreadable = pages
+        .iter()
+        .filter(|page| page.read_error.is_some())
+        .map(|page| page.path.as_path())
+        .collect::<BTreeSet<_>>();
+    let exists =
+        |path: &String| kinds.contains_key(Path::new(path)) || unreadable.contains(Path::new(path));
     receipts.entries.retain(|path, _| exists(path));
     receipts.discovery.retain(|path, _| exists(path));
     receipts
@@ -4359,7 +4343,20 @@ pub fn record_with_guard_controlled(
         .retain(|path, _| exists(path));
     receipts.scopes.retain(|path, _| exists(path));
     receipts.currency.retain(|path, _| exists(path));
-    receipts.pending.retain(|path| !recorded.contains(path));
+    // A subject of an automatic kind without a receipt is pending without deriving it, so it joins
+    // the order where first seen; one whose assessed inputs changed joins it when a plan that
+    // derives it is journaled (native admission).
+    receipts
+        .pending
+        .retain(|path| exists(path) && !recorded.contains(path));
+    let listed = receipts.pending.iter().cloned().collect::<BTreeSet<_>>();
+    let unreviewed = kinds
+        .iter()
+        .filter(|(_, kind)| corpus.kinds.contains(kind))
+        .map(|(path, _)| page_address(path))
+        .filter(|path| !receipts.entries.contains_key(path) && !listed.contains(path))
+        .collect::<BTreeSet<_>>();
+    receipts.pending.extend(unreviewed);
     let after = serde_json::to_string_pretty(&receipts).map_err(error)? + "\n";
     // The reviews publish after every guard of what the assessments read.
     plan.extend(publication);
@@ -4662,7 +4659,6 @@ mod tests {
         let verification = verify_batch_controlled(
             root.path(),
             &dirs,
-            *ALL,
             &pages,
             &selected.candidates,
             &lk_core::execution::WorkflowId::from_bytes([7; 16]),
@@ -4673,7 +4669,6 @@ mod tests {
         let verification = verify_batch_with_readiness_controlled(
             root.path(),
             &dirs,
-            *ALL,
             &pages,
             &selected.candidates,
             &lk_core::execution::WorkflowId::from_bytes([7; 16]),
@@ -5621,7 +5616,7 @@ mod tests {
         .unwrap();
         let workflow = lk_core::execution::WorkflowId::from_bytes([9; 16]);
         std::fs::remove_file(root.path().join(proof)).unwrap();
-        let verified = verify_batch(root.path(), &dirs, *ALL, &pages, &pair, &workflow).unwrap();
+        let verified = verify_batch(root.path(), &dirs, &pages, &pair, &workflow).unwrap();
         assert_eq!(verified.completed.len(), 2);
         assert!(verified.pending.is_empty());
         let receipt = std::fs::read(root.path().join(STATE)).unwrap();
@@ -5629,7 +5624,6 @@ mod tests {
         let unavailable = verify_batch_with_readiness_controlled(
             root.path(),
             &dirs,
-            *ALL,
             &pages,
             &pair,
             &workflow,
@@ -5647,15 +5641,8 @@ mod tests {
         let bookkeeping =
             original.replacen("type: document", "type: document\nupdated: 2026-11-12", 1);
         write(root.path(), large, &bookkeeping);
-        let verified = verify_batch(
-            root.path(),
-            &dirs,
-            *ALL,
-            &scan(root.path()),
-            &pair,
-            &workflow,
-        )
-        .unwrap();
+        let verified =
+            verify_batch(root.path(), &dirs, &scan(root.path()), &pair, &workflow).unwrap();
         assert_eq!(verified.completed.len(), 2);
         assert!(verified.pending.is_empty());
         write(
@@ -5663,15 +5650,8 @@ mod tests {
             large,
             &(bookkeeping + "\nA new authored claim.\n"),
         );
-        let verified = verify_batch(
-            root.path(),
-            &dirs,
-            *ALL,
-            &scan(root.path()),
-            &pair,
-            &workflow,
-        )
-        .unwrap();
+        let verified =
+            verify_batch(root.path(), &dirs, &scan(root.path()), &pair, &workflow).unwrap();
         assert_eq!(verified.completed.len(), 1);
         assert_eq!(verified.pending, vec![large.to_string()]);
         assert_eq!(std::fs::read(root.path().join(STATE)).unwrap(), receipt);
@@ -6368,7 +6348,6 @@ mod tests {
         let completion = verify_batch(
             root.path(),
             &dirs,
-            *ALL,
             &scan(root.path()),
             &selected.candidates,
             &workflow,
@@ -6385,7 +6364,6 @@ mod tests {
             let verified = verify_batch(
                 root.path(),
                 &dirs,
-                *ALL,
                 &scan(root.path()),
                 &selected.candidates,
                 &workflow,
@@ -6453,7 +6431,7 @@ mod tests {
             }
             let resolved = resolve_batch_subjects(root.path(), &dirs, &pages, &planned, &workflow);
             assert!(matches!(resolved.as_deref(), Ok([None])));
-            let verified = verify_batch(root.path(), &dirs, *ALL, &pages, &planned, &workflow);
+            let verified = verify_batch(root.path(), &dirs, &pages, &planned, &workflow);
             assert_eq!(verified.unwrap().removed, [path]);
             for failure in [
                 select(&pages).err(),
@@ -6704,7 +6682,6 @@ mod tests {
         let verified = verify_batch(
             root.path(),
             &dirs,
-            *ALL,
             &scan(root.path()),
             &ready.candidates,
             &workflow,
@@ -6831,6 +6808,47 @@ mod tests {
                 u64::MAX
             )
             .is_err()
+        );
+    }
+
+    #[test]
+    fn recording_keeps_what_is_recorded_for_a_subject_the_scan_could_not_read() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = VaultDirs::default();
+        let (a, b) = ("wiki/concepts/a.md", "wiki/concepts/b.md");
+        for path in [a, b] {
+            write(root.path(), path, "---\ntype: concept\n---\nA claim.\n");
+        }
+        let session = MutationSession::acquire(root.path()).unwrap();
+        let record_one = |path: &str| {
+            let pages = scan(root.path());
+            let selected = plan_selected(
+                root.path(),
+                &dirs,
+                *ALL,
+                &pages,
+                1,
+                &[path.into()],
+                u64::MAX,
+            )
+            .unwrap();
+            (
+                pages,
+                AuditResults::from(vec![assessment(&selected.candidates[0])]),
+            )
+        };
+        let (pages, results) = record_one(b);
+        record(&session, &dirs, *ALL, &pages, results, u64::MAX).unwrap();
+        let (_, results) = record_one(a);
+        std::fs::write(root.path().join(b), [0xff]).unwrap();
+        let unreadable = scan(root.path());
+        assert!(unreadable.iter().any(|page| page.read_error.is_some()));
+        record(&session, &dirs, *ALL, &unreadable, results, u64::MAX).unwrap();
+        let (_, receipts) = load(root.path()).unwrap();
+        assert!(receipts.entries.contains_key(a));
+        assert!(
+            receipts.entries.contains_key(b) && receipts.currency.contains_key(b),
+            "a page that could not be read keeps its assessment"
         );
     }
 
@@ -7103,15 +7121,7 @@ mod tests {
         assert!(record(&session, &dirs, *ALL, &pages, results(), 1).is_err());
         assert_eq!(std::fs::read(root.path().join(STATE)).unwrap(), before);
         let workflow = lk_core::execution::WorkflowId::from_bytes([1; 16]);
-        verify_batch(
-            root.path(),
-            &dirs,
-            *ALL,
-            &pages,
-            &ready.candidates,
-            &workflow,
-        )
-        .unwrap();
+        verify_batch(root.path(), &dirs, &pages, &ready.candidates, &workflow).unwrap();
         assert!(plan(root.path(), &dirs, *ALL, &pages, 2, 0).is_err());
     }
 
@@ -7532,7 +7542,7 @@ mod tests {
     }
 
     #[test]
-    fn a_selected_subject_reads_only_the_rss_originals_of_pages_citing_it() {
+    fn another_concepts_corrupt_rss_original_fails_coverage_not_a_selected_subject() {
         let root = tempfile::tempdir().unwrap();
         let dirs = VaultDirs::default();
         let (planned, _) = rss_cited_concept(root.path());
@@ -7591,6 +7601,29 @@ mod tests {
         )
         .unwrap();
         assert_eq!(selected[0].evidence, planned.evidence);
+        record(
+            &MutationSession::acquire(root.path()).unwrap(),
+            &dirs,
+            *ALL,
+            &pages,
+            AuditResults::from(vec![assessment(&selected[0])]),
+            u64::MAX,
+        )
+        .unwrap();
+        let workflow = lk_core::execution::WorkflowId::from_bytes([7; 16]);
+        let verified = verify_batch(root.path(), &dirs, &pages, &selected, &workflow).unwrap();
+        assert_eq!(verified.completed.len(), 1);
+        assert!(
+            coverage(
+                root.path(),
+                &dirs,
+                *ALL,
+                &pages,
+                &lk_vault::ReadControl::default()
+            )
+            .is_err(),
+            "the vault's coverage reports the other original"
+        );
     }
 
     #[test]

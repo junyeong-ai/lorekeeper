@@ -57,7 +57,11 @@ paths:
   Selected replans replace those subjects while retaining other observed holds;
   final coverage checks add current readiness observations without clearing earlier holds.
   Final completion validates canonical assessments and readiness from the same captured
-  candidates, not prepublication Work identities or a second plan. Metadata-only edits
+  candidates, not prepublication Work identities or a second plan. It derives only the batch's
+  subjects, and the vault's coverage is aggregated apart from the same scan
+  (`lk_graph::audit::coverage`), so a failure in what only the coverage reads (the
+  readability of the subjects it counts, receipt holders' inputs and the backlink authority)
+  fails `audit final coverage`, never the batch's completion. Metadata-only edits
   preserve current assessments; changed semantic
   inputs or unfinished dependencies defer their subjects without pausing the operation.
 
