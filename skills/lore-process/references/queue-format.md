@@ -45,7 +45,10 @@ A superseded synthesis or extraction group answers inputs that have since change
 is moved to `results/superseded/` with a reason file, and a request still pending is drafted
 again from its current context. A held synthesis group stays staged because its
 concept's own audit assessment or discovery recipe cannot be read; once that record is
-repaired it is validated again, and a changed recipe supersedes it. Rejected groups include their current validation
+repaired it is validated again, and a changed recipe supersedes it. A group of any kind is
+also held while its task is `unreadable` or an `invalid-request`, or while an RSS original
+its extraction target binds is gone or altered; the repair the reason names validates it
+again. A held group whose request fails its own validation carries no task identity. Rejected groups include their current validation
 scope and receipt. `fatal` reports a failure whose ownership or safety could not be
 established; partial publications remain real. Its `kind` is `inputs-changed` when a
 writer edited or removed a page the application read (a publication guard conflict), and

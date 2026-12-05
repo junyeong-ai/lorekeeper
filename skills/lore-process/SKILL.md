@@ -123,8 +123,9 @@ schema generation replaces that file wholesale.
    continue. A `superseded` synthesis or extraction was drafted for inputs that have
    since changed; while its request is still pending, draft it again from its current
    context. A `held`
-   synthesis stays staged because its concept's own audit record is unreadable; report
-   it with its reason for repair and do not redraft it. Report `rejected`
+   result stays staged until the repair its reason names (its page, the evidence or
+   capture it cites, or its concept's own audit record); report it with that reason and
+   do not redraft it. Report `rejected`
    task IDs and errors; retain their queue files.
    Do not assume rollback or blindly retry. When `work context` or `work plan` reports
    `synthesis of … is held`, only that request waits: report it and continue with the

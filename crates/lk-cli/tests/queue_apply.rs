@@ -586,6 +586,9 @@ fn extraction_proposal_groups_classify_before_comparing_answers() {
         assert_eq!(ws.read(alias_path), alias);
 
         let output = ws.run(&["queue", "apply"]);
+        if scenario == "invalid-input" {
+            eprintln!("DEBUG {}", String::from_utf8_lossy(&output.stderr));
+        }
         assert_eq!(
             output.status.success(),
             retired,
@@ -614,10 +617,9 @@ fn extraction_proposal_groups_classify_before_comparing_answers() {
             assert!(!ws.vault().join(original_path).exists(), "{scenario}");
             assert!(!ws.vault().join(alias_path).exists(), "{scenario}");
         }
-        let fatal = matches!(
-            scenario,
-            "unparseable-pending" | "unreadable" | "invalid-input"
-        );
+        // An unreadable target or an invalid request holds only its own group; an unparseable
+        // queue leaves every group's ownership unproven.
+        let fatal = scenario == "unparseable-pending";
         assert_eq!(
             ws.read(other).contains("concepts_done:"),
             !fatal,
@@ -1157,7 +1159,7 @@ fn existing_only_policy_requires_explicit_reuse_after_an_owner_appears() {
     );
 }
 
-/// A result whose target page will not parse is kept, and does not strand the batch.
+/// A result whose target page will not parse is held, and does not strand the batch.
 ///
 /// The likeliest author of unparseable frontmatter is a drain stamping a marker, and the
 /// repair is a line. So the page is a question nobody can answer yet rather than a dead
@@ -1166,7 +1168,7 @@ fn existing_only_policy_requires_explicit_reuse_after_an_owner_appears() {
 /// repair — aborting would hold them on this run and on every run after it, since nothing
 /// prunes results.
 #[test]
-fn an_unreadable_target_preserves_the_batch_before_independent_publication() {
+fn an_unreadable_target_holds_its_result_while_independent_results_publish() {
     const BROKEN: &str = "daily/notes/2026-05-24.md";
     let ws = Workspace::new();
     ws.write(PAGE, &daily_page("h"));
@@ -1180,28 +1182,31 @@ fn an_unreadable_target_preserves_the_batch_before_independent_publication() {
 
     let page_before = ws.read(PAGE);
     let broken_before = ws.read(BROKEN);
-    let good_result = ws.read(".lorekeeper/queue/results/ext-good.json");
     let broken_result = ws.read(".lorekeeper/queue/results/ext-broken.json");
     let out = ws.run(&["queue", "apply", "--json"]);
     assert!(
         !out.status.success(),
-        "a result nothing could apply must fail the run"
+        "a result held for its repair keeps the run incomplete"
     );
 
     let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert!(report["fatal"].is_object());
-    assert_eq!(report["applied"], 0);
-    assert_eq!(ws.read(PAGE), page_before);
-    assert_eq!(ws.read(BROKEN), broken_before);
+    assert!(report["fatal"].is_null(), "{report}");
     assert_eq!(
-        ws.read(".lorekeeper/queue/results/ext-good.json"),
-        good_result
+        (report["applied"].clone(), report["held"].clone()),
+        (1.into(), 1.into())
     );
+    assert_ne!(ws.read(PAGE), page_before);
+    assert!(
+        !ws.vault()
+            .join(".lorekeeper/queue/results/ext-good.json")
+            .exists()
+    );
+    assert!(ws.vault().join("wiki/concepts/concept-a.md").exists());
+    assert_eq!(ws.read(BROKEN), broken_before);
     assert_eq!(
         ws.read(".lorekeeper/queue/results/ext-broken.json"),
         broken_result
     );
-    assert!(!ws.vault().join("wiki/concepts/concept-a.md").exists());
     assert!(!ws.vault().join("wiki/concepts/concept-b.md").exists());
 }
 
@@ -2639,6 +2644,73 @@ fn synthesis_read_scope_guards_scoped_reviews_and_context_for_whole_and_bounded_
 /// A synthesis whose own audit recipe is unreadable is held with its result staged, also when
 /// another refusal (here an empty body) meets the hold while recording its scope, while an
 /// independent synthesis publishes; repairing the recipe lets the held result apply.
+/// A staged result whose target page stopped parsing keeps back only that target: it stays
+/// staged while independent results publish, and the page's repair lets it apply.
+#[test]
+fn a_staged_result_whose_target_became_unreadable_is_held_until_its_repair() {
+    let ws = Workspace::new();
+    let mut staged = Vec::new();
+    for name in ["alpha", "beta"] {
+        let source_path = format!("wiki/documents/{name}-source.md");
+        let source = format!("---\ntype: document\n---\nSee [{name}](../concepts/{name}.md).\n");
+        ws.write(&source_path, &source);
+        let citation = lk_core::concept::Citation::new(
+            Path::new(&source_path),
+            &lk_core::frontmatter::parse_page(&source).unwrap(),
+        );
+        let hash = lk_core::concept::citation_digest(std::slice::from_ref(&citation));
+        let target = format!("wiki/concepts/{name}.md");
+        let page = format!(
+            "---\ntype: concept\nllm_inputs:\n  synthesis: {hash}\n---\n## Synthesis\nPrior.\n\n## Related\n"
+        );
+        ws.write(&target, &page);
+        let task = serde_json::json!({"task_id":name, "kind":"synthesize-concept", "created_at":"2026-10-16T00:00:00Z", "cache_hash":hash,
+            "input":{"locale":"en","citations":[citation],"related_anchor":"## Related"}, "target":{"vault_path":target,"kind":"concept-synthesis","anchor":"## Synthesis"}});
+        ws.write(
+            &format!(".lorekeeper/queue/{name}.jsonl"),
+            &task.to_string(),
+        );
+        let context = work_json(&ws, &["work", "context", "--task-id", name]);
+        let result = serde_json::json!({"task_id":name,"cache_hash":hash,
+            "target_revision":context["subject"]["target_revision"],"context_revision":context["context_revision"],
+            "synthesis":format!("The {name} source states its scope."),"related":""});
+        let path = format!(".lorekeeper/queue/results/{name}.synthesis.json");
+        ws.write(&path, &result.to_string());
+        staged.push((target, page, path, result.to_string()));
+    }
+    let (alpha_target, alpha_page, alpha_result, alpha_raw) = &staged[0];
+    ws.write(
+        alpha_target,
+        "---\ntype: concept\nllm_inputs: [\n---\n## Synthesis\nPrior.\n",
+    );
+    let output = ws.run(&["queue", "apply", "--json"]);
+    assert!(!output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(report["fatal"].is_null(), "{report}");
+    assert_eq!(
+        (report["held"].clone(), report["applied"].clone()),
+        (1.into(), 1.into()),
+        "{report}"
+    );
+    assert_eq!(ws.read(alpha_result), *alpha_raw);
+    assert!(
+        ws.read(&staged[1].0)
+            .contains("The beta source states its scope.")
+    );
+
+    ws.write(alpha_target, alpha_page);
+    let output = ws.run(&["queue", "apply", "--json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(
+        ws.read(alpha_target)
+            .contains("The alpha source states its scope.")
+    );
+}
+
 #[test]
 fn a_synthesis_with_an_unreadable_own_audit_recipe_is_held_while_others_publish() {
     let ws = Workspace::new();

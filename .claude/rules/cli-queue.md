@@ -145,14 +145,16 @@ paths:
   Classify retained rejected tasks before capturing current semantic scope. Done,
   stale, missing-target, unreadable and invalid-request tasks receive no new host admission;
   deterministic apply still owns reapplication or retirement, and an unreadable or
-  invalid-request row keeps its rejection. A native run's report lists each such target in
+  invalid-request row keeps its rejection. A result staged for one is `held` (`ResultHeld`),
+  as is an extraction result whose target page binds an RSS original that is gone or
+  altered: apply leaves it staged and continues, and the repair validates it again. A native run's report lists each such target in
   `queue_deferred` with the task and the repair it awaits, and its queue check reports both
   as held without pausing, since each names the target it keeps back. An `invalid-request` row's
   retained request fails its own validation (generation policy, retained input, or synthesis
   citations, each judged as an address and selector before any cited page is read), or the
-  immutable RSS payload a citation itself selects is gone or altered (`RetainedCaptureChanged`,
-  also judged before any cited page, so neither a lost origin, a stale citation nor another
-  payload that merely cannot be read hides it).
+  immutable RSS payload a citation itself selects, or an extraction's retained capture names,
+  is gone or altered (`RetainedCaptureChanged`, judged over every such payload, so neither a
+  lost origin, a stale citation nor another payload that merely cannot be read hides it).
   A manifest only an origin page declares is that page's to repair, so its failure reads as
   unreadable. Pruning keeps an `invalid-request` row and semantic selection passes over it. Ambiguous and corrupt state remains fatal. A task whose target resolves to no page (`InvalidTarget`: an address
   outside the vault, or a link at the address or at one of its ancestors whose destination

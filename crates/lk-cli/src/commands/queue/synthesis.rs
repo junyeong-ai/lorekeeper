@@ -213,21 +213,25 @@ pub(super) fn apply(
                 return Err(miette::miette!("result requires a concept synthesis task"));
             }
             let classification = super::classification::capture(root, task, &mut BTreeMap::new())?;
-            let state = classification.status();
-            if matches!(
-                state,
+            match classification.status() {
+                TaskStatus::Current => {}
                 TaskStatus::Done
-                    | TaskStatus::Stale
-                    | TaskStatus::MissingTarget
-                    | TaskStatus::InvalidTarget
-            ) {
-                super::application::retire_group(root, task, &snapshots, classification, session)?;
-                return Ok(false);
-            }
-            if state != TaskStatus::Current {
-                return Err(miette::miette!(
-                    "unreadable target or inconsistent synthesis input"
-                ));
+                | TaskStatus::Stale
+                | TaskStatus::MissingTarget
+                | TaskStatus::InvalidTarget => {
+                    super::application::retire_group(
+                        root,
+                        task,
+                        &snapshots,
+                        classification,
+                        session,
+                    )?;
+                    return Ok(false);
+                }
+                status @ (TaskStatus::Unreadable | TaskStatus::InvalidRequest) => {
+                    let held = super::ResultHeld::of(task, status).expect("a held status");
+                    return Err(miette::Report::new(held));
+                }
             }
             identity = Some(super::application::TaskIdentity::capture(root, task)?);
             let expected = serde_json::to_value(result).map_err(|e| miette::miette!("{e}"))?;

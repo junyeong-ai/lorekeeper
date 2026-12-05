@@ -623,7 +623,12 @@ pub(super) fn reject_group(
     session: Option<&lk_vault::MutationSession>,
 ) -> miette::Result<()> {
     if let Some(held) = error.downcast_ref::<super::SynthesisHeld>() {
-        return hold_group(report, root, task, snapshots, held);
+        let identity = TaskIdentity::capture(root, task)?;
+        return hold_group(report, Some(identity), snapshots, held.to_string());
+    }
+    if let Some(held) = error.downcast_ref::<super::ResultHeld>() {
+        let identity = held.identity(root, task)?;
+        return hold_group(report, identity, snapshots, held.to_string());
     }
     // Anything but a rejection is the failure itself, kept typed for the run's classification.
     let Some(rejection) = error.downcast_ref::<PublicationRejection>() else {
@@ -662,7 +667,10 @@ pub(super) fn reject_group(
     let (receipt, scope) = match recorded {
         Ok(recorded) => recorded,
         Err(error) => match error.downcast_ref::<super::SynthesisHeld>() {
-            Some(held) => return hold_group(report, root, task, snapshots, held),
+            Some(held) => {
+                let identity = TaskIdentity::capture(root, task)?;
+                return hold_group(report, Some(identity), snapshots, held.to_string());
+            }
             None => return Err(error),
         },
     };
@@ -698,20 +706,13 @@ fn supersedes(task: lk_queue::TaskKind, kind: RejectionKind) -> bool {
 }
 
 /// A group whose target's own inputs cannot be read stays staged, judged once they are repaired.
-fn hold_group(
+pub(super) fn hold_group(
     report: &mut Report,
-    root: &Path,
-    task: &lk_queue::QueueTask,
+    identity: Option<TaskIdentity>,
     snapshots: &[ProposalSnapshot],
-    held: &super::SynthesisHeld,
+    detail: String,
 ) -> miette::Result<()> {
-    report.outcome(
-        Some(TaskIdentity::capture(root, task)?),
-        snapshots,
-        Outcome::Held {
-            detail: held.to_string(),
-        },
-    );
+    report.outcome(identity, snapshots, Outcome::Held { detail });
     Ok(())
 }
 

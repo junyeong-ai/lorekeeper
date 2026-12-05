@@ -440,6 +440,84 @@ impl std::fmt::Display for SynthesisHeld {
 impl std::error::Error for SynthesisHeld {}
 impl miette::Diagnostic for SynthesisHeld {}
 
+/// A staged result whose task keeps back only its target until a repair: the target or the
+/// evidence it cites cannot be read (`Unreadable`), or the retained request is invalid or names
+/// a capture that is gone (`InvalidRequest`). Apply leaves the result staged, and the repair
+/// brings it back to validation.
+#[derive(Debug, Clone)]
+pub(in crate::commands) struct ResultHeld {
+    target: String,
+    repair: &'static str,
+    /// Whether the retained request passes its own validation, which a task identity needs.
+    valid_request: bool,
+}
+
+impl ResultHeld {
+    pub(in crate::commands) fn of(task: &QueueTask, status: TaskStatus) -> Option<Self> {
+        let repair = match status {
+            TaskStatus::Unreadable => "its page or the evidence it cites",
+            TaskStatus::InvalidRequest => "its queue line or the capture it names",
+            _ => return None,
+        };
+        Some(Self {
+            target: task.target.vault_path.clone(),
+            repair,
+            valid_request: task.validate_retained_input().is_ok()
+                && task.generation_policy().is_ok(),
+        })
+    }
+
+    /// A target page that binds an RSS original which is gone or altered.
+    pub(in crate::commands) fn lost_capture(task: &QueueTask) -> Self {
+        Self {
+            target: task.target.vault_path.clone(),
+            repair: "the RSS original its page binds",
+            valid_request: true,
+        }
+    }
+
+    /// The held group's task identity; a request failing its own validation proves none.
+    pub(in crate::commands) fn identity(
+        &self,
+        root: &Path,
+        task: &QueueTask,
+    ) -> miette::Result<Option<application::TaskIdentity>> {
+        self.valid_request
+            .then(|| application::TaskIdentity::capture(root, task))
+            .transpose()
+    }
+}
+
+/// Leaves an extraction group staged for the repair `held` names.
+fn hold_extraction(
+    report: &mut application::Report,
+    root: &Path,
+    task: &QueueTask,
+    result: &lk_queue::TaskResult,
+    snapshots: &[application::ProposalSnapshot],
+    held: ResultHeld,
+) -> miette::Result<()> {
+    eprintln!(
+        "  held {} ({}): {held}",
+        result.task_id, result.target.vault_path
+    );
+    let identity = held.identity(root, task)?;
+    application::hold_group(report, identity, snapshots, held.to_string())
+}
+
+impl std::fmt::Display for ResultHeld {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "result for {} is held until the repair of {}",
+            self.target, self.repair
+        )
+    }
+}
+
+impl std::error::Error for ResultHeld {}
+impl miette::Diagnostic for ResultHeld {}
+
 pub(super) fn current_task(root: &Path, task_id: &str) -> miette::Result<QueueTask> {
     select_task(root, task_id, TaskSelection::Current)
 }
@@ -1183,11 +1261,10 @@ async fn apply_into(
             );
             continue;
         };
-        if let Err(error) = task
-            .validate_retained_input()
-            .and_then(|()| task.generation_policy().map(|_| ()))
-        {
-            return Err(miette::miette!("{error}"));
+        if task.validate_retained_input().is_err() || task.generation_policy().is_err() {
+            let held = ResultHeld::of(task, TaskStatus::InvalidRequest).expect("a held status");
+            hold_extraction(report, &vault_root, task, result, &snapshots, held)?;
+            continue;
         }
         if group.iter().any(|(_, proposal)| {
             task.kind != lk_queue::TaskKind::ExtractConcepts
@@ -1264,22 +1341,14 @@ async fn apply_into(
         }
         match classification.status() {
             TaskStatus::Current => {}
-            // A page nobody can read is the absence of a verdict, not a dead result. The
-            // extraction it carries is the answer in flight, and a repair of the page is a
-            // one-line fix that brings it back — consuming it here would spend that answer on
-            // a page that could not receive it, with nothing left to say what was lost.
-            TaskStatus::Unreadable => {
-                return Err(miette::miette!(
-                    "target page will not parse; repair it and this result applies"
-                ));
-            }
-            // The answer in flight is kept for the same reason: restoring the capture or the
-            // queue line its request names brings the task back.
-            TaskStatus::InvalidRequest => {
-                return Err(miette::miette!(
-                    "the retained request is invalid or names a capture that is gone; repair it \
-                     and this result applies"
-                ));
+            // A page nobody can read, or a request whose capture or queue line is invalid, is
+            // the absence of a verdict, not a dead result. The extraction is the answer in flight
+            // and only its target waits: the repair brings it back, while consuming it would
+            // spend that answer on a page that could not receive it.
+            status @ (TaskStatus::Unreadable | TaskStatus::InvalidRequest) => {
+                let held = ResultHeld::of(task, status).expect("a held status");
+                hold_extraction(report, &vault_root, task, result, &snapshots, held)?;
+                continue;
             }
             status @ (TaskStatus::Done
             | TaskStatus::Stale
@@ -1447,6 +1516,12 @@ async fn apply_into(
                     snapshots,
                 ));
                 applied += 1;
+            }
+            Err(lk_pipeline::PipelineError::Vault(
+                lk_vault::VaultError::RetainedCaptureChanged(_),
+            )) => {
+                let held = ResultHeld::lost_capture(task);
+                hold_extraction(report, &vault_root, task, result, &snapshots, held)?;
             }
             Err(lk_pipeline::PipelineError::RejectedResult(detail)) => {
                 let error =
@@ -2534,6 +2609,42 @@ fn retained_citations(task: &QueueTask) -> Option<Vec<(PathBuf, lk_core::concept
         .collect()
 }
 
+/// Whether an extraction's retained RSS capture still holds every payload it names. Its payloads
+/// are immutable captures: one that is gone or altered leaves the request invalid, judged over
+/// all of them so a payload that merely could not be read never hides one that is lost.
+fn retained_capture_status(
+    root: &Path,
+    task: &QueueTask,
+    control: &lk_vault::ReadControl,
+) -> miette::Result<Option<TaskStatus>> {
+    let Some(value) = task.input.get("rss_original") else {
+        return Ok(None);
+    };
+    let Ok(manifest) =
+        serde_json::from_value::<lk_core::rss_original::RssOriginalManifest>(value.clone())
+    else {
+        return Ok(Some(TaskStatus::InvalidRequest));
+    };
+    let mut undecided = false;
+    for event in &manifest.events {
+        let selection = lk_core::rss_evidence::RssEventSelection {
+            event_id: event.event_id.clone(),
+            revision: event.revision.clone(),
+        };
+        match lk_vault::load_rss_selected_payload_controlled(root, &manifest, &selection, control) {
+            Ok(_) => {}
+            Err(lk_vault::VaultError::Cancelled) => {
+                return Err(lk_vault::VaultError::Cancelled).into_diagnostic();
+            }
+            Err(lk_vault::VaultError::RetainedCaptureChanged(_)) => {
+                return Ok(Some(TaskStatus::InvalidRequest));
+            }
+            Err(_) => undecided = true,
+        }
+    }
+    Ok(undecided.then_some(TaskStatus::Unreadable))
+}
+
 fn classify_with_reader_controlled(
     root: &Path,
     task: &QueueTask,
@@ -2599,6 +2710,12 @@ fn classify_with_reader_controlled(
                 Artifact::Result,
             )?
         };
+        if status == TaskStatus::Current
+            && task.kind == lk_queue::TaskKind::ExtractConcepts
+            && let Some(status) = retained_capture_status(root, task, control)?
+        {
+            return Ok(status);
+        }
         if status != TaskStatus::Current
             || task.target.kind != lk_queue::TargetKind::ConceptSynthesis
         {
