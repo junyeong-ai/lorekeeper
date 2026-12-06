@@ -224,8 +224,10 @@ paths:
   by any capture, which guards its absence instead, so its resynthesis can be prepared;
   alias addresses are skipped for their owner; a concept that cannot take a request
   (`Unresynthesizable`: no current citations or synthesis heading) is reported and keeps
-  its callout. Observers record a disagreement as a finding or source question, never as an
-  `unresolved` processing blocker, so bounded Work reaches this finalizer.
+  its callout. Observers record a disagreement, and text the retained source never held as content (a
+  truncated feed excerpt, a captured page without its article), as a finding or source
+  question, never as an `unresolved` processing blocker, so bounded Work reaches this
+  finalizer and no source observation blocks screening on what no later read can supply.
 - Native extraction reuse replies select a task-local `owner_ref` from its complete
   admitted-owner roster, which presents references and paths, never revisions. Rust
   expands it to the unchanged canonical path/file-revision contract with the file revision
