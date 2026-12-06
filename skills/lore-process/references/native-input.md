@@ -79,8 +79,9 @@ this Work, including facts omitted from a lossy observation: `--resource INDEX` 
 it by its index in the inspected roster, and without it the command reads the retained
 task source (`default_resource`; null for a synthesis, which reads only by index).
 Literal `--find` seeks a text position; `--offset` and `--limit` page in Unicode
-scalars with an explicit `next_offset`. Follow continuation until the required
-claim and qualifications have been read. This does not restart paid inspections,
+scalars with an explicit `next_offset`. A page ends early where its complete JSON
+would exceed `max_page_bytes`, so every page arrives whole; follow continuation until
+the required claim and qualifications have been read. This does not restart paid inspections,
 prove an event identity or approve a claim. Missing source facts remain unknown;
 an owner outside the captured scope requires explicit typed discovery recovery.
 

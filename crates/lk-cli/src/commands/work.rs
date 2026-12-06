@@ -173,7 +173,7 @@ pub enum WorkCommand {
         /// Half-open Unicode scalar start, also the starting position for literal find
         #[arg(long, default_value = "0")]
         offset: usize,
-        /// Maximum Unicode scalars to return (1..80000); complete JSON also obeys the Work input bound
+        /// Maximum Unicode scalars to return (1..80000); a page ends earlier, with its continuation, where its complete JSON would exceed 16 KiB or the Work input bound
         #[arg(long, default_value = "4000")]
         limit: usize,
         /// Seek the first exact literal match at or after offset; matches are not event identities

@@ -191,8 +191,9 @@ paths:
   publication guards the owned inputs. A queue
   Work's native finalizer can therefore reread a cited page or selected owner that a lossy
   observation summarized, instead of only refusing; audit requests carry no `source_read`. Literal seeks identify text
-  positions, never events. Bound complete page JSON and
-  scalar counts, report continuation, and never record coverage/completion or recover
+  positions, never events. Bound complete page JSON (`max_page_bytes`: at most 16 KiB, which
+  a tool-using host shows whole, rather than the Work input bound) and scalar counts, report
+  continuation, and never record coverage/completion or recover
   journals. Native `source_read` metadata supplies this capability without source bodies.
 - Fresh source inspection uses the shared scalar workload policy (`semantic-ranges-v3`
   plans with `max_part_characters`) as well as complete JSON byte admission. Apply it to

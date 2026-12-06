@@ -3,6 +3,17 @@ use serde_json::{Value, json};
 
 use super::Work;
 
+/// The most bytes a page's complete JSON takes. A tool-using host shows a command's output
+/// whole only within its own budget (Codex counts tokens, Claude Code's Bash characters) and
+/// elides the middle of anything longer, so a longer read ends here with its continuation
+/// rather than arriving truncated.
+const MAX_PAGE_BYTES: usize = 16 * 1024;
+
+/// The page bound of `work`: the host's, or its input bound when that is smaller.
+fn max_page_bytes(work: &Work) -> usize {
+    work.max_input_bytes.min(MAX_PAGE_BYTES)
+}
+
 /// How a finalizer rereads this Work's planned resources: any of them through `--resource` and
 /// its index in the inspected roster, by default the retained task source when the Work has one.
 #[cfg(unix)]
@@ -11,7 +22,7 @@ pub(super) fn descriptor(work: &Work) -> miette::Result<Value> {
     Ok(json!({"work_id":work.plan.id,"default_resource":default,
         "command":["lore","work","source",work.plan.id],
         "offset_unit":"unicode-scalars","max_page_characters":lk_core::semantic::INSPECTION_CHARACTERS.get(),
-        "max_page_bytes":work.max_input_bytes}))
+        "max_page_bytes":max_page_bytes(work)}))
 }
 
 /// The index of the Work's single retained task source, if it has one.
@@ -111,14 +122,14 @@ pub(super) fn read(
     };
     let requested = boundaries.len() - 1;
     let value = page(requested);
-    if bytes(&value) <= work.max_input_bytes {
+    if bytes(&value) <= max_page_bytes(work) {
         return Ok(value);
     }
     let mut low = 0;
     let mut high = requested;
     while low < high {
         let middle = low + (high - low).div_ceil(2);
-        if bytes(&page(middle)) <= work.max_input_bytes {
+        if bytes(&page(middle)) <= max_page_bytes(work) {
             low = middle;
         } else {
             high = middle - 1;
@@ -138,10 +149,10 @@ fn bytes(value: &Value) -> usize {
 
 fn ensure_fits(work: &Work, value: &Value) -> miette::Result<()> {
     let actual = bytes(value);
-    if actual > work.max_input_bytes {
+    if actual > max_page_bytes(work) {
         return Err(super::state::InputCapacity {
             actual_bytes: actual,
-            max_bytes: work.max_input_bytes,
+            max_bytes: max_page_bytes(work),
         }
         .into());
     }
@@ -187,13 +198,19 @@ mod tests {
 
     #[test]
     fn scalar_pages_roundtrip_under_complete_json_byte_limits() {
-        let text = "한🙂e\u{301}\n\"\\".repeat(1000);
-        let (work, resources) = fixture(&text, 2048);
+        let text = "한🙂e\u{301}\n\"\\".repeat(3000);
+        for (max_input_bytes, bound) in [(2048, 2048), (262_144, MAX_PAGE_BYTES)] {
+            let (work, resources) = fixture(&text, max_input_bytes);
+            roundtrip(&work, &resources, &text, bound);
+        }
+    }
+
+    fn roundtrip(work: &Work, resources: &[SemanticResource], text: &str, bound: usize) {
         let mut offset = 0;
         let mut reconstructed = String::new();
         loop {
-            let page = read(&work, &resources, None, offset, 80000, None).unwrap();
-            assert!(bytes(&page) <= work.max_input_bytes);
+            let page = read(work, resources, None, offset, 80000, None).unwrap();
+            assert!(bytes(&page) <= bound);
             assert_eq!(page["status"], "page");
             assert_eq!(page["range"]["start"], offset);
             let chunk = page["text"].as_str().unwrap();
@@ -210,7 +227,7 @@ mod tests {
             }
         }
         assert_eq!(reconstructed, text);
-        let eof = read(&work, &resources, None, text.chars().count(), 4, None).unwrap();
+        let eof = read(work, resources, None, text.chars().count(), 4, None).unwrap();
         assert_eq!(eof["text"], "");
         assert!(eof["next_offset"].is_null());
     }
