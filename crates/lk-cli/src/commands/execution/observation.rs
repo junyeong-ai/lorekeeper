@@ -277,15 +277,18 @@ fn check_response_size(value: &Value, limit: usize) -> miette::Result<()> {
 }
 
 /// What an answer to `request` is judged under: its reply schema, instruction and native request.
-/// A condensation's also binds how many condensations a node is asked, which decides whether a
-/// refusal of its answer holds the node or becomes the next draft.
+/// A condensation of a refused answer also binds how many condensations a node is asked, which
+/// decides whether a refusal of its answer holds the node or becomes the next draft; a root
+/// replacement, whose refusal always holds, binds none.
 pub(in crate::commands) fn contract_revision(request: &Value) -> miette::Result<String> {
     let contract = (
         response_schema(request),
         evidence_instruction(request)?,
         native_request(request)?,
     );
-    let bytes = if condenses_draft(request) {
+    let bounded =
+        condenses_draft(request) && request["compaction"].get("max_observation_bytes").is_none();
+    let bytes = if bounded {
         serde_json::to_vec(&(contract, MAX_CONDENSATIONS))
     } else {
         serde_json::to_vec(&contract)
@@ -1528,7 +1531,8 @@ mod tests {
             contract_revision(&feedback).unwrap()
         );
         // Holds recorded while a node condensed once bound the instruction contract alone: only a
-        // condensation's revision changes with its bound, so only its refusals are judged again.
+        // refused answer's condensation changes with the bound, so only its refusals are judged
+        // again; this compaction replaces a root and binds none.
         let unbounded = |request: &Value| {
             lk_core::rss_original::digest(
                 &serde_json::to_vec(&(
@@ -1540,7 +1544,13 @@ mod tests {
             )
         };
         assert_eq!(contract_revision(&feedback).unwrap(), unbounded(&feedback));
-        assert_ne!(contract_revision(&condense).unwrap(), unbounded(&condense));
+        assert_eq!(contract_revision(&condense).unwrap(), unbounded(&condense));
+        let mut refused = condense.clone();
+        refused["compaction"]
+            .as_object_mut()
+            .unwrap()
+            .remove("max_observation_bytes");
+        assert_ne!(contract_revision(&refused).unwrap(), unbounded(&refused));
         let instruction = evidence_instruction(&condense).unwrap();
         assert!(instruction.contains("draft is that answer"));
         assert!(

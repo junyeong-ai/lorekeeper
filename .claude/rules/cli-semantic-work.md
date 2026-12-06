@@ -81,7 +81,7 @@ paths:
   `MAX_CONDENSATIONS` (3) times, each from its latest answer, and only while they shrink; a
   refusal that did not shrink or reached that bound holds, as does one under a replacement.
   A condensation's contract binds that bound (`execution::observation::contract_revision`), so
-  a refusal held under another bound is judged again once. The Work's result bound stays its
+  a refusal held under another bound is judged again once; a replacement's binds none. The Work's result bound stays its
   limit. A
   root observation its bounded queue finalizer could not take, whose request exceeded the
   input bound by some excess, asks one that queue planning stores: the recorded observation
