@@ -49,7 +49,9 @@ paths:
   new capture while they stand: the same screening contract, queries,
   `max_query_candidates` and screened source, and every admitted owner still the page at its
   address (`resources::is_present_owner`). Otherwise a new capture is screened, keeping each
-  decision whose key it repeats, and the next evidence journal records it. A candidate's
+  decision whose key it repeats, and the next evidence journal records it. Only a completely
+  decided roster is sealed, so a recorded row its ledger no longer decides is damaged state,
+  fatal like any corrupt screening state. A candidate's
   later rank, a rewrite of its card or a page created after the capture changes nothing the
   task decided, so a task that takes many runs settles on what a quick one would have. A task
   that never persisted evidence Work, such as a whole-input result drafted in one call, binds

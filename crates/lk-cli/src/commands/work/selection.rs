@@ -1244,15 +1244,21 @@ impl Selection {
     }
 
     /// Whether this selection was built from the capture its task recorded and that capture
-    /// still stands: the same source, every row decided, and every owner it admits still the
-    /// page at its address (`resources::is_present_owner`). An owner gone or retargeted has to
-    /// be screened for again.
+    /// still stands: the same source and every owner it admits still the page at its address
+    /// (`resources::is_present_owner`). An owner gone or retargeted has to be screened for again.
     pub fn stands_recorded(&self, root: &Path) -> miette::Result<bool> {
         let Some(recorded) = &self.recorded else {
             return Ok(false);
         };
-        if recorded.source_revision != self.source_revision || !self.progress().complete {
+        if recorded.source_revision != self.source_revision {
             return Ok(false);
+        }
+        // Only a completely decided roster is sealed and the ledger keeps every decision, so a
+        // recorded row left undecided is damaged state, never a reason to screen it again.
+        if !self.progress().complete {
+            return Err(fail(
+                "a recorded screening roster has a row its ledger no longer decides",
+            ));
         }
         for owner in self.selected_owners() {
             if !super::resources::is_present_owner(root, &owner)? {

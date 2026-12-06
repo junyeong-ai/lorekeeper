@@ -321,6 +321,19 @@ fn a_recorded_roster_yields_to_a_changed_basis_or_a_gone_owner() {
     std::fs::remove_file(fixture.root.join(owner(0))).unwrap();
     assert!(!build(rows).stands_recorded(&fixture.root).unwrap());
 
+    let ledger = std::fs::read_to_string(fixture.ledger()).unwrap();
+    let mut damaged: Ledger = decode_stored(&ledger).unwrap();
+    let key = damaged.decisions.keys().next().unwrap().clone();
+    damaged.decisions.remove(&key);
+    std::fs::write(fixture.ledger(), encoded(&damaged).unwrap()).unwrap();
+    assert!(
+        build(fixture.recorded(&queries, BOUND.get()).unwrap())
+            .stands_recorded(&fixture.root)
+            .is_err(),
+        "a recorded row its ledger no longer decides is damaged state"
+    );
+    std::fs::write(fixture.ledger(), ledger).unwrap();
+
     let raw = std::fs::read_to_string(fixture.capture_file()).unwrap();
     let mut capture: Capture = decode_stored(&raw).unwrap();
     capture.rows.retain(|(owner, _)| *owner != self::owner(0));
