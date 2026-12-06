@@ -75,8 +75,13 @@ paths:
   `inspection-compactions.json`, as the draft it presents. A refusal that kept none (no such
   observation, or a capacity rejection an earlier release recorded) asks through the capacity
   rejection itself, and an answer to that request refused for its size becomes the draft on
-  the same terms. A refusal under a stored draft or a replacement holds, so a node is asked to
-  condense once. The Work's result bound stays its limit. A
+  the same terms. A condensation refused for its size whose answer is shorter than the draft
+  it condensed makes that answer the next draft, so a node is asked to condense at most
+  `MAX_CONDENSATIONS` (3) times, each from its latest answer, and only while they shrink; a
+  refusal that did not shrink or reached that bound holds, as does one under a replacement.
+  A condensation's contract binds that bound (`execution::observation::contract_revision`), so
+  a refusal held under another bound is judged again once. The Work's result bound stays its
+  limit. A
   root observation its bounded queue finalizer could not take, whose request exceeded the
   input bound by some excess, asks one that queue planning stores: the recorded observation
   stays the node's record and is that compaction's draft, never stored again. That finalizer

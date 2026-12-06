@@ -3,8 +3,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::commands::work::state::{
-    ActiveQuestions, ObservationTextError, OutputCapacity, Question, Resolution, WorkFinding,
-    WorkOutput, native_request, native_request_bytes,
+    ActiveQuestions, MAX_CONDENSATIONS, ObservationTextError, OutputCapacity, Question, Resolution,
+    WorkFinding, WorkOutput, native_request, native_request_bytes,
 };
 
 mod screening;
@@ -276,14 +276,22 @@ fn check_response_size(value: &Value, limit: usize) -> miette::Result<()> {
     Ok(())
 }
 
+/// What an answer to `request` is judged under: its reply schema, instruction and native request.
+/// A condensation's also binds how many condensations a node is asked, which decides whether a
+/// refusal of its answer holds the node or becomes the next draft.
 pub(in crate::commands) fn contract_revision(request: &Value) -> miette::Result<String> {
+    let contract = (
+        response_schema(request),
+        evidence_instruction(request)?,
+        native_request(request)?,
+    );
+    let bytes = if condenses_draft(request) {
+        serde_json::to_vec(&(contract, MAX_CONDENSATIONS))
+    } else {
+        serde_json::to_vec(&contract)
+    };
     Ok(lk_core::rss_original::digest(
-        &serde_json::to_vec(&(
-            response_schema(request),
-            evidence_instruction(request)?,
-            native_request(request)?,
-        ))
-        .expect("native contract serializes"),
+        &bytes.expect("native contract serializes"),
     ))
 }
 
@@ -1519,6 +1527,20 @@ mod tests {
             contract_revision(&condense).unwrap(),
             contract_revision(&feedback).unwrap()
         );
+        // Holds recorded while a node condensed once bound the instruction contract alone: only a
+        // condensation's revision changes with its bound, so only its refusals are judged again.
+        let unbounded = |request: &Value| {
+            lk_core::rss_original::digest(
+                &serde_json::to_vec(&(
+                    response_schema(request),
+                    evidence_instruction(request).unwrap(),
+                    native_request(request).unwrap(),
+                ))
+                .unwrap(),
+            )
+        };
+        assert_eq!(contract_revision(&feedback).unwrap(), unbounded(&feedback));
+        assert_ne!(contract_revision(&condense).unwrap(), unbounded(&condense));
         let instruction = evidence_instruction(&condense).unwrap();
         assert!(instruction.contains("draft is that answer"));
         assert!(

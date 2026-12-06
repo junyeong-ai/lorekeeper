@@ -26,6 +26,7 @@ pub(crate) use attempts::AttemptUpdate;
 #[cfg(unix)]
 pub(in crate::commands) use attempts::pending_holds as pending_inspection_holds;
 pub(crate) use attempts::{HostEnd, InvocationFailure};
+pub(in crate::commands) use compaction::MAX_CONDENSATIONS;
 pub(crate) use evidence::ObservationEvidenceError;
 use evidence::validate_output_evidence;
 pub(super) use frontier::FrontierCapture;
@@ -2023,6 +2024,7 @@ impl Work {
             excess_bytes: previous_reply_bytes - max_observation_bytes,
             replaces: Some(stored.output_revision.clone()),
             draft: None,
+            condensations: 0,
         };
         let mut plan = MutationPlan::default();
         let (compactions, before) = (

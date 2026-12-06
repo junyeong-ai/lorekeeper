@@ -1515,7 +1515,7 @@ fn inspection_actions_and_evidence_reject_forged_stale_empty_and_corrupt_states(
 }
 
 #[test]
-fn an_oversized_observation_is_asked_once_more_compacted_without_blocking_independent_work() {
+fn an_oversized_observation_is_condensed_while_it_shrinks_without_blocking_independent_work() {
     for (mode, compacts) in [
         ("oversized-inspection", false),
         ("compactable-inspection", true),
@@ -1591,9 +1591,27 @@ fn an_oversized_observation_is_asked_once_more_compacted_without_blocking_indepe
             );
             continue;
         }
+        // The condensation shrank, so its answer is the next draft; one no shorter holds it.
+        let condensed: Value =
+            serde_json::from_slice(&std::fs::read(&compactions).unwrap()).unwrap();
+        assert_eq!(condensed["nodes"][node]["condensations"], 1);
+        assert!(
+            condensed["nodes"][node]["previous_reply_bytes"].as_u64()
+                < stored["nodes"][node]["previous_reply_bytes"].as_u64()
+        );
+        let calls = fixture.calls().len();
+        fixture.run();
+        assert_eq!(
+            fixture.calls()[calls..]
+                .iter()
+                .filter(|call| call["node_id"] == node.as_str())
+                .count(),
+            1,
+            "{mode}: the shorter draft is condensed once more"
+        );
         assert_eq!(
             serde_json::from_slice::<Value>(&std::fs::read(&compactions).unwrap()).unwrap(),
-            stored,
+            condensed,
             "the held compaction request stays the one asked"
         );
         let raw = std::fs::read(&receipt).unwrap();

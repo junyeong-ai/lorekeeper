@@ -456,11 +456,11 @@ impl Work {
             return Err(fail("inspection action differs from its current request"));
         }
         // An answer refused for its size that would record but for it is the draft its node's
-        // compaction presents, when that request fits its bound and the node's stored compaction
-        // neither holds a draft nor replaces a recorded observation: a refusal under a draft
-        // holds, whether or not that draft was presented, and a replacement keeps the
-        // root's bound. Otherwise a compaction request a refusal derived is stored with what
-        // holds it, so the held request stays the one asked.
+        // compaction presents, when that request fits its bound and the stored compaction allows
+        // it (`Compaction::next_draft`): a refusal under a draft that did not shrink or reached
+        // the bound holds, and so does one under a replacement. Otherwise a compaction request
+        // a refusal derived is stored with what holds it, so the held request stays the one
+        // asked.
         let stored = Self::stored_compaction(node, &action.input_revision, &evaluated);
         let children = match &node.kind {
             NodeKind::Inspect { .. } => Vec::new(),
@@ -471,17 +471,21 @@ impl Work {
         };
         let drafted = match (draft, &action.capacity) {
             (Some(draft), Some(capacity))
-                if stored
-                    .is_none_or(|stored| stored.draft.is_none() && stored.replaces.is_none())
-                    && super::validate_output(&draft, node, &children).is_ok() =>
+                if super::validate_output(&draft, node, &children).is_ok() =>
             {
-                let compaction = super::compaction::Compaction {
-                    draft: Some(draft),
-                    ..super::compaction::Compaction::from_capacity(&action.input_revision, capacity)
-                };
-                let mut presented = super::compaction::without_compaction(request);
-                presented["compaction"] = compaction.request(compaction.draft.as_ref());
-                self.presents_draft(&presented)?.then_some(compaction)
+                match super::compaction::Compaction::next_draft(
+                    stored,
+                    &action.input_revision,
+                    capacity,
+                    draft,
+                ) {
+                    Some(compaction) => {
+                        let mut presented = super::compaction::without_compaction(request);
+                        presented["compaction"] = compaction.request(compaction.draft.as_ref());
+                        self.presents_draft(&presented)?.then_some(compaction)
+                    }
+                    None => None,
+                }
             }
             _ => None,
         };

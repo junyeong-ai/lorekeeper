@@ -9,13 +9,18 @@
 //! observation that would record but for its size, is the draft the compaction request presents
 //! to condense in place of the input it answered, since a worker shortens its own text far more
 //! reliably than it regenerates a shorter one; it is stored here with its compaction while the
-//! request that presents it fits the input bound. A compaction a refusal asks without a draft
+//! request that presents it fits the input bound. A condensation refused for its size that still
+//! shrank becomes the next draft, up to [`MAX_CONDENSATIONS`]. A compaction a refusal asks without a draft
 //! is stored once an answer to it is held, so the held request stays the one asked. A root a
 //! finalizer could not take stores the compaction that replaces its recorded observation, which
 //! stays its node's record and is that compaction's draft.
 use super::*;
 
 const SCHEMA: &str = "inspection-compactions-v1";
+
+/// The most condensation requests one node input is asked. Each presents the latest answer
+/// refused for its size, so a node is asked again only while its answers shrink.
+pub(in crate::commands) const MAX_CONDENSATIONS: u32 = 3;
 
 pub(super) fn path(work: &Work) -> miette::Result<PathBuf> {
     work_path(&work.plan.id, "inspection-compactions.json")
@@ -28,7 +33,9 @@ pub(super) fn path(work: &Work) -> miette::Result<PathBuf> {
 /// included, so its replacement must fit `max_observation_bytes` whole. An answer the run
 /// refused was never recorded, so it replaces none, and the Work's result bound is its limit.
 /// `draft` is that earlier answer, which the request presents to condense; a replacement stores
-/// none, since its draft is the observation it replaces.
+/// none, since its draft is the observation it replaces. `condensations` counts the
+/// condensation requests whose refused answers led to `draft`: none for a draft an answer to
+/// the uncondensed input left.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Compaction {
@@ -47,6 +54,12 @@ pub(super) struct Compaction {
         deserialize_with = "present"
     )]
     pub draft: Option<WorkOutput>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub condensations: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
@@ -106,7 +119,35 @@ impl Compaction {
             excess_bytes: capacity.actual_bytes.saturating_sub(capacity.max_bytes),
             replaces: None,
             draft: None,
+            condensations: 0,
         }
+    }
+
+    /// The compaction presenting `answer`, refused for its size at `capacity`, as the draft of
+    /// node input `input_revision`, which `stored` asked under. An answer to a request without a
+    /// draft is the first; an answer to a condensation is the next while it is shorter than the
+    /// draft it condensed and [`MAX_CONDENSATIONS`] allows another request. A replacement keeps
+    /// its root's bound and condenses no refused answer.
+    pub(super) fn next_draft(
+        stored: Option<&Self>,
+        input_revision: &str,
+        capacity: &OutputCapacity,
+        answer: WorkOutput,
+    ) -> Option<Self> {
+        let condensations = match stored {
+            Some(stored) if stored.replaces.is_some() => return None,
+            Some(stored) if stored.draft.is_some() => {
+                Some(stored.condensations + 1).filter(|next| {
+                    *next < MAX_CONDENSATIONS && capacity.actual_bytes < stored.previous_reply_bytes
+                })?
+            }
+            _ => 0,
+        };
+        Some(Self {
+            draft: Some(answer),
+            condensations,
+            ..Self::from_capacity(input_revision, capacity)
+        })
     }
 
     /// The compaction `request` asks under, if it is a compaction request.
@@ -133,6 +174,7 @@ impl Compaction {
                 .map(|draft| serde_json::from_value(draft.clone()))
                 .transpose()
                 .map_err(|_| fail("invalid compaction draft"))?,
+            condensations: 0,
         }))
     }
 
@@ -169,6 +211,8 @@ impl Compaction {
         if self.excess_bytes == 0
             || self.excess_bytes >= self.previous_reply_bytes
             || self.replaces.is_some() && self.draft.is_some()
+            || self.condensations >= MAX_CONDENSATIONS
+            || self.condensations > 0 && self.draft.is_none()
         {
             return Err(fail("invalid inspection compaction request"));
         }
@@ -300,7 +344,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_refused_answer_is_the_draft_its_compaction_presents_once() {
+    fn a_refused_answer_is_the_draft_its_compaction_presents() {
         let root = tempfile::tempdir().unwrap();
         let session = MutationSession::acquire(root.path()).unwrap();
         let source = resources();
@@ -369,34 +413,103 @@ mod tests {
         assert_eq!(condense["input_revision"], request["input_revision"]);
         assert!(!held(&condense));
 
-        // An answer to the request that presented the draft and still exceeds holds it, as long
-        // as the compaction that asked it stands.
-        let capacity = OutputCapacity {
-            actual_bytes: max_bytes + 10,
-            max_bytes,
-        };
-        let hold = || {
+        // A condensation still over the bound that shrank is the draft of the next one, guarded
+        // by the stored compaction that asked it.
+        let refusal = |request: &Value, actual_bytes, summary: &str| {
             work.plan_inspection_capacity(
                 root.path(),
                 &source,
-                &condense,
+                request,
                 "contract",
-                capacity.clone(),
-                Some(answer("A longer answer.")),
+                OutputCapacity {
+                    actual_bytes,
+                    max_bytes,
+                },
+                Some(answer(summary)),
             )
             .unwrap()
         };
         let compactions = root.path().join(path(&work).unwrap());
         let stored = std::fs::read(&compactions).unwrap();
-        let stale = hold();
+        let stale = refusal(&condense, max_bytes + 10, "A shorter answer.");
         let mut changed: Value = serde_json::from_slice(&stored).unwrap();
         changed["nodes"][node.as_str()]["excess_bytes"] = json!(201);
         std::fs::write(&compactions, serde_json::to_vec(&changed).unwrap()).unwrap();
         assert!(session.apply(stale).is_err());
         std::fs::write(&compactions, &stored).unwrap();
-        session.apply(hold()).unwrap();
-        assert_eq!(next(), condense);
-        assert!(held(&condense));
+        session
+            .apply(refusal(&condense, max_bytes + 10, "A shorter answer."))
+            .unwrap();
+        let again = next();
+        assert_eq!(
+            again["compaction"],
+            json!({"previous_reply_bytes": max_bytes + 10, "excess_bytes": 10,
+                "draft": answer("A shorter answer.")})
+        );
+        assert!(!held(&again));
+
+        // One that did not shrink holds the request that asked it.
+        session
+            .apply(refusal(&again, max_bytes + 10, "An unchanged answer."))
+            .unwrap();
+        assert_eq!(next(), again);
+        assert!(held(&again));
+    }
+
+    /// Each condensation presents the latest refused answer while they shrink, and the last
+    /// one the bound allows holds when refused.
+    #[test]
+    fn condensations_that_shrink_continue_until_their_bound() {
+        let root = tempfile::tempdir().unwrap();
+        let session = MutationSession::acquire(root.path()).unwrap();
+        let source = resources();
+        let work =
+            Work::create(&session, &source, "subject", context("subject"), limits()).unwrap();
+        let next = || {
+            let (_, request) = work.prepare_inspection(root.path(), &source).unwrap();
+            request.unwrap()
+        };
+        let first = next();
+        let node = first["node_id"].as_str().unwrap().to_owned();
+        let max_bytes = work.plan.max_result_bytes;
+        let refuse = |request: &Value, excess: usize| {
+            let answer = WorkOutput {
+                summary: format!("An answer {excess} bytes over."),
+                ..draft(&work, root.path(), &node, &source)
+            };
+            session
+                .apply(
+                    work.plan_inspection_capacity(
+                        root.path(),
+                        &source,
+                        request,
+                        "contract",
+                        OutputCapacity {
+                            actual_bytes: max_bytes + excess,
+                            max_bytes,
+                        },
+                        Some(answer),
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+            next()
+        };
+        let mut request = refuse(&first, 400);
+        let mut asked = 1;
+        for excess in [300, 200] {
+            request = refuse(&request, excess);
+            assert_eq!(request["compaction"]["excess_bytes"], excess);
+            asked += 1;
+        }
+        assert_eq!(asked, MAX_CONDENSATIONS);
+        let last = request.clone();
+        assert_eq!(refuse(&last, 100), last);
+        assert!(
+            work.load_inspection_hold(root.path(), &last, "contract")
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[cfg(unix)]

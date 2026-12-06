@@ -117,8 +117,9 @@ at least what it exceeded. Its request, as `lore work read` gives it, carries th
 place of the input while that request fits the input bound; Rust checks the condensed reply
 against that input. A
 refusal that kept no draft asks once more stating only what the reply measured, and an answer
-to that request still too large becomes the draft on the same terms. A
-refusal of the request that held a draft holds the node. A root observation whose bounded
+to that request still too large becomes the draft on the same terms. A condensed reply
+still too large but shorter than its draft becomes the next draft, so a node is asked to
+condense at most three times; one that did not shrink, or the third, holds the node. A root observation whose bounded
 queue finalizer exceeds the input bound is asked again the same way, its recorded
 observation the draft, within its recorded size less the excess, which also bounds any
 observation recorded for that input later. Otherwise the node stays
