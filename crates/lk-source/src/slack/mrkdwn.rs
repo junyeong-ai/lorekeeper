@@ -101,27 +101,27 @@ fn close_list(events: &mut Vec<Event<'static>>, list: &mut bool) {
 }
 
 fn prose(text: &str, users: &HashMap<String, String>, events: &mut Vec<Event<'static>>) {
-    let mut quoted = 0;
+    let mut quoted = false;
     let mut paragraph = false;
     let mut list = false;
     for raw in lk_core::markdown::lines_with_endings(text) {
         // Slack displays no whitespace ending a line, and CommonMark cannot spell it.
         let mut line = raw.trim_end_matches(['\r', '\n', ' ', '\t']);
-        let mut depth = 0;
-        while let Some(rest) = line.strip_prefix('>') {
-            depth += 1;
+        // Slack quotes one level: a quote holds text, never another quote, so a further `>`
+        // is text.
+        let quote = line.strip_prefix('>');
+        if let Some(rest) = quote {
             line = rest.strip_prefix(' ').unwrap_or(rest);
         }
-        if depth != quoted {
+        if quote.is_some() != quoted {
             close_paragraph(events, &mut paragraph);
             close_list(events, &mut list);
-            for _ in 0..quoted {
-                events.push(Event::End(TagEnd::BlockQuote(None)));
-            }
-            for _ in 0..depth {
-                events.push(Event::Start(Tag::BlockQuote(None)));
-            }
-            quoted = depth;
+            quoted = quote.is_some();
+            events.push(if quoted {
+                Event::Start(Tag::BlockQuote(None))
+            } else {
+                Event::End(TagEnd::BlockQuote(None))
+            });
         }
         if line.is_empty() {
             close_paragraph(events, &mut paragraph);
@@ -152,7 +152,7 @@ fn prose(text: &str, users: &HashMap<String, String>, events: &mut Vec<Event<'st
     }
     close_paragraph(events, &mut paragraph);
     close_list(events, &mut list);
-    for _ in 0..quoted {
+    if quoted {
         events.push(Event::End(TagEnd::BlockQuote(None)));
     }
 }

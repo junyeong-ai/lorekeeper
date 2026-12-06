@@ -2780,6 +2780,35 @@ mod tests {
         }
     }
 
+    /// Slack quotes one level, so a further `>` is quoted text, and the written quote grows with
+    /// its line rather than with the square of its `>` run.
+    #[test]
+    fn slack_quotes_one_level() {
+        let u = no_users();
+        use pulldown_cmark::{Event, Tag, TagEnd};
+        let markdown = slack_to_markdown(">> a\n> b\nc", &u).unwrap();
+        assert_eq!(
+            lk_core::markdown::MarkdownInput::from_text(&markdown)
+                .events(lk_core::markdown::OPTIONS)
+                .collect::<Vec<_>>(),
+            [
+                Event::Start(Tag::BlockQuote(None)),
+                Event::Start(Tag::Paragraph),
+                Event::Text("> a".into()),
+                Event::HardBreak,
+                Event::Text("b".into()),
+                Event::End(TagEnd::Paragraph),
+                Event::End(TagEnd::BlockQuote(None)),
+                Event::Start(Tag::Paragraph),
+                Event::Text("c".into()),
+                Event::End(TagEnd::Paragraph),
+            ],
+            "{markdown}"
+        );
+        let run = ">".repeat(10_000) + "a";
+        assert!(slack_to_markdown(&run, &u).unwrap().len() < 2 * run.len());
+    }
+
     #[test]
     fn slack_list_items_are_tight_beside_other_blocks() {
         let u = no_users();
