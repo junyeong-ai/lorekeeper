@@ -134,10 +134,10 @@ fn prose(text: &str, users: &HashMap<String, String>, events: &mut Vec<Event<'st
                 events.push(Event::Start(Tag::List(None)));
                 list = true;
             }
+            // A Slack item is one line, so its list is tight: CommonMark reads it back without a
+            // paragraph, and a one-item list could not be written loose at all.
             events.push(Event::Start(Tag::Item));
-            events.push(Event::Start(Tag::Paragraph));
             inline(content, users, events);
-            events.push(Event::End(TagEnd::Paragraph));
             events.push(Event::End(TagEnd::Item));
         } else {
             close_list(events, &mut list);

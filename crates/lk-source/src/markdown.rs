@@ -2352,6 +2352,22 @@ mod tests {
     }
 
     #[test]
+    fn slack_list_items_are_tight_beside_other_blocks() {
+        let u = no_users();
+        for (text, expected) in [
+            ("- 하나\n- 둘", "- 하나\n- 둘"),
+            ("문단\n- 하나", "문단\n\n- 하나"),
+            ("- 하나\n> 인용", "- 하나\n\n > \n > 인용"),
+            (
+                "문단\n- 하나\n~취소.~다음",
+                "문단\n\n- 하나\n\n<del>취소.</del>다음",
+            ),
+        ] {
+            assert_eq!(slack_to_markdown(text, &u).unwrap(), expected, "{text}");
+        }
+    }
+
+    #[test]
     fn slack_strike_converted() {
         let u = no_users();
         assert_eq!(
