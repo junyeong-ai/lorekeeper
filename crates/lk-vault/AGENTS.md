@@ -331,6 +331,16 @@ cards keep their bytes and recorded decisions their keys.
   canonical/digest/identity checked and character-paginated; corrupt/missing/ambiguous
   or symlink evidence refuses. Legacy discovery remains `legacy_unbound`, not proof
   that a page historically derived from matching source/date/config.
+- Derivation judges loss binding by binding (`rss_concept_evidence_controlled`): a binding
+  whose historical manifest or selected payload is gone or altered makes its concept `lost`
+  (`RssConceptEvidence`) and the page's other concepts derive as before, while a lost declared
+  manifest is the page's error. Readers that publish or rewrite the page stay strict
+  (`rss_concept_citations*`, `guard_rss_evidence`); `guard_rss_evidence_holding` guards every
+  binding but those of concepts a derivation found lost. `RssEvidenceCapture`, exact event
+  reads and evidence inventories answer a citation of such a concept with the lost capture,
+  never as drift, and another concept's as before; a review is bound when any of its subjects
+  proves the event (`find_rss_evidence_binding`), and held only when none does and one is lost.
+  A loss never hides the page's own errors: every binding is judged in full.
 - Selections require matching origin type/source/date, generated concept link and
   explicit membership. New pairs belong to provided manifest; carried pairs keep
   verifying historical originals. Inventory revision pins membership; event payload

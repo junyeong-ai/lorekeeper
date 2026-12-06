@@ -189,6 +189,8 @@ struct Origin {
     raw: Arc<String>,
     page: crate::VaultPage,
     citations: BTreeMap<String, Vec<Citation>>,
+    /// Bound concepts whose bindings name lost manifests, with those captures.
+    lost: BTreeMap<String, BTreeSet<PathBuf>>,
 }
 
 /// Exact verified input bytes from one request-local RSS evidence capture.
@@ -269,7 +271,7 @@ impl RssEvidenceCapture {
         };
         let page = crate::parse_page(&raw).map_err(err)?;
         let mut entries = crate::ExistingEntryResolver::new(&self.originals.root);
-        let citations = super::rss_concept_citations_captured(
+        let evidence = super::rss_concept_evidence_captured(
             &mut self.originals,
             &mut entries,
             Path::new(address),
@@ -283,7 +285,8 @@ impl RssEvidenceCapture {
                 owner,
                 raw: Arc::new(raw),
                 page,
-                citations,
+                citations: evidence.citations,
+                lost: evidence.lost,
             }),
         );
         Ok(())
@@ -375,6 +378,15 @@ impl RssEvidenceCapture {
         }
         let origin = &self.origins[&citation.path];
         let mut entries = crate::ExistingEntryResolver::new(&self.originals.root);
+        // A concept whose binding names a lost manifest cannot prove any of its selections,
+        // whichever binding a citation's event belongs to.
+        for (declared, captures) in &origin.lost {
+            if super::is_same_concept_address(&mut entries, declared, concept)?
+                && let Some(capture) = captures.first()
+            {
+                return Err(VaultError::RetainedCaptureChanged(capture.clone()));
+            }
+        }
         if !has_selected_membership(
             &mut entries,
             &origin.citations,

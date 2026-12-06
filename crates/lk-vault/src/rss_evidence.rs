@@ -1,5 +1,8 @@
 //! Explicit RSS concept selections, independently guarded from daily interpretation.
-use std::{collections::BTreeMap, path::Path};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::{Path, PathBuf},
+};
 
 use crate::VaultError;
 use lk_core::{
@@ -290,15 +293,39 @@ pub fn rss_concept_citations_controlled(
     rss_concept_citations_captured(&mut originals, &mut entries, origin, raw, true)
 }
 
-fn rss_concept_citations_mode(
+fn rss_concept_evidence_mode(
     root: &Path,
     entries: &mut crate::ExistingEntryResolver,
     origin: &Path,
     raw: &str,
     payloads: bool,
-) -> Result<BTreeMap<String, Vec<Citation>>, VaultError> {
+) -> Result<RssConceptEvidence, VaultError> {
     let mut originals = capture::Originals::build(root, &crate::ReadControl::default())?;
-    rss_concept_citations_captured(&mut originals, entries, origin, raw, payloads)
+    rss_concept_evidence_captured(&mut originals, entries, origin, raw, payloads)
+}
+
+/// The RSS evidence one daily page binds: each bound concept's citations, and each bound concept
+/// whose bindings rest on manifests or payloads that are gone or altered, with every such
+/// capture. The page's own declared manifest is every binding's, so its loss is the page's
+/// `VaultError::RetainedCaptureChanged`.
+#[derive(Debug, Default)]
+pub struct RssConceptEvidence {
+    pub citations: BTreeMap<String, Vec<Citation>>,
+    pub lost: BTreeMap<String, BTreeSet<PathBuf>>,
+}
+
+/// The evidence `raw` binds, judged binding by binding: a concept whose binding names a lost
+/// capture is `lost` and contributes no citation, while every other concept derives as it would
+/// without it. Any other failure is the page's.
+pub fn rss_concept_evidence_controlled(
+    root: &Path,
+    origin: &Path,
+    raw: &str,
+    read: &crate::ReadControl,
+) -> Result<RssConceptEvidence, VaultError> {
+    let mut originals = capture::Originals::build(root, read)?;
+    let mut entries = crate::ExistingEntryResolver::new(root);
+    rss_concept_evidence_captured(&mut originals, &mut entries, origin, raw, true)
 }
 
 fn rss_concept_citations_captured(
@@ -308,12 +335,26 @@ fn rss_concept_citations_captured(
     raw: &str,
     payloads: bool,
 ) -> Result<BTreeMap<String, Vec<Citation>>, VaultError> {
+    let evidence = rss_concept_evidence_captured(originals, entries, origin, raw, payloads)?;
+    match evidence.lost.into_values().flatten().next() {
+        Some(capture) => Err(VaultError::RetainedCaptureChanged(capture)),
+        None => Ok(evidence.citations),
+    }
+}
+
+fn rss_concept_evidence_captured(
+    originals: &mut capture::Originals,
+    entries: &mut crate::ExistingEntryResolver,
+    origin: &Path,
+    raw: &str,
+    payloads: bool,
+) -> Result<RssConceptEvidence, VaultError> {
     let read = originals.read.clone();
     read.check()?;
     let parsed = crate::parse_page(raw).map_err(err)?;
     let declarations = bindings(&parsed).map_err(err)?;
     if declarations.is_empty() {
-        return Ok(BTreeMap::new());
+        return Ok(RssConceptEvidence::default());
     }
     if parsed
         .frontmatter
@@ -375,12 +416,11 @@ fn rss_concept_citations_captured(
         }
     }
     let mut result: BTreeMap<String, Vec<Citation>> = BTreeMap::new();
+    let mut lost = BTreeMap::<String, BTreeSet<PathBuf>>::new();
+    // Every binding is judged in full, a lost one included, so a loss neither hides another
+    // capture's loss nor an error of the page's own.
     for binding in declarations {
         read.check()?;
-        let historical = originals.manifest(&binding.manifest)?;
-        if historical.source_id != current.source_id || historical.date != current.date {
-            return Err(err("RSS evidence original source/date changed"));
-        }
         let mut generated = 0;
         let mut other = false;
         for (target, (count, extra)) in &occurrences {
@@ -395,14 +435,33 @@ fn rss_concept_citations_captured(
                 "RSS evidence requires a standalone generated concept link",
             ));
         }
-        let citations = result.entry(binding.concept.clone()).or_default();
+        let historical = match originals.manifest(&binding.manifest) {
+            Ok(manifest) => manifest,
+            Err(VaultError::RetainedCaptureChanged(capture)) => {
+                lost.entry(binding.concept).or_default().insert(capture);
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
+        if historical.source_id != current.source_id || historical.date != current.date {
+            return Err(err("RSS evidence original source/date changed"));
+        }
+        let mut selected = Vec::with_capacity(binding.events.len());
+        let mut captures = BTreeSet::new();
         for selection in &binding.events {
             read.check()?;
             originals.entry(&binding.manifest, selection)?;
             if payloads {
-                originals.payload(&binding.manifest, selection)?;
+                match originals.payload(&binding.manifest, selection) {
+                    Ok(_) => {}
+                    Err(VaultError::RetainedCaptureChanged(capture)) => {
+                        captures.insert(capture);
+                        continue;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
-            citations.push(Citation {
+            selected.push(Citation {
                 path: origin
                     .to_string_lossy()
                     .replace(std::path::MAIN_SEPARATOR, "/"),
@@ -413,16 +472,26 @@ fn rss_concept_citations_captured(
                 }),
             });
         }
+        if !captures.is_empty() {
+            lost.entry(binding.concept).or_default().extend(captures);
+            continue;
+        }
+        let citations = result.entry(binding.concept.clone()).or_default();
+        citations.extend(selected);
         if other {
             citations.push(Citation::new(origin, &parsed));
         }
     }
+    result.retain(|concept, _| !lost.contains_key(concept));
     for citations in result.values_mut() {
         citations.sort();
         citations.dedup();
     }
     read.check()?;
-    Ok(result)
+    Ok(RssConceptEvidence {
+        citations: result,
+        lost,
+    })
 }
 
 /// Verify the exact selected membership, not the origin's unrelated prose revision.
@@ -475,11 +544,11 @@ pub fn inspect_rss_citation(
     validate_rss_citation(root, concept, citation)?;
     let raw = std::fs::read_to_string(crate::page_path(root, Path::new(&citation.path))?)?;
     let mut entries = crate::ExistingEntryResolver::new(root);
-    let map =
-        rss_concept_citations_mode(root, &mut entries, Path::new(&citation.path), &raw, false)?;
+    let evidence =
+        rss_concept_evidence_mode(root, &mut entries, Path::new(&citation.path), &raw, false)?;
     if !has_selected_membership(
         &mut entries,
-        &map,
+        &evidence.citations,
         concept,
         citation,
         &crate::ReadControl::default(),
@@ -636,7 +705,29 @@ pub fn guard_rss_evidence(
     origin: &Path,
     raw: &str,
 ) -> Result<(), VaultError> {
-    rss_concept_citations(root, origin, raw)?;
+    guard_rss_evidence_holding(plan, root, origin, raw, &BTreeSet::new())
+}
+
+/// Guards the originals `raw`'s bindings rest on, except the bindings of the concepts in
+/// `held`, which a derivation found lost (`RssConceptEvidence::lost`) and a plan leaves as
+/// recorded. Any other capture lost since that derivation refuses the plan.
+pub fn guard_rss_evidence_holding(
+    plan: &mut crate::MutationPlan,
+    root: &Path,
+    origin: &Path,
+    raw: &str,
+    held: &BTreeSet<String>,
+) -> Result<(), VaultError> {
+    let evidence =
+        rss_concept_evidence_controlled(root, origin, raw, &crate::ReadControl::default())?;
+    if let Some(capture) = evidence
+        .lost
+        .iter()
+        .filter(|(concept, _)| !held.contains(*concept))
+        .find_map(|(_, captures)| captures.first())
+    {
+        return Err(VaultError::RetainedCaptureChanged(capture.clone()));
+    }
     let page = crate::parse_page(raw).map_err(err)?;
     let declarations = bindings(&page).map_err(err)?;
     if declarations.is_empty() {
@@ -650,6 +741,9 @@ pub fn guard_rss_evidence(
         lk_core::rss_original::canonical_bytes(&current).map_err(err)?,
     );
     for binding in declarations {
+        if held.contains(&binding.concept) {
+            continue;
+        }
         if !dependencies.contains_key(&binding.manifest.manifest_path) {
             let manifest = load_rss_manifest(root, &binding.manifest)?;
             dependencies.insert(
@@ -729,9 +823,16 @@ pub fn inspect_rss_evidence_inventory(
     }
     let raw = std::fs::read_to_string(crate::page_path(root, origin)?)?;
     let mut entries = crate::ExistingEntryResolver::new(root);
-    let map = rss_concept_citations_mode(root, &mut entries, origin, &raw, false)?;
+    let evidence = rss_concept_evidence_mode(root, &mut entries, origin, &raw, false)?;
+    for (declared, captures) in &evidence.lost {
+        if is_same_concept_address(&mut entries, declared, concept)?
+            && let Some(capture) = captures.first()
+        {
+            return Err(VaultError::RetainedCaptureChanged(capture.clone()));
+        }
+    }
     let mut citations = Vec::new();
-    for (declared, set) in &map {
+    for (declared, set) in &evidence.citations {
         if is_same_concept_address(&mut entries, declared, concept)? {
             citations.extend(set);
         }
@@ -781,6 +882,189 @@ pub fn inspect_rss_evidence_inventory(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lost capture withholds only the bindings that name it: an event payload holds the
+    /// concept selecting it and a historical manifest the concept bound through it, while the
+    /// page's declared manifest is every binding's.
+    #[test]
+    fn a_lost_capture_withholds_only_the_bindings_that_name_it() {
+        let root = tempfile::tempdir().unwrap();
+        let session = crate::MutationSession::acquire(root.path()).unwrap();
+        let event = |n: u64| -> lk_core::event::Event {
+            serde_json::from_value(serde_json::json!({
+                "id": format!("rss:2026-10-18:{n:016x}"), "source_id":"rss", "source_type":"rss",
+                "timestamp":"2026-10-18T00:00:00Z", "date":"2026-10-18", "title": format!("Title {n}"),
+                "body": format!("Evidence {n}."), "url":"https://example.com", "author":null,
+                "labels":[], "category":null, "performance_category":null, "is_self":false,
+                "is_personal":false, "metadata":{}
+            }))
+            .unwrap()
+        };
+        let events = [event(1), event(2), event(3)];
+        let historical =
+            lk_core::rss_original::RssOriginalCapture::from_events(&[&events[0]]).unwrap();
+        let current = lk_core::rss_original::RssOriginalCapture::from_events(
+            &events.iter().collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let historical_reference = crate::publish_rss_original(&session, &historical).unwrap();
+        let current_reference = crate::publish_rss_original(&session, &current).unwrap();
+        let selection = |index: usize| current.manifest.events[index].clone();
+        let bindings = serde_json::json!([
+            {"schema":RSS_EVIDENCE_SCHEMA, "concept":"wiki/concepts/a.md", "manifest":historical_reference,
+             "events":[{"event_id":selection(0).event_id,"revision":selection(0).revision}]},
+            {"schema":RSS_EVIDENCE_SCHEMA, "concept":"wiki/concepts/b.md", "manifest":current_reference,
+             "events":[{"event_id":selection(1).event_id,"revision":selection(1).revision}]},
+            {"schema":RSS_EVIDENCE_SCHEMA, "concept":"wiki/concepts/c.md", "manifest":current_reference,
+             "events":[{"event_id":selection(2).event_id,"revision":selection(2).revision}]}
+        ]);
+        let origin = Path::new("daily/rss.md");
+        let raw = format!(
+            "---\ntype: daily\nsource: rss\ncreated: 2026-10-18\nsource_record: {{rss_original: {}}}\nconcept_evidence: {bindings}\n---\n## Related Concepts\n- [A](../wiki/concepts/a.md)\n- [B](../wiki/concepts/b.md)\n- [C](../wiki/concepts/c.md)\n",
+            serde_json::to_string(&current_reference).unwrap()
+        );
+        std::fs::create_dir_all(root.path().join("daily")).unwrap();
+        std::fs::write(root.path().join(origin), &raw).unwrap();
+        let read = crate::ReadControl::default();
+        let evidence = || rss_concept_evidence_controlled(root.path(), origin, &raw, &read);
+        let concepts = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| format!("wiki/concepts/{name}.md"))
+                .collect::<BTreeSet<_>>()
+        };
+        let citation = |index: usize| Citation {
+            path: "daily/rss.md".into(),
+            revision: selection(index).revision,
+            rss_event: Some(RssEventSelector {
+                schema: RSS_EVIDENCE_SCHEMA.into(),
+                event_id: selection(index).event_id,
+            }),
+        };
+        let cites = |name: &str, index: usize| {
+            RssEvidenceCapture::build(root.path(), &read)
+                .unwrap()
+                .has_citation_in_page(
+                    Path::new(&format!("wiki/concepts/{name}.md")),
+                    &citation(index),
+                    &raw,
+                )
+        };
+        let intact = evidence().unwrap();
+        assert!(intact.lost.is_empty());
+        assert_eq!(
+            intact.citations.keys().cloned().collect::<BTreeSet<_>>(),
+            concepts(&["a", "b", "c"])
+        );
+
+        let payload = root.path().join(lk_core::rss_original::event_payload_path(
+            &selection(1).revision,
+        ));
+        let payload_bytes = std::fs::read(&payload).unwrap();
+        std::fs::write(&payload, "corrupt").unwrap();
+        let held = evidence().unwrap();
+        assert_eq!(
+            held.lost,
+            BTreeMap::from([(
+                "wiki/concepts/b.md".to_owned(),
+                BTreeSet::from([PathBuf::from(lk_core::rss_original::event_payload_path(
+                    &selection(1).revision
+                ))])
+            )])
+        );
+        assert_eq!(
+            held.citations.keys().cloned().collect::<BTreeSet<_>>(),
+            concepts(&["a", "c"])
+        );
+        assert_eq!(
+            held.citations["wiki/concepts/c.md"],
+            intact.citations["wiki/concepts/c.md"]
+        );
+        assert!(matches!(
+            rss_concept_citations(root.path(), origin, &raw),
+            Err(VaultError::RetainedCaptureChanged(_))
+        ));
+        let mut plan = crate::MutationPlan::default();
+        assert!(matches!(
+            guard_rss_evidence(&mut plan, root.path(), origin, &raw),
+            Err(VaultError::RetainedCaptureChanged(_))
+        ));
+        let mut plan = crate::MutationPlan::default();
+        guard_rss_evidence_holding(&mut plan, root.path(), origin, &raw, &concepts(&["b"]))
+            .unwrap();
+        assert!(cites("c", 2).unwrap());
+        assert!(matches!(
+            cites("b", 1),
+            Err(VaultError::RetainedCaptureChanged(_))
+        ));
+        std::fs::write(&payload, payload_bytes).unwrap();
+
+        let manifest = root.path().join(&historical_reference.manifest_path);
+        let manifest_bytes = std::fs::read(&manifest).unwrap();
+        std::fs::remove_file(&manifest).unwrap();
+        let held = evidence().unwrap();
+        assert_eq!(
+            held.lost.keys().cloned().collect::<BTreeSet<_>>(),
+            concepts(&["a"])
+        );
+        assert!(cites("b", 1).unwrap());
+        assert!(matches!(
+            cites("a", 0),
+            Err(VaultError::RetainedCaptureChanged(_))
+        ));
+        let b = Path::new("wiki/concepts/b.md");
+        inspect_rss_citation(root.path(), b, &citation(1), 0, 100).unwrap();
+        inspect_rss_evidence_inventory(root.path(), origin, b, None, 0, 10).unwrap();
+        assert!(matches!(
+            inspect_rss_evidence_inventory(
+                root.path(),
+                origin,
+                Path::new("wiki/concepts/a.md"),
+                None,
+                0,
+                10
+            ),
+            Err(VaultError::RetainedCaptureChanged(_))
+        ));
+        let subjects = [
+            "wiki/concepts/a.md".to_owned(),
+            "wiki/concepts/b.md".to_owned(),
+        ];
+        assert!(
+            crate::find_rss_evidence_binding(root.path(), &subjects, &citation(1), &raw, &read)
+                .unwrap()
+                .is_some(),
+            "a subject that proves the event decides the binding, whatever precedes it"
+        );
+        assert!(matches!(
+            crate::find_rss_evidence_binding(
+                root.path(),
+                &subjects[..1],
+                &citation(0),
+                &raw,
+                &read
+            ),
+            Err(VaultError::RetainedCaptureChanged(_))
+        ));
+        let unlinked = raw.replace(
+            "- [A](../wiki/concepts/a.md)",
+            "See [A](../wiki/concepts/a.md).",
+        );
+        assert!(
+            matches!(
+                rss_concept_evidence_controlled(root.path(), origin, &unlinked, &read),
+                Err(VaultError::Original(_))
+            ),
+            "a lost binding still needs its generated link"
+        );
+        std::fs::write(&manifest, manifest_bytes).unwrap();
+
+        std::fs::remove_file(root.path().join(&current_reference.manifest_path)).unwrap();
+        assert!(matches!(
+            evidence(),
+            Err(VaultError::RetainedCaptureChanged(_))
+        ));
+    }
 
     #[test]
     fn rss_body_links_preserve_selected_evidence_and_physical_lines_after_yaml_fences() {

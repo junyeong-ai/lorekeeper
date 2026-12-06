@@ -260,11 +260,14 @@ belong to exploration reviews, not a machine-persisted callout inferred by locat
   occurrences or declared RSS selections; hard-link targets remain distinct.
   Refuse differing alias-relative citation contexts rather than choosing or unioning them.
   Report discarded anchor sections rather than pretending their evidence remained.
-- An RSS page whose bound original is gone or altered (`RetainedCaptureChanged`) holds every
-  concept it binds and cites (`EvidenceHold`) and contributes no RSS citations; every other
-  concept, one the page only links included, derives as before, so a scoped derivation
-  reaches the same holds as a full one. Other I/O on originals proves neither and stays an
-  error. A held concept is not one without evidence: reconciliation leaves it as recorded
+- An RSS capture that is gone or altered (`RetainedCaptureChanged`) holds the concepts whose
+  bindings name it on a page citing them (`EvidenceHold`): an event payload holds the concept
+  selecting it, a historical manifest the concepts bound through it, and the page's declared
+  manifest every concept the page binds, the page then contributing no RSS citations. Every
+  other concept, one the page only links included, derives as before, and reconciliation
+  guards the originals of the bindings it publishes from (`guard_rss_evidence_holding`), so a
+  scoped derivation reaches the same holds as a full one. Other I/O on originals proves
+  neither and stays an error. A held concept is not one without evidence: reconciliation leaves it as recorded
   (`held`) and does not guard the lost originals, resynthesis and exact audit selections
   refuse it (`EvidenceHeld`), a batch slot naming it resolves `BatchSubject::Held` (its
   verification lists it `held`) without failing its peers, corpus plans and coverage leave

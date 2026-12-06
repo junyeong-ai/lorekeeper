@@ -138,8 +138,8 @@ paths:
   owners and the run's read control; reconciliation also requests the resynthesis of a
   concept whose recorded open reviews changed since its synthesis (cli-native-results.md). A concept page reconciliation skips and a lint
   violation name their pages: they keep completion nonzero without halting or pausing.
-  So does a concept whose evidence is held (an RSS original a citing page binds is gone or
-  altered, `lk_vault::EvidenceHold`): reconciliation and audit planning (`audit evidence
+  So does a concept whose evidence is held (an RSS original its binding on a citing page
+  names is gone or altered, `lk_vault::EvidenceHold`): reconciliation and audit planning (`audit evidence
   holds`) name it, it keeps its recorded state and stays out of plans and coverage counts
   (`held`), and only its own work waits for the original's restoration. A subject held after
   it was planned waits alone: its batch slot resolves `held` (`audit::BatchSubject`), so it is

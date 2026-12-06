@@ -359,12 +359,31 @@ fn incoming_citations(
     incoming
 }
 
-/// The RSS evidence of one citation graph: each RSS page's citations by concept owner, and each
-/// RSS page whose bound originals are lost, with the concept owners it binds.
+/// The RSS evidence of one citation graph: each RSS page's citations by concept owner, and what
+/// lost originals withhold of each RSS page.
 #[derive(Default)]
 struct RssEvidence {
     citations: BTreeMap<String, BTreeMap<PathBuf, Vec<Citation>>>,
-    lost: BTreeMap<String, (EvidenceHold, BTreeSet<PathBuf>)>,
+    lost: BTreeMap<String, LostEvidence>,
+}
+
+/// What lost originals withhold of one RSS page.
+struct LostEvidence {
+    origin: PathBuf,
+    /// Each bound concept owner whose binding names a lost capture, with what holds it.
+    held: BTreeMap<PathBuf, BTreeSet<EvidenceHold>>,
+    unguarded: LostBindings,
+}
+
+/// The bindings of an RSS page that no plan can guard.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum LostBindings {
+    /// Every binding: the page's own declared manifest is lost.
+    Page,
+    /// The bindings of these declared concepts: those naming lost captures, and the other
+    /// spellings of the concepts they hold.
+    Concepts(BTreeSet<String>),
 }
 
 fn rss_evidence<'s>(
@@ -405,26 +424,57 @@ fn rss_evidence<'s>(
         if source.revision.as_deref() != Some(lk_core::concept::source_revision(&page).as_str()) {
             return Err(GraphError::Io("RSS source changed during scan".into()));
         }
+        let hold = |capture: &PathBuf| EvidenceHold {
+            origin: source.path.clone(),
+            capture: capture.clone(),
+        };
         let evidence =
-            match lk_vault::rss_concept_citations_controlled(root, &source.path, &raw, read) {
+            match lk_vault::rss_concept_evidence_controlled(root, &source.path, &raw, read) {
                 Ok(evidence) => evidence,
                 Err(lk_vault::VaultError::RetainedCaptureChanged(capture)) => {
-                    let owners = lk_core::rss_evidence::bindings(&page)
-                        .map_err(GraphError::Io)?
-                        .iter()
-                        .map(|binding| concept_owner(&binding.concept))
-                        .collect::<Result<BTreeSet<_>, _>>()?;
-                    let hold = EvidenceHold {
-                        origin: source.path.clone(),
-                        capture,
-                    };
-                    result.lost.insert(source.id.clone(), (hold, owners));
+                    let mut held = BTreeMap::<PathBuf, BTreeSet<EvidenceHold>>::new();
+                    for binding in lk_core::rss_evidence::bindings(&page).map_err(GraphError::Io)? {
+                        held.entry(concept_owner(&binding.concept)?)
+                            .or_default()
+                            .insert(hold(&capture));
+                    }
+                    result.lost.insert(
+                        source.id.clone(),
+                        LostEvidence {
+                            origin: source.path.clone(),
+                            held,
+                            unguarded: LostBindings::Page,
+                        },
+                    );
                     continue;
                 }
                 Err(error) => return Err(error.into()),
             };
+        if !evidence.lost.is_empty() {
+            let mut held = BTreeMap::<PathBuf, BTreeSet<EvidenceHold>>::new();
+            for (concept, captures) in &evidence.lost {
+                held.entry(concept_owner(concept)?)
+                    .or_default()
+                    .extend(captures.iter().map(hold));
+            }
+            // Every spelling of a held owner is left unguarded: none of its citations publish.
+            let mut unguarded = evidence.lost.keys().cloned().collect::<BTreeSet<_>>();
+            for concept in evidence.citations.keys() {
+                if held.contains_key(&concept_owner(concept)?) {
+                    unguarded.insert(concept.clone());
+                }
+            }
+            result.lost.insert(
+                source.id.clone(),
+                LostEvidence {
+                    origin: source.path.clone(),
+                    held,
+                    unguarded: LostBindings::Concepts(unguarded),
+                },
+            );
+        }
         let mut resolved: BTreeMap<PathBuf, Vec<Citation>> = BTreeMap::new();
-        for (concept, citations) in evidence {
+        for (concept, citations) in evidence.citations {
             resolved
                 .entry(concept_owner(&concept)?)
                 .or_default()
@@ -484,11 +534,12 @@ impl ConceptScope<'_> {
 struct CitationGraph<'a> {
     incoming: BTreeMap<PathBuf, BTreeSet<String>>,
     rss: BTreeMap<String, BTreeMap<PathBuf, Vec<Citation>>>,
-    /// Concept owners whose evidence is held: a page citing one binds it to a lost original. Such
-    /// a page has no `rss` entry, so its unbound links keep page evidence as they otherwise would.
+    /// Concept owners whose evidence is held: a page citing one binds it to a lost original. A
+    /// page whose own manifest is lost has no `rss` entry, so its unbound links keep page
+    /// evidence as they otherwise would; one that lost some bindings keeps the others' citations.
     held: BTreeMap<PathBuf, BTreeSet<EvidenceHold>>,
-    /// RSS pages whose bound originals are lost, which no plan can guard.
-    lost: BTreeSet<PathBuf>,
+    /// The bindings of each RSS page that lost originals leave no plan able to guard.
+    lost: BTreeMap<PathBuf, LostBindings>,
     target_owners: BTreeMap<&'a str, PathBuf>,
     by_id: HashMap<&'a str, &'a ScannedPage>,
     sources: BTreeMap<&'a str, CitationSource<'a>>,
@@ -565,16 +616,19 @@ impl<'a> CitationGraph<'a> {
                 )?
             }
         };
-        // A lost page holds the concepts it binds and is a source of; a page whose link reaches
-        // no scanned concept contributes no evidence, so it holds nothing.
+        // A page holds each concept whose binding names a lost capture and that it is a source
+        // of; a page whose link reaches no scanned concept contributes no evidence, so it holds
+        // nothing.
         let mut held = BTreeMap::<PathBuf, BTreeSet<EvidenceHold>>::new();
-        for (source, (hold, owners)) in &lost {
-            for owner in owners {
+        for (source, lost) in &lost {
+            for (owner, holds) in &lost.held {
                 if incoming
                     .get(owner)
                     .is_some_and(|sources| sources.contains(source))
                 {
-                    held.entry(owner.clone()).or_default().insert(hold.clone());
+                    held.entry(owner.clone())
+                        .or_default()
+                        .extend(holds.iter().cloned());
                 }
             }
         }
@@ -582,7 +636,10 @@ impl<'a> CitationGraph<'a> {
             incoming,
             rss,
             held,
-            lost: lost.into_values().map(|(hold, _)| hold.origin).collect(),
+            lost: lost
+                .into_values()
+                .map(|lost| (lost.origin, lost.unguarded))
+                .collect(),
             target_owners,
             by_id: pages.iter().map(|page| (page.id.as_str(), page)).collect(),
             sources: sources
@@ -1370,8 +1427,9 @@ fn guard_backlink_sources(
 ) -> Result<(), GraphError> {
     let text =
         |path: &Path| -> Result<String, GraphError> { Ok(read.page_text(path)?.0.to_string()) };
-    // A page whose original is lost holds the concepts it cites, which the plan leaves as they
-    // are; its own bytes stay guarded below, and its originals cannot be.
+    // A page holds the concepts whose bindings name lost originals, which the plan leaves as
+    // they are: its own bytes stay guarded below, and so do the originals its other bindings
+    // rest on, while the lost ones cannot be.
     // Sources with no old incoming links are negative dependencies too: adding a
     // citation after scanning must not publish a stale empty set or source count.
     for source in evidence.sources.values() {
@@ -1391,9 +1449,15 @@ fn guard_backlink_sources(
             .owner
             .strip_prefix(canonical_root)
             .map_err(|error| GraphError::Io(error.to_string()))?;
-        if source.page.rss_evidence && !evidence.lost.contains(&source.page.path) {
-            lk_vault::guard_rss_evidence(plan, root, &source.page.path, &raw)
-                .map_err(|error| GraphError::Io(error.to_string()))?;
+        if source.page.rss_evidence {
+            let guarded = match evidence.lost.get(&source.page.path) {
+                Some(LostBindings::Page) => Ok(()),
+                Some(LostBindings::Concepts(held)) => {
+                    lk_vault::guard_rss_evidence_holding(plan, root, &source.page.path, &raw, held)
+                }
+                None => lk_vault::guard_rss_evidence(plan, root, &source.page.path, &raw),
+            };
+            guarded.map_err(|error| GraphError::Io(error.to_string()))?;
         }
         plan.require(owner, raw, lk_vault::Pin::Editable);
     }
@@ -3066,6 +3130,88 @@ mod tests {
             [concept("a"), concept("c")]
         );
         assert_eq!(captured.held().keys().collect::<Vec<_>>(), [&concept("b")]);
+    }
+
+    /// One RSS page binding two concepts to different events of its original: losing one event's
+    /// payload holds only the concept selecting it, while the other derives and reconciles with
+    /// its originals guarded.
+    #[test]
+    fn a_lost_event_holds_only_the_concept_that_selects_it() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = VaultDirs::default();
+        let concept = |stem: &str| PathBuf::from(format!("wiki/concepts/{stem}.md"));
+        std::fs::create_dir_all(root.path().join("wiki/concepts")).unwrap();
+        std::fs::create_dir_all(root.path().join("daily")).unwrap();
+        for stem in ["a", "b"] {
+            std::fs::write(
+                root.path().join(concept(stem)),
+                format!("---\ntype: concept\ntitle: {stem}\nsource_count: 0\n---\n## Synthesis\n\n## Sources\n\n## Related\n"),
+            )
+            .unwrap();
+        }
+        let session = lk_vault::MutationSession::acquire(root.path()).unwrap();
+        let events = (1..=2)
+            .map(|n| {
+                serde_json::from_value::<lk_core::event::Event>(serde_json::json!({
+                    "id": format!("rss:2026-10-18:{n:016x}"), "source_id":"rss", "source_type":"rss",
+                    "timestamp":"2026-10-18T00:00:00Z", "date":"2026-10-18", "title": format!("Report {n}"),
+                    "body": format!("Original report {n}."), "url":"https://example.test/report",
+                    "author":null, "labels":[], "category":null, "performance_category":null,
+                    "is_self":false, "is_personal":false, "metadata":{}
+                }))
+                .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let capture = lk_core::rss_original::RssOriginalCapture::from_events(
+            &events.iter().collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let reference = lk_vault::publish_rss_original(&session, &capture).unwrap();
+        let selected = &capture.manifest.events;
+        let binding = serde_json::json!([
+            {"schema": lk_core::rss_evidence::RSS_EVIDENCE_SCHEMA, "concept": "wiki/concepts/a.md",
+             "manifest": reference, "events": [{"event_id": selected[0].event_id, "revision": selected[0].revision}]},
+            {"schema": lk_core::rss_evidence::RSS_EVIDENCE_SCHEMA, "concept": "wiki/concepts/b.md",
+             "manifest": reference, "events": [{"event_id": selected[1].event_id, "revision": selected[1].revision}]}
+        ]);
+        let record = serde_json::json!({"rss_original": reference});
+        std::fs::write(
+            root.path().join("daily/report.md"),
+            format!("---\ntype: daily\ntitle: Report\nsource: rss\ncreated: 2026-10-18\nsource_record: {record}\nconcept_evidence: {binding}\n---\n## Related Concepts\n- [a](../wiki/concepts/a.md)\n- [b](../wiki/concepts/b.md)\n"),
+        )
+        .unwrap();
+        let pages = crate::scan::scan_vault(root.path(), false).unwrap();
+        let before = concept_evidence(&pages, root.path(), &dirs).unwrap();
+        assert!(before.held.is_empty());
+
+        let capture = PathBuf::from(lk_core::rss_original::event_payload_path(
+            &selected[1].revision,
+        ));
+        std::fs::write(root.path().join(&capture), "corrupt").unwrap();
+        let hold = EvidenceHold {
+            origin: "daily/report.md".into(),
+            capture,
+        };
+        let evidence = concept_evidence(&pages, root.path(), &dirs).unwrap();
+        assert_eq!(
+            evidence.held,
+            BTreeMap::from([(concept("b"), BTreeSet::from([hold]))])
+        );
+        assert_eq!(
+            evidence.citations[&concept("a")],
+            before.citations[&concept("a")]
+        );
+        let recorded = std::fs::read_to_string(root.path().join(concept("b"))).unwrap();
+        let sync =
+            sync_concept_backlinks_in_session(&pages, &session, &dirs, SynthesisPolicy::Record)
+                .unwrap();
+        assert_eq!(sync.held.keys().collect::<Vec<_>>(), [&concept("b")]);
+        let a = std::fs::read_to_string(root.path().join(concept("a"))).unwrap();
+        assert!(a.contains("source_count: 1"), "{a}");
+        assert_eq!(
+            std::fs::read_to_string(root.path().join(concept("b"))).unwrap(),
+            recorded
+        );
     }
 
     /// A concept page as the template renders one: every section the sweep reads, and the

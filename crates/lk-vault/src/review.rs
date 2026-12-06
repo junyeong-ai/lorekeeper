@@ -161,7 +161,8 @@ pub fn load_retained_rss_payload_controlled(
 
 /// The capture proving that `raw`, the current origin page, binds the RSS event `citation`
 /// selects to one of the review's `subjects`: its dependencies are the origin, manifests and
-/// payload that proof read, for a publication to guard.
+/// payload that proof read, for a publication to guard. A subject whose binding names a lost
+/// capture proves nothing, so the others are judged before that loss is reported.
 pub fn find_rss_evidence_binding(
     root: &Path,
     subjects: &[String],
@@ -170,13 +171,24 @@ pub fn find_rss_evidence_binding(
     read: &crate::ReadControl,
 ) -> Result<Option<crate::RssEvidenceCapture>, VaultError> {
     let mut capture = crate::RssEvidenceCapture::build(root, read)?;
+    let mut lost = None;
     for subject in subjects {
-        if capture.has_citation_in_page(Path::new(subject), citation, raw)? {
-            capture.load_citation(Path::new(subject), citation)?;
-            return Ok(Some(capture));
+        match capture.has_citation_in_page(Path::new(subject), citation, raw) {
+            Ok(true) => {
+                capture.load_citation(Path::new(subject), citation)?;
+                return Ok(Some(capture));
+            }
+            Ok(false) => {}
+            Err(VaultError::RetainedCaptureChanged(path)) => {
+                lost.get_or_insert(path);
+            }
+            Err(error) => return Err(error),
         }
     }
-    Ok(None)
+    match lost {
+        Some(path) => Err(VaultError::RetainedCaptureChanged(path)),
+        None => Ok(None),
+    }
 }
 
 impl KnowledgeReview {

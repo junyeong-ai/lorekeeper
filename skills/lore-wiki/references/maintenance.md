@@ -144,7 +144,8 @@ The final audit reads every admitted body; screening creates no citation or comp
    With `graph.audit.min_sources`, `total` covers only concepts cited by at least that
    many distinct pages; `below_min_sources` counts the rest, planned after them.
    `held` counts concepts whose evidence cannot be derived while an RSS original a
-   citing page binds is gone or altered; they are in no other count until it is restored.
+   citing page binds them to is gone or altered; they are in no other count until it is
+   restored.
    An excluded document stays auditable through its exact `--path`, where it needs no
    corresponding concept to be selectable.
    A subject with unfinished semantic work in its actual subject, evidence, context or
