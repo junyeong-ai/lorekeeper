@@ -47,8 +47,15 @@ pub struct ReviewCounts {
     pub open: usize,
     pub resolved: usize,
     pub needs_reassessment: usize,
+    /// Omitted at zero: discovery cards carry these counts into candidate keys and retained
+    /// screening records, which only a held review may change.
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub held: usize,
     pub invalid: usize,
+}
+
+fn is_zero(value: &usize) -> bool {
+    *value == 0
 }
 
 impl ReviewCounts {
@@ -221,6 +228,26 @@ pub fn inspect_page_context(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Review counts without a held review keep the bytes cards recorded before the held state
+    /// existed, so the candidate keys and retained screening records built on them stand.
+    #[test]
+    fn review_counts_name_held_reviews_only_when_there_are_some() {
+        let recorded = r#"{"open":1,"resolved":2,"needs_reassessment":3,"invalid":4}"#;
+        let counts: ReviewCounts = serde_json::from_str(recorded).unwrap();
+        assert_eq!(counts.held, 0);
+        assert_eq!(serde_json::to_string(&counts).unwrap(), recorded);
+        let held = ReviewCounts { held: 5, ..counts };
+        let serialized = serde_json::to_string(&held).unwrap();
+        assert_eq!(
+            serialized,
+            r#"{"open":1,"resolved":2,"needs_reassessment":3,"held":5,"invalid":4}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ReviewCounts>(&serialized).unwrap(),
+            held
+        );
+    }
 
     #[test]
     fn summary_is_bounded_and_preserves_source_spelling() {

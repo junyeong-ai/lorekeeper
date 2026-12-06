@@ -270,6 +270,9 @@ place. Rank decides membership only: it enters no card, revision or key. A roste
 owner lists every query it matched, so its card depends only on that page and the
 recipe. Per-query matched/rostered counts disclose what a ranked roster left unexamined.
 Cards and guard bytes exist only for roster members; `discover_queries` stays complete.
+A card's serialized form enters its candidate key and the screening records that retain it,
+so a field added to a card or its review counts is omitted at its empty value: existing
+cards keep their bytes and recorded decisions their keys.
 
 ## Navigation (`search_index.rs`, `navigation.rs`)
 
