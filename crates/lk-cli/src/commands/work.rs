@@ -1409,7 +1409,7 @@ fn screening_with_inventory(
             selection::Rows::recorded(root, &identity, &queries, max_query_candidates)?
         {
             let mut source = inventory.source.clone();
-            if let Ok((screened, observations)) = screening_source(
+            let screened = match screening_source(
                 root,
                 config,
                 config_revision,
@@ -1417,7 +1417,21 @@ fn screening_with_inventory(
                 bounds,
                 &mut source,
                 &rows,
-            )? && rows.is_recorded_against(&screened)?
+            ) {
+                Ok(screened) => screened.ok(),
+                // A source its recorded rows can no longer be screened beside is not the source
+                // they were screened against.
+                Err(error)
+                    if error
+                        .downcast_ref::<selection::ScreeningCapacity>()
+                        .is_some() =>
+                {
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            if let Some((screened, observations)) = screened
+                && rows.is_recorded_against(&screened)?
             {
                 let selection =
                     selection::Selection::build(root, &identity, screened, &queries, rows, bounds)?;

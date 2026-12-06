@@ -497,7 +497,7 @@ struct Ledger {
     decisions: BTreeMap<String, DecisionReference>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RosterRow {
     key: String,
@@ -722,6 +722,7 @@ struct Reach {
 /// Work reading that evidence. Later preparations screen and bind these rows rather than a
 /// new capture while the basis they were captured under stands, so a candidate's place in a
 /// ranking or a rewrite of its Lore-owned sections cannot change what the task already decided.
+/// It names the sealed roster stored beside it, whose exact rows it must key to.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Capture {
@@ -732,8 +733,44 @@ struct Capture {
     source_revision: String,
     queries: Vec<DiscoveryQuery>,
     max_query_candidates: usize,
+    roster_revision: String,
     reach: Vec<Reach>,
     rows: Vec<(String, Row)>,
+}
+
+impl Capture {
+    /// Refuse a capture whose rows are not exactly those of the sealed roster it names: the seal
+    /// is content-addressed, so a capture can neither drop, add nor rewrite a row.
+    fn verify_sealed(&self, root: &Path, directory: &Path) -> miette::Result<()> {
+        let path = roster_path(directory, &self.roster_revision);
+        let raw = read_optional(root, &path)?
+            .ok_or_else(|| fail("screening capture names a roster that was never sealed"))?;
+        if lk_core::rss_original::digest(raw.as_bytes()) != self.roster_revision {
+            return Err(fail("sealed screening roster differs from its revision"));
+        }
+        let roster: Roster = decode_stored(&raw)?;
+        let rows = self
+            .rows
+            .iter()
+            .map(|(owner, row)| {
+                Ok(RosterRow {
+                    key: candidate_key(&self.contract_revision, &self.source_revision, owner, row)?,
+                    owner: owner.clone(),
+                })
+            })
+            .collect::<miette::Result<Vec<_>>>()?;
+        if roster.schema != ROSTER_SCHEMA
+            || roster.task_id != self.task_id
+            || roster.cache_hash != self.cache_hash
+            || roster.contract_revision != self.contract_revision
+            || roster.source_revision != self.source_revision
+            || roster.queries != self.queries
+            || roster.rows != rows
+        {
+            return Err(fail("screening capture differs from its sealed roster"));
+        }
+        Ok(())
+    }
 }
 
 /// A stored capture's bytes and the source it was screened against.
@@ -792,10 +829,9 @@ impl Rows {
     }
 
     /// The capture this task recorded beside its evidence, while it was captured under this
-    /// screening contract, these queries and this roster bound and no application has refused
-    /// a result of the task: a refusal is the vault disagreeing with what the task read, which
-    /// a new capture answers. Whether its source and admitted owners still stand is judged once
-    /// a selection is built from it (`Selection::stands_recorded`).
+    /// screening contract, these queries and this roster bound. Whether its source and admitted
+    /// owners still stand is judged once a selection is built from it
+    /// (`Selection::stands_recorded`).
     pub fn recorded(
         root: &Path,
         identity: &SelectionIdentity<'_>,
@@ -811,17 +847,14 @@ impl Rows {
             || capture.task_id != identity.task_id
             || capture.cache_hash != identity.cache_hash
             || capture.reach.len() != capture.queries.len()
+            || !is_revision(&capture.roster_revision)
         {
             return Err(fail("invalid screening capture"));
         }
+        capture.verify_sealed(root, &directory)?;
         if capture.contract_revision != identity.contract_revision
             || capture.queries != queries
             || capture.max_query_candidates != max_query_candidates.get()
-            || crate::commands::queue::rejections::is_refused(
-                root,
-                identity.task_id,
-                identity.cache_hash,
-            )?
         {
             return Ok(None);
         }
@@ -849,7 +882,8 @@ impl Rows {
     }
 }
 
-/// The capture a completely decided selection stores beside the Work its evidence admits.
+/// The capture a completely decided selection stores, with its sealed roster, beside the Work
+/// its evidence admits.
 #[derive(Clone)]
 pub(super) struct CaptureRecord {
     path: PathBuf,
@@ -1232,6 +1266,7 @@ impl Selection {
                 source_revision: self.source_revision.clone(),
                 queries: self.queries.clone(),
                 max_query_candidates: self.max_query_candidates,
+                roster_revision: self.roster_revision()?,
                 reach: self.reach.clone(),
                 rows: self
                     .members

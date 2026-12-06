@@ -42,17 +42,17 @@ paths:
   bytes; corrupt, ambiguous or foreign state remains fatal.
   The retired packet-selection store `.lorekeeper/queue/selection/` is never read or
   imported; maintenance removes it (see `cli-task-maintenance.md`).
-- The journal that persists a screened extraction's evidence Work records the completely
-  decided roster it admitted in `capture.json`: its rows with their cards and each query's
-  reach. Every later preparation, result assembly included, screens and binds those rows
-  rather than a new capture while they stand: the same screening contract, queries,
-  `max_query_candidates` and screened source, every admitted owner still the page at its
-  address (`resources::is_present_owner`), and no application refusal recorded for the
-  task. Otherwise a new capture is screened, keeping each decision whose key it repeats, and
-  the next evidence journal records it. A candidate's later rank, a rewrite of its card or a
-  page created after the capture changes nothing the task decided, so a task that takes many
-  runs settles on what a quick one would have; a refusal is the vault disagreeing with what
-  the task read, which a new capture answers. A whole-input result, drafted in one call, binds
+- The journal that persists a screened extraction's evidence Work seals the completely
+  decided roster it admitted and records it in `capture.json`: its rows with their cards
+  and each query's reach, naming that seal, whose exact rows its keys must reproduce. Every
+  later preparation, result assembly included, screens and binds those rows rather than a
+  new capture while they stand: the same screening contract, queries,
+  `max_query_candidates` and screened source, and every admitted owner still the page at its
+  address (`resources::is_present_owner`). Otherwise a new capture is screened, keeping each
+  decision whose key it repeats, and the next evidence journal records it. A candidate's
+  later rank, a rewrite of its card or a page created after the capture changes nothing the
+  task decided, so a task that takes many runs settles on what a quick one would have. A task
+  that never persisted evidence Work, such as a whole-input result drafted in one call, binds
   the current capture.
 - A roster is completely decided when no row is unknown; anything less blocks completion,
   and card-only rejection is not a full-body assessment. `inspect` and `defer` both admit

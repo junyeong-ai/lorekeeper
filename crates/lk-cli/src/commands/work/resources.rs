@@ -302,6 +302,7 @@ impl Prepared {
         plan: &mut lk_vault::MutationPlan,
     ) -> miette::Result<bool> {
         if let Some(roster) = &self.roster {
+            roster.seal.plan(root, plan)?;
             roster.capture.plan(root, plan)?;
         }
         match &mut self.snapshot {

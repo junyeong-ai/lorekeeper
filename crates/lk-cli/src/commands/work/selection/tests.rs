@@ -117,16 +117,20 @@ impl Fixture {
         }
     }
 
-    /// Store the capture a completely decided selection records beside its evidence Work.
+    /// Store the sealed roster and capture a completely decided selection records beside its
+    /// evidence Work.
     fn record_capture(&self, selection: &Selection) {
+        let binding = selection.roster_binding().unwrap();
         let mut plan = MutationPlan::default();
-        selection
-            .roster_binding()
-            .unwrap()
-            .capture
-            .plan(&self.root, &mut plan)
-            .unwrap();
+        binding.seal.plan(&self.root, &mut plan).unwrap();
+        binding.capture.plan(&self.root, &mut plan).unwrap();
         self.apply(plan);
+    }
+
+    fn capture_file(&self) -> PathBuf {
+        self.root.join(capture_path(
+            &directory(&self.task_id, &self.cache_hash).unwrap(),
+        ))
     }
 
     fn recorded(&self, queries: &[DiscoveryQuery], bound: usize) -> Option<Rows> {
@@ -267,10 +271,10 @@ fn a_recorded_roster_keeps_its_rows_while_its_basis_stands() {
 }
 
 /// A recorded roster yields to a new capture once its screening contract, queries, roster
-/// bound or source differ, once an owner it admits is gone, and once application refused a
-/// result of the task.
+/// bound or source differ, or once an owner it admits is gone; a capture that no longer keys
+/// to its sealed roster is refused.
 #[test]
-fn a_recorded_roster_yields_to_a_changed_basis_a_gone_owner_or_a_refusal() {
+fn a_recorded_roster_yields_to_a_changed_basis_or_a_gone_owner() {
     let fixture = Fixture::new(3);
     let request = fixture.selection().next_request().unwrap().unwrap();
     fixture.record(&request, inspect_first);
@@ -316,13 +320,15 @@ fn a_recorded_roster_yields_to_a_changed_basis_a_gone_owner_or_a_refusal() {
 
     std::fs::remove_file(fixture.root.join(owner(0))).unwrap();
     assert!(!build(rows).stands_recorded(&fixture.root).unwrap());
-    fixture.write(0, "", "has its own declared scope.");
-    crate::commands::queue::rejections::write_refusal(
-        &fixture.root,
-        &fixture.task_id,
-        &fixture.cache_hash,
+
+    let raw = std::fs::read_to_string(fixture.capture_file()).unwrap();
+    let mut capture: Capture = decode_stored(&raw).unwrap();
+    capture.rows.retain(|(owner, _)| *owner != self::owner(0));
+    std::fs::write(fixture.capture_file(), encoded(&capture).unwrap()).unwrap();
+    assert!(
+        Rows::recorded(&fixture.root, &fixture.identity(CONTRACT), &queries, BOUND).is_err(),
+        "a capture missing a sealed row is refused"
     );
-    assert!(fixture.recorded(&queries, BOUND.get()).is_none());
 }
 
 #[test]
