@@ -16,7 +16,47 @@ pub const OPTIONS: Options = Options::ENABLE_TABLES
     .union(Options::ENABLE_FOOTNOTES);
 
 /// Serialize structured Markdown without promoting link/image metadata into syntax.
+///
+/// Formatting no delimiter form can express where it stands, such as strikethrough closing
+/// between punctuation and a letter in unspaced scripts, is written as inline HTML (`<del>`,
+/// `<strong>`, `<em>`), which CommonMark readers render with the same meaning; a document
+/// whose formatting delimiters can express keeps them.
 pub fn serialize(
+    events: &[Event<'_>],
+    parser_options: Options,
+    formatting: pulldown_cmark_to_cmark::Options<'_>,
+) -> Result<String, pulldown_cmark_to_cmark::Error> {
+    use pulldown_cmark::{CowStr, TagEnd};
+    match serialize_events(events, parser_options, formatting.clone()) {
+        Err(pulldown_cmark_to_cmark::Error::Unrepresentable) => {
+            let html = |tag: &'static str| Event::InlineHtml(CowStr::Borrowed(tag));
+            let mut formatted = false;
+            let events = events
+                .iter()
+                .map(|event| {
+                    let replacement = match event {
+                        Event::Start(Tag::Emphasis) => html("<em>"),
+                        Event::End(TagEnd::Emphasis) => html("</em>"),
+                        Event::Start(Tag::Strong) => html("<strong>"),
+                        Event::End(TagEnd::Strong) => html("</strong>"),
+                        Event::Start(Tag::Strikethrough) => html("<del>"),
+                        Event::End(TagEnd::Strikethrough) => html("</del>"),
+                        event => return event.clone(),
+                    };
+                    formatted = true;
+                    replacement
+                })
+                .collect::<Vec<_>>();
+            if !formatted {
+                return Err(pulldown_cmark_to_cmark::Error::Unrepresentable);
+            }
+            serialize_events(&events, parser_options, formatting)
+        }
+        result => result,
+    }
+}
+
+fn serialize_events(
     events: &[Event<'_>],
     parser_options: Options,
     formatting: pulldown_cmark_to_cmark::Options<'_>,
@@ -1039,6 +1079,57 @@ mod tests {
             mask_credentials(key),
             "before\n[private key block]\n\n\nafter"
         );
+    }
+
+    /// A strikethrough closing between punctuation and a letter, as in unspaced scripts, has no
+    /// delimiter form and is written as inline HTML; emphasis keeps its delimiters, and every
+    /// form reads back as the same text.
+    #[test]
+    fn strikethrough_delimiters_cannot_close_is_written_as_inline_html() {
+        use super::{OPTIONS, serialize};
+        use pulldown_cmark::{Event, Parser, Tag, TagEnd};
+        let styled = |start: Tag<'static>, end: TagEnd, after: &'static str| {
+            vec![
+                Event::Start(Tag::Paragraph),
+                Event::Start(start),
+                Event::Text("취소.".into()),
+                Event::End(end),
+                Event::Text(after.into()),
+                Event::End(TagEnd::Paragraph),
+            ]
+        };
+        let text = |markdown: &str| {
+            Parser::new_ext(markdown, OPTIONS)
+                .filter_map(|event| match event {
+                    Event::Text(text) => Some(text.into_string()),
+                    _ => None,
+                })
+                .collect::<String>()
+        };
+        for (start, end, html) in [
+            (Tag::Strikethrough, TagEnd::Strikethrough, true),
+            (Tag::Strong, TagEnd::Strong, false),
+            (Tag::Emphasis, TagEnd::Emphasis, false),
+        ] {
+            let output = serialize(
+                &styled(start.clone(), end, "다음"),
+                OPTIONS,
+                Default::default(),
+            )
+            .unwrap();
+            assert_eq!(output.starts_with('<'), html, "{output}");
+            assert_eq!(text(&output), "취소.다음", "{output}");
+            let spaced =
+                serialize(&styled(start, end, " 다음"), OPTIONS, Default::default()).unwrap();
+            assert!(!spaced.contains('<'), "{spaced}");
+        }
+        let output = serialize(
+            &styled(Tag::Strikethrough, TagEnd::Strikethrough, "다음"),
+            OPTIONS,
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(output, "<del>취소.</del>다음");
     }
 
     #[test]

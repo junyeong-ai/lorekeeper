@@ -389,6 +389,20 @@ mod tests {
             .collect()
     }
 
+    /// A strikethrough closing before a letter, as unspaced text writes it, renders with its
+    /// meaning and text rather than leaving the message unrepresentable.
+    #[test]
+    fn strikethrough_closing_before_a_letter_keeps_its_meaning() {
+        let events = parsed("~취소.~다음", &HashMap::new());
+        assert_eq!(visible_text(&events), "취소.다음");
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, Event::InlineHtml(html) if html.as_ref() == "<del>")),
+            "{events:?}"
+        );
+    }
+
     #[test]
     fn literal_slack_text_cannot_create_markdown_or_html_authority() {
         for source in [
