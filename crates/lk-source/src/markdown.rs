@@ -1200,9 +1200,9 @@ fn adf_children(node: &Value) -> impl Iterator<Item = &Value> {
         .flatten()
 }
 
-/// An item holding one paragraph is tight: its inlines render without the paragraph. In a list
-/// that is not loose, a paragraph that renders nothing is no content, so it leaves the item as
-/// tight as without it; in a loose list the item keeps the paragraph a loose item has.
+/// In a tight list an item holding one paragraph renders its inlines without it, and a paragraph
+/// that renders nothing is no content, so it leaves the item as tight as without it. In a loose
+/// list every item keeps the paragraphs a loose item has, as CommonMark reads them back.
 fn render_adf_item_children<'a>(
     node: &'a Value,
     events: &mut Vec<pulldown_cmark::Event<'a>>,
@@ -1212,7 +1212,7 @@ fn render_adf_item_children<'a>(
         .filter(|child| loose || !is_blank_paragraph(child))
         .collect::<Vec<_>>();
     match children.as_slice() {
-        [paragraph] if paragraph["type"] == "paragraph" => {
+        [paragraph] if !loose && paragraph["type"] == "paragraph" => {
             render_adf_children(paragraph, events);
         }
         children => {
@@ -1839,6 +1839,24 @@ mod tests {
 
     use serde_json::json;
 
+    /// `adf` as Markdown, checked to convert as well beside a strikethrough only inline HTML can
+    /// express: that form reads the whole document back, so any event the converter emits that
+    /// CommonMark does not reproduce would refuse the document.
+    fn converted(adf: &Value) -> String {
+        let markdown = adf_to_markdown(adf).unwrap();
+        if adf["type"] == "doc" {
+            let mut beside = adf.clone();
+            beside["content"].as_array_mut().unwrap().push(
+                json!({"type": "paragraph", "content": [
+                {"type": "text", "text": "취소.", "marks": [{"type": "strike"}]},
+                {"type": "text", "text": "다음"}]}),
+            );
+            let beside = adf_to_markdown(&beside).unwrap_or_else(|error| panic!("{adf}: {error}"));
+            assert!(beside.ends_with("<del>취소.</del>다음"), "{adf}\n{beside}");
+        }
+        markdown
+    }
+
     #[test]
     fn adf_paragraph_with_marks_and_link() {
         let adf = json!({
@@ -1855,10 +1873,7 @@ mod tests {
                 ]
             }]
         });
-        assert_eq!(
-            adf_to_markdown(&adf).unwrap(),
-            "see [**the docs**](https://x.io) now"
-        );
+        assert_eq!(converted(&adf), "see [**the docs**](https://x.io) now");
     }
 
     #[test]
@@ -1876,10 +1891,7 @@ mod tests {
                 ]}
             ]
         });
-        assert_eq!(
-            adf_to_markdown(&adf).unwrap(),
-            "## Plan\n\n- first\n- second"
-        );
+        assert_eq!(converted(&adf), "## Plan\n\n- first\n- second");
     }
 
     #[test]
@@ -1894,7 +1906,7 @@ mod tests {
                     {"type": "paragraph", "content": [{"type": "text", "text": "b"}]}]}
             ]}]
         });
-        assert_eq!(adf_to_markdown(&adf).unwrap(), "3. a\n4. b");
+        assert_eq!(converted(&adf), "3. a\n4. b");
 
         // No `order` attr → default first number 1.
         let adf = json!({
@@ -1904,7 +1916,7 @@ mod tests {
                     {"type": "paragraph", "content": [{"type": "text", "text": "x"}]}]}
             ]}]
         });
-        assert_eq!(adf_to_markdown(&adf).unwrap(), "1. x");
+        assert_eq!(converted(&adf), "1. x");
     }
 
     #[test]
@@ -1916,7 +1928,7 @@ mod tests {
                 "content": [{"type": "text", "text": "let x = 1;"}]
             }]
         });
-        assert_eq!(adf_to_markdown(&adf).unwrap(), "```rust\nlet x = 1;\n```");
+        assert_eq!(converted(&adf), "```rust\nlet x = 1;\n```");
     }
 
     #[test]
@@ -1996,27 +2008,32 @@ mod tests {
                 "- 항목\n\n<del>취소.</del>다음",
             ),
         ] {
-            assert_eq!(adf_to_markdown(&adf).unwrap(), expected, "{adf}");
+            assert_eq!(converted(&adf), expected, "{adf}");
         }
-        // An item keeping a paragraph beside another block makes its list loose, so a sibling
-        // whose other paragraph is blank keeps the paragraph a loose item has, and the document
-        // reads back.
+        // An item keeping a paragraph beside another block makes its whole list loose, so every
+        // item keeps the paragraph a loose item has, one holding a single paragraph or a blank
+        // one beside it included, and the document reads back.
         let item = |blocks: Vec<Value>| json!({"type": "listItem", "content": blocks});
         let nested = json!({"type": "bulletList", "content": [item(vec![paragraph_node(vec![text("셋", &[])])])]});
-        for sibling in [
+        for first in [
+            item(vec![paragraph_node(vec![text("하나", &[])])]),
             item(vec![
-                paragraph_node(vec![text("둘", &[])]),
-                paragraph_node(vec![text("셋", &[])]),
+                paragraph_node(vec![text("하나", &[])]),
+                paragraph_node(vec![]),
             ]),
-            item(vec![paragraph_node(vec![text("둘", &[])]), nested]),
         ] {
-            let loose = json!({"type": "doc", "content": [
-                {"type": "bulletList", "content": [
-                    item(vec![paragraph_node(vec![text("하나", &[])]), paragraph_node(vec![])]),
-                    sibling]},
-                paragraph_node(vec![text("취소.", &["strike"]), text("다음", &[])])]});
-            let markdown = adf_to_markdown(&loose).unwrap();
-            assert!(markdown.contains("<del>취소.</del>다음"), "{markdown}");
+            for sibling in [
+                item(vec![
+                    paragraph_node(vec![text("둘", &[])]),
+                    paragraph_node(vec![text("셋", &[])]),
+                ]),
+                item(vec![paragraph_node(vec![text("둘", &[])]), nested.clone()]),
+            ] {
+                for kind in ["bulletList", "orderedList"] {
+                    converted(&json!({"type": "doc", "content": [
+                        {"type": kind, "content": [first.clone(), sibling.clone()]}]}));
+                }
+            }
         }
     }
 
@@ -2033,7 +2050,7 @@ mod tests {
                 "content": [{"type": "text", "text": "Following prose."}]
             }]
         });
-        let output = adf_to_markdown(&adf).unwrap();
+        let output = converted(&adf);
         let mut in_code = false;
         let mut literal = String::new();
         for event in pulldown_cmark::Parser::new(&output) {
@@ -2066,7 +2083,7 @@ mod tests {
                 json!({"type":"unknown", "attrs":{"title":text}}),
             ] {
                 let adf = json!({"type":"paragraph", "content":[node]});
-                let output = adf_to_markdown(&adf).unwrap();
+                let output = converted(&adf);
                 let input = lk_core::markdown::MarkdownInput::from_text(&output);
                 let mut visible = String::new();
                 for event in input.events(lk_core::markdown::OPTIONS) {
@@ -2126,7 +2143,7 @@ mod tests {
                 ]},
                 {"type":"paragraph","content":[{"type":"text","text":"Following prose."}]}
             ]});
-            let output = adf_to_markdown(&adf).unwrap();
+            let output = converted(&adf);
             let input = lk_core::markdown::MarkdownInput::from_text(&output);
             let mut literal = String::new();
             let mut in_code = false;
@@ -2156,7 +2173,7 @@ mod tests {
             {"type":"text","text":" "},
             {"type":"text","text":label,"marks":[{"type":"code"}]}
         ]});
-        let output = adf_to_markdown(&adf).unwrap();
+        let output = converted(&adf);
         let input = lk_core::markdown::MarkdownInput::from_text(&output);
         let links = input
             .events(lk_core::markdown::OPTIONS)
@@ -2189,10 +2206,7 @@ mod tests {
                 ]
             }]
         });
-        assert_eq!(
-            adf_to_markdown(&adf).unwrap(),
-            "see https://example.com/page"
-        );
+        assert_eq!(converted(&adf), "see https://example.com/page");
     }
 
     #[test]
@@ -2207,7 +2221,7 @@ mod tests {
                 ]
             }]
         });
-        assert_eq!(adf_to_markdown(&adf).unwrap(), "ok");
+        assert_eq!(converted(&adf), "ok");
     }
 
     #[test]
@@ -2233,10 +2247,7 @@ mod tests {
                 ]}
             ]
         });
-        assert_eq!(
-            adf_to_markdown(&adf).unwrap(),
-            "|Name|Role|\n|----|----|\n|Ada|Eng|"
-        );
+        assert_eq!(converted(&adf), "|Name|Role|\n|----|----|\n|Ada|Eng|");
     }
 
     fn no_users() -> HashMap<String, String> {
@@ -2298,7 +2309,7 @@ mod tests {
                 {"type":"tableCell","content":[{"type":"paragraph","content":[{"type":"text","text":"[literal](target.md)"}]}]},
                 {"type":"tableCell","content":[{"type":"paragraph","content":[{"type":"text","text":code,"marks":[{"type":"code"}]}]}]}
             ]}]});
-            let output = adf_to_markdown(&adf).unwrap();
+            let output = converted(&adf);
             let input = lk_core::markdown::MarkdownInput::from_text(&output);
             assert!(
                 input
@@ -2316,7 +2327,7 @@ mod tests {
         let adf = json!({"type":"table","content":[{"type":"tableRow","content":[
             {"type":"tableCell","attrs":{"colspan":2},"content":[{"type":"codeBlock","content":[{"type":"text","text":"```\n[literal](target.md)\n"}]}]}
         ]}]});
-        let output = adf_to_markdown(&adf).unwrap();
+        let output = converted(&adf);
         assert!(output.contains("colspan=\"2\""), "{output}");
         assert!(output.contains("<pre>"), "{output}");
         assert!(lk_core::link::extract_dests(&output).is_empty());
