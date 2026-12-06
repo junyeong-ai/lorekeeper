@@ -936,10 +936,11 @@ pub fn adf_to_markdown(node: &Value) -> Result<String, crate::SourceError> {
     Ok(output.trim_matches(['\r', '\n']).to_owned())
 }
 
-/// ADF marks can cover whitespace at a span's edges and text can end a line with spaces.
-/// CommonMark can spell neither and Jira displays neither, so edge whitespace moves
-/// outside emphasis, strong and strikethrough spans, spans left empty disappear, and
-/// spaces and tabs ending a line drop. Code block text is literal and stays unchanged.
+/// ADF marks can cover whitespace at a span's edges, text can end a line with spaces and a
+/// paragraph can be empty. CommonMark can spell none of them and Jira displays none, so edge
+/// whitespace moves outside emphasis, strong and strikethrough spans, spans and paragraphs left
+/// empty disappear, and spaces and tabs ending a line drop. Code block text is literal and
+/// stays unchanged.
 fn representable_inlines(events: Vec<pulldown_cmark::Event<'_>>) -> Vec<pulldown_cmark::Event<'_>> {
     use pulldown_cmark::{CowStr, Event, Tag, TagEnd};
 
@@ -1033,6 +1034,12 @@ fn representable_inlines(events: Vec<pulldown_cmark::Event<'_>>) -> Vec<pulldown
                     } else {
                         *text = text[..kept].to_owned().into();
                     }
+                }
+                if matches!(event, Event::End(TagEnd::Paragraph))
+                    && matches!(output.last(), Some(Event::Start(Tag::Paragraph)))
+                {
+                    output.pop();
+                    continue;
                 }
                 output.push(event);
             }
@@ -1907,6 +1914,20 @@ mod tests {
                 json!({"type": "doc", "content": [{"type": "codeBlock",
                     "content": [{"type": "text", "text": "a  \n"}]}]}),
                 "```\na  \n```",
+            ),
+            (
+                json!({"type": "doc", "content": [
+                    {"type": "paragraph", "content": [text("a", &[])]},
+                    {"type": "paragraph"},
+                    {"type": "paragraph", "content": [text("  ", &[])]},
+                    {"type": "paragraph", "content": [text("b", &[])]}]}),
+                "a\n\nb",
+            ),
+            (
+                json!({"type": "doc", "content": [
+                    {"type": "paragraph", "content": []},
+                    {"type": "paragraph", "content": [text("취소.", &["strike"]), text("다음", &[])]}]}),
+                "<del>취소.</del>다음",
             ),
         ] {
             assert_eq!(adf_to_markdown(&adf).unwrap(), expected, "{adf}");
