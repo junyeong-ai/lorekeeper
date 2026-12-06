@@ -2749,6 +2749,37 @@ mod tests {
         );
     }
 
+    /// A URI an autolink cannot spell, here one holding a decoded `>` or a one-letter scheme, is
+    /// an inline link labelled with it, so it reads back with its whole destination beside other
+    /// formatting.
+    #[test]
+    fn slack_a_uri_no_autolink_spells_is_an_inline_link() {
+        let u = no_users();
+        for (text, destination) in [
+            (
+                "<https://example.test/?q=a&gt;b>",
+                "https://example.test/?q=a>b",
+            ),
+            (
+                "~취소.~다음\n\n<https://example.test/?q=a&gt;b>",
+                "https://example.test/?q=a>b",
+            ),
+            ("*<x:abc>*", "x:abc"),
+        ] {
+            let markdown = slack_to_markdown(text, &u).unwrap();
+            let links = lk_core::markdown::MarkdownInput::from_text(&markdown)
+                .events(lk_core::markdown::OPTIONS)
+                .filter_map(|event| match event {
+                    pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link {
+                        dest_url, ..
+                    }) => Some(dest_url.into_string()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(links, [destination], "{markdown}");
+        }
+    }
+
     #[test]
     fn slack_list_items_are_tight_beside_other_blocks() {
         let u = no_users();

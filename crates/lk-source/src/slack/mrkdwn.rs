@@ -254,11 +254,21 @@ fn token(text: &str, users: &HashMap<String, String>, events: &mut Vec<Event<'st
     if !url::Url::parse(&destination).is_ok_and(|url| url.scheme() != "file") {
         return false;
     }
+    // CommonMark spells an autolink only for a URI whose scheme has 2 to 32 characters and
+    // which holds no space, `<`, `>` or ASCII control character; any other is an inline link
+    // labelled with the URI.
+    let autolink = label.is_none()
+        && destination
+            .split_once(':')
+            .is_some_and(|(scheme, _)| (2..=32).contains(&scheme.len()))
+        && !destination.contains(|character: char| {
+            matches!(character, ' ' | '<' | '>') || character.is_ascii_control()
+        });
     let tag = Tag::Link {
-        link_type: if label.is_some() {
-            LinkType::Inline
-        } else {
+        link_type: if autolink {
             LinkType::Autolink
+        } else {
+            LinkType::Inline
         },
         dest_url: destination.clone().into(),
         title: "".into(),
