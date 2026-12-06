@@ -157,10 +157,7 @@ fn owned_artifacts(root: &Path, owner: &Path) -> miette::Result<OwnedArtifacts> 
         } else if kind.is_file() && name == "capture.json" {
             let raw =
                 read_optional(root, &path)?.ok_or_else(|| fail("screening capture disappeared"))?;
-            let capture: Capture = decode_stored(&raw)?;
-            if capture.schema != CAPTURE_SCHEMA {
-                return Err(fail("invalid screening capture"));
-            }
+            let capture = Capture::decode(&raw)?;
             claim((&capture.task_id, &capture.cache_hash))?;
             files.insert(path, raw);
         } else if kind.is_file() && name == "rejections.json" {

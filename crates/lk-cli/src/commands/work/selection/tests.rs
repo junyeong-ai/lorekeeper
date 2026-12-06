@@ -331,6 +331,41 @@ fn a_recorded_roster_yields_to_a_changed_basis_or_a_gone_owner() {
     );
 }
 
+/// A capture 0.180.5 recorded names no seal: retention still reads its identity, and its rows,
+/// which nothing verifies, are never replayed.
+#[test]
+fn an_unsealed_capture_is_retained_but_never_replayed() {
+    let fixture = Fixture::new(3);
+    let request = fixture.selection().next_request().unwrap().unwrap();
+    fixture.record(&request, inspect_first);
+    fixture.record_capture(&fixture.selection());
+    let queries = fixture.capture().queries;
+    assert!(fixture.recorded(&queries, BOUND.get()).is_some());
+
+    let raw = std::fs::read_to_string(fixture.capture_file()).unwrap();
+    let mut capture = Capture::decode(&raw).unwrap();
+    capture.schema = UNSEALED_CAPTURE_SCHEMA.into();
+    capture.roster_revision = None;
+    let unsealed = encoded(&capture).unwrap();
+    assert!(!unsealed.contains("roster_revision"));
+    std::fs::write(fixture.capture_file(), &unsealed).unwrap();
+    assert!(fixture.recorded(&queries, BOUND.get()).is_none());
+    let none = BTreeSet::new();
+    let mut plan = MutationPlan::default();
+    let prepared = plan_prune(&fixture.root, &none, &none, &BTreeSet::new(), &mut plan).unwrap();
+    assert!(
+        prepared.removed > 0,
+        "a retired task's unsealed store is removed"
+    );
+
+    capture.schema = CAPTURE_SCHEMA.into();
+    std::fs::write(fixture.capture_file(), encoded(&capture).unwrap()).unwrap();
+    assert!(
+        Rows::recorded(&fixture.root, &fixture.identity(CONTRACT), &queries, BOUND).is_err(),
+        "a sealed capture must name its seal"
+    );
+}
+
 #[test]
 fn keys_bind_card_source_and_contract_but_not_packing() {
     let fixture = Fixture::new(3);

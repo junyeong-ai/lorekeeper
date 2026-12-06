@@ -34,7 +34,7 @@ paths:
 - `work/selection.rs` owns `.lorekeeper/queue/screening/<digest(task_id, cache_hash)>/`:
   immutable `packets/` (`screening-packet-v1`: request and decisions), `ledger.json`
   (`screening-ledger-v1`: key to packet row, including keys that left the roster),
-  immutable `rosters/` (`screening-roster-v1`), `capture.json` (`screening-capture-v1`)
+  immutable `rosters/` (`screening-roster-v1`), `capture.json` (`screening-capture-v2`)
   and `rejections.json` (`screening-rejections-v1`); keys hash `screening-contract-v1`.
   Issuing a packet writes nothing. Recording its decisions journals the packet and ledger
   in one plan guarded by the ledger bytes it read and the pending task identity, never by
@@ -53,7 +53,8 @@ paths:
   later rank, a rewrite of its card or a page created after the capture changes nothing the
   task decided, so a task that takes many runs settles on what a quick one would have. A task
   that never persisted evidence Work, such as a whole-input result drafted in one call, binds
-  the current capture.
+  the current capture. A capture 0.180.5 recorded (`screening-capture-v1`) names no seal, so
+  nothing verifies its rows: retention reads its identity, and it never stands.
 - A roster is completely decided when no row is unknown; anything less blocks completion,
   and card-only rejection is not a full-body assessment. `inspect` and `defer` both admit
   the full body (`ScreeningDecision::admits_reading`): a card the screener could not settle

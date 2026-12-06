@@ -25,7 +25,9 @@ const STORE: &str = ".lorekeeper/queue/screening";
 const PACKET_SCHEMA: &str = "screening-packet-v1";
 const LEDGER_SCHEMA: &str = "screening-ledger-v1";
 const ROSTER_SCHEMA: &str = "screening-roster-v1";
-const CAPTURE_SCHEMA: &str = "screening-capture-v1";
+const CAPTURE_SCHEMA: &str = "screening-capture-v2";
+/// A capture 0.180.5 recorded, before a capture named the roster sealed beside it.
+const UNSEALED_CAPTURE_SCHEMA: &str = "screening-capture-v1";
 const CARD_SCOPE: &str = "candidate-card-only";
 const SCOPE_LIMIT: &str = "Judge each candidate independently of the others. not-selected is a candidate-card judgment, not a full-body negative; unresolved applicability must remain defer";
 const MAX_REASON_JSON_BYTES: usize = 256;
@@ -722,7 +724,8 @@ struct Reach {
 /// Work reading that evidence. Later preparations screen and bind these rows rather than a
 /// new capture while the basis they were captured under stands, so a candidate's place in a
 /// ranking or a rewrite of its Lore-owned sections cannot change what the task already decided.
-/// It names the sealed roster stored beside it, whose exact rows it must key to.
+/// It names the sealed roster stored beside it, whose exact rows it must key to; one recorded
+/// before captures named their seal names none.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Capture {
@@ -733,19 +736,35 @@ struct Capture {
     source_revision: String,
     queries: Vec<DiscoveryQuery>,
     max_query_candidates: usize,
-    roster_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    roster_revision: Option<String>,
     reach: Vec<Reach>,
     rows: Vec<(String, Row)>,
 }
 
 impl Capture {
-    /// Refuse a capture whose rows are not exactly those of the sealed roster it names: the seal
-    /// is content-addressed, so a capture can neither drop, add nor rewrite a row.
-    fn verify_sealed(&self, root: &Path, directory: &Path) -> miette::Result<()> {
-        let path = roster_path(directory, &self.roster_revision);
+    /// A stored capture in either format: a sealed one names its roster revision, an unsealed
+    /// one names none.
+    fn decode(raw: &str) -> miette::Result<Self> {
+        let capture: Self = decode_stored(raw)?;
+        let valid = match (capture.schema.as_str(), &capture.roster_revision) {
+            (CAPTURE_SCHEMA, Some(revision)) => is_revision(revision),
+            (UNSEALED_CAPTURE_SCHEMA, None) => true,
+            _ => false,
+        };
+        if !valid || capture.reach.len() != capture.queries.len() {
+            return Err(fail("invalid screening capture"));
+        }
+        Ok(capture)
+    }
+
+    /// Refuse a capture whose rows are not exactly those of the sealed roster `revision`: the
+    /// seal is content-addressed, so a capture can neither drop, add nor rewrite a row.
+    fn verify_sealed(&self, root: &Path, directory: &Path, revision: &str) -> miette::Result<()> {
+        let path = roster_path(directory, revision);
         let raw = read_optional(root, &path)?
             .ok_or_else(|| fail("screening capture names a roster that was never sealed"))?;
-        if lk_core::rss_original::digest(raw.as_bytes()) != self.roster_revision {
+        if lk_core::rss_original::digest(raw.as_bytes()) != revision {
             return Err(fail("sealed screening roster differs from its revision"));
         }
         let roster: Roster = decode_stored(&raw)?;
@@ -842,16 +861,16 @@ impl Rows {
         let Some(raw) = read_optional(root, &capture_path(&directory))? else {
             return Ok(None);
         };
-        let capture: Capture = decode_stored(&raw)?;
-        if capture.schema != CAPTURE_SCHEMA
-            || capture.task_id != identity.task_id
-            || capture.cache_hash != identity.cache_hash
-            || capture.reach.len() != capture.queries.len()
-            || !is_revision(&capture.roster_revision)
-        {
+        let capture = Capture::decode(&raw)?;
+        if capture.task_id != identity.task_id || capture.cache_hash != identity.cache_hash {
             return Err(fail("invalid screening capture"));
         }
-        capture.verify_sealed(root, &directory)?;
+        // An unsealed capture's rows cannot be verified, so a new capture is screened, keeping
+        // each decision whose key it repeats, and the next evidence journal records it sealed.
+        let Some(revision) = &capture.roster_revision else {
+            return Ok(None);
+        };
+        capture.verify_sealed(root, &directory, revision)?;
         if capture.contract_revision != identity.contract_revision
             || capture.queries != queries
             || capture.max_query_candidates != max_query_candidates.get()
@@ -1266,7 +1285,7 @@ impl Selection {
                 source_revision: self.source_revision.clone(),
                 queries: self.queries.clone(),
                 max_query_candidates: self.max_query_candidates,
-                roster_revision: self.roster_revision()?,
+                roster_revision: Some(self.roster_revision()?),
                 reach: self.reach.clone(),
                 rows: self
                     .members
