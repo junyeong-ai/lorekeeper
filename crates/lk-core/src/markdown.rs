@@ -116,27 +116,55 @@ fn serialize_events(
     parser_options: Options,
     formatting: pulldown_cmark_to_cmark::Options<'_>,
 ) -> Result<String, pulldown_cmark_to_cmark::Error> {
-    use pulldown_cmark::{LinkType, Tag};
+    use pulldown_cmark::{LinkType, Tag, TagEnd};
     use pulldown_cmark_to_cmark::Error;
 
-    fn needs_encoding(destination: &str, title: &str) -> bool {
-        title.contains(['\r', '\n'])
-            || destination
-                .chars()
-                .any(|character| character.is_whitespace() || character.is_control())
+    /// A link's or image's metadata, and whether a table cell holds it, where an unescaped pipe
+    /// ends the cell.
+    struct Metadata<'e> {
+        destination: &'e str,
+        title: &'e str,
+        in_table: bool,
     }
-    let mut output = String::new();
-    if !events.iter().any(|event| match event {
-        Event::Start(
-            Tag::Link {
-                dest_url, title, ..
+    impl Metadata<'_> {
+        fn needs_encoding(&self) -> bool {
+            self.title.contains(['\r', '\n'])
+                || self
+                    .destination
+                    .chars()
+                    .any(|character| character.is_whitespace() || character.is_control())
+                || self.in_table && (self.destination.contains('|') || self.title.contains('|'))
+        }
+    }
+    let mut tables = 0_usize;
+    let metadata = events
+        .iter()
+        .filter_map(|event| match event {
+            Event::Start(Tag::Table(_)) => {
+                tables += 1;
+                None
             }
-            | Tag::Image {
-                dest_url, title, ..
-            },
-        ) => needs_encoding(dest_url, title),
-        _ => false,
-    }) {
+            Event::End(TagEnd::Table) => {
+                tables = tables.saturating_sub(1);
+                None
+            }
+            Event::Start(
+                Tag::Link {
+                    dest_url, title, ..
+                }
+                | Tag::Image {
+                    dest_url, title, ..
+                },
+            ) => Some(Metadata {
+                destination: dest_url.as_ref(),
+                title: title.as_ref(),
+                in_table: tables > 0,
+            }),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let mut output = String::new();
+    if !metadata.iter().any(Metadata::needs_encoding) {
         pulldown_cmark_to_cmark::cmark_with_options(
             events,
             &mut output,
@@ -145,21 +173,8 @@ fn serialize_events(
         )?;
         return Ok(output);
     }
-    let metadata = events
-        .iter()
-        .filter_map(|event| match event {
-            Event::Start(
-                Tag::Link {
-                    dest_url, title, ..
-                }
-                | Tag::Image {
-                    dest_url, title, ..
-                },
-            ) => Some((dest_url.as_ref(), title.as_ref())),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
     const DESTINATION: &str = "lorekeeper-inline";
+    let mut links = metadata.iter();
     let safe_events = events.iter().cloned().map(|mut event| {
         if let Event::Start(
             Tag::Link {
@@ -175,7 +190,7 @@ fn serialize_events(
                 id,
             },
         ) = &mut event
-            && needs_encoding(dest_url, title)
+            && links.next().is_some_and(Metadata::needs_encoding)
         {
             *dest_url = DESTINATION.into();
             *title = "".into();
@@ -200,18 +215,20 @@ fn serialize_events(
     if ranges.len() != metadata.len() {
         return Err(Error::Unrepresentable);
     }
-    let expected = metadata.clone();
     let suffix = format!("({DESTINATION})");
     let mut replacements = Vec::new();
-    for (range, (destination, title)) in ranges.into_iter().zip(metadata) {
-        if needs_encoding(destination, title) {
+    for (range, link) in ranges.into_iter().zip(&metadata) {
+        if link.needs_encoding() {
             if !output[range.clone()].ends_with(&suffix) {
                 return Err(Error::Unrepresentable);
             }
             let at = range.end - suffix.len();
-            let mut encoded = format!("({}", crate::link::escape_destination(destination));
-            crate::link::push_title(&mut encoded, title);
+            let mut encoded = format!("({}", crate::link::escape_destination(link.destination));
+            crate::link::push_title(&mut encoded, link.title);
             encoded.push(')');
+            if link.in_table {
+                encoded = encoded.replace('|', "&#124;");
+            }
             replacements.push((at..range.end, encoded));
         }
     }
@@ -238,7 +255,7 @@ fn serialize_events(
     if !written
         .iter()
         .map(|(destination, title)| (destination.as_str(), title.as_str()))
-        .eq(expected)
+        .eq(metadata.iter().map(|link| (link.destination, link.title)))
     {
         return Err(Error::Unrepresentable);
     }
@@ -1262,25 +1279,84 @@ mod tests {
     }
 
     /// Inline HTML stands in only for formatting: a document the serializer cannot write for
-    /// another reason, here a link title's pipe that would split its table cell, is refused
-    /// rather than written without that formatting's round-trip check.
+    /// another reason, here a tight list item holding two quotes the writer must separate by the
+    /// blank line that makes the list loose, is refused rather than written without that
+    /// formatting's round-trip check.
     #[test]
     fn a_document_unrepresentable_beyond_its_formatting_is_refused() {
         use super::{OPTIONS, serialize};
-        for markdown in [
-            "| head |\n| --- |\n| *bold* [link](note.md \"A&#124;B\") |\n",
-            "| head |\n| --- |\n| *b* [x](https://example.com/a&#32;b \"A&#124;B\") |\n",
-            "| head |\n| --- |\n| [x](https://example.com/a&#32;b \"A&#124;B\") |\n\n~~취소.~~다음\n",
-        ] {
-            let events = pulldown_cmark::Parser::new_ext(markdown, OPTIONS).collect::<Vec<_>>();
+        use pulldown_cmark::{Event, Tag, TagEnd};
+        let quote = |word: &'static str| {
+            [
+                Event::Start(Tag::BlockQuote(None)),
+                Event::Start(Tag::Paragraph),
+                Event::Text(word.into()),
+                Event::End(TagEnd::Paragraph),
+                Event::End(TagEnd::BlockQuote(None)),
+            ]
+        };
+        let mut events = vec![Event::Start(Tag::List(None)), Event::Start(Tag::Item)];
+        events.extend(quote("a"));
+        events.extend(quote("b"));
+        events.extend([
+            Event::End(TagEnd::Item),
+            Event::Start(Tag::Item),
+            Event::Start(Tag::Strong),
+            Event::Text("c".into()),
+            Event::End(TagEnd::Strong),
+            Event::End(TagEnd::Item),
+            Event::End(TagEnd::List(false)),
+        ]);
+        for beside in [vec![], parse("~~취소.~~다음\n")] {
+            let events = [events.clone(), beside].concat();
             assert!(
                 matches!(
                     serialize(&events, OPTIONS, Default::default()),
                     Err(pulldown_cmark_to_cmark::Error::Unrepresentable)
                 ),
-                "{markdown}"
+                "{events:?}"
             );
         }
+    }
+
+    /// A table cell ends at an unescaped pipe, so a link it holds writes the pipes of its
+    /// destination and title as character references, and reads back with exactly that metadata
+    /// in its one cell, beside delimiter formatting or formatting only inline HTML expresses.
+    #[test]
+    fn a_link_in_a_table_cell_keeps_the_pipes_of_its_metadata() {
+        use super::{OPTIONS, serialize};
+        use pulldown_cmark::{Event, Tag};
+        let read = |markdown: &str| {
+            let events = parse(markdown);
+            let cells = events
+                .iter()
+                .filter(|event| matches!(event, Event::Start(Tag::TableCell)))
+                .count();
+            let links = events
+                .into_iter()
+                .filter_map(|event| match event {
+                    Event::Start(Tag::Link {
+                        dest_url, title, ..
+                    }) => Some((dest_url.into_string(), title.into_string())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            (cells, links)
+        };
+        for markdown in [
+            "| head |\n| --- |\n| *bold* [link](note.md \"A&#124;B\") |\n",
+            "| head |\n| --- |\n| [x](https://example.com/a&#124;b \"A&#124;B&#10;C\") |\n",
+            "| head |\n| --- |\n| [x](https://example.com/a&#32;b \"A&#124;B\") |\n\n~~취소.~~다음\n",
+        ] {
+            let output = serialize(&parse(markdown), OPTIONS, Default::default()).unwrap();
+            assert_eq!(read(&output), read(markdown), "{output}");
+        }
+    }
+
+    fn parse(markdown: &str) -> Vec<pulldown_cmark::Event<'static>> {
+        pulldown_cmark::Parser::new_ext(markdown, super::OPTIONS)
+            .map(pulldown_cmark::Event::into_static)
+            .collect()
     }
 
     #[test]

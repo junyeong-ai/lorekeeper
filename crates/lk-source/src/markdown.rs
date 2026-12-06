@@ -2673,6 +2673,29 @@ mod tests {
         let adf = json!({"type":"table","content":[{"type":"tableRow","content":[
             {"type":"tableCell","attrs":{"colspan":2},"content":[{"type":"codeBlock","content":[{"type":"text","text":"```\n[literal](target.md)\n"}]}]}
         ]}]});
+        for title in ["A|B", "A|B\nC"] {
+            let adf = json!({"type": "doc", "content": [
+                {"type": "table", "content": [
+                    {"type": "tableRow", "content": [{"type": "tableHeader", "content": [paragraph_node(vec![text("h", &[])])]}]},
+                    {"type": "tableRow", "content": [{"type": "tableCell", "content": [paragraph_node(vec![
+                        json!({"type": "text", "text": "x", "marks": [{"type": "link", "attrs": {"href": "https://example.com/a", "title": title}}]})])]}]}]},
+                paragraph_node(vec![text("ok", &["strong"])])]});
+            let output = converted(&adf);
+            let links = lk_core::markdown::MarkdownInput::from_text(&output)
+                .events(lk_core::markdown::OPTIONS)
+                .filter_map(|event| match event {
+                    Event::Start(Tag::Link {
+                        dest_url, title, ..
+                    }) => Some((dest_url.into_string(), title.into_string())),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(
+                links,
+                [("https://example.com/a".to_owned(), title.to_owned())],
+                "{output}"
+            );
+        }
         let output = converted(&adf);
         assert!(output.contains("colspan=\"2\""), "{output}");
         assert!(output.contains("<pre>"), "{output}");

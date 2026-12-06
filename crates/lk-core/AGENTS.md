@@ -75,7 +75,8 @@ config loading and the shared filesystem primitives intentionally perform I/O.
 ## Markdown and links (`link.rs`, `markdown.rs`, `text.rs`)
 
 - `markdown::serialize` preserves structured link/image destinations and titles,
-  including whitespace, without allowing metadata to introduce Markdown structure.
+  including whitespace and, in a table cell, pipes, without allowing metadata to introduce
+  Markdown structure.
   Formatting no delimiter form expresses where it stands (strikethrough closing before a
   letter, as unspaced scripts write it) is written as inline HTML of the same meaning, so a
   source document is never dropped as unrepresentable for its formatting alone. That output
