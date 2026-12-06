@@ -357,7 +357,6 @@ fn an_unsealed_capture_is_retained_but_never_replayed() {
 
     let raw = std::fs::read_to_string(fixture.capture_file()).unwrap();
     let mut capture = Capture::decode(&raw).unwrap();
-    capture.schema = UNSEALED_CAPTURE_SCHEMA.into();
     capture.roster_revision = None;
     let unsealed = encoded(&capture).unwrap();
     assert!(!unsealed.contains("roster_revision"));
@@ -369,13 +368,6 @@ fn an_unsealed_capture_is_retained_but_never_replayed() {
     assert!(
         prepared.removed > 0,
         "a retired task's unsealed store is removed"
-    );
-
-    capture.schema = CAPTURE_SCHEMA.into();
-    std::fs::write(fixture.capture_file(), encoded(&capture).unwrap()).unwrap();
-    assert!(
-        Rows::recorded(&fixture.root, &fixture.identity(CONTRACT), &queries, BOUND).is_err(),
-        "a sealed capture must name its seal"
     );
 }
 

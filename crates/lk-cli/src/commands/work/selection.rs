@@ -25,9 +25,7 @@ const STORE: &str = ".lorekeeper/queue/screening";
 const PACKET_SCHEMA: &str = "screening-packet-v1";
 const LEDGER_SCHEMA: &str = "screening-ledger-v1";
 const ROSTER_SCHEMA: &str = "screening-roster-v1";
-const CAPTURE_SCHEMA: &str = "screening-capture-v2";
-/// A capture 0.180.5 recorded, before a capture named the roster sealed beside it.
-const UNSEALED_CAPTURE_SCHEMA: &str = "screening-capture-v1";
+const CAPTURE_SCHEMA: &str = "screening-capture-v1";
 const CARD_SCOPE: &str = "candidate-card-only";
 const SCOPE_LIMIT: &str = "Judge each candidate independently of the others. not-selected is a candidate-card judgment, not a full-body negative; unresolved applicability must remain defer";
 const MAX_REASON_JSON_BYTES: usize = 256;
@@ -724,8 +722,8 @@ struct Reach {
 /// Work reading that evidence. Later preparations screen and bind these rows rather than a
 /// new capture while the basis they were captured under stands, so a candidate's place in a
 /// ranking or a rewrite of its Lore-owned sections cannot change what the task already decided.
-/// It names the sealed roster stored beside it, whose exact rows it must key to; one recorded
-/// before captures named their seal names none.
+/// It names the sealed roster stored beside it, whose exact rows it must key to; one 0.180.5
+/// recorded names none.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Capture {
@@ -743,16 +741,15 @@ struct Capture {
 }
 
 impl Capture {
-    /// A stored capture in either format: a sealed one names its roster revision, an unsealed
-    /// one names none.
     fn decode(raw: &str) -> miette::Result<Self> {
         let capture: Self = decode_stored(raw)?;
-        let valid = match (capture.schema.as_str(), &capture.roster_revision) {
-            (CAPTURE_SCHEMA, Some(revision)) => is_revision(revision),
-            (UNSEALED_CAPTURE_SCHEMA, None) => true,
-            _ => false,
-        };
-        if !valid || capture.reach.len() != capture.queries.len() {
+        if capture.schema != CAPTURE_SCHEMA
+            || capture
+                .roster_revision
+                .as_deref()
+                .is_some_and(|revision| !is_revision(revision))
+            || capture.reach.len() != capture.queries.len()
+        {
             return Err(fail("invalid screening capture"));
         }
         Ok(capture)
