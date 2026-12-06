@@ -20,8 +20,9 @@ pub const OPTIONS: Options = Options::ENABLE_TABLES
 /// Formatting no delimiter form can express where it stands, such as strikethrough closing
 /// between punctuation and a letter in unspaced scripts, is written as inline HTML (`<del>`,
 /// `<strong>`, `<em>`), which CommonMark readers render with the same meaning; a document
-/// whose formatting delimiters can express keeps them. The serializer checks only blocks that
-/// hold delimiters, so that form stands only where it reads back as the events it wrote.
+/// whose formatting delimiters can express keeps them. That form stands only where each block
+/// holding such a tag reads back as written, as the writer checks each block holding
+/// delimiters; other blocks are judged as they are without formatting.
 pub fn serialize(
     events: &[Event<'_>],
     parser_options: Options,
@@ -52,7 +53,7 @@ pub fn serialize(
                 return Err(pulldown_cmark_to_cmark::Error::Unrepresentable);
             }
             let output = serialize_events(&events, parser_options, formatting)?;
-            if reads_back(&output, &events, parser_options) {
+            if formatted_blocks_read_back(&output, &events, parser_options) {
                 Ok(output)
             } else {
                 Err(pulldown_cmark_to_cmark::Error::Unrepresentable)
@@ -62,11 +63,52 @@ pub fn serialize(
     }
 }
 
-/// Whether `output` parses to `events`, adjacent text merged as the serializer's own check does.
-fn reads_back(output: &str, events: &[Event<'_>], parser_options: Options) -> bool {
+/// One of the inline HTML tags [`serialize`] writes for formatting.
+fn is_formatting_tag(event: &Event<'_>) -> bool {
+    matches!(event, Event::InlineHtml(tag) if matches!(
+        tag.as_ref(),
+        "<em>" | "</em>" | "<strong>" | "</strong>" | "<del>" | "</del>"
+    ))
+}
+
+/// Whether `output` holds the top-level blocks of `events`, each block holding a formatting tag
+/// reading back as written, with adjacent text merged.
+fn formatted_blocks_read_back(output: &str, events: &[Event<'_>], parser_options: Options) -> bool {
     use pulldown_cmark::utils::TextMergeStream;
-    TextMergeStream::new(MarkdownInput::from_text(output).events(parser_options))
-        .eq(TextMergeStream::new(events.iter().cloned()))
+    let written = blocks(TextMergeStream::new(
+        events.iter().cloned().map(Event::into_static),
+    ));
+    let input = MarkdownInput::from_text(output);
+    let read = blocks(TextMergeStream::new(
+        input.events(parser_options).map(Event::into_static),
+    ));
+    written.len() == read.len()
+        && written
+            .iter()
+            .zip(&read)
+            .all(|(written, read)| !written.iter().any(is_formatting_tag) || written == read)
+}
+
+/// `events` split into their top-level blocks.
+fn blocks(events: impl Iterator<Item = Event<'static>>) -> Vec<Vec<Event<'static>>> {
+    let mut blocks = Vec::new();
+    let mut block = Vec::new();
+    let mut depth = 0_usize;
+    for event in events {
+        match event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        block.push(event);
+        if depth == 0 {
+            blocks.push(std::mem::take(&mut block));
+        }
+    }
+    if !block.is_empty() {
+        blocks.push(block);
+    }
+    blocks
 }
 
 fn serialize_events(
@@ -1143,6 +1185,56 @@ mod tests {
         )
         .unwrap();
         assert_eq!(output, "<del>취소.</del>다음");
+    }
+
+    /// Inline HTML formatting is checked block by block, as the writer checks delimiters: a
+    /// block without formatting that reads back differently, here a loose list whose
+    /// one-paragraph item was written tight, converts as it would without the formatting, while
+    /// a block whose tag would itself open an HTML block is refused.
+    #[test]
+    fn inline_html_formatting_is_checked_in_the_blocks_it_formats() {
+        use super::{OPTIONS, serialize};
+        use pulldown_cmark::{Event, Tag, TagEnd};
+        let paragraph = |text: &'static str| {
+            [
+                Event::Start(Tag::Paragraph),
+                Event::Text(text.into()),
+                Event::End(TagEnd::Paragraph),
+            ]
+        };
+        let mut events = vec![
+            Event::Start(Tag::List(None)),
+            Event::Start(Tag::Item),
+            Event::Text("하나".into()),
+            Event::End(TagEnd::Item),
+            Event::Start(Tag::Item),
+        ];
+        events.extend(paragraph("둘"));
+        events.extend(paragraph("셋"));
+        events.extend([
+            Event::End(TagEnd::Item),
+            Event::End(TagEnd::List(false)),
+            Event::Start(Tag::Paragraph),
+            Event::Start(Tag::Strikethrough),
+            Event::Text("취소.".into()),
+            Event::End(TagEnd::Strikethrough),
+            Event::Text("다음".into()),
+            Event::End(TagEnd::Paragraph),
+        ]);
+        let output = serialize(&events, OPTIONS, Default::default()).unwrap();
+        assert!(output.ends_with("<del>취소.</del>다음"), "{output}");
+        let opening = [
+            Event::Start(Tag::Paragraph),
+            Event::Start(Tag::Strikethrough),
+            Event::SoftBreak,
+            Event::Text("x".into()),
+            Event::End(TagEnd::Strikethrough),
+            Event::End(TagEnd::Paragraph),
+        ];
+        assert!(matches!(
+            serialize(&opening, OPTIONS, Default::default()),
+            Err(pulldown_cmark_to_cmark::Error::Unrepresentable)
+        ));
     }
 
     /// Inline HTML stands in only for formatting: a document the serializer cannot write for

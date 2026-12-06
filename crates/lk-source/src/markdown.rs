@@ -1839,6 +1839,15 @@ mod tests {
 
     use serde_json::json;
 
+    fn text(text: &str, marks: &[&str]) -> Value {
+        let marks = marks.iter().map(|mark| json!({"type": mark}));
+        json!({"type": "text", "text": text, "marks": marks.collect::<Vec<_>>()})
+    }
+
+    fn paragraph_node(content: Vec<Value>) -> Value {
+        json!({"type": "paragraph", "content": content})
+    }
+
     /// `adf` as Markdown, checked to convert as well beside a strikethrough only inline HTML can
     /// express: that form reads the whole document back, so any event the converter emits that
     /// CommonMark does not reproduce would refuse the document.
@@ -1933,12 +1942,7 @@ mod tests {
 
     #[test]
     fn adf_whitespace_at_style_edges_and_line_ends_is_not_content() {
-        fn text(text: &str, marks: &[&str]) -> Value {
-            let marks = marks.iter().map(|mark| json!({"type": mark}));
-            json!({"type": "text", "text": text, "marks": marks.collect::<Vec<_>>()})
-        }
         let paragraph = |content: Vec<Value>| json!({"type": "doc", "content": [{"type": "paragraph", "content": content}]});
-        let paragraph_node = |content: Vec<Value>| json!({"type": "paragraph", "content": content});
         let hard_break = json!({"type": "hardBreak"});
         for (adf, expected) in [
             (
@@ -2012,11 +2016,12 @@ mod tests {
         }
         // An item keeping a paragraph beside another block makes its whole list loose, so every
         // item keeps the paragraph a loose item has, one holding a single paragraph or a blank
-        // one beside it included, and the document reads back.
+        // one beside it included, as the writer checks a block holding delimiters.
         let item = |blocks: Vec<Value>| json!({"type": "listItem", "content": blocks});
         let nested = json!({"type": "bulletList", "content": [item(vec![paragraph_node(vec![text("셋", &[])])])]});
         for first in [
             item(vec![paragraph_node(vec![text("하나", &[])])]),
+            item(vec![paragraph_node(vec![text("하나", &["strong"])])]),
             item(vec![
                 paragraph_node(vec![text("하나", &[])]),
                 paragraph_node(vec![]),
@@ -2030,10 +2035,36 @@ mod tests {
                 item(vec![paragraph_node(vec![text("둘", &[])]), nested.clone()]),
             ] {
                 for kind in ["bulletList", "orderedList"] {
-                    converted(&json!({"type": "doc", "content": [
+                    let markdown = converted(&json!({"type": "doc", "content": [
                         {"type": kind, "content": [first.clone(), sibling.clone()]}]}));
+                    assert!(!markdown.contains('<'), "{markdown}");
                 }
             }
+        }
+    }
+
+    /// A block without formatting converts beside a strikethrough only inline HTML can express
+    /// as it does alone, though the writer reads it back differently from its events.
+    #[test]
+    fn adf_blocks_without_formatting_convert_beside_inline_html_formatting() {
+        let item = |blocks: Vec<Value>| json!({"type": "listItem", "content": blocks});
+        let list = |items: Vec<Value>| json!({"type": "bulletList", "content": items});
+        let a = || paragraph_node(vec![text("a", &[])]);
+        let panel = json!({"type": "panel", "attrs": {"panelType": "info"},
+            "content": [paragraph_node(vec![text("b", &[])])]});
+        let spanning = json!({"type": "table", "content": [{"type": "tableRow", "content": [
+            {"type": "tableCell", "attrs": {"colspan": 2}, "content": [paragraph_node(vec![text("b", &[])])]}]}]});
+        for block in [
+            list(vec![
+                item(vec![a()]),
+                item(vec![paragraph_node(vec![]), panel]),
+            ]),
+            list(vec![item(vec![a(), spanning])]),
+            json!({"type": "taskList", "attrs": {"localId": "l"}, "content": [
+                {"type": "taskItem", "attrs": {"localId": "i", "state": "DONE"}, "content": [text("  a", &[])]}]}),
+            json!({"type": "orderedList", "attrs": {"order": 1_000_000_000}, "content": [item(vec![a()])]}),
+        ] {
+            converted(&json!({"type": "doc", "content": [block]}));
         }
     }
 
@@ -2348,6 +2379,15 @@ mod tests {
         assert_eq!(
             slack_to_markdown("this is *bold* text", &u).unwrap(),
             "this is **bold** text"
+        );
+    }
+
+    #[test]
+    fn slack_code_converts_beside_a_strikethrough_only_inline_html_expresses() {
+        let u = no_users();
+        assert_eq!(
+            slack_to_markdown("- item\r\n```\r\ncode\r\n```\r\n~취소.~다음", &u).unwrap(),
+            "- item\n\n```\ncode\r\n```\n\n<del>취소.</del>다음"
         );
     }
 
