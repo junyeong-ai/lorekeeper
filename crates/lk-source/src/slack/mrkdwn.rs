@@ -44,7 +44,7 @@ pub(crate) fn render(
             events.push(Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(
                 "".into(),
             ))));
-            let mut content = decode_entities(content);
+            let mut content = crate::markdown::code_block_text(&decode_entities(content));
             if !content.ends_with('\n') {
                 content.push('\n');
             }
@@ -170,7 +170,9 @@ fn inline(text: &str, users: &HashMap<String, String>, events: &mut Vec<Event<'s
             let run = backticks(text, at);
             if let Some(end) = closing_backticks(text, at + run, run) {
                 plain(&text[start..at], events);
-                events.push(Event::Code(decode_entities(&text[at + run..end]).into()));
+                events.push(Event::Code(crate::markdown::code_span_text(
+                    decode_entities(&text[at + run..end]).into(),
+                )));
                 at = end + run;
                 start = at;
                 continue;

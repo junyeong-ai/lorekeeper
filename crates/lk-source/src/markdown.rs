@@ -941,7 +941,8 @@ pub fn adf_to_markdown(node: &Value) -> Result<String, crate::SourceError> {
 /// whitespace moves outside emphasis, strong and strikethrough spans, spans and paragraphs left
 /// empty disappear, and spaces and tabs ending a line drop. Those opening a task item's text
 /// drop too: the writer leaves them bare after the marker, where CommonMark reads them as its
-/// separator. Code block text is literal and stays unchanged.
+/// separator. Code keeps its characters and takes the line endings CommonMark reads back
+/// ([`code_block_text`], [`code_span_text`]).
 fn representable_inlines(events: Vec<pulldown_cmark::Event<'_>>) -> Vec<pulldown_cmark::Event<'_>> {
     use pulldown_cmark::{CowStr, Event, Tag, TagEnd};
 
@@ -988,16 +989,24 @@ fn representable_inlines(events: Vec<pulldown_cmark::Event<'_>>) -> Vec<pulldown
 
     let mut output = Vec::with_capacity(events.len());
     let mut spans = Vec::new();
-    let mut code_block = false;
+    // The text of the open code block, whose line endings may span its text nodes.
+    let mut code_block: Option<String> = None;
     for event in events {
         match event {
-            Event::Text(text) if !code_block => push_text(&mut output, text),
+            Event::Text(text) => match code_block.as_mut() {
+                Some(block) => block.push_str(&text),
+                None => push_text(&mut output, text),
+            },
+            Event::Code(text) => output.push(Event::Code(code_span_text(text))),
             Event::Start(Tag::CodeBlock(_)) => {
-                code_block = true;
+                code_block = Some(String::new());
                 output.push(event);
             }
             Event::End(TagEnd::CodeBlock) => {
-                code_block = false;
+                let text = code_block.take().unwrap_or_default();
+                if !text.is_empty() {
+                    output.push(Event::Text(code_block_text(&text).into()));
+                }
                 output.push(event);
             }
             Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough) => {
@@ -1055,6 +1064,21 @@ fn representable_inlines(events: Vec<pulldown_cmark::Event<'_>>) -> Vec<pulldown
         }
     }
     output
+}
+
+/// Code block text with the line endings CommonMark reads back: it reads CR, LF and CRLF alike,
+/// each as LF.
+pub(crate) fn code_block_text(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+/// Code span text as CommonMark reads it back: a line ending inside a span reads as a space.
+pub(crate) fn code_span_text(text: pulldown_cmark::CowStr<'_>) -> pulldown_cmark::CowStr<'_> {
+    if text.contains(['\r', '\n']) {
+        text.replace("\r\n", " ").replace(['\r', '\n'], " ").into()
+    } else {
+        text
+    }
 }
 
 fn render_adf<'a>(node: &'a Value, events: &mut Vec<pulldown_cmark::Event<'a>>) {
@@ -2402,6 +2426,43 @@ mod tests {
         assert!(lk_core::link::extract_dests(&output).is_empty());
     }
 
+    /// Code keeps its characters and takes the line endings CommonMark reads back: a block's
+    /// CR and CRLF as LF, a span's line ending as a space. A block ending in a bare CR therefore
+    /// still closes its fence, and one inside a list reads back beside formatting.
+    #[test]
+    fn adf_code_takes_the_line_endings_commonmark_reads() {
+        let code =
+            |text: &str| json!({"type": "codeBlock", "content": [{"type": "text", "text": text}]});
+        let bold = || paragraph_node(vec![text("b", &["strong"])]);
+        let item = |blocks: Vec<Value>| json!({"type": "listItem", "content": blocks});
+        for (content, expected) in [
+            (vec![code("line\r"), bold()], "```\nline\n```\n\n**b**"),
+            (
+                vec![json!({"type": "codeBlock", "content": [
+                    {"type": "text", "text": "one\r"}, {"type": "text", "text": "\ntwo"}]})],
+                "```\none\ntwo\n```",
+            ),
+            (
+                vec![json!({"type": "bulletList", "content": [
+                    item(vec![paragraph_node(vec![text("a", &[])]), code("one\r\ntwo")]),
+                    item(vec![bold()])]})],
+                "- a\n  \n  ```\n  one\n  two\n  ```\n\n- **b**",
+            ),
+            (
+                vec![paragraph_node(vec![
+                    text("a\r\nb\nc", &["code"]),
+                    text("d", &["strong"]),
+                ])],
+                "`a b c`**d**",
+            ),
+        ] {
+            assert_eq!(
+                converted(&json!({"type": "doc", "content": content})),
+                expected
+            );
+        }
+    }
+
     #[test]
     fn adf_code_fences_contain_backticks_and_language_labels() {
         use pulldown_cmark::{Event, Tag, TagEnd};
@@ -2632,7 +2693,7 @@ mod tests {
         let u = no_users();
         assert_eq!(
             slack_to_markdown("- item\r\n```\r\ncode\r\n```\r\n~취소.~다음", &u).unwrap(),
-            "- item\n\n```\ncode\r\n```\n\n<del>취소.</del>다음"
+            "- item\n\n```\ncode\n```\n\n<del>취소.</del>다음"
         );
     }
 

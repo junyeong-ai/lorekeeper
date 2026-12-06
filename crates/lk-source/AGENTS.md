@@ -139,8 +139,10 @@ Use parser/token-state behavior, not regex replacement of arbitrary markup.
   elements, and HTML ASCII end-tag boundaries while rewriting known storage tags.
 - Select a usable ADF representation by node identity, with named fallback when
   empty, not positional duplication. Preserve spacing between link text and target.
-- ADF code and source Markdown retain literal whitespace. Converter-generated
-  block separators must not be normalized by rewriting the complete document.
+- ADF and Slack code keep their characters and take the line endings CommonMark reads
+  back: a block's CR and CRLF as LF, a span's line ending as a space. Source Markdown
+  retains literal whitespace. Converter-generated block separators must not be normalized
+  by rewriting the complete document.
 - HTML attribute fallbacks are literal text; image alt/title remain image values.
   Serialize them through shared Markdown events, preserving already-rendered children.
 - ADF and Slack generators emit only events CommonMark can reproduce: whitespace at
