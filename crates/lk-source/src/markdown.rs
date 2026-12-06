@@ -26,6 +26,7 @@ pub fn html_to_markdown(html: &str) -> String {
             ..Default::default()
         })
         .add_handler(vec!["a"], html_link)
+        .add_handler(vec!["del", "s", "strike"], strikethrough)
         .add_handler(vec!["img"], img_without_data_uris)
         .add_handler(vec!["table"], ordered_html_table)
         .add_handler(MACHINE_STATE_ELEMENTS.to_vec(), drop_element)
@@ -72,6 +73,25 @@ fn html_link(handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerRe
     );
     rendered.push_str(trailing);
     Some(rendered.into())
+}
+
+/// Struck text as GFM spells it. Whitespace at its edges stays outside the markers, as the
+/// emphasis handler keeps it outside its own.
+fn strikethrough(handlers: &dyn Handlers, element: &Element<'_>) -> Option<HandlerResult> {
+    let content = handlers.walk_children_content(element.node, element.context);
+    let text = content.trim_ascii();
+    if text.is_empty() {
+        return Some(content.into());
+    }
+    let start = content.len() - content.trim_ascii_start().len();
+    Some(
+        format!(
+            "{}~~{text}~~{}",
+            &content[..start],
+            &content[start + text.len()..]
+        )
+        .into(),
+    )
 }
 
 fn serialize_inline(events: &[pulldown_cmark::Event<'_>]) -> String {
@@ -2896,6 +2916,23 @@ mod tests {
         assert!(md.contains("one") && md.contains("two") && md.contains("-"));
         let link = html_to_markdown(r#"<a href="https://x.io">x</a>"#);
         assert!(link.contains("[x](https://x.io)"));
+    }
+
+    /// Struck text keeps its GFM spelling rather than losing the strike, whitespace at its edges
+    /// outside the markers; a Jira table renders through this conversion.
+    #[test]
+    fn html_strikethrough_keeps_its_markers() {
+        for tag in ["del", "s", "strike"] {
+            assert_eq!(
+                html_to_markdown(&format!("<p>a<{tag}> b </{tag}>c</p>")),
+                "a ~~b~~ c"
+            );
+        }
+        let table = json!({"type": "doc", "content": [{"type": "table", "content": [
+            {"type": "tableRow", "content": [{"type": "tableHeader", "content": [paragraph_node(vec![text("h", &[])])]}]},
+            {"type": "tableRow", "content": [{"type": "tableCell", "content": [
+                paragraph_node(vec![text("obsolete", &["strike"])])]}]}]}]});
+        assert_eq!(converted(&table), "|h|\n|-|\n|~~obsolete~~|");
     }
 
     #[test]
