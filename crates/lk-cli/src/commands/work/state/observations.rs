@@ -96,8 +96,9 @@ fn identifiers(root: &Path, directory: &str, suffix: &str) -> miette::Result<Vec
 }
 
 impl Work {
-    /// Index a fresh unrefined inspection record as its content's origin. An entry
-    /// whose origin is still stored keeps it; a missing origin is replaced.
+    /// Index a fresh unrefined inspection record as its content's origin. An entry whose origin
+    /// is still stored and answers under this Work's output contract keeps it; a missing origin,
+    /// or one asked under another result allowance, is replaced.
     pub(super) fn plan_observation_origin(
         &self,
         root: &Path,
@@ -112,7 +113,12 @@ impl Work {
         }
         let path = path(&self.content_revision(part_id)?)?;
         let before = match Origin::load(root, &path)? {
-            Some((_, origin)) if origin.is_stored(root)? => return Ok(()),
+            Some((_, origin))
+                if origin.is_stored(root)?
+                    && Work::load(root, &origin.work_id)?.shares_output_contract(self)? =>
+            {
+                return Ok(());
+            }
             Some((raw, _)) => Some(raw),
             None => None,
         };
@@ -325,6 +331,12 @@ mod tests {
         assert_eq!(
             smaller.reuse_recorded(&session, &changed, |_| {}).unwrap(),
             0
+        );
+        observe_all(&smaller, &session, &changed);
+        let again = Work::create(&session, &changed, "lwr", context("lwr"), allowance).unwrap();
+        assert_eq!(
+            again.reuse_recorded(&session, &changed, |_| {}).unwrap(),
+            again.plan.parts.len()
         );
     }
 

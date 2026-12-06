@@ -166,7 +166,8 @@ paths:
   of its other resources (selected owners, scoped review set, audit screening state): an
   inspection reads only its assigned ranges, so a changed roster around identical evidence
   keeps the observation. `.lorekeeper/cache/observations/` maps a content revision to that
-  origin; only fresh unrefined inspection records enter it, inside their own journal. A
+  origin; only fresh unrefined inspection records enter it, inside their own journal, and an
+  origin asked under another result allowance yields its entry to the next one. A
   missing origin is a miss. The index is disposable: maintenance rebuilds it from stored
   Work and drops entries whose origin is gone. Existing Works, reductions and refined
   nodes are never seeded. The partition policy stays in the address because the inspect
