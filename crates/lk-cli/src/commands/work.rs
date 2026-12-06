@@ -327,30 +327,39 @@ fn planned(
 ) -> miette::Result<Planned> {
     let expected =
         |partition| expected_partitioned(root, prepared, config, config_revision, partition);
-    let byte_only = expected(state::Partition::Bytes)?;
-    if byte_only.is_planned(root)? {
-        return Ok(Planned::Stored(byte_only));
-    }
-    let current = expected(state::Partition::Inspection)?;
-    if current.is_planned(root)? {
-        return Ok(Planned::Stored(current));
-    }
-    // Work planned before context size classes continues beside its exactly reserved context.
-    let exact = expected(state::Partition::ExactInspection)?;
-    if exact.is_planned(root)? {
-        return Ok(Planned::Stored(exact));
-    }
-    // Work planned before page alignment continues under its byte-filled parts.
-    let byte_filled = expected(state::Partition::LegacyInspection)?;
-    if byte_filled.is_planned(root)? {
-        return Ok(Planned::Stored(byte_filled));
+    // Stored Work continues under the partition that planned it: byte-only parts, the current
+    // inspection parts, parts beside an exactly reserved context (planned before context size
+    // classes) or byte-filled parts (planned before page alignment). A partition whose parts
+    // the current input cannot fit holds no Work.
+    let mut unplanned = Vec::new();
+    let mut current = None;
+    for partition in [
+        state::Partition::Bytes,
+        state::Partition::Inspection,
+        state::Partition::ExactInspection,
+        state::Partition::LegacyInspection,
+    ] {
+        match expected(partition) {
+            Ok(work) if work.is_planned(root)? => return Ok(Planned::Stored(work)),
+            Ok(work) => {
+                if partition == state::Partition::Inspection {
+                    current = Some(unplanned.len());
+                }
+                unplanned.push(work);
+            }
+            Err(error) if error.downcast_ref::<state::PlanningCapacity>().is_some() => {}
+            Err(error) => return Err(error),
+        }
     }
     // A Work directory of this reading that holds artifacts without its manifest lost it:
     // damaged retained Work, which a new plan (or the whole-input route) must not replace.
-    for work in [&byte_only, &current, &exact, &byte_filled] {
+    for work in &unplanned {
         refuse_lost_manifest(root, &work.plan.id)?;
     }
-    Ok(Planned::New(current))
+    match current {
+        Some(index) => Ok(Planned::New(unplanned.swap_remove(index))),
+        None => expected(state::Partition::Inspection).map(Planned::New),
+    }
 }
 
 /// Refuses a Work directory that holds artifacts without its manifest: damaged retained Work

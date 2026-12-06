@@ -905,7 +905,11 @@ fn size_class_reserve(max_input_bytes: usize, overhead: usize) -> usize {
     overhead
         .max(CONTEXT_RESERVE_FLOOR)
         .checked_next_power_of_two()
-        .filter(|reserve| *reserve < max_input_bytes / 2)
+        .filter(|reserve| {
+            reserve
+                .checked_mul(2)
+                .is_some_and(|twice| twice < max_input_bytes)
+        })
         .unwrap_or(overhead)
 }
 
@@ -989,7 +993,7 @@ pub enum Partition {
     /// Byte-bounded parts (`lk_core::semantic::SEMANTIC_POLICY`).
     Bytes,
     /// Page-aligned inspection parts (`lk_core::semantic::INSPECTION_POLICY`) beside a context
-    /// reserved by its size class.
+    /// reserved by its size class, or exactly where the class leaves no room for a part.
     Inspection,
     /// Page-aligned inspection parts beside a context reserved at its exact size, which a Work
     /// planned before context size classes keeps.
@@ -1007,17 +1011,6 @@ impl Partition {
                 Some(lk_core::semantic::INSPECTION_CHARACTERS)
             }
         }
-    }
-
-    /// The bytes this partition's parts may hold beside a context of `overhead` bytes.
-    fn part_input_bytes(self, max_input_bytes: usize, overhead: usize) -> Option<usize> {
-        let reserve = match self {
-            Self::Inspection => size_class_reserve(max_input_bytes, overhead),
-            Self::Bytes | Self::ExactInspection | Self::LegacyInspection => overhead,
-        };
-        max_input_bytes
-            .checked_sub(reserve)
-            .filter(|bytes| *bytes > 0)
     }
 }
 
@@ -1046,38 +1039,61 @@ impl Work {
         partition: Partition,
     ) -> miette::Result<Self> {
         let overhead = context_overhead(&context, partition.max_part_characters())?;
-        let inner_limit = partition
-            .part_input_bytes(limits.max_input_bytes, overhead)
-            .ok_or_else(|| planning_capacity(overhead, 1, limits.max_input_bytes))?;
         let characters = lk_core::semantic::INSPECTION_CHARACTERS;
-        let plan = match partition {
-            Partition::Bytes => SemanticPlan::build(
-                subject_revision,
-                resources,
-                inner_limit,
-                limits.max_result_bytes,
-            ),
-            Partition::Inspection | Partition::ExactInspection => SemanticPlan::build_inspection(
-                subject_revision,
-                resources,
-                inner_limit,
-                limits.max_result_bytes,
-                characters,
-            ),
-            Partition::LegacyInspection => SemanticPlan::build_legacy_inspection(
-                subject_revision,
-                resources,
-                inner_limit,
-                limits.max_result_bytes,
-                characters,
-            ),
-        }
-        .map_err(|error| match error {
-            lk_core::semantic::SemanticError::InputCapacity { required_bytes, .. } => {
-                planning_capacity(overhead, required_bytes, limits.max_input_bytes)
+        let plan_beside = |reserve: usize| {
+            let inner_limit = limits
+                .max_input_bytes
+                .checked_sub(reserve)
+                .filter(|bytes| *bytes > 0)
+                .ok_or_else(|| planning_capacity(overhead, 1, limits.max_input_bytes))?;
+            match partition {
+                Partition::Bytes => SemanticPlan::build(
+                    subject_revision,
+                    resources,
+                    inner_limit,
+                    limits.max_result_bytes,
+                ),
+                Partition::Inspection | Partition::ExactInspection => {
+                    SemanticPlan::build_inspection(
+                        subject_revision,
+                        resources,
+                        inner_limit,
+                        limits.max_result_bytes,
+                        characters,
+                    )
+                }
+                Partition::LegacyInspection => SemanticPlan::build_legacy_inspection(
+                    subject_revision,
+                    resources,
+                    inner_limit,
+                    limits.max_result_bytes,
+                    characters,
+                ),
             }
-            error => fail(error),
-        })?;
+            .map_err(|error| match error {
+                lk_core::semantic::SemanticError::InputCapacity { required_bytes, .. } => {
+                    planning_capacity(overhead, required_bytes, limits.max_input_bytes)
+                }
+                error => fail(error),
+            })
+        };
+        let plan = match partition {
+            Partition::Inspection => {
+                let reserve = size_class_reserve(limits.max_input_bytes, overhead);
+                match plan_beside(reserve) {
+                    Err(error)
+                        if reserve != overhead
+                            && error.downcast_ref::<PlanningCapacity>().is_some() =>
+                    {
+                        plan_beside(overhead)
+                    }
+                    plan => plan,
+                }
+            }
+            Partition::Bytes | Partition::ExactInspection | Partition::LegacyInspection => {
+                plan_beside(overhead)
+            }
+        }?;
         Ok(Self {
             plan,
             context,
@@ -3222,6 +3238,46 @@ mod tests {
         let mut exceeding = exact.clone();
         exceeding.context["purpose"]["note"] = json!("d".repeat(100));
         assert!(exceeding.verify_context().is_err());
+        assert_eq!(size_class_reserve(8193, 100), 4096);
+        assert_eq!(size_class_reserve(8192, 100), 100);
+    }
+
+    /// A size class that leaves no room for the smallest part plans beside the exact context, the
+    /// same plan an exactly reserved Work holds, so neither a new plan nor a stored one is refused
+    /// for room the context does not use.
+    #[test]
+    fn a_size_class_leaving_no_room_for_a_part_plans_beside_the_exact_context() {
+        let source = vec![SemanticResource {
+            address: format!("wiki/documents/{}.md", "a".repeat(13000)),
+            revision: "revision".into(),
+            authority: SemanticAuthority::Page,
+            text: "evidence".into(),
+        }];
+        let limits = WorkLimits {
+            max_input_bytes: 16384,
+            max_result_bytes: 1024,
+        };
+        let planned = |partition| {
+            Work::build_partitioned(&source, "subject", context("one"), limits, partition)
+        };
+        let current = planned(Partition::Inspection).unwrap();
+        let exact = planned(Partition::ExactInspection).unwrap();
+        assert!(current.plan.max_input_bytes > limits.max_input_bytes - 4096);
+        assert_eq!(current.plan.id, exact.plan.id);
+        let tighter = WorkLimits {
+            max_input_bytes: 13000,
+            ..limits
+        };
+        let error = Work::build_partitioned(
+            &source,
+            "subject",
+            context("one"),
+            tighter,
+            Partition::Inspection,
+        )
+        .unwrap_err();
+        let capacity = error.downcast_ref::<PlanningCapacity>().unwrap();
+        assert!(capacity.minimum_bytes > tighter.max_input_bytes);
     }
 
     #[test]

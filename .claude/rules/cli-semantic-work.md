@@ -196,12 +196,13 @@ paths:
   changes whether that page closes its own; inspections elsewhere keep their part
   identity and reuse their observations. Parts hold the input bound less the context's
   reserve, its size rounded up to a power of two (at least 4 KiB) while that stays under half
-  the bound, so a context that changes within its size class (a selected owner, a review
-  count, source observations) keeps every part identity; a Work verifies only that each
-  request fits its bound. Exact retained byte-only `semantic-ranges-v1`, byte-filled
-  `semantic-ranges-v2` and exactly reserved v3 plans keep their policy and reserve
-  (`work::planned` tries each); persist the selected manifest, never rebuild it with a
-  newer default.
+  the bound and leaves room for the smallest part, otherwise its exact size, so a context
+  that changes within its size class (a selected owner, a review count, source observations)
+  keeps every part identity; a Work verifies only that each request fits its bound. Exact
+  retained byte-only `semantic-ranges-v1`, byte-filled `semantic-ranges-v2` and exactly
+  reserved v3 plans keep their policy and reserve (`work::planned` tries each, and a
+  partition whose parts the input cannot fit holds no Work); persist the selected manifest,
+  never rebuild it with a newer default.
 - On `semantic-ranges-v1` Work, a saved inspection/reduction action stays held for
   automatic admission across native-contract changes only when its original canonical
   input revision still hashes the complete current request. Verify the whole request
