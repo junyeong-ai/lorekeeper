@@ -266,10 +266,11 @@ belong to exploration reviews, not a machine-persisted callout inferred by locat
   reaches the same holds as a full one. Other I/O on originals proves neither and stays an
   error. A held concept is not one without evidence: reconciliation leaves it as recorded
   (`held`) and does not guard the lost originals, resynthesis and exact audit selections
-  refuse it (`EvidenceHeld`), corpus plans and coverage leave it out of every count
-  while it keeps or first takes its pending position, synthesis inputs report it
-  unavailable, and the citation projection does not capture it (its identity covers the
-  holds). A review whose RSS evidence is bound to a lost original is `held`, not invalid: the
+  refuse it (`EvidenceHeld`), a batch slot naming it resolves `BatchSubject::Held` (its
+  verification lists it `held`) without failing its peers, corpus plans and coverage leave
+  it out of every count while it keeps or first takes its pending position, synthesis inputs
+  report it unavailable, and the citation projection does not capture it (its identity
+  covers the holds). A review whose RSS evidence is bound to a lost original is `held`, not invalid: the
   subjects it scopes are held the same way (`EvidenceHeld`), its evidence is not judged
   against its report, and coverage holds a subject without a receipt through the held
   reviews declaring it, as its plan's scoped reviews would.

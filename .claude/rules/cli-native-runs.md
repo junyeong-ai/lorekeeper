@@ -141,8 +141,10 @@ paths:
   So does a concept whose evidence is held (an RSS original a citing page binds is gone or
   altered, `lk_vault::EvidenceHold`): reconciliation and audit planning (`audit evidence
   holds`) name it, it keeps its recorded state and stays out of plans and coverage counts
-  (`held`), and only its own work waits for the original's restoration. A selected subject
-  held after it was planned is input drift. Holds are judged where a derivation or a queue
+  (`held`), and only its own work waits for the original's restoration. A subject held after
+  it was planned waits alone: its batch slot resolves `held` (`audit::BatchSubject`), so it is
+  deferred with its holds while the batch's other judgments record and verify, and an exact
+  plan that selected it defers it as input drift. Holds are judged where a derivation or a queue
   classification meets the damage; damage that appears after it, under a publication's own
   guard or a pending journal's replay, stays that guard's integrity fault.
   Failed reads, publication conflicts and checks that could not complete stay fatal.

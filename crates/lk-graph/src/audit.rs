@@ -509,15 +509,27 @@ fn resolve_batch_paths(
         .collect()
 }
 
+/// What one slot of a planned batch names now.
+#[derive(Clone)]
+pub enum BatchSubject {
+    /// The subject, derived from its current inputs.
+    Current(Box<AuditCandidate>),
+    /// A writer removed the subject from the vault.
+    Removed,
+    /// The subject's evidence, or that of a review scoped to it, rests on RSS originals that are
+    /// gone or altered: only this slot waits for their restoration.
+    Held(BTreeSet<EvidenceHold>),
+}
+
 /// Resolve each original slot for fresh planning, without recording read coverage: one
-/// derivation answers every slot, and a slot whose subject left the vault is none.
+/// derivation answers every slot, each with its own standing.
 pub fn resolve_batch_subjects(
     root: &Path,
     dirs: &VaultDirs,
     pages: &[ScannedPage],
     batch: &[AuditCandidate],
     workflow_id: &lk_core::execution::WorkflowId,
-) -> Result<Vec<Option<AuditCandidate>>, GraphError> {
+) -> Result<Vec<BatchSubject>, GraphError> {
     resolve_batch_subjects_controlled(
         root,
         dirs,
@@ -535,7 +547,7 @@ pub fn resolve_batch_subjects_controlled(
     batch: &[AuditCandidate],
     workflow_id: &lk_core::execution::WorkflowId,
     read: &lk_vault::ReadControl,
-) -> Result<Vec<Option<AuditCandidate>>, GraphError> {
+) -> Result<Vec<BatchSubject>, GraphError> {
     read.check().map_err(GraphError::from)?;
     let (_, receipts) = load_controlled(root, read)?;
     let kinds = subject_kinds(pages, dirs);
@@ -549,26 +561,28 @@ pub fn resolve_batch_subjects_controlled(
     )?;
     // An empty selection names the corpus, so slots that all left the vault derive nothing.
     if paths.iter().all(Option::is_none) {
-        return Ok(paths.iter().map(|_| None).collect());
+        return Ok(paths.iter().map(|_| BatchSubject::Removed).collect());
     }
     let scope = Scope::Selection(paths.iter().flatten().map(String::as_str).collect());
-    let candidates =
-        inputs_controlled(root, dirs, pages, &receipts, InputUse::Audit, &scope, read)?
-            .into_selected()?
-            .into_iter()
-            .map(|candidate| (candidate.path.clone(), candidate))
-            .collect::<BTreeMap<_, _>>();
+    let inputs = inputs_controlled(root, dirs, pages, &receipts, InputUse::Audit, &scope, read)?;
+    let candidates = inputs
+        .candidates
+        .into_iter()
+        .map(|candidate| (candidate.path.clone(), candidate))
+        .collect::<BTreeMap<_, _>>();
     paths
         .iter()
         .map(|path| {
-            path.as_ref()
-                .map(|path| {
-                    candidates
-                        .get(path)
-                        .cloned()
-                        .ok_or_else(|| error(format!("audit subject is no longer current: {path}")))
-                })
-                .transpose()
+            let Some(path) = path else {
+                return Ok(BatchSubject::Removed);
+            };
+            if let Some(holds) = inputs.held.get(path) {
+                return Ok(BatchSubject::Held(holds.clone()));
+            }
+            candidates
+                .get(path)
+                .map(|candidate| BatchSubject::Current(Box::new(candidate.clone())))
+                .ok_or_else(|| error(format!("audit subject is no longer current: {path}")))
         })
         .collect()
 }
@@ -617,15 +631,16 @@ pub fn verify_batch_with_readiness_controlled(
         read,
     )?;
     let scope = Scope::Selection(paths.iter().flatten().map(String::as_str).collect());
-    let candidates =
-        inputs_controlled(root, dirs, pages, &receipts, InputUse::Audit, &scope, read)?
-            .into_selected()?
-            .into_iter()
-            .map(|candidate| (candidate.path.clone(), candidate))
-            .collect::<BTreeMap<_, _>>();
+    let inputs = inputs_controlled(root, dirs, pages, &receipts, InputUse::Audit, &scope, read)?;
+    let candidates = inputs
+        .candidates
+        .into_iter()
+        .map(|candidate| (candidate.path.clone(), candidate))
+        .collect::<BTreeMap<_, _>>();
     let mut verified = Vec::new();
     let mut pending = BTreeSet::new();
     let mut removed = Vec::new();
+    let mut held = BTreeMap::new();
     let mut currentness = BTreeMap::new();
     for (original, path) in batch.iter().zip(&paths) {
         read.check().map_err(GraphError::from)?;
@@ -633,6 +648,10 @@ pub fn verify_batch_with_readiness_controlled(
             removed.push(original.path.clone());
             continue;
         };
+        if let Some(holds) = inputs.held.get(path) {
+            held.insert(original.path.clone(), holds.clone());
+            continue;
+        }
         let candidate = &candidates[path];
         let current = match currentness.get(&candidate.path) {
             Some(current) => *current,
@@ -661,6 +680,7 @@ pub fn verify_batch_with_readiness_controlled(
         completed: verified,
         pending: pending.into_iter().collect(),
         removed,
+        held,
     })
 }
 
@@ -1082,6 +1102,9 @@ pub struct AuditVerification {
     pub pending: Vec<String>,
     /// The requested paths of slots whose subject left the vault.
     pub removed: Vec<String>,
+    /// The requested paths of slots whose evidence is held, with what holds each: neither
+    /// complete nor changed, they wait for the originals' restoration.
+    pub held: BTreeMap<String, BTreeSet<EvidenceHold>>,
 }
 
 #[derive(Serialize)]
@@ -5494,7 +5517,9 @@ mod tests {
         .unwrap();
         assert_eq!(resolved.len(), 2);
         for candidate in resolved {
-            let candidate = candidate.unwrap();
+            let BatchSubject::Current(candidate) = candidate else {
+                panic!("a current subject resolves current");
+            };
             assert_eq!(candidate.path, a);
             assert_eq!(
                 candidate.input_revision,
@@ -6640,7 +6665,7 @@ mod tests {
                 );
             }
             let resolved = resolve_batch_subjects(root.path(), &dirs, &pages, &planned, &workflow);
-            assert!(matches!(resolved.as_deref(), Ok([None])));
+            assert!(matches!(resolved.as_deref(), Ok([BatchSubject::Removed])));
             let verified = verify_batch(root.path(), &dirs, &pages, &planned, &workflow);
             assert_eq!(verified.unwrap().removed, [path]);
             for failure in [

@@ -3,12 +3,11 @@ use crate::commands::drift::is_input_drift;
 use crate::commands::work::audit::{Judged, WholeSubject};
 
 impl Runner<'_> {
-    /// The current subject of each of `originals`, or none for one a writer removed from the
-    /// vault, all from one scan.
+    /// How the subject of each of `originals` stands now, all from one scan.
     fn resolve_audit_subjects(
         &mut self,
         originals: &[lk_graph::audit::AuditCandidate],
-    ) -> miette::Result<Vec<Option<lk_graph::audit::AuditCandidate>>> {
+    ) -> miette::Result<Vec<lk_graph::audit::BatchSubject>> {
         if originals.is_empty() {
             return Ok(Vec::new());
         }
@@ -32,7 +31,7 @@ impl Runner<'_> {
         )
         .map_err(typed_error)?;
         for (original, subject) in originals.iter().zip(&current) {
-            if let Some(subject) = subject {
+            if let lk_graph::audit::BatchSubject::Current(subject) = subject {
                 self.audit_replans.inherit(&original.path, &subject.path);
             }
         }
@@ -40,7 +39,8 @@ impl Runner<'_> {
     }
 
     /// The current subject of each of `originals` that still needs its assessment. One a writer
-    /// removed is deferred and one a writer assessed is recorded settled.
+    /// removed, or whose evidence is held, is deferred and one a writer assessed is recorded
+    /// settled.
     pub(super) fn resolve_due_subjects(
         &mut self,
         originals: &[lk_graph::audit::AuditCandidate],
@@ -49,14 +49,18 @@ impl Runner<'_> {
         Ok(originals
             .iter()
             .zip(resolved)
-            .map(|(original, candidate)| match candidate {
-                Some(candidate) if is_settled(&candidate) => {
+            .map(|(original, subject)| match subject {
+                lk_graph::audit::BatchSubject::Current(candidate) if is_settled(&candidate) => {
                     self.record_settled_audit_subject(candidate.path);
                     None
                 }
-                Some(candidate) => Some(candidate),
-                None => {
+                lk_graph::audit::BatchSubject::Current(candidate) => Some(*candidate),
+                lk_graph::audit::BatchSubject::Removed => {
                     self.defer_removed_audit_subject(&original.path, Some(original));
+                    None
+                }
+                lk_graph::audit::BatchSubject::Held(holds) => {
+                    self.defer_held_audit_subject(original, holds);
                     None
                 }
             })
@@ -133,7 +137,9 @@ impl Runner<'_> {
             .iter()
             .zip(current)
             .map(|(subject, candidate)| {
-                let Some(candidate) = candidate else {
+                // A subject removed or held since its request leaves the request; its peers'
+                // judgments still record.
+                let lk_graph::audit::BatchSubject::Current(candidate) = candidate else {
                     return Ok(Standing::Changed);
                 };
                 if is_settled(&candidate) {

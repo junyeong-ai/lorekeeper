@@ -1494,3 +1494,78 @@ wrote(None)
         );
     }
 }
+
+/// Binds `name`'s concept page to one RSS event through a daily page, whose generated link makes
+/// that event the concept's evidence.
+fn bind_rss_event(fixture: &Fixture, name: &str) {
+    let vault = fixture.root().join("vault");
+    let event: lk_core::event::Event = serde_json::from_value(serde_json::json!({
+        "id":"rss:2026-10-18:0000000000000001", "source_id":"rss", "source_type":"rss",
+        "timestamp":"2026-10-18T00:00:00Z", "date":"2026-10-18", "title":"Report",
+        "body":"Original report.", "url":"https://example.test/report", "author":null,
+        "labels":[], "category":null, "performance_category":null, "is_self":false,
+        "is_personal":false, "metadata":{}
+    }))
+    .unwrap();
+    let capture = lk_core::rss_original::RssOriginalCapture::from_events(&[&event]).unwrap();
+    let session = lk_vault::MutationSession::acquire(&vault).unwrap();
+    let reference = lk_vault::publish_rss_original(&session, &capture).unwrap();
+    drop(session);
+    let selected = &capture.manifest.events[0];
+    let binding = serde_json::json!([{
+        "schema": lk_core::rss_evidence::RSS_EVIDENCE_SCHEMA,
+        "concept": format!("wiki/concepts/{name}.md"), "manifest": reference,
+        "events": [{"event_id": selected.event_id, "revision": selected.revision}]
+    }]);
+    std::fs::create_dir_all(vault.join("daily")).unwrap();
+    std::fs::write(
+        vault.join("daily/2026-10-18-rss.md"),
+        format!(
+            "---\ntype: daily\ntitle: Report\nsource: rss\ncreated: 2026-10-18\nsource_record: {}\nconcept_evidence: {binding}\n---\n## Related Concepts\n- [{name}](../wiki/concepts/{name}.md)\n",
+            serde_json::json!({"rss_original": reference})
+        ),
+    )
+    .unwrap();
+}
+
+/// Corrupts every retained RSS event payload.
+const LOSE_ORIGINALS: &str = r#"
+for payload in (root/'vault/.lorekeeper/evidence/rss/events').glob('*.json'):
+    payload.write_text('corrupt')
+wrote(None)
+"#;
+
+/// One subject of a whole-input batch loses its RSS original while the batch's call runs: the
+/// reply still records its peers, and only that subject waits for the original.
+#[test]
+fn a_subject_whose_original_is_lost_during_its_batch_call_leaves_its_peers_recorded() {
+    let call = "if '--output-last-message' in sys.argv:";
+    let fixture = whole_audit_fixture(&interrupted(RECORD_AUDIT, call, "pass"), 3);
+    bind_rss_event(&fixture, "b");
+    write_audit_concept(&fixture, "c");
+    record_discovery(&fixture, "wiki/concepts/b.md");
+    let b = std::fs::read_to_string(fixture.root().join("vault/wiki/concepts/b.md")).unwrap();
+    assert!(b.contains("source_count: 1"), "{b}");
+    install(&fixture, "writer", LOSE_ORIGINALS);
+    let (_, report) = fixture.run("knowledge");
+    assert_wrote(&fixture, "lost");
+    assert_eq!(report["semantic_calls"], 1, "{report}");
+    assert_unhalted(&report, "lost");
+    for peer in ["a", "c"] {
+        assert!(
+            assessed(&fixture, peer).starts_with("Read the exact"),
+            "{peer}: {report}"
+        );
+    }
+    assert_eq!(assessed(&fixture, "b"), "", "{report}");
+    let deferred = report["audit_deferred"].as_array().unwrap();
+    assert!(
+        deferred
+            .iter()
+            .any(|item| item["path"] == "wiki/concepts/b.md"
+                && item["reasons"][0]
+                    .as_str()
+                    .is_some_and(|reason| reason.contains("is held"))),
+        "{report}"
+    );
+}

@@ -8091,6 +8091,20 @@ mod native {
         /// Defers `candidate` for the rest of the run because a page its inputs read changed
         /// after it was planned: later plans of the run keep it deferred with `reason`, and the
         /// report counts it with the other deferred subjects.
+        /// Defers `candidate`, whose evidence is held by `holds`, until the originals they name
+        /// are restored.
+        fn defer_held_audit_subject(
+            &mut self,
+            candidate: &lk_graph::audit::AuditCandidate,
+            holds: std::collections::BTreeSet<lk_vault::EvidenceHold>,
+        ) {
+            let held = lk_graph::GraphError::EvidenceHeld {
+                subject: candidate.path.clone().into(),
+                holds,
+            };
+            self.defer_audit_inputs(candidate, held.to_string());
+        }
+
         fn defer_audit_inputs(
             &mut self,
             candidate: &lk_graph::audit::AuditCandidate,
@@ -8988,10 +9002,16 @@ mod native {
                 self.supervisor.read_control(),
             )
             .map_err(typed_error)?;
-            // A subject a writer removed since its assessment leaves its peers verified.
+            // A subject a writer removed, or whose evidence became held, since its assessment
+            // leaves its peers verified.
             for path in &verified.removed {
                 let original = batch.iter().find(|subject| subject.path == *path);
                 self.defer_removed_audit_subject(path, original);
+            }
+            for (path, holds) in &verified.held {
+                if let Some(original) = batch.iter().find(|subject| subject.path == *path) {
+                    self.defer_held_audit_subject(original, holds.clone());
+                }
             }
             for completed in &verified.completed {
                 for path in [&completed.requested_path, &completed.assessed_path] {
