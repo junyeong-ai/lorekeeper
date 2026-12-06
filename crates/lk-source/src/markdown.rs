@@ -922,8 +922,9 @@ pub fn readable_article(
 pub fn adf_to_markdown(node: &Value) -> Result<String, crate::SourceError> {
     let mut events = Vec::new();
     render_adf(node, &mut events);
+    stand_as_paragraph(&mut events, 0);
     let output = lk_core::markdown::serialize(
-        &canonical_blocks(events, true),
+        &canonical_blocks(events),
         lk_core::markdown::OPTIONS,
         pulldown_cmark_to_cmark::Options {
             code_block_token_count: 3,
@@ -1052,11 +1053,20 @@ fn representable_inlines(events: Vec<pulldown_cmark::Event<'_>>) -> Vec<pulldown
                         *text = text[..kept].to_owned().into();
                     }
                 }
-                if matches!(event, Event::End(TagEnd::Paragraph))
-                    && matches!(output.last(), Some(Event::Start(Tag::Paragraph)))
-                {
-                    output.pop();
-                    continue;
+                if matches!(event, Event::End(TagEnd::Paragraph)) {
+                    match output.as_slice() {
+                        [.., Event::Start(Tag::Paragraph)] => {
+                            output.pop();
+                            continue;
+                        }
+                        // A task marker alone opens no paragraph: CommonMark reads it directly
+                        // in its item, where a list nested below it stays nested.
+                        [.., Event::Start(Tag::Paragraph), Event::TaskListMarker(_)] => {
+                            output.remove(output.len() - 2);
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
                 output.push(event);
             }
@@ -1178,16 +1188,39 @@ fn render_adf<'a>(node: &'a Value, events: &mut Vec<pulldown_cmark::Event<'a>>) 
     events.push(Event::End(end));
 }
 
+/// A node's children. Paragraphs, headings, captions and task and decision items hold inline
+/// content; every other node holds blocks, where a child rendering inline content (a card's
+/// link) is a paragraph of its own.
 fn render_adf_children<'a>(node: &'a Value, events: &mut Vec<pulldown_cmark::Event<'a>>) {
-    if let Some(content) = node.get("content").and_then(Value::as_array) {
-        for child in content {
-            render_adf(child, events);
+    let blocks = !matches!(
+        node["type"].as_str(),
+        Some("paragraph" | "heading" | "caption" | "taskItem" | "decisionItem")
+    );
+    for child in adf_children(node) {
+        let start = events.len();
+        render_adf(child, events);
+        if blocks {
+            stand_as_paragraph(events, start);
         }
     }
 }
 
-/// A list's items, a task item opening with its marker. A list nested directly in a list, as
-/// ADF nests a task list, belongs to the item before it, where CommonMark nests it.
+/// Wraps the inline run opening `events[start..]` in a paragraph, where it stands in place of a
+/// block.
+fn stand_as_paragraph(events: &mut Vec<pulldown_cmark::Event<'_>>, start: usize) {
+    use pulldown_cmark::{Event, Tag, TagEnd};
+    let end = events[start..]
+        .iter()
+        .position(|event| !is_inline(event))
+        .map_or(events.len(), |run| start + run);
+    if end > start {
+        events.insert(end, Event::End(TagEnd::Paragraph));
+        events.insert(start, Event::Start(Tag::Paragraph));
+    }
+}
+
+/// A list's items, a task item's text opening with its marker. A list nested directly in a
+/// list, as ADF nests a task list, belongs to the item before it, where CommonMark nests it.
 fn render_adf_items<'a>(list: &'a Value, events: &mut Vec<pulldown_cmark::Event<'a>>) {
     use pulldown_cmark::{Event, Tag, TagEnd};
     let mut open = false;
@@ -1203,6 +1236,7 @@ fn render_adf_items<'a>(list: &'a Value, events: &mut Vec<pulldown_cmark::Event<
             events.push(Event::Start(Tag::Item));
             open = true;
         }
+        let start = events.len();
         if child["type"] == "taskItem" {
             events.push(Event::TaskListMarker(
                 adf_attr(child, "state") == Some("DONE"),
@@ -1213,6 +1247,7 @@ fn render_adf_items<'a>(list: &'a Value, events: &mut Vec<pulldown_cmark::Event<
         } else {
             render_adf(child, events);
         }
+        stand_as_paragraph(events, start);
     }
     if open {
         events.push(Event::End(TagEnd::Item));
@@ -1226,55 +1261,13 @@ fn adf_children(node: &Value) -> impl Iterator<Item = &Value> {
         .flatten()
 }
 
-/// `events` in the block structure CommonMark reads back. Inline content standing where a
-/// block belongs (a task item's text with its marker, an unknown block node's text) stands in
-/// a paragraph; inlines become [`representable_inlines`], so a block rendering nothing is none;
-/// and a list is tight unless an item holds more than one block. A loose list keeps every
-/// item's paragraphs and a tight one none: two blocks of one item may need the blank line
-/// between them that makes a list loose, while a single block never does. `root_blocks` says
-/// whether `events` stand where blocks do, as a document's do and a table cell's do not.
-fn canonical_blocks(
-    events: Vec<pulldown_cmark::Event<'_>>,
-    root_blocks: bool,
-) -> Vec<pulldown_cmark::Event<'_>> {
-    tight_lists(representable_inlines(paragraphs(events, root_blocks)))
-}
-
-fn paragraphs(
-    events: Vec<pulldown_cmark::Event<'_>>,
-    root_blocks: bool,
-) -> Vec<pulldown_cmark::Event<'_>> {
-    use pulldown_cmark::{Event, Tag, TagEnd};
-    let mut output = Vec::with_capacity(events.len());
-    // Whether each open container holds blocks, innermost last.
-    let mut holds_blocks = vec![root_blocks];
-    let mut paragraph = false;
-    for event in events {
-        let inline = is_inline(&event);
-        if paragraph && !inline {
-            output.push(Event::End(TagEnd::Paragraph));
-            paragraph = false;
-        }
-        if inline && !paragraph && holds_blocks.last() == Some(&true) {
-            output.push(Event::Start(Tag::Paragraph));
-            paragraph = true;
-        }
-        match &event {
-            Event::Start(tag) => holds_blocks.push(matches!(
-                tag,
-                Tag::BlockQuote(_) | Tag::Item | Tag::FootnoteDefinition(_)
-            )),
-            Event::End(_) => {
-                holds_blocks.pop();
-            }
-            _ => {}
-        }
-        output.push(event);
-    }
-    if paragraph {
-        output.push(Event::End(TagEnd::Paragraph));
-    }
-    output
+/// `events` in the block structure CommonMark reads back: inlines become
+/// [`representable_inlines`], so a block rendering nothing is none, and a list is tight unless
+/// an item holds more than one block. A loose list keeps every item's paragraphs and a tight one
+/// none: two blocks of one item may need the blank line between them that makes a list loose,
+/// while a single block never does.
+fn canonical_blocks(events: Vec<pulldown_cmark::Event<'_>>) -> Vec<pulldown_cmark::Event<'_>> {
+    tight_lists(representable_inlines(events))
 }
 
 fn is_inline(event: &pulldown_cmark::Event<'_>) -> bool {
@@ -1420,10 +1413,7 @@ fn render_adf_table<'a>(node: &'a Value, events: &mut Vec<pulldown_cmark::Event<
                 }
                 _ => render_adf_children(cell, &mut content),
             }
-            pulldown_cmark::html::push_html(
-                &mut html,
-                canonical_blocks(content, false).into_iter(),
-            );
+            pulldown_cmark::html::push_html(&mut html, canonical_blocks(content).into_iter());
             html.push_str(&format!("</{tag}>"));
         }
         html.push_str("</tr>");
@@ -2293,9 +2283,9 @@ mod tests {
     }
 
     /// Inline content standing where a block belongs is a paragraph, as CommonMark reads it: a
-    /// card's link, a decision item's text, a task item's text after its marker, whose opening
-    /// spaces CommonMark reads as the marker's separator. A task list nested in a task list
-    /// belongs to the item before it.
+    /// card's link, each card its own, a caption, a decision item's text, a task item's text
+    /// after its marker, whose opening spaces CommonMark reads as the marker's separator. A task
+    /// marker alone opens none. A task list nested in a task list belongs to the item before it.
     #[test]
     fn adf_inline_content_where_a_block_belongs_is_a_paragraph() {
         let card = json!({"type": "blockCard", "attrs": {"url": "https://example.com/a"}});
@@ -2304,6 +2294,25 @@ mod tests {
             (
                 vec![paragraph_node(vec![text("a", &["strong"])]), card.clone()],
                 "**a**\n\nhttps://example.com/a",
+            ),
+            (
+                vec![
+                    card.clone(),
+                    json!({"type": "embedCard", "attrs": {"url": "https://example.com/b"}}),
+                ],
+                "https://example.com/a\n\nhttps://example.com/b",
+            ),
+            (
+                vec![json!({"type": "mediaSingle", "content": [
+                    {"type": "media", "attrs": {"type": "file", "id": "1", "collection": "jira"}},
+                    {"type": "caption", "content": [text("a ", &[]), text("b", &["strong"])]}]})],
+                "a **b**",
+            ),
+            (
+                vec![json!({"type": "taskList", "content": [
+                    task("DONE", vec![]),
+                    {"type": "taskList", "content": [task("TODO", vec![text("ok", &["strong"])])]}]})],
+                "- [x] \n  - [ ] **ok**",
             ),
             (
                 vec![json!({"type": "bulletList", "content": [

@@ -148,14 +148,14 @@ Use parser/token-state behavior, not regex replacement of arbitrary markup.
 - ADF and Slack generators emit only events CommonMark can reproduce: whitespace at
   emphasis edges moves outside the span, spaces/tabs ending a line drop, and a block that
   renders nothing (an empty paragraph, an attachment) is none; neither provider displays them.
-  ADF output takes the block structure CommonMark reads back (`canonical_blocks`): inline
-  content where a block belongs (a card's link, a task or decision item's text) is a
-  paragraph, dropping the spaces CommonMark reads after a task marker as its separator; a list
-  nested directly in a list belongs to the item before it; and a list is tight unless an item
-  holds more than one block, as only a loose list can separate two blocks of an item by the
-  blank line some pairs need. A loose list keeps every item's paragraphs, a tight one none. A
-  Slack list item is one line, so its list is tight. A serializer refusal fails that item as
-  partial reach.
+  ADF output takes the block structure CommonMark reads back. A node rendering inline content
+  where a block belongs (a card's link, each card its own) is a paragraph, as is a task or
+  decision item's text, which drops the spaces CommonMark reads after a task marker as its
+  separator; a marker alone opens none. A list nested directly in a list belongs to the item
+  before it, and a list is tight unless an item holds more than one block (`canonical_blocks`),
+  as only a loose list can separate two blocks of an item by the blank line some pairs need. A
+  loose list keeps every item's paragraphs, a tight one none. A Slack list item is one line, so
+  its list is tight. A serializer refusal fails that item as partial reach.
 - Do not claim fully lossless HTML normalization: the CDATA prepass has a documented
   raw-text interaction. Change that seam deliberately with a reproducing fixture,
   not an unrelated broad sanitizer rewrite.
