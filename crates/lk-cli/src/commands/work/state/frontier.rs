@@ -182,6 +182,8 @@ impl FrontierSeal {
 }
 
 impl Work {
+    /// Whether this Work's consumer can finalize a complete frontier in place of its root. Source
+    /// observations cannot: screening and evidence read their source through one root.
     fn supports_frontier(&self) -> miette::Result<bool> {
         let subject: super::super::resources::Subject =
             serde_json::from_value(self.context["subject"].clone()).map_err(fail)?;
@@ -190,10 +192,14 @@ impl Work {
         }
         let kind: lk_queue::TaskKind =
             serde_json::from_value(self.context["purpose"]["task_kind"].clone()).map_err(fail)?;
-        Ok(matches!(
-            kind,
-            lk_queue::TaskKind::ExtractConcepts | lk_queue::TaskKind::SynthesizeConcept
-        ) && self.context["purpose"]["extraction_scope"]["policy"] != "source-proposals-v1")
+        Ok(match kind {
+            lk_queue::TaskKind::ExtractConcepts | lk_queue::TaskKind::SynthesizeConcept => {
+                self.context["purpose"]["extraction_scope"]["policy"] != "source-proposals-v1"
+            }
+            lk_queue::TaskKind::Summarize
+            | lk_queue::TaskKind::IdentifyThemes
+            | lk_queue::TaskKind::RefineEvents => true,
+        })
     }
 
     /// The frontier finalizer transport of this Work: `proof` and the observation of each node

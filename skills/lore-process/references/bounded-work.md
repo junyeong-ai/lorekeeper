@@ -270,8 +270,9 @@ fits one inspection part saves no plan, so its whole route answers it again once
 fits. A larger `max_input_bytes`, or smaller scoped reviews, lets a later run answer it.
 
 For bounded summaries, event refinement and theme extraction, Rust sends the completed
-observations, the shared generation rules, any event roster and fresh scoped reviews to
-a host that returns only `{status: complete, body, reason: null}` or `{status:
+observations (the reduced root, or every inspection's current observation once they fit the
+input bound together, in place of the reductions), the shared generation rules, any event
+roster and fresh scoped reviews to a host that returns only `{status: complete, body, reason: null}` or `{status:
 needs-action, body: null, reason}`; Rust checks, seals and stages the body. Review
 changes before publication reject the draft, and an oversized final request defers that
 Work without clipping reviews. A `needs-action` receipt holds the exact unchanged

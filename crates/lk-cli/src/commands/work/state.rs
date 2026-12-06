@@ -5617,14 +5617,6 @@ mod tests {
                 .is_empty()
         );
         let mut unsupported = work.clone();
-        unsupported.context["purpose"]["task_kind"] = json!("summarize");
-        assert!(
-            unsupported
-                .capture_frontier(root.path(), &source)
-                .unwrap()
-                .into_completion()
-                .is_none()
-        );
         unsupported.context["purpose"]["task_kind"] = json!("extract-concepts");
         unsupported.context["purpose"]["extraction_scope"] =
             json!({"policy":"source-proposals-v1"});

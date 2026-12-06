@@ -309,9 +309,10 @@ calls=[json.loads(line) for line in (root/'bounded-calls.jsonl').read_text().spl
 observe(works()[0], next(call['node_id'] for call in calls if call.get('kind')=='inspect'))
 "#;
 
-/// Finishes the only Work, a section's.
+/// Finishes the only Work, a section's, reducing it to the root `work finish` seals.
 const FINISH_SECTION: &str = r#"
 work=works()[0]
+while cli('work','status',work)['ready']: observe(work, cli('work','status',work)['ready'][0])
 subject=cli('work','result',work)['context']['subject']
 result={key:subject[key] for key in ['task_id','cache_hash','target_revision']}
 wrote(cli('work','finish',work,'--file',saved({**result,'body':'Written by another writer.'})))
@@ -469,7 +470,8 @@ fn a_section_whose_work_moves_during_its_call_neither_replaces_it_nor_halts() {
 fn finishing_a_work_again_replaces_the_result_its_amended_evidence_refused() {
     let behavior = interrupted(WHOLE_SECTION, "work=request['work']", "pass");
     let behavior = format!("{behavior}\n{RECORD_BOUNDED_AUDIT}");
-    let fixture = queue_quantum_fixture(&behavior, 4, 1, None, 1, 3000);
+    // The run's calls end with the frontier call the writer interrupts, so the refusal stays.
+    let fixture = queue_quantum_fixture(&behavior, 3, 1, None, 1, 3000);
     install(&fixture, "writer", &format!("{FINISH_SECTION}{REOPEN}"));
     let (_, report) = fixture.run("process");
     assert_wrote(&fixture, "reopened");
@@ -479,12 +481,8 @@ fn finishing_a_work_again_replaces_the_result_its_amended_evidence_refused() {
         "{report}"
     );
     std::fs::remove_file(fixture.root().join("writer-claim")).unwrap();
-    let complete = "
-work=works()[0]
-while cli('work','status',work)['ready']: observe(work, cli('work','status',work)['ready'][0])
-";
     let again = FINISH_SECTION.replace("Written by", "Finished again by");
-    install(&fixture, "writer", &format!("{complete}{again}"));
+    install(&fixture, "writer", &again);
     let wrote = std::process::Command::new(fixture.root().join("writer"))
         .env("TEST_EXECUTION_ROOT", fixture.root())
         .status()

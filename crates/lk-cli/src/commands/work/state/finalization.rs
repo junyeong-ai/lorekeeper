@@ -122,6 +122,7 @@ impl Work {
         Ok(Some(action.reason.clone()))
     }
 
+    #[cfg(test)]
     pub fn plan_finalization_action(
         &self,
         root: &Path,

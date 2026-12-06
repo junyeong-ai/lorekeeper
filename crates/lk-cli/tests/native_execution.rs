@@ -2669,33 +2669,26 @@ fn native_queue_quantum_completes_one_bounded_summary_before_rotating_without_ex
             assert!(steps.iter().all(|step| step["role"] == "evidence"));
             assert!(!fixture.root().join("whole-section-calls.jsonl").exists());
         } else {
-            assert_eq!(calls.len(), 3, "two inspections and their reduction");
-            assert!(calls.iter().all(|call| call["work_id"] == first_id));
-            assert_eq!(calls[0]["kind"], "inspect");
-            assert_eq!(calls[1]["kind"], "inspect");
-            assert_eq!(calls[2]["kind"], "reduce");
-            assert_eq!(steps[3]["role"], "finalizer");
-            assert_eq!(steps[3]["work_id"], first_id);
+            assert_eq!(calls.len(), 3, "{report}");
+            assert!(
+                calls[..2]
+                    .iter()
+                    .all(|call| call["work_id"] == first_id && call["kind"] == "inspect"),
+                "two inspections complete the first summary's frontier: {report}"
+            );
+            assert_ne!(calls[2]["work_id"], first_id, "then the turn rotates");
+            assert_eq!(steps[2]["role"], "finalizer");
+            assert_eq!(steps[2]["work_id"], first_id);
             assert_eq!(report["queue_application"]["applied"], 1, "{report}");
             assert!(
                 std::fs::read_to_string(fixture.root().join("vault/wiki/documents/source-0.md"))
                     .unwrap()
                     .contains("summary_done:")
             );
-            let cursor: serde_json::Value = serde_json::from_slice(
-                &std::fs::read(
-                    fixture
-                        .root()
-                        .join("vault/.lorekeeper/execution-cursor.json"),
-                )
-                .unwrap(),
-            )
-            .unwrap();
-            assert_eq!(cursor["queue"], "wiki/documents/source-1.md");
             assert_eq!(std::fs::read(&second).unwrap(), second_before);
             let (output, resumed) = fixture.run("process");
             assert!(output.status.success(), "{resumed}");
-            assert_eq!(resumed["semantic_calls"], 4);
+            assert_eq!(resumed["semantic_calls"], 2);
             assert_eq!(resumed["queue_application"]["applied"], 1);
         }
     }
@@ -2705,7 +2698,7 @@ fn native_queue_quantum_completes_one_bounded_summary_before_rotating_without_ex
 fn process_campaign_resumes_retained_nodes_with_fresh_leases_and_explicit_limits() {
     let section = WHOLE_SECTION.to_owned();
     let behavior = format!("{section}\n{RECORD_BOUNDED_AUDIT}");
-    for (batches, expected_runs, settled) in [(6, 4, true), (2, 2, false)] {
+    for (batches, expected_runs, settled) in [(6, 3, true), (2, 2, false)] {
         let fixture = queue_quantum_fixture(&behavior, 1, 1, None, 1, 3000);
         let before = std::fs::read(&fixture.config).unwrap();
         let output = fixture
@@ -2750,12 +2743,12 @@ fn process_campaign_resumes_retained_nodes_with_fresh_leases_and_explicit_limits
                 .len(),
             expected_runs
         );
-        for run in runs.iter().take(3.min(expected_runs)) {
+        for run in runs.iter().take(2) {
             assert_eq!(run["budget_exhausted"], true, "{report}");
             assert_eq!(run["retained_progress"]["evidence_nodes"], 1, "{report}");
         }
         let calls = bounded_calls(&fixture);
-        assert_eq!(calls.len(), if settled { 3 } else { 2 });
+        assert_eq!(calls.len(), 2);
         assert!(
             calls
                 .iter()
@@ -2808,7 +2801,7 @@ fn process_campaign_continues_budget_progress_with_review_attention_but_stops_in
         let runs = report["runs"].as_array().unwrap();
         assert_eq!(
             runs.len(),
-            if invalid { 1 } else { 4 },
+            if invalid { 1 } else { 3 },
             "{report}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
@@ -2838,10 +2831,10 @@ fn process_campaign_continues_budget_progress_with_review_attention_but_stops_in
         if !invalid {
             assert!(
                 runs.iter()
-                    .take(3)
+                    .take(2)
                     .all(|run| run["budget_exhausted"] == true)
             );
-            assert_eq!(runs[3]["queue_application"]["applied"], 1, "{report}");
+            assert_eq!(runs[2]["queue_application"]["applied"], 1, "{report}");
         }
         let queue = screening_settlement(&fixture);
         assert_eq!(queue["data"]["current"], usize::from(invalid), "{queue}");

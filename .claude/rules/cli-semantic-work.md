@@ -261,11 +261,13 @@ paths:
   requests cannot request automatic refinement. Expansion input capacity retains the typed hold; unknown
   errors stay strict. A refined outcome is durable action progress, not a paid observation,
   and must preserve the same call/parallel budget, cancellation and fresh guard boundaries.
-- Native queue extraction/synthesis and native audits may finalize a disjoint current
-  frontier covering every planned inspection when all observations, evidence and rules fit
-  the existing input limit and no processing blocker remains. Its distinct frontier seal
-  never marks a missing root complete or rewrites paid nodes. Missing/stale/oversized/blocked
-  coverage retains normal reduction; source-only work and sections are excluded.
+- Native queue extraction, synthesis and section tasks and native audits may finalize a
+  disjoint current frontier covering every planned inspection when all observations, evidence
+  and rules fit the existing input limit and no processing blocker remains, so a consumer whose
+  input bound holds those observations never needs them reduced into one result-bounded root.
+  Its distinct frontier seal never marks a missing root complete or rewrites paid nodes.
+  Missing/stale/oversized/blocked coverage retains normal reduction. Source observation Work is
+  excluded: screening and extraction evidence read their source through its one root.
   Root/frontier model views share one complete resource guard table and exact cited
   indices. Preserve every guard value and observation; the canonical completion and
   its input revision stay in Rust, separate from the projected host request.

@@ -2903,81 +2903,74 @@ fn prepare_task_in_session(
         let seal = PathBuf::from(".lorekeeper/work")
             .join(&work.plan.id)
             .join("frontier-seal.json");
-        if state::read_optional(root, &seal)?.is_some() {
-            let reusable = verify_finished_prepared(root, &work, &prepared).and_then(|()| {
-                let path = Path::new(".lorekeeper/work")
-                    .join(&work.plan.id)
-                    .join("final.json");
-                let (_, result) = state::load_result(root, &path)?
-                    .ok_or_else(|| miette::miette!("work final result is missing"))?;
-                Ok(!is_stale_sealed_extraction(
-                    root,
-                    config,
-                    config_revision,
-                    &prepared,
-                    &result,
-                )?)
-            });
-            match reusable {
-                Ok(false) => {}
-                Ok(true) => {
-                    preparation.admissions.push(FinalizationAdmission::new(
-                        &work,
-                        task,
-                        FinalizationMode::Frontier,
-                        FinalizationAdmissionState::ReusableSeal,
-                    ));
-                    preparation.work = TaskWork::Finalization { id: work.plan.id };
-                    return Ok(preparation);
-                }
-                Err(error)
-                    if matches!(
-                        error.downcast_ref::<state::CompletionRefusal>(),
-                        Some(state::CompletionRefusal::ChangedObservations)
-                    ) => {}
-                Err(error) => return Err(error),
-            }
+        // Reused only as its finalization step judges it, scoped review context included, so
+        // a seal that step finalizes again is never planned for reuse.
+        if state::read_optional(root, &seal)?.is_some()
+            && is_finished_prepared(root, config, config_revision, &work, &prepared)?
+        {
+            preparation.admissions.push(FinalizationAdmission::new(
+                &work,
+                task,
+                FinalizationMode::Frontier,
+                FinalizationAdmissionState::ReusableSeal,
+            ));
+            preparation.work = TaskWork::Finalization { id: work.plan.id };
+            return Ok(preparation);
         }
-        match frontier_result(root, config, task, &work, &prepared)? {
-            FrontierFinalization::Unavailable(admission) => {
-                preparation.admissions.push(admission);
+        if super::execution::finalization::supports(task.kind) {
+            if admit_section_frontier(
+                root,
+                config,
+                config_revision,
+                task,
+                &work,
+                &prepared,
+                &mut preparation.admissions,
+            )? {
+                preparation.work = TaskWork::Finalization { id: work.plan.id };
+                return Ok(preparation);
             }
-            FrontierFinalization::Ready { result, admission } => {
-                let hold = native_finalization_hold(
-                    root,
-                    task,
-                    &work,
-                    &result.request,
-                    &result.completed,
-                )?;
-                let admission = match &hold {
-                    None => admission,
-                    Some(FinalizationHold::DiscoveryRecovery(_)) => {
-                        admission.with_outcome(FinalizationAdmissionState::DiscoveryRecovery)
+        } else {
+            match frontier_result(root, config, task, &work, &prepared)? {
+                FrontierFinalization::Unavailable(admission) => {
+                    preparation.admissions.push(admission);
+                }
+                FrontierFinalization::Ready { result, admission } => {
+                    let hold = native_finalization_hold(
+                        root,
+                        task,
+                        &work,
+                        &result.request,
+                        &result.completed,
+                    )?;
+                    let admission =
+                        match &hold {
+                            None => admission,
+                            Some(FinalizationHold::DiscoveryRecovery(_)) => admission
+                                .with_outcome(FinalizationAdmissionState::DiscoveryRecovery),
+                            Some(FinalizationHold::ProcessingAction(_)) => {
+                                admission.with_outcome(FinalizationAdmissionState::ProcessingAction)
+                            }
+                            Some(FinalizationHold::GenerationRejection(_)) => admission
+                                .with_outcome(FinalizationAdmissionState::GenerationRejected),
+                        };
+                    preparation.admissions.push(admission);
+                    match hold {
+                        None => {
+                            preparation.work = TaskWork::Finalization { id: work.plan.id };
+                            return Ok(preparation);
+                        }
+                        Some(FinalizationHold::DiscoveryRecovery(reason)) => {
+                            preparation.work = TaskWork::Admission { reason };
+                            return Ok(preparation);
+                        }
+                        // A hold on this frontier's exact request leaves the reductions it would
+                        // have replaced; the frontiers and root they reach are fresh requests.
+                        Some(
+                            FinalizationHold::ProcessingAction(_)
+                            | FinalizationHold::GenerationRejection(_),
+                        ) => {}
                     }
-                    Some(FinalizationHold::ProcessingAction(_)) => {
-                        admission.with_outcome(FinalizationAdmissionState::ProcessingAction)
-                    }
-                    Some(FinalizationHold::GenerationRejection(_)) => {
-                        admission.with_outcome(FinalizationAdmissionState::GenerationRejected)
-                    }
-                };
-                preparation.admissions.push(admission);
-                match hold {
-                    None => {
-                        preparation.work = TaskWork::Finalization { id: work.plan.id };
-                        return Ok(preparation);
-                    }
-                    Some(FinalizationHold::DiscoveryRecovery(reason)) => {
-                        preparation.work = TaskWork::Admission { reason };
-                        return Ok(preparation);
-                    }
-                    // A hold on this frontier's exact request leaves the reductions it would
-                    // have replaced; the frontiers and root they reach are fresh requests.
-                    Some(
-                        FinalizationHold::ProcessingAction(_)
-                        | FinalizationHold::GenerationRejection(_),
-                    ) => {}
                 }
             }
         }
@@ -3658,7 +3651,9 @@ fn is_frontier_admissible(
         )?
         .state,
         NativeFinalization::Finished
-            | NativeFinalization::Ready(FinalizationPreparation::Result(_))
+            | NativeFinalization::Ready(
+                FinalizationPreparation::Result(_) | FinalizationPreparation::Ready(_)
+            )
     ))
 }
 
@@ -3933,6 +3928,7 @@ fn record_prepared_inspections(
 pub(super) struct SectionFinalization {
     pub request: Value,
     completed: Value,
+    kind: state::CompletionKind,
     result: lk_queue::SectionResult,
     scope: Prepared,
 }
@@ -4096,6 +4092,7 @@ fn native_finalization_hold(
 fn prepare_frontier_finalization(
     root: &Path,
     config: &lk_core::config::Config,
+    config_revision: &str,
     work: &Work,
     prepared: &Prepared,
 ) -> miette::Result<Option<FinalizationPreparation>> {
@@ -4103,6 +4100,19 @@ fn prepare_frontier_finalization(
         return Ok(None);
     };
     let task = super::queue::current_task(root, task_id)?;
+    if super::execution::finalization::supports(task.kind) {
+        // As for a knowledge frontier, a hold on the frontier's request is reported, and a
+        // frontier that cannot be captured or exceeds the input bound is none.
+        return Ok(
+            match prepare_section_frontier(root, config, config_revision, &task, work, prepared)? {
+                SectionFrontier::Prepared(
+                    preparation @ (FinalizationPreparation::Ready(_)
+                    | FinalizationPreparation::NeedsAction(_)),
+                ) => Some(preparation),
+                SectionFrontier::Prepared(_) | SectionFrontier::Unavailable(_) => None,
+            },
+        );
+    }
     let FrontierFinalization::Ready { result, .. } =
         frontier_result(root, config, &task, work, prepared)?
     else {
@@ -4191,7 +4201,8 @@ fn prepare_native_finalization_from_capture(
         )? {
             RosterAdmission::Changed(_) => NativeFinalization::Replan,
             RosterAdmission::Bound(prepared) if frontier => {
-                match prepare_frontier_finalization(root, config, work, &prepared)? {
+                match prepare_frontier_finalization(root, config, config_revision, work, &prepared)?
+                {
                     Some(preparation) => NativeFinalization::Ready(preparation),
                     None => NativeFinalization::Replan,
                 }
@@ -4635,11 +4646,37 @@ fn prepare_finalization_from_capture(
             },
         )));
     }
-    let (scope, result, request) = section_finalization_request(
+    prepare_section_finalization(
         root,
         config,
         config_revision,
         &task,
+        work,
+        prepared,
+        completed,
+        state::CompletionKind::Root,
+    )
+}
+
+/// The section finalization of `completed`, the Work's completion of `kind`: its request, unless
+/// the request exceeds the input bound, a hold rests on it or the root holds a processing concern.
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn prepare_section_finalization(
+    root: &Path,
+    config: &lk_core::config::Config,
+    config_revision: &str,
+    task: &lk_queue::QueueTask,
+    work: &Work,
+    prepared: &Prepared,
+    completed: Value,
+    kind: state::CompletionKind,
+) -> miette::Result<FinalizationPreparation> {
+    let (scope, result, request) = section_finalization_request(
+        root,
+        config,
+        config_revision,
+        task,
         work,
         prepared,
         &completed,
@@ -4658,7 +4695,7 @@ fn prepare_finalization_from_capture(
     }
     if let Some(reason) = generation::rejection::held(
         root,
-        &task,
+        task,
         &work.plan.subject_revision,
         Some(generation::rejection::completion(&completed)?),
     )?
@@ -4678,10 +4715,98 @@ fn prepare_finalization_from_capture(
         SectionFinalization {
             request,
             completed,
+            kind,
             result,
             scope,
         },
     )))
+}
+
+/// Records the admission of a section Work's frontier finalization and whether it is admitted:
+/// a hold on its exact request, or a request over the input bound, leaves the reductions it would
+/// replace, as for a knowledge frontier.
+#[cfg(unix)]
+fn admit_section_frontier(
+    root: &Path,
+    config: &lk_core::config::Config,
+    config_revision: &str,
+    task: &lk_queue::QueueTask,
+    work: &Work,
+    prepared: &Prepared,
+    admissions: &mut Vec<native::FinalizationAdmission>,
+) -> miette::Result<bool> {
+    use native::{FinalizationAdmission, FinalizationAdmissionState, FinalizationMode};
+
+    let admission =
+        |outcome| FinalizationAdmission::new(work, task, FinalizationMode::Frontier, outcome);
+    let outcome =
+        match prepare_section_frontier(root, config, config_revision, task, work, prepared)? {
+            SectionFrontier::Unavailable(reason) => {
+                FinalizationAdmissionState::FrontierUnavailable { reason }
+            }
+            SectionFrontier::Prepared(FinalizationPreparation::Ready(section)) => {
+                let raw = serde_json::to_vec(&section.request).into_diagnostic()?;
+                admissions.push(
+                    admission(FinalizationAdmissionState::Available {
+                        request_bytes: Some(raw.len()),
+                    })
+                    .with_completion(&section.completed)?
+                    .with_request_revision(lk_core::rss_original::digest(&raw)),
+                );
+                return Ok(true);
+            }
+            SectionFrontier::Prepared(FinalizationPreparation::NeedsAction(_)) => {
+                FinalizationAdmissionState::NeedsAction
+            }
+            SectionFrontier::Prepared(FinalizationPreparation::Capacity {
+                request_bytes,
+                max_input_bytes,
+            }) => FinalizationAdmissionState::PreparedInputCapacity {
+                request_bytes,
+                max_input_bytes,
+            },
+            SectionFrontier::Prepared(FinalizationPreparation::Result(_)) => {
+                unreachable!("a section frontier prepares a section")
+            }
+        };
+    admissions.push(admission(outcome));
+    Ok(false)
+}
+
+/// A section Work's finalization of its complete current frontier, prepared as its root's would
+/// be, or why no frontier can be captured.
+#[cfg(unix)]
+enum SectionFrontier {
+    Prepared(FinalizationPreparation),
+    Unavailable(state::FrontierUnavailable),
+}
+
+#[cfg(unix)]
+fn prepare_section_frontier(
+    root: &Path,
+    config: &lk_core::config::Config,
+    config_revision: &str,
+    task: &lk_queue::QueueTask,
+    work: &Work,
+    prepared: &Prepared,
+) -> miette::Result<SectionFrontier> {
+    let snapshot = match work.capture_frontier(root, &prepared.resources)? {
+        state::FrontierCapture::Ready(snapshot) => snapshot,
+        state::FrontierCapture::Unavailable(reason) => {
+            return Ok(SectionFrontier::Unavailable(reason));
+        }
+    };
+    prepare_section_finalization(
+        root,
+        config,
+        config_revision,
+        task,
+        work,
+        prepared,
+        snapshot.result().clone(),
+        state::CompletionKind::Frontier,
+    )
+    .map(SectionFrontier::Prepared)
 }
 
 #[cfg(unix)]
@@ -4874,12 +4999,13 @@ pub(super) fn record_finalization_action(
             state::Standing::Answered => return Ok(SectionFinish::Answered),
             state::Standing::Changed => return Err(section_changed()),
         };
-    let mut plan = work.plan_finalization_action(
+    let mut plan = work.plan_finalization_action_for(
         root,
         &prepared.resources,
         &section.completed,
         &section.request,
         reason,
+        section.kind,
     )?;
     prepared.guard_pages(&mut plan);
     section.scope.guard_pages(&mut plan);
@@ -4909,12 +5035,13 @@ pub(super) fn finish_section(
         body,
         ..prepared_section.result
     };
-    let (_, mut mutation) = plan_finish_expected(
+    let (_, mut mutation) = plan_finish_completion(
         session,
         &work,
         &prepared,
         serde_json::to_value(result).into_diagnostic()?,
         Some(&prepared_section.completed),
+        prepared_section.kind,
     )?;
     prepared_section.scope.guard_pages(&mut mutation);
     session
@@ -4938,8 +5065,17 @@ fn load_section_standing(
         Some(_) => return Ok(state::Standing::Changed),
         None => {}
     }
-    match prepare_finalization_from_capture(root, config, config_revision, &work, &prepared) {
-        Ok(FinalizationPreparation::Ready(current))
+    let current = match section.kind {
+        state::CompletionKind::Root => {
+            prepare_finalization_from_capture(root, config, config_revision, &work, &prepared)
+                .map(Some)
+        }
+        state::CompletionKind::Frontier => {
+            prepare_frontier_finalization(root, config, config_revision, &work, &prepared)
+        }
+    };
+    match current {
+        Ok(Some(FinalizationPreparation::Ready(current)))
             if current.request == section.request && current.completed == section.completed =>
         {
             Ok(state::Standing::Open((work, prepared)))
@@ -5176,6 +5312,7 @@ fn verify_finished(
     verify_finished_prepared(&root, &work, &prepared)
 }
 
+#[cfg(test)]
 fn verify_finished_prepared(root: &Path, work: &Work, prepared: &Prepared) -> miette::Result<()> {
     let path = Path::new(".lorekeeper/work")
         .join(&work.plan.id)
@@ -8948,6 +9085,178 @@ mod tests {
         assert_eq!(reported["ready_workload"].as_object().unwrap().len(), 1);
         assert_eq!(reported["ready_workload"][ready]["kind"], "reduce");
         assert_eq!(reported["max_input_bytes"], work.max_input_bytes);
+    }
+
+    /// A section Work whose inspections are all observed finalizes their frontier in place of the
+    /// reductions it planned and seals that completion; a hold on the frontier's request leaves
+    /// the Work to reduce.
+    #[cfg(unix)]
+    #[test]
+    fn a_section_finalizes_its_complete_frontier_in_place_of_its_reductions() {
+        let observed = || {
+            let directory = tempfile::tempdir().unwrap();
+            let config_path = directory.path().join("config.yaml");
+            std::fs::write(&config_path, "vault:\n  root: vault\n  locale: en\nidentity: {name: Tester, email: tester@example.com}\nsources:\n  notes:\n    type: manual\n    params: {inbox_dir: inbox}\n    concept_policy: disabled\n").unwrap();
+            let (config, config_revision) =
+                lk_core::config::Config::load_with_revision(&config_path).unwrap();
+            std::fs::create_dir(directory.path().join("vault")).unwrap();
+            let root = directory.path().join("vault").canonicalize().unwrap();
+            let target = "wiki/documents/subject.md";
+            let text =
+                "A retained proposal whose deployment the source leaves unverified.\n".repeat(3000);
+            let task = lk_queue::QueueLlmClient::new(root.join(".lorekeeper/queue")).build_task(
+                "sum",
+                lk_queue::TaskKind::Summarize,
+                lk_queue::SummarizeRequest {
+                    text: text.clone(),
+                    max_sentences: 3,
+                    focus: None,
+                    locale: lk_core::i18n::Locale::En,
+                    source_type: Some(lk_core::config::SourceType::Manual),
+                    target: lk_queue::TaskTarget {
+                        vault_path: target.into(),
+                        kind: lk_queue::TargetKind::DocumentSummary,
+                        anchor: "## Summary".into(),
+                    },
+                },
+            );
+            write(
+                &root,
+                target,
+                &format!(
+                    "---\ntype: document\ntitle: subject\nllm_inputs:\n  summary: {}\n---\n# subject\n\n## Summary\n\n## Content\n{text}",
+                    serde_json::to_string(&task.cache_hash).unwrap()
+                ),
+            );
+            write(
+                &root,
+                ".lorekeeper/queue/fixture.jsonl",
+                &serde_json::to_string(&task).unwrap(),
+            );
+            let session = MutationSession::acquire(&root).unwrap();
+            let mut prepared = resources::task(&root, &config, &task.task_id).unwrap();
+            let work =
+                persist_prepared(&session, &config, &config_revision, &mut prepared).unwrap();
+            assert!(work.plan.parts.len() > 1);
+            let (_, requests) = work
+                .prepare_inspections(&root, &prepared.resources, work.plan.parts.len())
+                .unwrap();
+            for request in requests {
+                work.record(
+                    &session,
+                    WorkOutput {
+                        work_id: work.plan.id.clone(),
+                        node_id: request["node_id"].as_str().unwrap().into(),
+                        input_revision: request["input_revision"].as_str().unwrap().into(),
+                        summary: "The assigned part describes an unverified proposal.".into(),
+                        findings: vec![],
+                        source_questions: vec![],
+                        unresolved: vec![],
+                        resolutions: vec![],
+                    },
+                    &prepared.resources,
+                )
+                .unwrap();
+            }
+            assert!(!work.progress(&root, &prepared.resources).unwrap().complete);
+            (
+                directory,
+                root,
+                config,
+                config_revision,
+                session,
+                work,
+                prepared,
+            )
+        };
+        let frontier = |root: &Path, config, revision: &str, work: &Work, prepared| {
+            match prepare_native_finalization_from_capture(
+                root, config, revision, work, prepared, true,
+            )
+            .unwrap()
+            .state
+            {
+                NativeFinalization::Ready(FinalizationPreparation::Ready(section)) => section,
+                _ => panic!("a complete frontier prepares its section"),
+            }
+        };
+        let read = lk_vault::ReadControl::default();
+
+        let (_directory, root, config, revision, session, work, prepared) = observed();
+        assert!(is_frontier_admissible(&root, &config, &revision, &work, &prepared).unwrap());
+        let section = frontier(&root, &config, &revision, &work, &prepared);
+        assert!(section.kind == state::CompletionKind::Frontier);
+        assert_eq!(section.completed["kind"], "finalize-frontier");
+        assert!(matches!(
+            finish_section(
+                &session,
+                &config,
+                &revision,
+                &work.plan.id,
+                *section,
+                "The source describes a proposal and leaves its deployment unverified.".into(),
+                &read,
+            )
+            .unwrap(),
+            SectionFinish::Recorded
+        ));
+        let directory = root.join(".lorekeeper/work").join(&work.plan.id);
+        assert!(directory.join("frontier-seal.json").exists());
+        assert!(!directory.join("seal.json").exists());
+        assert!(is_finished_prepared(&root, &config, &revision, &work, &prepared).unwrap());
+        // A scoped review that grew past what a fresh finalization request can carry leaves the
+        // seal to its finalization step's judgment: planning defers the task instead of reusing
+        // a seal that step would only replan.
+        let Subject::Queue { task_id, .. } = &prepared.subject else {
+            unreachable!("a section Work answers a queue task")
+        };
+        let target = "wiki/documents/subject.md";
+        let evidence = lk_core::concept::source_revision(
+            &lk_vault::parse_page(&std::fs::read_to_string(root.join(target)).unwrap()).unwrap(),
+        );
+        let review = json!({"status":"open","subjects":[target],"evidence":[{"path":target,"revision":evidence}]});
+        write(
+            &root,
+            "wiki/explorations/review.md",
+            &format!(
+                "---\ntype: exploration\ntitle: Review\nreview: {review}\n---\n# Review\n{}\n",
+                "A scoped issue the summary must weigh. ".repeat(8000)
+            ),
+        );
+        assert!(!is_finished_prepared(&root, &config, &revision, &work, &prepared).unwrap());
+        let planned = prepare_task(&session, &config, &revision, task_id).unwrap();
+        let states = planned
+            .admissions
+            .iter()
+            .map(|admission| serde_json::to_value(admission).unwrap()["state"].clone())
+            .collect::<Vec<_>>();
+        assert!(
+            matches!(planned.work, TaskWork::Admission { .. }),
+            "{states:?}"
+        );
+        assert_eq!(states, [json!("prepared-input-capacity")]);
+
+        let (_directory, root, config, revision, session, work, prepared) = observed();
+        let section = frontier(&root, &config, &revision, &work, &prepared);
+        assert!(matches!(
+            record_finalization_action(
+                &session,
+                &config,
+                &revision,
+                &work.plan.id,
+                *section,
+                "A required scoped review is missing.".into(),
+                &read,
+            )
+            .unwrap(),
+            SectionFinish::Recorded
+        ));
+        assert!(!is_frontier_admissible(&root, &config, &revision, &work, &prepared).unwrap());
+        let (_, requests) = work
+            .prepare_inspections(&root, &prepared.resources, 1)
+            .unwrap();
+        assert!(requests.iter().all(|request| request["kind"] == "reduce"));
+        assert!(!requests.is_empty());
     }
 
     #[cfg(unix)]
