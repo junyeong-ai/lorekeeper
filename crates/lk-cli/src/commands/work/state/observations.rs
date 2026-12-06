@@ -155,6 +155,9 @@ impl Work {
                 continue;
             }
             let prior = Work::load(root, &origin.work_id)?;
+            if !self.shares_output_contract(&prior)? {
+                continue;
+            }
             let mut mutation =
                 self.plan_reuse(session, &prior, &origin.node_id, &node, resources)?;
             guard(&mut mutation);
@@ -312,6 +315,17 @@ mod tests {
         purpose["purpose"]["kind"] = "extraction".into();
         let other = Work::create(&session, &changed, "other", purpose, limits()).unwrap();
         assert_eq!(other.reuse_recorded(&session, &changed, |_| {}).unwrap(), 0);
+
+        let allowance = WorkLimits {
+            max_result_bytes: limits().max_result_bytes - 1,
+            ..limits()
+        };
+        let smaller = Work::create(&session, &changed, "low", context("low"), allowance).unwrap();
+        assert_eq!(smaller.plan.parts, new.plan.parts);
+        assert_eq!(
+            smaller.reuse_recorded(&session, &changed, |_| {}).unwrap(),
+            0
+        );
     }
 
     #[test]

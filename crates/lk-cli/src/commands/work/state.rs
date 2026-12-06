@@ -1255,6 +1255,13 @@ impl Work {
         Ok(Value::Object(context))
     }
 
+    /// Whether `prior`'s inspections answer this Work's: the same semantic purpose under the same
+    /// result allowance, which every request states and the content revision does not.
+    fn shares_output_contract(&self, prior: &Work) -> miette::Result<bool> {
+        Ok(self.plan.max_result_bytes == prior.plan.max_result_bytes
+            && self.semantic_purpose()? == prior.semantic_purpose()?)
+    }
+
     /// Address of one inspection's exact evidence under this Work's semantic purpose and
     /// partition policy; equal addresses are the condition for attributed reuse.
     fn content_revision(&self, part_id: &str) -> miette::Result<String> {
@@ -2482,7 +2489,7 @@ impl Work {
         resources: &[SemanticResource],
     ) -> miette::Result<MutationPlan> {
         prior.verify_context()?;
-        if self.semantic_purpose()? != prior.semantic_purpose()? {
+        if !self.shares_output_contract(prior)? {
             return Err(fail(
                 "prior observation has a different semantic purpose or output contract",
             ));

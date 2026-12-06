@@ -160,7 +160,8 @@ paths:
   audit currency has its own contract.
 - A newly persisted Work reuses, through the attributed reuse path and its page guards,
   the observation of each unrefined inspection whose content revision (partition policy,
-  semantic purpose and exact assigned evidence) another stored Work recorded fresh.
+  semantic purpose and exact assigned evidence) another stored Work recorded fresh under the
+  same result allowance, which every request states and the address omits.
   The semantic purpose is the Work context without its subject and without the inventory
   of its other resources (selected owners, scoped review set, audit screening state): an
   inspection reads only its assigned ranges, so a changed roster around identical evidence
