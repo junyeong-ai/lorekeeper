@@ -2115,7 +2115,7 @@ fn native_audit_retains_over_cap_inherited_questions() {
     // whose text may change, so the bound leaves it room.
     let config = std::fs::read_to_string(&fixture.config)
         .unwrap()
-        .replace("max_input_bytes: 8192", "max_input_bytes: 9984")
+        .replace("max_input_bytes: 8192", "max_input_bytes: 10496")
         .replace("max_result_bytes: 1024", "max_result_bytes: 2048");
     std::fs::write(&fixture.config, config).unwrap();
     let (output, result) = fixture.run("knowledge");

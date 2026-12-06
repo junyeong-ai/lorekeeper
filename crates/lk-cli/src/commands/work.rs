@@ -335,6 +335,11 @@ fn planned(
     if current.is_planned(root)? {
         return Ok(Planned::Stored(current));
     }
+    // Work planned before context size classes continues beside its exactly reserved context.
+    let exact = expected(state::Partition::ExactInspection)?;
+    if exact.is_planned(root)? {
+        return Ok(Planned::Stored(exact));
+    }
     // Work planned before page alignment continues under its byte-filled parts.
     let byte_filled = expected(state::Partition::LegacyInspection)?;
     if byte_filled.is_planned(root)? {
@@ -342,7 +347,7 @@ fn planned(
     }
     // A Work directory of this reading that holds artifacts without its manifest lost it:
     // damaged retained Work, which a new plan (or the whole-input route) must not replace.
-    for work in [&byte_only, &current, &byte_filled] {
+    for work in [&byte_only, &current, &exact, &byte_filled] {
         refuse_lost_manifest(root, &work.plan.id)?;
     }
     Ok(Planned::New(current))

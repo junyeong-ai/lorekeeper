@@ -893,6 +893,22 @@ fn context_overhead(
     Ok(encoded(&envelope)?.len() - 4)
 }
 
+/// The smallest context reserve, which every ordinary context fits.
+const CONTEXT_RESERVE_FLOOR: usize = 4096;
+
+/// The bytes reserved for a context of `overhead` bytes within `max_input_bytes`: its size
+/// rounded up to a power of two, so a context that changes within its size class leaves the part
+/// layout, and with it every inspection a successor Work reuses, as it was. A class that would
+/// take half the bound or more costs more parts than the layout saves, so such a context
+/// reserves its exact size.
+fn size_class_reserve(max_input_bytes: usize, overhead: usize) -> usize {
+    overhead
+        .max(CONTEXT_RESERVE_FLOOR)
+        .checked_next_power_of_two()
+        .filter(|reserve| *reserve < max_input_bytes / 2)
+        .unwrap_or(overhead)
+}
+
 pub(crate) fn inherited_questions<'a>(
     children: &[&'a WorkOutput],
 ) -> miette::Result<BTreeMap<&'a str, (QuestionKind, &'a WorkQuestion)>> {
@@ -972,8 +988,12 @@ fn validate_output_questions(output: &WorkOutput, children: &[&WorkOutput]) -> m
 pub enum Partition {
     /// Byte-bounded parts (`lk_core::semantic::SEMANTIC_POLICY`).
     Bytes,
-    /// Page-aligned inspection parts (`lk_core::semantic::INSPECTION_POLICY`).
+    /// Page-aligned inspection parts (`lk_core::semantic::INSPECTION_POLICY`) beside a context
+    /// reserved by its size class.
     Inspection,
+    /// Page-aligned inspection parts beside a context reserved at its exact size, which a Work
+    /// planned before context size classes keeps.
+    ExactInspection,
     /// Byte-filled inspection parts (`lk_core::semantic::LEGACY_INSPECTION_POLICY`), which a
     /// Work planned before page alignment keeps.
     LegacyInspection,
@@ -983,10 +1003,21 @@ impl Partition {
     fn max_part_characters(self) -> Option<std::num::NonZeroUsize> {
         match self {
             Self::Bytes => None,
-            Self::Inspection | Self::LegacyInspection => {
+            Self::Inspection | Self::ExactInspection | Self::LegacyInspection => {
                 Some(lk_core::semantic::INSPECTION_CHARACTERS)
             }
         }
+    }
+
+    /// The bytes this partition's parts may hold beside a context of `overhead` bytes.
+    fn part_input_bytes(self, max_input_bytes: usize, overhead: usize) -> Option<usize> {
+        let reserve = match self {
+            Self::Inspection => size_class_reserve(max_input_bytes, overhead),
+            Self::Bytes | Self::ExactInspection | Self::LegacyInspection => overhead,
+        };
+        max_input_bytes
+            .checked_sub(reserve)
+            .filter(|bytes| *bytes > 0)
     }
 }
 
@@ -1015,10 +1046,8 @@ impl Work {
         partition: Partition,
     ) -> miette::Result<Self> {
         let overhead = context_overhead(&context, partition.max_part_characters())?;
-        let inner_limit = limits
-            .max_input_bytes
-            .checked_sub(overhead)
-            .filter(|limit| *limit > 0)
+        let inner_limit = partition
+            .part_input_bytes(limits.max_input_bytes, overhead)
             .ok_or_else(|| planning_capacity(overhead, 1, limits.max_input_bytes))?;
         let characters = lk_core::semantic::INSPECTION_CHARACTERS;
         let plan = match partition {
@@ -1028,7 +1057,7 @@ impl Work {
                 inner_limit,
                 limits.max_result_bytes,
             ),
-            Partition::Inspection => SemanticPlan::build_inspection(
+            Partition::Inspection | Partition::ExactInspection => SemanticPlan::build_inspection(
                 subject_revision,
                 resources,
                 inner_limit,
@@ -1173,11 +1202,16 @@ impl Work {
         crate::commands::work::receipt::decode(raw).map_err(fail)
     }
 
+    /// Every request of this Work, its context beside a part within the part bound, fits its
+    /// input bound.
     fn verify_context(&self) -> miette::Result<()> {
-        if self.max_input_bytes.checked_sub(context_overhead(
-            &self.context,
-            self.plan.max_part_characters,
-        )?) != Some(self.plan.max_input_bytes)
+        let overhead = context_overhead(&self.context, self.plan.max_part_characters)?;
+        if self.plan.max_input_bytes == 0
+            || self
+                .plan
+                .max_input_bytes
+                .checked_add(overhead)
+                .is_none_or(|bytes| bytes > self.max_input_bytes)
         {
             return Err(fail("work context wrapper or input bound changed"));
         }
@@ -3149,6 +3183,45 @@ mod tests {
                 text: "evidence ".repeat(repetitions),
             })
             .collect()
+    }
+
+    /// A context that changes within its size class keeps the part layout a successor Work
+    /// reuses inspections through; one that leaves it plans again. A Work planned beside an
+    /// exactly reserved context still verifies, since verification checks that every request
+    /// fits, whatever reserve planned it.
+    #[test]
+    fn a_context_changing_within_its_size_class_keeps_the_part_layout() {
+        let source = evidence_pages(40, 120);
+        let limits = WorkLimits {
+            max_input_bytes: 65536,
+            max_result_bytes: 1024,
+        };
+        let planned = |note: &str, partition| {
+            let mut context = context("one");
+            context["purpose"]["note"] = json!(note);
+            Work::build_partitioned(&source, "subject", context, limits, partition).unwrap()
+        };
+        let parts = |work: &Work| {
+            work.plan
+                .parts
+                .iter()
+                .map(|part| part.id.clone())
+                .collect::<Vec<_>>()
+        };
+        let small = planned("a", Partition::Inspection);
+        let grown = planned(&"b".repeat(200), Partition::Inspection);
+        assert_eq!(small.plan.max_input_bytes, grown.plan.max_input_bytes);
+        assert_eq!(parts(&small), parts(&grown));
+        let crossed = planned(&"c".repeat(5000), Partition::Inspection);
+        assert!(crossed.plan.max_input_bytes < small.plan.max_input_bytes);
+        let exact = planned("a", Partition::ExactInspection);
+        assert!(exact.plan.max_input_bytes > small.plan.max_input_bytes);
+        for work in [&small, &grown, &crossed, &exact] {
+            work.verify_context().unwrap();
+        }
+        let mut exceeding = exact.clone();
+        exceeding.context["purpose"]["note"] = json!("d".repeat(100));
+        assert!(exceeding.verify_context().is_err());
     }
 
     #[test]
