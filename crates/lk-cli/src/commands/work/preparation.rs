@@ -11,6 +11,10 @@ use lk_core::execution::ExecutionStage;
 
 #[cfg(unix)]
 use super::host::{HeldRequest, HoldIdentity, HoldScope, HostAnswers, PendingHold};
+#[cfg(unix)]
+use crate::commands::execution::preparation::{
+    DiscoveryKind, discovery_contract, discovery_schema,
+};
 
 const QUEUE_DIRECTORY: &str = ".lorekeeper/queue/preparation-attempts";
 const AUDIT_DIRECTORY: &str = ".lorekeeper/audit-preparation-attempts";
@@ -297,11 +301,11 @@ pub(in crate::commands) struct Binding {
 
 #[cfg(unix)]
 impl Binding {
+    /// A task's extraction discovery under the discovery contract of `max_response_bytes`.
     pub fn extraction_discovery(
         task: &lk_queue::QueueTask,
         subject_revision: &str,
-        request: &serde_json::Value,
-        schema: &serde_json::Value,
+        max_response_bytes: usize,
     ) -> miette::Result<Self> {
         Self::build(
             Key::ExtractionDiscovery {
@@ -311,24 +315,25 @@ impl Binding {
             task.target.vault_path.clone(),
             subject_revision.into(),
             &serde_json::json!({"task":task,"subject_revision":subject_revision}),
-            request,
-            schema,
+            &discovery_contract(DiscoveryKind::Extraction, max_response_bytes),
+            &discovery_schema(),
         )
     }
 
+    /// An audit subject's discovery under the discovery contract of `max_response_bytes`,
+    /// whichever subjects share its batch.
     pub fn audit_discovery(
         path: &str,
         subject_revision: &str,
-        request: &serde_json::Value,
-        schema: &serde_json::Value,
+        max_response_bytes: usize,
     ) -> miette::Result<Self> {
         Self::build(
             Key::AuditDiscovery { path: path.into() },
             path.into(),
             subject_revision.into(),
             &serde_json::json!({"path":path,"subject_revision":subject_revision}),
-            request,
-            schema,
+            &discovery_contract(DiscoveryKind::Audit, max_response_bytes),
+            &discovery_schema(),
         )
     }
 
@@ -379,6 +384,8 @@ impl Binding {
         })
     }
 
+    /// `request` and `schema` are the contract a needs-action answers: a request that carries
+    /// only this input, or what a batched request asks apart from its peers.
     pub fn build(
         key: Key,
         subject: String,
@@ -402,12 +409,16 @@ impl Binding {
         })
     }
 
-    /// The retained attempt for this exact input, if one was recorded.
+    /// The retained attempt for this exact input, if one was recorded. A failed invocation
+    /// holds the input whatever the request's contract; a needs-action judged the request it
+    /// answered, so it holds only under that contract, as a screening's semantic hold does.
     fn retained(&self, root: &Path) -> miette::Result<Option<(String, Receipt)>> {
         Ok(read(root, &self.key.path())?.filter(|(_, receipt)| {
             receipt.subject == self.subject
                 && receipt.subject_revision == self.subject_revision
                 && receipt.input_revision == self.input_revision
+                && (receipt.contract_revision == self.contract_revision
+                    || matches!(receipt.disposition, Disposition::InvocationFailed { .. }))
         }))
     }
 
@@ -772,6 +783,46 @@ mod tests {
         }
     }
 
+    /// A needs-action answered the request it was asked, so a changed instruction contract
+    /// asks again, while an unchanged one stays held without a call.
+    #[test]
+    fn a_needs_action_holds_only_under_the_contract_it_answered() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::create_dir_all(root.join("wiki/documents")).unwrap();
+        let subject = "wiki/documents/source.md";
+        std::fs::write(root.join(subject), "Source").unwrap();
+        let key = Key::ExtractionDiscovery {
+            task_id: "task".into(),
+            cache_hash: "a".repeat(32),
+        };
+        let bind = |instructions: &str| {
+            Binding::build(
+                key.clone(),
+                subject.into(),
+                lk_core::concept::file_revision("Source"),
+                &json!({"scope":"same"}),
+                &json!({"instructions":instructions}),
+                &json!({}),
+            )
+            .unwrap()
+        };
+        let session = MutationSession::acquire(root).unwrap();
+        let action = || Disposition::NeedsAction {
+            reason: "The subject page could not be read.".into(),
+        };
+        session
+            .apply(bind("old").plan_record(root, action()).unwrap())
+            .unwrap();
+        assert!(bind("old").held(root).unwrap().is_some());
+        assert!(bind("new").held(root).unwrap().is_none());
+        session
+            .apply(bind("new").plan_record(root, action()).unwrap())
+            .unwrap();
+        assert!(bind("new").held(root).unwrap().is_some());
+        assert!(bind("old").held(root).unwrap().is_none());
+    }
+
     #[test]
     fn malformed_preparation_state_never_becomes_an_empty_allowance() {
         let directory = tempfile::tempdir().unwrap();
@@ -783,8 +834,7 @@ mod tests {
         let binding = Binding::audit_discovery(
             "source.md",
             &lk_core::concept::file_revision("Source"),
-            &json!({}),
-            &json!({}),
+            4096,
         )
         .unwrap();
         let session = MutationSession::acquire(root).unwrap();

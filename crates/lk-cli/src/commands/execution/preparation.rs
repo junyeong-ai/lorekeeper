@@ -68,6 +68,16 @@ pub(in crate::commands) fn discovery_request(
     )})
 }
 
+/// What a discovery request asks of each subject it carries, apart from that subject: the
+/// instruction under its response allowance. A subject's needs-action answered this, whichever
+/// subjects shared its batch.
+pub(in crate::commands) fn discovery_contract(
+    kind: DiscoveryKind,
+    max_response_bytes: usize,
+) -> Value {
+    discovery_request(&[], kind, max_response_bytes)
+}
+
 pub(in crate::commands) fn discovery_batch(
     subjects: &[Value],
     kind: DiscoveryKind,

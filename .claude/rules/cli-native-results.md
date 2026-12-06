@@ -45,11 +45,15 @@ paths:
   assessment's unanswered end after completed process-group cleanup, and a
   reply attributed to its subject that breaks the assessment contract as an invalid
   response, which no later answer releases (cli-native-holds.md). Their
-  latest per-parent attempts stay separate from semantic actions and paid decisions;
-  unchanged input holds survive instruction-contract changes. Only semantic needs-action
-  earns action progress; repeated invocation failures end the run as cli-native-holds.md
-  states. Queue pruning retains pending task/cache attempts; maintenance removes audit
-  attempts only for absent subjects under workflow coordination.
+  latest per-parent attempts stay separate from semantic actions and paid decisions. A
+  failed invocation holds its unchanged input across instruction-contract changes; a
+  needs-action answered the request it was asked, so it holds only under that contract, as
+  a screening's semantic hold does, and a changed contract asks again. A discovery's contract
+  is its instruction under its response allowance and its reply schema, never the subjects
+  sharing its batch (`execution::preparation::discovery_contract`). Only semantic
+  needs-action earns action progress; repeated invocation failures end the run as
+  cli-native-holds.md states. Queue pruning retains pending task/cache attempts;
+  maintenance removes audit attempts only for absent subjects under workflow coordination.
   `work retry-preparation` requires its stage, task/path selector and exact reported input
   revision. It removes only that retained attempt under current task/subject guards;
   dry runs write/recover nothing. Clearing metadata never invokes a host, grants

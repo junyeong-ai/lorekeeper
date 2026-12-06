@@ -230,11 +230,6 @@ impl Runner<'_> {
         task: &lk_queue::QueueTask,
         subject: &DiscoverySubject,
     ) -> (usize, serde_json::Value) {
-        let budget = self
-            .config
-            .execution
-            .effective_work()
-            .expect("validated work policy");
         let mut input = subject.input(0);
         for key in ["focus", "source_type", "concept_policy"] {
             if let Some(value) = task.input.get(key) {
@@ -244,9 +239,22 @@ impl Runner<'_> {
         execution::preparation::discovery_batch(
             &[input],
             execution::preparation::DiscoveryKind::Extraction,
-            budget.max_input_bytes,
-            budget.max_result_bytes,
+            self.config
+                .execution
+                .effective_work()
+                .expect("validated work policy")
+                .max_input_bytes,
+            self.discovery_allowance(),
         )
+    }
+
+    /// The response allowance every discovery request is asked under.
+    fn discovery_allowance(&self) -> usize {
+        self.config
+            .execution
+            .effective_work()
+            .expect("validated work policy")
+            .max_result_bytes
     }
 
     pub(super) fn extraction_discovery_hold(
@@ -261,13 +269,8 @@ impl Runner<'_> {
         if self.extraction_discovery_request(task, &subject).0 == 0 {
             return Ok(Some("complete extraction discovery request or its minimum response exceeds the configured byte allowance".into()));
         }
-        Binding::extraction_discovery(
-            task,
-            &subject.revision,
-            &serde_json::json!({}),
-            &serde_json::json!({}),
-        )?
-        .held(&self.root)
+        Binding::extraction_discovery(task, &subject.revision, self.discovery_allowance())?
+            .held(&self.root)
     }
 
     /// Holds `subject`'s discovery request for the reason its reply or host gave, unless another
@@ -382,11 +385,14 @@ impl Runner<'_> {
             );
         }
         let schema = execution::preparation::discovery_schema();
-        let binding =
-            match Binding::extraction_discovery(task, &subject.revision, &request, &schema) {
-                Ok(binding) => binding,
-                Err(error) => return self.failure("extraction discovery binding", error),
-            };
+        let binding = match Binding::extraction_discovery(
+            task,
+            &subject.revision,
+            self.discovery_allowance(),
+        ) {
+            Ok(binding) => binding,
+            Err(error) => return self.failure("extraction discovery binding", error),
+        };
         match binding.held(&self.root) {
             Ok(Some(reason)) => {
                 self.deferred("extraction discovery held", reason);
@@ -523,20 +529,10 @@ impl Runner<'_> {
             }
         }
         let schema = execution::preparation::discovery_schema();
-        let limit = self
-            .config
-            .execution
-            .effective_work()
-            .expect("validated work policy")
-            .max_result_bytes;
+        let limit = self.discovery_allowance();
         let mut available = Vec::new();
         for subject in subjects {
-            let binding = match Binding::audit_discovery(
-                &subject.path,
-                &subject.revision,
-                &serde_json::json!({}),
-                &schema,
-            ) {
+            let binding = match Binding::audit_discovery(&subject.path, &subject.revision, limit) {
                 Ok(binding) => binding,
                 Err(error) => return self.failure("audit discovery binding", error),
             };
@@ -581,9 +577,7 @@ impl Runner<'_> {
         subjects.truncate(count);
         let bindings = subjects
             .iter()
-            .map(|subject| {
-                Binding::audit_discovery(&subject.path, &subject.revision, &request, &schema)
-            })
+            .map(|subject| Binding::audit_discovery(&subject.path, &subject.revision, limit))
             .collect::<miette::Result<Vec<_>>>();
         let bindings = match bindings {
             Ok(bindings) => bindings,

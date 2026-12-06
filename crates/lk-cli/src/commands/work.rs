@@ -3224,8 +3224,7 @@ pub(super) fn audit_processing_hold_controlled(
         let binding = preparation::Binding::audit_discovery(
             &candidate.path,
             &candidate.file_revision,
-            &json!({}),
-            &json!({}),
+            limits(config)?.max_result_bytes,
         )?;
         if let Some(reason) = binding.held(root)? {
             return Ok(Some(AuditProcessingHold::Action(reason)));
