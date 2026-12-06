@@ -200,6 +200,7 @@ fn serialize_events(
     if ranges.len() != metadata.len() {
         return Err(Error::Unrepresentable);
     }
+    let expected = metadata.clone();
     let suffix = format!("({DESTINATION})");
     let mut replacements = Vec::new();
     for (range, (destination, title)) in ranges.into_iter().zip(metadata) {
@@ -217,6 +218,29 @@ fn serialize_events(
     replacements.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
     for (range, metadata) in replacements {
         output.replace_range(range, &metadata);
+    }
+    // The encoded metadata bypassed the writer's checks, so every link and image must read back
+    // with exactly the destination and title written for it.
+    let written = MarkdownInput::from_text(&output)
+        .events(parser_options)
+        .filter_map(|event| match event {
+            Event::Start(
+                Tag::Link {
+                    dest_url, title, ..
+                }
+                | Tag::Image {
+                    dest_url, title, ..
+                },
+            ) => Some((dest_url.into_string(), title.into_string())),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if !written
+        .iter()
+        .map(|(destination, title)| (destination.as_str(), title.as_str()))
+        .eq(expected)
+    {
+        return Err(Error::Unrepresentable);
     }
     Ok(output)
 }
@@ -1243,12 +1267,20 @@ mod tests {
     #[test]
     fn a_document_unrepresentable_beyond_its_formatting_is_refused() {
         use super::{OPTIONS, serialize};
-        let markdown = "| head |\n| --- |\n| *bold* [link](note.md \"A&#124;B\") |\n";
-        let events = pulldown_cmark::Parser::new_ext(markdown, OPTIONS).collect::<Vec<_>>();
-        assert!(matches!(
-            serialize(&events, OPTIONS, Default::default()),
-            Err(pulldown_cmark_to_cmark::Error::Unrepresentable)
-        ));
+        for markdown in [
+            "| head |\n| --- |\n| *bold* [link](note.md \"A&#124;B\") |\n",
+            "| head |\n| --- |\n| *b* [x](https://example.com/a&#32;b \"A&#124;B\") |\n",
+            "| head |\n| --- |\n| [x](https://example.com/a&#32;b \"A&#124;B\") |\n\n~~취소.~~다음\n",
+        ] {
+            let events = pulldown_cmark::Parser::new_ext(markdown, OPTIONS).collect::<Vec<_>>();
+            assert!(
+                matches!(
+                    serialize(&events, OPTIONS, Default::default()),
+                    Err(pulldown_cmark_to_cmark::Error::Unrepresentable)
+                ),
+                "{markdown}"
+            );
+        }
     }
 
     #[test]
