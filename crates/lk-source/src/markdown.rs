@@ -1095,12 +1095,7 @@ fn render_adf<'a>(node: &'a Value, events: &mut Vec<pulldown_cmark::Event<'a>>) 
         "orderedList" => Tag::List(Some(node["attrs"]["order"].as_u64().unwrap_or(1))),
         "listItem" => Tag::Item,
         "taskItem" => {
-            events.push(Event::Start(Tag::Item));
-            events.push(Event::TaskListMarker(
-                adf_attr(node, "state") == Some("DONE"),
-            ));
-            render_adf_item_children(node, events);
-            events.push(Event::End(pulldown_cmark::TagEnd::Item));
+            render_adf_item(node, events, false);
             return;
         }
         "codeBlock" => {
@@ -1147,10 +1142,10 @@ fn render_adf<'a>(node: &'a Value, events: &mut Vec<pulldown_cmark::Event<'a>>) 
     };
     let end = tag.to_end();
     events.push(Event::Start(tag));
-    if node["type"] == "listItem" {
-        render_adf_item_children(node, events);
-    } else {
-        render_adf_children(node, events);
+    match node["type"].as_str() {
+        Some("bulletList" | "taskList" | "orderedList") => render_adf_items(node, events),
+        Some("listItem") => render_adf_item_children(node, events, false),
+        _ => render_adf_children(node, events),
     }
     events.push(Event::End(end));
 }
@@ -1163,15 +1158,58 @@ fn render_adf_children<'a>(node: &'a Value, events: &mut Vec<pulldown_cmark::Eve
     }
 }
 
-/// A list item holding one paragraph is tight: its inlines render without the paragraph. A
-/// paragraph that renders nothing is no content, so it leaves the item as tight as without it.
-fn render_adf_item_children<'a>(node: &'a Value, events: &mut Vec<pulldown_cmark::Event<'a>>) {
-    let children = node
+/// A list's items. Looseness belongs to the whole list in CommonMark, so an item that keeps a
+/// paragraph wrapper, holding a paragraph beside other blocks, makes every item loose.
+fn render_adf_items<'a>(list: &'a Value, events: &mut Vec<pulldown_cmark::Event<'a>>) {
+    let items = list
         .get("content")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let loose = items.iter().any(|item| {
+        let blocks = adf_children(item)
+            .filter(|child| !is_blank_paragraph(child))
+            .collect::<Vec<_>>();
+        blocks.len() > 1 && blocks.iter().any(|block| block["type"] == "paragraph")
+    });
+    for item in items {
+        match item["type"].as_str() {
+            Some("listItem" | "taskItem") => render_adf_item(item, events, loose),
+            _ => render_adf(item, events),
+        }
+    }
+}
+
+fn render_adf_item<'a>(item: &'a Value, events: &mut Vec<pulldown_cmark::Event<'a>>, loose: bool) {
+    use pulldown_cmark::{Event, Tag, TagEnd};
+
+    events.push(Event::Start(Tag::Item));
+    if item["type"] == "taskItem" {
+        events.push(Event::TaskListMarker(
+            adf_attr(item, "state") == Some("DONE"),
+        ));
+    }
+    render_adf_item_children(item, events, loose);
+    events.push(Event::End(TagEnd::Item));
+}
+
+fn adf_children(node: &Value) -> impl Iterator<Item = &Value> {
+    node.get("content")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .filter(|child| !is_blank_paragraph(child))
+}
+
+/// An item holding one paragraph is tight: its inlines render without the paragraph. In a list
+/// that is not loose, a paragraph that renders nothing is no content, so it leaves the item as
+/// tight as without it; in a loose list the item keeps the paragraph a loose item has.
+fn render_adf_item_children<'a>(
+    node: &'a Value,
+    events: &mut Vec<pulldown_cmark::Event<'a>>,
+    loose: bool,
+) {
+    let children = adf_children(node)
+        .filter(|child| loose || !is_blank_paragraph(child))
         .collect::<Vec<_>>();
     match children.as_slice() {
         [paragraph] if paragraph["type"] == "paragraph" => {
@@ -1888,6 +1926,7 @@ mod tests {
             json!({"type": "text", "text": text, "marks": marks.collect::<Vec<_>>()})
         }
         let paragraph = |content: Vec<Value>| json!({"type": "doc", "content": [{"type": "paragraph", "content": content}]});
+        let paragraph_node = |content: Vec<Value>| json!({"type": "paragraph", "content": content});
         let hard_break = json!({"type": "hardBreak"});
         for (adf, expected) in [
             (
@@ -1958,6 +1997,26 @@ mod tests {
             ),
         ] {
             assert_eq!(adf_to_markdown(&adf).unwrap(), expected, "{adf}");
+        }
+        // An item keeping a paragraph beside another block makes its list loose, so a sibling
+        // whose other paragraph is blank keeps the paragraph a loose item has, and the document
+        // reads back.
+        let item = |blocks: Vec<Value>| json!({"type": "listItem", "content": blocks});
+        let nested = json!({"type": "bulletList", "content": [item(vec![paragraph_node(vec![text("셋", &[])])])]});
+        for sibling in [
+            item(vec![
+                paragraph_node(vec![text("둘", &[])]),
+                paragraph_node(vec![text("셋", &[])]),
+            ]),
+            item(vec![paragraph_node(vec![text("둘", &[])]), nested]),
+        ] {
+            let loose = json!({"type": "doc", "content": [
+                {"type": "bulletList", "content": [
+                    item(vec![paragraph_node(vec![text("하나", &[])]), paragraph_node(vec![])]),
+                    sibling]},
+                paragraph_node(vec![text("취소.", &["strike"]), text("다음", &[])])]});
+            let markdown = adf_to_markdown(&loose).unwrap();
+            assert!(markdown.contains("<del>취소.</del>다음"), "{markdown}");
         }
     }
 
