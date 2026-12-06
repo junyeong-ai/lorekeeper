@@ -1168,7 +1168,7 @@ fn render_adf_items<'a>(list: &'a Value, events: &mut Vec<pulldown_cmark::Event<
         .unwrap_or_default();
     let loose = items.iter().any(|item| {
         let blocks = adf_children(item)
-            .filter(|child| !is_blank_paragraph(child))
+            .filter(|child| !renders_nothing(child))
             .collect::<Vec<_>>();
         blocks.len() > 1 && blocks.iter().any(|block| block["type"] == "paragraph")
     });
@@ -1200,16 +1200,17 @@ fn adf_children(node: &Value) -> impl Iterator<Item = &Value> {
         .flatten()
 }
 
-/// In a tight list an item holding one paragraph renders its inlines without it, and a paragraph
-/// that renders nothing is no content, so it leaves the item as tight as without it. In a loose
-/// list every item keeps the paragraphs a loose item has, as CommonMark reads them back.
+/// In a tight list an item holding one paragraph renders its inlines without it, and a block
+/// that renders nothing (a blank paragraph, an attachment) is no content, so it leaves the item
+/// as tight as without it. In a loose list every item keeps the paragraphs a loose item has, as
+/// CommonMark reads them back.
 fn render_adf_item_children<'a>(
     node: &'a Value,
     events: &mut Vec<pulldown_cmark::Event<'a>>,
     loose: bool,
 ) {
     let children = adf_children(node)
-        .filter(|child| loose || !is_blank_paragraph(child))
+        .filter(|child| loose || !renders_nothing(child))
         .collect::<Vec<_>>();
     match children.as_slice() {
         [paragraph] if !loose && paragraph["type"] == "paragraph" => {
@@ -1223,11 +1224,9 @@ fn render_adf_item_children<'a>(
     }
 }
 
-/// Whether `node` is a paragraph that [`representable_inlines`] leaves empty.
-fn is_blank_paragraph(node: &Value) -> bool {
-    if node["type"] != "paragraph" {
-        return false;
-    }
+/// Whether `node` renders nothing once [`representable_inlines`] drops what CommonMark cannot
+/// spell.
+fn renders_nothing(node: &Value) -> bool {
     let mut events = Vec::new();
     render_adf(node, &mut events);
     representable_inlines(events).is_empty()
@@ -2066,6 +2065,22 @@ mod tests {
         ] {
             converted(&json!({"type": "doc", "content": [block]}));
         }
+    }
+
+    /// A block that renders nothing, such as an attachment, is no content: it leaves its item
+    /// tight.
+    #[test]
+    fn adf_an_attachment_leaves_its_item_tight() {
+        let media = json!({"type": "mediaSingle", "attrs": {"layout": "center"}, "content": [
+            {"type": "media", "attrs": {"type": "file", "id": "00000000-0000-0000-0000-000000000001", "collection": "jira"}}]});
+        let item =
+            json!({"type": "listItem", "content": [paragraph_node(vec![text("a", &[])]), media]});
+        assert_eq!(
+            converted(
+                &json!({"type": "doc", "content": [{"type": "bulletList", "content": [item]}]})
+            ),
+            "- a"
+        );
     }
 
     #[test]
