@@ -125,29 +125,39 @@ impl Compaction {
 
     /// The compaction presenting `answer`, refused for its size at `capacity`, as the draft of
     /// node input `input_revision`, which `stored` asked under. An answer to a request without a
-    /// draft is the first; an answer to a condensation is the next while it is shorter than the
-    /// draft it condensed and [`MAX_CONDENSATIONS`] allows another request. A replacement keeps
-    /// its root's bound and condenses no refused answer.
+    /// draft is the first; an answer to a condensation is the next while it is a shorter
+    /// observation than the draft it condensed and [`MAX_CONDENSATIONS`] allows another request.
+    /// The refusals measure what their consumers take, which differs between them, so the drafts
+    /// themselves are compared. A replacement keeps its root's bound and condenses no refused
+    /// answer.
     pub(super) fn next_draft(
         stored: Option<&Self>,
         input_revision: &str,
         capacity: &OutputCapacity,
         answer: WorkOutput,
-    ) -> Option<Self> {
+    ) -> miette::Result<Option<Self>> {
         let condensations = match stored {
-            Some(stored) if stored.replaces.is_some() => return None,
-            Some(stored) if stored.draft.is_some() => {
-                Some(stored.condensations + 1).filter(|next| {
-                    *next < MAX_CONDENSATIONS && capacity.actual_bytes < stored.previous_reply_bytes
-                })?
+            Some(stored) if stored.replaces.is_some() => return Ok(None),
+            Some(Self {
+                draft: Some(previous),
+                condensations,
+                ..
+            }) => {
+                let next = condensations + 1;
+                if next >= MAX_CONDENSATIONS
+                    || observation_bytes(&answer)? >= observation_bytes(previous)?
+                {
+                    return Ok(None);
+                }
+                next
             }
             _ => 0,
         };
-        Some(Self {
+        Ok(Some(Self {
             draft: Some(answer),
             condensations,
             ..Self::from_capacity(input_revision, capacity)
-        })
+        }))
     }
 
     /// The compaction `request` asks under, if it is a compaction request.
@@ -472,9 +482,9 @@ mod tests {
         let first = next();
         let node = first["node_id"].as_str().unwrap().to_owned();
         let max_bytes = work.plan.max_result_bytes;
-        let refuse = |request: &Value, excess: usize| {
+        let refuse = |request: &Value, summary: usize, excess: usize| {
             let answer = WorkOutput {
-                summary: format!("An answer {excess} bytes over."),
+                summary: "x".repeat(summary),
                 ..draft(&work, root.path(), &node, &source)
             };
             session
@@ -495,16 +505,21 @@ mod tests {
                 .unwrap();
             next()
         };
-        let mut request = refuse(&first, 400);
-        let mut asked = 1;
-        for excess in [300, 200] {
-            request = refuse(&request, excess);
-            assert_eq!(request["compaction"]["excess_bytes"], excess);
-            asked += 1;
-        }
-        assert_eq!(asked, MAX_CONDENSATIONS);
-        let last = request.clone();
-        assert_eq!(refuse(&last, 100), last);
+        let first = refuse(&first, 400, 400);
+        // A refusal can measure what another consumer takes and report more bytes for a shorter
+        // draft: the drafts decide.
+        let second = refuse(&first, 300, 500);
+        assert_eq!(second["compaction"]["excess_bytes"], 500);
+        let last = refuse(&second, 200, 200);
+        assert_eq!(last["compaction"]["excess_bytes"], 200);
+        assert_eq!(
+            [&first, &second, &last]
+                .iter()
+                .filter(|request| request["compaction"].get("draft").is_some())
+                .count(),
+            MAX_CONDENSATIONS as usize
+        );
+        assert_eq!(refuse(&last, 100, 100), last);
         assert!(
             work.load_inspection_hold(root.path(), &last, "contract")
                 .unwrap()

@@ -278,9 +278,10 @@ paths:
   above its allowance records a typed exact capacity rejection through the same fresh
   Work/node guards. It supplies no observation and preserves independent progress, and it
   is the node's compaction request (cli-semantic-work.md): a refused observation that would
-  record but for its size is the draft the node is asked once more to condense, told what it
-  measured, and a refusal
-  under a draft, or its action, holds, so no unchanged request is paid for twice. Transport
+  record but for its size is the draft the node is asked to condense, told what it measured;
+  a shorter refused condensation is the next draft within the bound cli-semantic-work.md
+  states, and any other refusal under a draft, or its action, holds, so no unchanged request
+  is paid for twice. Transport
   errors, malformed responses and corrupt state remain failures; never truncate the reply.
 - Deferred audit subjects remain unassessed; verify receipts only for the other selected
   subjects and retain an incomplete overall result. Corrupt or unknown-scope state

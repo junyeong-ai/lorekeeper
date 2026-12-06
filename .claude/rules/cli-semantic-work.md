@@ -75,8 +75,9 @@ paths:
   `inspection-compactions.json`, as the draft it presents. A refusal that kept none (no such
   observation, or a capacity rejection an earlier release recorded) asks through the capacity
   rejection itself, and an answer to that request refused for its size becomes the draft on
-  the same terms. A condensation refused for its size whose answer is shorter than the draft
-  it condensed makes that answer the next draft, so a node is asked to condense at most
+  the same terms. A condensation refused for its size whose answer is a shorter observation
+  than the draft it condensed (compared as drafts, since refusals measure what their
+  consumers take) makes that answer the next draft, so a node is asked to condense at most
   `MAX_CONDENSATIONS` (3) times, each from its latest answer, and only while they shrink; a
   refusal that did not shrink or reached that bound holds, as does one under a replacement.
   A condensation's contract binds that bound (`execution::observation::contract_revision`), so

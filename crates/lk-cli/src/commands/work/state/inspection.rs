@@ -478,7 +478,7 @@ impl Work {
                     &action.input_revision,
                     capacity,
                     draft,
-                ) {
+                )? {
                     Some(compaction) => {
                         let mut presented = super::compaction::without_compaction(request);
                         presented["compaction"] = compaction.request(compaction.draft.as_ref());
