@@ -216,9 +216,9 @@ evidence inspection/reduction and distinct-target screening requests, bounded by
 the remaining call budget. Interactive sessions, finalization and publication remain
 serial; recording rechecks current inputs, so changed inputs refuse old observations.
 Parallelism does not increase `max_calls` or guarantee a speedup.
-Positive `max_consecutive_calls` defaults to 4. An admitted exact queue Work or
-screening phase can use this many fresh attempts before another fair turn, within
-the same total call budget.
+Positive `max_consecutive_calls` defaults to 4. An admitted exact queue Work (its
+finalization included) or screening phase can use this many fresh attempts before
+another fair turn, within the same total call budget.
 Optional positive `max_screening_batches` limits the packets a task's undecided
 candidate cards still need. Omission is unlimited; exceeding it keeps every candidate
 and paid decision, defers that task before invocation and permits independent

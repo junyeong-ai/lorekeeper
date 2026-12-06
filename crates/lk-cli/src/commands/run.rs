@@ -698,8 +698,8 @@ mod native {
             let identity = match self {
                 Self::Partitioned { id, .. }
                 | Self::Source { id }
-                | Self::RootFinalization { id, .. } => format!("work:{id}"),
-                Self::Finalization { id, .. } => format!("finalize:{id}"),
+                | Self::RootFinalization { id, .. }
+                | Self::Finalization { id, .. } => format!("work:{id}"),
                 Self::Screening { screening_id, .. } => format!("screening:{screening_id}"),
                 Self::Discovery { .. } | Self::Section { .. } | Self::WholeInput { .. } => {
                     return None;

@@ -43,7 +43,8 @@ paths:
   evidence-bounded batch; oversized work reserves fair inspection/reduction/finalization
   turns.
 - `execution.work.max_consecutive_calls` defaults to 4 and bounds host attempts for an
-  admitted exact queue Work or screening phase. Reserve the durable fair turn once;
+  admitted exact queue Work, whose root or frontier finalization continues its turn, or
+  screening phase. Reserve the durable fair turn once;
   continuation requires an in-process exact phase token and freshly prepared inputs.
   Charge every attempted host including parallel peers against the same total budget.
   A peer's completed screening refreshes preparation without resetting unchanged
