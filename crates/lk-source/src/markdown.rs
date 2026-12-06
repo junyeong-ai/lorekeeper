@@ -1095,7 +1095,7 @@ fn render_adf<'a>(node: &'a Value, events: &mut Vec<pulldown_cmark::Event<'a>>) 
         "orderedList" => Tag::List(Some(node["attrs"]["order"].as_u64().unwrap_or(1))),
         "listItem" => Tag::Item,
         "taskItem" => {
-            render_adf_item(node, events, false);
+            ItemRendering::of(node).emit(events, false);
             return;
         }
         "codeBlock" => {
@@ -1144,7 +1144,7 @@ fn render_adf<'a>(node: &'a Value, events: &mut Vec<pulldown_cmark::Event<'a>>) 
     events.push(Event::Start(tag));
     match node["type"].as_str() {
         Some("bulletList" | "taskList" | "orderedList") => render_adf_items(node, events),
-        Some("listItem") => render_adf_item_children(node, events, false),
+        Some("listItem") => ItemRendering::of(node).emit_content(events, false),
         _ => render_adf_children(node, events),
     }
     events.push(Event::End(end));
@@ -1158,39 +1158,100 @@ fn render_adf_children<'a>(node: &'a Value, events: &mut Vec<pulldown_cmark::Eve
     }
 }
 
-/// A list's items. Looseness belongs to the whole list in CommonMark, so an item that keeps a
-/// paragraph wrapper, holding a paragraph beside other blocks, makes every item loose.
+/// A list's items. Looseness belongs to the whole list in CommonMark, so an item rendering a
+/// paragraph beside another block makes every item loose.
 fn render_adf_items<'a>(list: &'a Value, events: &mut Vec<pulldown_cmark::Event<'a>>) {
     let items = list
         .get("content")
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let loose = items.iter().any(|item| {
-        let blocks = adf_children(item)
-            .filter(|child| !renders_nothing(child))
-            .collect::<Vec<_>>();
-        blocks.len() > 1 && blocks.iter().any(|block| block["type"] == "paragraph")
-    });
-    for item in items {
-        match item["type"].as_str() {
-            Some("listItem" | "taskItem") => render_adf_item(item, events, loose),
-            _ => render_adf(item, events),
+    let rendered = items
+        .iter()
+        .map(|item| {
+            matches!(item["type"].as_str(), Some("listItem" | "taskItem"))
+                .then(|| ItemRendering::of(item))
+        })
+        .collect::<Vec<_>>();
+    let loose = rendered.iter().flatten().any(ItemRendering::makes_loose);
+    for (item, rendering) in items.iter().zip(rendered) {
+        match rendering {
+            Some(rendering) => rendering.emit(events, loose),
+            None => render_adf(item, events),
         }
     }
 }
 
-fn render_adf_item<'a>(item: &'a Value, events: &mut Vec<pulldown_cmark::Event<'a>>, loose: bool) {
-    use pulldown_cmark::{Event, Tag, TagEnd};
+/// A list item whose children each rendered once, so its shape follows from what they render
+/// rather than from their node types: a panel renders paragraphs, an attachment nothing.
+struct ItemRendering<'a> {
+    /// The task state of a task item.
+    task: Option<bool>,
+    /// Each child's events, and whether they hold content once [`representable_inlines`] drops
+    /// what CommonMark cannot spell.
+    children: Vec<(Vec<pulldown_cmark::Event<'a>>, bool)>,
+}
 
-    events.push(Event::Start(Tag::Item));
-    if item["type"] == "taskItem" {
-        events.push(Event::TaskListMarker(
-            adf_attr(item, "state") == Some("DONE"),
-        ));
+impl<'a> ItemRendering<'a> {
+    fn of(item: &'a Value) -> Self {
+        let children = adf_children(item)
+            .map(|child| {
+                let mut events = Vec::new();
+                render_adf(child, &mut events);
+                let content = !representable_inlines(events.clone()).is_empty();
+                (events, content)
+            })
+            .collect();
+        Self {
+            task: (item["type"] == "taskItem").then(|| adf_attr(item, "state") == Some("DONE")),
+            children,
+        }
     }
-    render_adf_item_children(item, events, loose);
-    events.push(Event::End(TagEnd::Item));
+
+    /// Whether its content renders a paragraph beside another block, which CommonMark can
+    /// write only as a loose item.
+    fn makes_loose(&self) -> bool {
+        let blocks = top_level_blocks(
+            self.children
+                .iter()
+                .filter(|(_, content)| *content)
+                .flat_map(|(events, _)| events),
+        );
+        blocks.len() > 1 && blocks.contains(&true)
+    }
+
+    fn emit(self, events: &mut Vec<pulldown_cmark::Event<'a>>, loose: bool) {
+        use pulldown_cmark::{Event, Tag, TagEnd};
+        events.push(Event::Start(Tag::Item));
+        if let Some(done) = self.task {
+            events.push(Event::TaskListMarker(done));
+        }
+        self.emit_content(events, loose);
+        events.push(Event::End(TagEnd::Item));
+    }
+
+    /// In a tight list an item rendering one paragraph renders its inlines without it, and a
+    /// child that renders nothing (a blank paragraph, an attachment) is no content, so it leaves
+    /// the item as tight as without it. In a loose list every item keeps the paragraphs a loose
+    /// item has, as CommonMark reads them back.
+    fn emit_content(self, events: &mut Vec<pulldown_cmark::Event<'a>>, loose: bool) {
+        use pulldown_cmark::{Event, Tag, TagEnd};
+        let kept = self
+            .children
+            .into_iter()
+            .filter(|(_, content)| loose || *content)
+            .flat_map(|(events, _)| events)
+            .collect::<Vec<_>>();
+        let paragraph = !loose
+            && matches!(kept.first(), Some(Event::Start(Tag::Paragraph)))
+            && matches!(kept.last(), Some(Event::End(TagEnd::Paragraph)))
+            && top_level_blocks(&kept) == [true];
+        if paragraph {
+            events.extend(kept[1..kept.len() - 1].iter().cloned());
+        } else {
+            events.extend(kept);
+        }
+    }
 }
 
 fn adf_children(node: &Value) -> impl Iterator<Item = &Value> {
@@ -1200,36 +1261,52 @@ fn adf_children(node: &Value) -> impl Iterator<Item = &Value> {
         .flatten()
 }
 
-/// In a tight list an item holding one paragraph renders its inlines without it, and a block
-/// that renders nothing (a blank paragraph, an attachment) is no content, so it leaves the item
-/// as tight as without it. In a loose list every item keeps the paragraphs a loose item has, as
-/// CommonMark reads them back.
-fn render_adf_item_children<'a>(
-    node: &'a Value,
-    events: &mut Vec<pulldown_cmark::Event<'a>>,
-    loose: bool,
-) {
-    let children = adf_children(node)
-        .filter(|child| loose || !renders_nothing(child))
-        .collect::<Vec<_>>();
-    match children.as_slice() {
-        [paragraph] if !loose && paragraph["type"] == "paragraph" => {
-            render_adf_children(paragraph, events);
-        }
-        children => {
-            for child in children {
-                render_adf(child, events);
+/// The top-level blocks `events` hold, each as whether it is a paragraph.
+fn top_level_blocks<'e, 'a: 'e>(
+    events: impl IntoIterator<Item = &'e pulldown_cmark::Event<'a>>,
+) -> Vec<bool> {
+    use pulldown_cmark::{Event, Tag, TagEnd};
+    let inline = |tag: &Tag<'_>| {
+        matches!(
+            tag,
+            Tag::Emphasis
+                | Tag::Strong
+                | Tag::Strikethrough
+                | Tag::Superscript
+                | Tag::Subscript
+                | Tag::Link { .. }
+                | Tag::Image { .. }
+        )
+    };
+    let mut blocks = Vec::new();
+    let mut depth = 0_usize;
+    for event in events {
+        match event {
+            Event::Start(tag) if !inline(tag) => {
+                if depth == 0 {
+                    blocks.push(matches!(tag, Tag::Paragraph));
+                }
+                depth += 1;
             }
+            Event::End(tag)
+                if !matches!(
+                    tag,
+                    TagEnd::Emphasis
+                        | TagEnd::Strong
+                        | TagEnd::Strikethrough
+                        | TagEnd::Superscript
+                        | TagEnd::Subscript
+                        | TagEnd::Link
+                        | TagEnd::Image
+                ) =>
+            {
+                depth = depth.saturating_sub(1);
+            }
+            Event::Rule if depth == 0 => blocks.push(false),
+            _ => {}
         }
     }
-}
-
-/// Whether `node` renders nothing once [`representable_inlines`] drops what CommonMark cannot
-/// spell.
-fn renders_nothing(node: &Value) -> bool {
-    let mut events = Vec::new();
-    render_adf(node, &mut events);
-    representable_inlines(events).is_empty()
+    blocks
 }
 
 fn render_adf_table<'a>(node: &'a Value, events: &mut Vec<pulldown_cmark::Event<'a>>) {
@@ -2065,6 +2142,32 @@ mod tests {
         ] {
             converted(&json!({"type": "doc", "content": [block]}));
         }
+    }
+
+    /// An item's shape follows from what its children render: a panel renders a paragraph and
+    /// an attachment nothing, so neither makes its list loose, and formatting beside them keeps
+    /// its delimiters. Each child renders once, however deep its lists nest.
+    #[test]
+    fn adf_items_take_the_shape_their_children_render() {
+        let item = |blocks: Vec<Value>| json!({"type": "listItem", "content": blocks});
+        let media = json!({"type": "mediaSingle", "attrs": {"layout": "center"}, "content": [
+            {"type": "media", "attrs": {"type": "file", "id": "00000000-0000-0000-0000-000000000001", "collection": "jira"}}]});
+        let panel = json!({"type": "panel", "attrs": {"panelType": "info"},
+            "content": [paragraph_node(vec![text("b", &[])])]});
+        assert_eq!(
+            converted(
+                &json!({"type": "doc", "content": [{"type": "bulletList", "content": [
+                item(vec![paragraph_node(vec![text("a", &["strong"])]), media]),
+                item(vec![paragraph_node(vec![]), panel])]}]})
+            ),
+            "- **a**\n- b"
+        );
+        let mut nested = json!({"type": "bulletList", "content": [item(vec![paragraph_node(vec![text("a", &[])])])]});
+        for _ in 0..64 {
+            nested = json!({"type": "bulletList", "content": [
+                item(vec![paragraph_node(vec![text("a", &[])]), nested])]});
+        }
+        converted(&json!({"type": "doc", "content": [nested]}));
     }
 
     /// A block that renders nothing, such as an attachment, is no content: it leaves its item

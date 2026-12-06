@@ -146,10 +146,11 @@ Use parser/token-state behavior, not regex replacement of arbitrary markup.
 - ADF and Slack generators emit only events CommonMark can reproduce: whitespace at
   emphasis edges moves outside the span, spaces/tabs ending a line drop, and a block that
   renders nothing (an empty paragraph, an attachment) drops before it can make a list item
-  loose unless a sibling keeping a paragraph beside another block makes the whole list loose;
-  neither provider displays them. In a loose list every item keeps its paragraphs, a single
-  one included, as CommonMark reads them back; a Slack list item is one line, so its list is
-  tight. A serializer refusal fails that item as partial reach.
+  loose; neither provider displays them. An item's shape follows from the blocks its children
+  render, each rendered once (a panel renders paragraphs): one rendering a paragraph beside
+  another block makes the whole list loose, and in a loose list every item keeps its
+  paragraphs, a single one included, as CommonMark reads them back. A Slack list item is one
+  line, so its list is tight. A serializer refusal fails that item as partial reach.
 - Do not claim fully lossless HTML normalization: the CDATA prepass has a documented
   raw-text interaction. Change that seam deliberately with a reproducing fixture,
   not an unrelated broad sanitizer rewrite.
