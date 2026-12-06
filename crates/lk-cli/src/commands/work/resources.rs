@@ -294,12 +294,16 @@ impl Prepared {
         Ok(self)
     }
 
-    /// Records this request's context snapshot unless it already holds these pages.
+    /// Records this request's context snapshot unless it already holds these pages, and the
+    /// candidate roster a screened extraction admitted this evidence from.
     pub(super) fn plan_snapshot(
         &mut self,
         root: &Path,
         plan: &mut lk_vault::MutationPlan,
     ) -> miette::Result<bool> {
+        if let Some(roster) = &self.roster {
+            roster.capture.plan(root, plan)?;
+        }
         match &mut self.snapshot {
             Some(snapshot) => snapshot.plan_record(root, plan),
             None => Ok(false),
@@ -1114,6 +1118,18 @@ fn review_subjects(
     Ok((target.clone(), subjects))
 }
 
+/// Whether a screened owner is still the page at its address: present, and not an alias
+/// retargeted to another owner.
+pub(super) fn is_present_owner(root: &Path, owner: &str) -> miette::Result<bool> {
+    let exists = lk_vault::page_path(root, Path::new(owner))
+        .into_diagnostic()?
+        .try_exists()
+        .into_diagnostic()?;
+    Ok(exists
+        && lk_vault::resolve_page_owner(root, Path::new(owner)).into_diagnostic()?
+            == Path::new(owner))
+}
+
 /// The evidence a screened extraction reads: its source, in full or through its completed
 /// observations, plus each selected owner and the scoped reviews of those owners, captured
 /// from current bytes. Its context names exactly that, so the Work it identifies is
@@ -1129,14 +1145,7 @@ pub(super) fn task_with_selected(
 ) -> miette::Result<Prepared> {
     let mut captured = Capture::resume(root, source);
     for owner in selected {
-        let exists = lk_vault::page_path(root, Path::new(owner))
-            .into_diagnostic()?
-            .try_exists()
-            .into_diagnostic()?;
-        if !exists
-            || lk_vault::resolve_page_owner(root, Path::new(owner)).into_diagnostic()?
-                != Path::new(owner)
-        {
+        if !is_present_owner(root, owner)? {
             return Err(super::publication_rejection(
                 super::RejectionKind::EvidenceScopeChanged,
                 "a selected candidate owner is missing or was retargeted; rescreen and regenerate the extraction result",

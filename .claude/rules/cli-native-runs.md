@@ -323,8 +323,8 @@ paths:
 - Finalization shares one fresh capture for status and preparation in the same local
   checkpoint. Preparation includes that capture; verification measures sealed-result
   checks separately. Never reuse this capture after a host call or writer wait.
-  Screened extraction binds its current candidate roster in that checkpoint and again
-  after the host returns. A roster that cannot be formed (screening capacity, a blocked or
+  Screened extraction binds its candidate roster (the capture it recorded beside its
+  evidence while that stands) in that checkpoint and again after the host returns. A roster that cannot be formed (screening capacity, a blocked or
   incomplete source), is not completely decided, or admits different evidence replans
   before the call and is a typed `semantic-context-changed` refusal after it; other
   roster churn rebinds (cli-extraction.md).

@@ -34,14 +34,26 @@ paths:
 - `work/selection.rs` owns `.lorekeeper/queue/screening/<digest(task_id, cache_hash)>/`:
   immutable `packets/` (`screening-packet-v1`: request and decisions), `ledger.json`
   (`screening-ledger-v1`: key to packet row, including keys that left the roster),
-  immutable `rosters/` (`screening-roster-v1`) and `rejections.json`
-  (`screening-rejections-v1`); keys hash `screening-contract-v1`. Issuing a packet writes
-  nothing. Recording its decisions journals the packet and ledger in one plan guarded by
-  the ledger bytes it read and the pending task identity, never by candidate pages;
-  sealing journals the roster. Stored state decodes only from canonical bytes; corrupt,
-  ambiguous or foreign state remains fatal.
+  immutable `rosters/` (`screening-roster-v1`), `capture.json` (`screening-capture-v1`)
+  and `rejections.json` (`screening-rejections-v1`); keys hash `screening-contract-v1`.
+  Issuing a packet writes nothing. Recording its decisions journals the packet and ledger
+  in one plan guarded by the ledger bytes it read and the pending task identity, never by
+  candidate pages; sealing journals the roster. Stored state decodes only from canonical
+  bytes; corrupt, ambiguous or foreign state remains fatal.
   The retired packet-selection store `.lorekeeper/queue/selection/` is never read or
   imported; maintenance removes it (see `cli-task-maintenance.md`).
+- The journal that persists a screened extraction's evidence Work records the completely
+  decided roster it admitted in `capture.json`: its rows with their cards and each query's
+  reach. Every later preparation, result assembly included, screens and binds those rows
+  rather than a new capture while they stand: the same screening contract, queries,
+  `max_query_candidates` and screened source, every admitted owner still the page at its
+  address (`resources::is_present_owner`), and no application refusal recorded for the
+  task. Otherwise a new capture is screened, keeping each decision whose key it repeats, and
+  the next evidence journal records it. A candidate's later rank, a rewrite of its card or a
+  page created after the capture changes nothing the task decided, so a task that takes many
+  runs settles on what a quick one would have; a refusal is the vault disagreeing with what
+  the task read, which a new capture answers. A whole-input result, drafted in one call, binds
+  the current capture.
 - A roster is completely decided when no row is unknown; anything less blocks completion,
   and card-only rejection is not a full-body assessment. `inspect` and `defer` both admit
   the full body (`ScreeningDecision::admits_reading`): a card the screener could not settle
@@ -68,12 +80,12 @@ paths:
   refuses recorded inspections nor replans the Work, and reading that evidence captures
   no discovery. Selected owners are context pages, read through the preparation's context
   reading (cli-semantic-work.md). Reuse still binds the owner's exact file at assembly and
-  application. Rust binds the current completely decided roster where a
-  result is assembled, before a finalizer call and again after it, and writes the result's
-  `discovery` and `selection` itself. A roster that cannot be formed (screening capacity,
-  a blocked or incomplete source), is not completely decided, or admits different
-  evidence at either point is changed scope, never a retagged result; other roster churn
-  rebinds.
+  application. Rust binds the task's completely decided roster (its recorded capture
+  while that stands) where a result is assembled, before a finalizer call and again after
+  it, and writes the result's `discovery` and `selection` itself. A roster that cannot be
+  formed (screening capacity, a blocked or incomplete source), is not completely decided,
+  or admits different evidence at either point is changed scope, never a retagged result;
+  other roster churn rebinds.
 - A result binds one sealed roster: the exact rows of a completely decided roster.
   `work select` seals it before a manual session reads evidence and result completion
   seals it with the result; `work context` is ready only for a sealed current roster.

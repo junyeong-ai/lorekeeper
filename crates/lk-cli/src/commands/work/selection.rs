@@ -25,6 +25,7 @@ const STORE: &str = ".lorekeeper/queue/screening";
 const PACKET_SCHEMA: &str = "screening-packet-v1";
 const LEDGER_SCHEMA: &str = "screening-ledger-v1";
 const ROSTER_SCHEMA: &str = "screening-roster-v1";
+const CAPTURE_SCHEMA: &str = "screening-capture-v1";
 const CARD_SCOPE: &str = "candidate-card-only";
 const SCOPE_LIMIT: &str = "Judge each candidate independently of the others. not-selected is a candidate-card judgment, not a full-body negative; unresolved applicability must remain defer";
 const MAX_REASON_JSON_BYTES: usize = 256;
@@ -160,6 +161,10 @@ fn decode_stored<T: Serialize + serde::de::DeserializeOwned>(raw: &str) -> miett
 
 fn directory(task_id: &str, cache_hash: &str) -> miette::Result<PathBuf> {
     Ok(Path::new(STORE).join(digest(&(task_id, cache_hash))?))
+}
+
+fn capture_path(directory: &Path) -> PathBuf {
+    directory.join("capture.json")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -658,6 +663,7 @@ pub(super) struct RosterBinding {
     pub coverage: Vec<QueryCoverage>,
     pub selection: lk_queue::ExtractionSelection,
     pub seal: RosterSeal,
+    pub capture: CaptureRecord,
 }
 
 impl RosterBinding {
@@ -692,6 +698,10 @@ pub(super) struct Selection {
     source_revision: String,
     queries: Vec<DiscoveryQuery>,
     members: Vec<Member>,
+    reach: Vec<Reach>,
+    max_query_candidates: usize,
+    recorded: Option<Recorded>,
+    stored_capture: Option<String>,
     limits: ScreeningLimits,
     max_reason_json_bytes: usize,
     ledger: CapturedLedger,
@@ -699,13 +709,59 @@ pub(super) struct Selection {
     answers: crate::commands::work::host::HostAnswers,
 }
 
-/// The rows of one discovery capture in owner order, before a source context keys them.
-pub(super) struct Rows(Vec<(String, Row)>);
+/// How far one discovery query reached when its roster was captured: every page it matched
+/// and how many of them the roster carries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Reach {
+    matched: usize,
+    rostered: usize,
+}
+
+/// The roster a task's evidence was admitted from, stored by the journal that persists the
+/// Work reading that evidence. Later preparations screen and bind these rows rather than a
+/// new capture while the basis they were captured under stands, so a candidate's place in a
+/// ranking or a rewrite of its Lore-owned sections cannot change what the task already decided.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Capture {
+    schema: String,
+    task_id: String,
+    cache_hash: String,
+    contract_revision: String,
+    source_revision: String,
+    queries: Vec<DiscoveryQuery>,
+    max_query_candidates: usize,
+    reach: Vec<Reach>,
+    rows: Vec<(String, Row)>,
+}
+
+/// A stored capture's bytes and the source it was screened against.
+#[derive(Clone)]
+struct Recorded {
+    raw: String,
+    source_revision: String,
+}
+
+/// One roster in owner order with each query's reach, before a source context keys it: a new
+/// discovery capture, or the capture a task recorded beside its evidence.
+pub(super) struct Rows {
+    rows: Vec<(String, Row)>,
+    reach: Vec<Reach>,
+    max_query_candidates: usize,
+    recorded: Option<Recorded>,
+}
 
 impl Rows {
-    pub fn build(capture: &lk_vault::DiscoveryCapture) -> miette::Result<Self> {
+    pub fn build(
+        capture: &lk_vault::DiscoveryCapture,
+        max_query_candidates: std::num::NonZeroUsize,
+    ) -> miette::Result<Self> {
+        if capture.coverage.len() != capture.queries.len() {
+            return Err(fail("a capture reports one reach per query"));
+        }
         let mut owners = BTreeSet::new();
-        capture
+        let rows = capture
             .candidates
             .iter()
             .map(|candidate| {
@@ -719,12 +775,97 @@ impl Rows {
                     Row::build(candidate, &capture.queries)?,
                 ))
             })
-            .collect::<miette::Result<Vec<_>>>()
-            .map(Self)
+            .collect::<miette::Result<Vec<_>>>()?;
+        Ok(Self {
+            rows,
+            reach: capture
+                .coverage
+                .iter()
+                .map(|coverage| Reach {
+                    matched: coverage.matched,
+                    rostered: coverage.rostered,
+                })
+                .collect(),
+            max_query_candidates: max_query_candidates.get(),
+            recorded: None,
+        })
+    }
+
+    /// The capture this task recorded beside its evidence, while it was captured under this
+    /// screening contract, these queries and this roster bound and no application has refused
+    /// a result of the task: a refusal is the vault disagreeing with what the task read, which
+    /// a new capture answers. Whether its source and admitted owners still stand is judged once
+    /// a selection is built from it (`Selection::stands_recorded`).
+    pub fn recorded(
+        root: &Path,
+        identity: &SelectionIdentity<'_>,
+        queries: &[DiscoveryQuery],
+        max_query_candidates: std::num::NonZeroUsize,
+    ) -> miette::Result<Option<Self>> {
+        let directory = directory(identity.task_id, identity.cache_hash)?;
+        let Some(raw) = read_optional(root, &capture_path(&directory))? else {
+            return Ok(None);
+        };
+        let capture: Capture = decode_stored(&raw)?;
+        if capture.schema != CAPTURE_SCHEMA
+            || capture.task_id != identity.task_id
+            || capture.cache_hash != identity.cache_hash
+            || capture.reach.len() != capture.queries.len()
+        {
+            return Err(fail("invalid screening capture"));
+        }
+        if capture.contract_revision != identity.contract_revision
+            || capture.queries != queries
+            || capture.max_query_candidates != max_query_candidates.get()
+            || crate::commands::queue::rejections::is_refused(
+                root,
+                identity.task_id,
+                identity.cache_hash,
+            )?
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            rows: capture.rows,
+            reach: capture.reach,
+            max_query_candidates: capture.max_query_candidates,
+            recorded: Some(Recorded {
+                raw,
+                source_revision: capture.source_revision,
+            }),
+        }))
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.rows.is_empty()
+    }
+
+    /// Whether these rows are a recorded capture screened against exactly `source`.
+    pub fn is_recorded_against(&self, source: &Value) -> miette::Result<bool> {
+        match &self.recorded {
+            Some(recorded) => Ok(recorded.source_revision == digest(source)?),
+            None => Ok(false),
+        }
+    }
+}
+
+/// The capture a completely decided selection stores beside the Work its evidence admits.
+#[derive(Clone)]
+pub(super) struct CaptureRecord {
+    path: PathBuf,
+    before: Option<String>,
+    after: String,
+}
+
+impl CaptureRecord {
+    /// Store this capture unless it is the one already recorded; the write is guarded by the
+    /// bytes the selection was built beside.
+    pub fn plan(&self, root: &Path, plan: &mut MutationPlan) -> miette::Result<()> {
+        if self.before.as_deref() == Some(self.after.as_str()) {
+            return Ok(());
+        }
+        plan.publish_expected(root, &self.path, self.before.clone(), self.after.clone())
+            .into_diagnostic()
     }
 }
 
@@ -827,7 +968,7 @@ impl Selection {
             limits,
             max_reason_json_bytes: reason_limit(identity.task_id, limits.max_result_bytes)?,
         };
-        for (owner, row) in &rows.0 {
+        for (owner, row) in &rows.rows {
             let request = envelope.request(vec![RequestCandidate {
                 candidate_key: "0".repeat(64),
                 owner: owner.clone(),
@@ -856,12 +997,19 @@ impl Selection {
         {
             return Err(fail("selection identities must be valid"));
         }
+        if rows.reach.len() != queries.len() {
+            return Err(fail("a roster reports one reach per query"));
+        }
         let directory = directory(identity.task_id, identity.cache_hash)?;
         let source_revision = digest(&source)?;
+        let stored_capture = match &rows.recorded {
+            Some(recorded) => Some(recorded.raw.clone()),
+            None => read_optional(root, &capture_path(&directory))?,
+        };
         let mut ledger =
             CapturedLedger::load(root, &directory, identity.task_id, identity.cache_hash)?;
-        let mut members = Vec::with_capacity(rows.0.len());
-        for (owner, row) in rows.0 {
+        let mut members = Vec::with_capacity(rows.rows.len());
+        for (owner, row) in rows.rows {
             let key = candidate_key(identity.contract_revision, &source_revision, &owner, &row)?;
             let decision = ledger
                 .resolve(root, identity.task_id, identity.cache_hash, &key)?
@@ -891,6 +1039,10 @@ impl Selection {
             source_revision,
             queries: queries.to_vec(),
             members,
+            reach: rows.reach,
+            max_query_candidates: rows.max_query_candidates,
+            recorded: rows.recorded,
+            stored_capture,
             limits,
             max_reason_json_bytes: reason_limit(identity.task_id, limits.max_result_bytes)?,
             ledger,
@@ -1026,36 +1178,72 @@ impl Selection {
     }
 
     /// Per query, what the capture this roster was built from matched and rostered.
-    fn coverage(&self, capture: &lk_vault::DiscoveryCapture) -> miette::Result<Vec<QueryCoverage>> {
-        if capture.queries != self.queries || capture.coverage.len() != self.queries.len() {
-            return Err(fail("query coverage requires this roster's capture"));
-        }
-        Ok(self
-            .queries
+    fn coverage(&self) -> Vec<QueryCoverage> {
+        self.queries
             .iter()
-            .zip(&capture.coverage)
-            .map(|(query, coverage)| QueryCoverage {
+            .zip(&self.reach)
+            .map(|(query, reach)| QueryCoverage {
                 query: query.clone(),
-                matched_candidates: coverage.matched,
-                rostered_candidates: coverage.rostered,
+                matched_candidates: reach.matched,
+                rostered_candidates: reach.rostered,
             })
-            .collect())
+            .collect()
     }
 
-    /// The proof a result drafted against this completely decided roster carries.
-    pub fn roster_binding(
-        &self,
-        capture: &lk_vault::DiscoveryCapture,
-    ) -> miette::Result<RosterBinding> {
+    /// Whether this selection was built from the capture its task recorded and that capture
+    /// still stands: the same source, every row decided, and every owner it admits still the
+    /// page at its address (`resources::is_present_owner`). An owner gone or retargeted has to
+    /// be screened for again.
+    pub fn stands_recorded(&self, root: &Path) -> miette::Result<bool> {
+        let Some(recorded) = &self.recorded else {
+            return Ok(false);
+        };
+        if recorded.source_revision != self.source_revision || !self.progress().complete {
+            return Ok(false);
+        }
+        for owner in self.selected_owners() {
+            if !super::resources::is_present_owner(root, &owner)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// The proof a result drafted against this completely decided roster carries, with the
+    /// capture the Work reading its evidence records.
+    pub fn roster_binding(&self) -> miette::Result<RosterBinding> {
         Ok(RosterBinding {
-            coverage: self.coverage(capture)?,
+            coverage: self.coverage(),
             selection: self.binding()?,
             seal: self.seal()?,
+            capture: self.capture_record()?,
         })
     }
 
-    pub fn cost(&self, capture: &lk_vault::DiscoveryCapture) -> miette::Result<ScreeningCost> {
-        let coverage = self.coverage(capture)?;
+    fn capture_record(&self) -> miette::Result<CaptureRecord> {
+        Ok(CaptureRecord {
+            path: capture_path(&self.directory),
+            before: self.stored_capture.clone(),
+            after: encoded(&Capture {
+                schema: CAPTURE_SCHEMA.into(),
+                task_id: self.task_id.clone(),
+                cache_hash: self.cache_hash.clone(),
+                contract_revision: self.contract_revision.clone(),
+                source_revision: self.source_revision.clone(),
+                queries: self.queries.clone(),
+                max_query_candidates: self.max_query_candidates,
+                reach: self.reach.clone(),
+                rows: self
+                    .members
+                    .iter()
+                    .map(|member| (member.owner.clone(), member.row.clone()))
+                    .collect(),
+            })?,
+        })
+    }
+
+    pub fn cost(&self) -> miette::Result<ScreeningCost> {
+        let coverage = self.coverage();
         let progress = self.progress();
         let (remaining_packets, remaining_request_json_bytes) = self.remaining()?;
         Ok(ScreeningCost {

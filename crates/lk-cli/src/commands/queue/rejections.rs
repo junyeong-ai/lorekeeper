@@ -121,6 +121,19 @@ fn read_optional(root: &Path, path: &Path) -> miette::Result<Option<String>> {
     read_optional_controlled(root, path, &lk_vault::ReadControl::default())
 }
 
+/// Whether application has refused a staged result of this task and recorded why.
+pub(in crate::commands) fn is_refused(
+    root: &Path,
+    task_id: &str,
+    cache_hash: &str,
+) -> miette::Result<bool> {
+    let path = path(task_id, cache_hash)?;
+    match read_optional(root, &path)? {
+        Some(raw) => decode(&path, &raw).map(|_| true),
+        None => Ok(false),
+    }
+}
+
 fn read_optional_controlled(
     root: &Path,
     path: &Path,
@@ -743,38 +756,50 @@ fn load_proposals_controlled(
 }
 
 #[cfg(test)]
+fn receipt() -> Receipt {
+    Receipt {
+        schema: SCHEMA.into(),
+        validation_policy: validation_policy(),
+        config_revision: "a".repeat(64),
+        task_revision: "b".repeat(64),
+        identity: TaskIdentity {
+            task_id: "task".into(),
+            cache_hash: "c".repeat(32),
+            target: lk_queue::TaskTarget {
+                vault_path: "wiki/documents/source.md".into(),
+                kind: lk_queue::TargetKind::DocumentSummary,
+                anchor: "## Summary".into(),
+            },
+            owner: "wiki/documents/source.md".into(),
+        },
+        proposals: vec![Proposal {
+            path: ".lorekeeper/queue/results/task.section.json".into(),
+            revision: "d".repeat(64),
+        }],
+        scope: RejectionScope {
+            revision: "e".repeat(64),
+            owners: vec!["wiki/documents/source.md".into()],
+        },
+        kind: RejectionKind::TargetChanged,
+        reason: "Target changed.".into(),
+    }
+}
+
+/// Store a refusal of one task, as application records it.
+#[cfg(test)]
+pub(in crate::commands) fn write_refusal(root: &Path, task_id: &str, cache_hash: &str) {
+    let mut receipt = receipt();
+    receipt.identity.task_id = task_id.into();
+    receipt.identity.cache_hash = cache_hash.into();
+    let path = root.join(path(task_id, cache_hash).unwrap());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, serde_json::to_string(&receipt).unwrap()).unwrap();
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::commands::ConfigurationPin;
-
-    fn receipt() -> Receipt {
-        Receipt {
-            schema: SCHEMA.into(),
-            validation_policy: validation_policy(),
-            config_revision: "a".repeat(64),
-            task_revision: "b".repeat(64),
-            identity: TaskIdentity {
-                task_id: "task".into(),
-                cache_hash: "c".repeat(32),
-                target: lk_queue::TaskTarget {
-                    vault_path: "wiki/documents/source.md".into(),
-                    kind: lk_queue::TargetKind::DocumentSummary,
-                    anchor: "## Summary".into(),
-                },
-                owner: "wiki/documents/source.md".into(),
-            },
-            proposals: vec![Proposal {
-                path: ".lorekeeper/queue/results/task.section.json".into(),
-                revision: "d".repeat(64),
-            }],
-            scope: RejectionScope {
-                revision: "e".repeat(64),
-                owners: vec!["wiki/documents/source.md".into()],
-            },
-            kind: RejectionKind::TargetChanged,
-            reason: "Target changed.".into(),
-        }
-    }
 
     #[test]
     fn rejection_receipts_reject_duplicate_fields_without_retiring_original_bytes() {

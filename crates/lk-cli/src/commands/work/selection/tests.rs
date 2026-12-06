@@ -7,6 +7,7 @@ const LIMITS: ScreeningLimits = ScreeningLimits {
     max_input_bytes: 65536,
     max_result_bytes: 16384,
 };
+const BOUND: std::num::NonZeroUsize = std::num::NonZeroUsize::new(50).unwrap();
 
 struct Fixture {
     _directory: tempfile::TempDir,
@@ -30,7 +31,7 @@ impl Fixture {
             root: directory.path().canonicalize().unwrap(),
             _directory: directory,
             task_id: "retained-task".into(),
-            cache_hash: "input-hash".into(),
+            cache_hash: "0123456789abcdef0123456789abcdef".into(),
         };
         std::fs::create_dir_all(fixture.root.join("wiki/documents")).unwrap();
         for index in 0..candidates {
@@ -78,7 +79,7 @@ impl Fixture {
             },
             source,
             &capture.queries,
-            Rows::build(&capture)?,
+            Rows::build(&capture, BOUND)?,
             limits,
         )
     }
@@ -106,6 +107,36 @@ impl Fixture {
             .plan(&self.root, &mut plan)
             .unwrap();
         self.apply(plan);
+    }
+
+    fn identity<'a>(&'a self, contract: &'a str) -> SelectionIdentity<'a> {
+        SelectionIdentity {
+            task_id: &self.task_id,
+            cache_hash: &self.cache_hash,
+            contract_revision: contract,
+        }
+    }
+
+    /// Store the capture a completely decided selection records beside its evidence Work.
+    fn record_capture(&self, selection: &Selection) {
+        let mut plan = MutationPlan::default();
+        selection
+            .roster_binding()
+            .unwrap()
+            .capture
+            .plan(&self.root, &mut plan)
+            .unwrap();
+        self.apply(plan);
+    }
+
+    fn recorded(&self, queries: &[DiscoveryQuery], bound: usize) -> Option<Rows> {
+        Rows::recorded(
+            &self.root,
+            &self.identity(CONTRACT),
+            queries,
+            std::num::NonZeroUsize::new(bound).unwrap(),
+        )
+        .unwrap()
     }
 
     fn ledger(&self) -> PathBuf {
@@ -194,6 +225,104 @@ fn only_changed_and_added_cards_return_for_screening() {
     fixture.write(1, "", "has its own declared scope.");
     std::fs::remove_file(fixture.root.join(owner(4))).unwrap();
     assert!(fixture.selection().progress().complete);
+}
+
+/// The roster recorded beside a task's evidence is screened again while its basis stands: a
+/// candidate whose card was rewritten, or a page that joined the ranking, leaves the recorded
+/// rows and their decisions as they were, and recording them again writes nothing.
+#[test]
+fn a_recorded_roster_keeps_its_rows_while_its_basis_stands() {
+    let fixture = Fixture::new(3);
+    let request = fixture.selection().next_request().unwrap().unwrap();
+    fixture.record(&request, inspect_first);
+    let decided = fixture.selection();
+    fixture.record_capture(&decided);
+
+    fixture.write(1, "", "now opens with a rewritten synthesis.");
+    fixture.write(3, "", "joined the ranking after the capture.");
+    assert_eq!(fixture.selection().progress().unknown, 2);
+    let queries = fixture.capture().queries;
+    let rows = fixture.recorded(&queries, BOUND.get()).unwrap();
+    assert!(rows.is_recorded_against(&source()).unwrap());
+    let recorded = Selection::build(
+        &fixture.root,
+        &fixture.identity(CONTRACT),
+        source(),
+        &queries,
+        rows,
+        LIMITS,
+    )
+    .unwrap();
+    assert!(recorded.stands_recorded(&fixture.root).unwrap());
+    assert_eq!(keys(&recorded), keys(&decided));
+    assert_eq!(recorded.binding().unwrap(), decided.binding().unwrap());
+    let mut plan = MutationPlan::default();
+    recorded
+        .roster_binding()
+        .unwrap()
+        .capture
+        .plan(&fixture.root, &mut plan)
+        .unwrap();
+    assert!(!plan.has_changes());
+}
+
+/// A recorded roster yields to a new capture once its screening contract, queries, roster
+/// bound or source differ, once an owner it admits is gone, and once application refused a
+/// result of the task.
+#[test]
+fn a_recorded_roster_yields_to_a_changed_basis_a_gone_owner_or_a_refusal() {
+    let fixture = Fixture::new(3);
+    let request = fixture.selection().next_request().unwrap().unwrap();
+    fixture.record(&request, inspect_first);
+    fixture.record_capture(&fixture.selection());
+    let queries = fixture.capture().queries;
+    let build = |rows| {
+        Selection::build(
+            &fixture.root,
+            &fixture.identity(CONTRACT),
+            source(),
+            &queries,
+            rows,
+            LIMITS,
+        )
+        .unwrap()
+    };
+    assert!(
+        build(fixture.recorded(&queries, BOUND.get()).unwrap())
+            .stands_recorded(&fixture.root)
+            .unwrap()
+    );
+
+    let other = "d".repeat(64);
+    assert!(
+        Rows::recorded(&fixture.root, &fixture.identity(&other), &queries, BOUND)
+            .unwrap()
+            .is_none()
+    );
+    let mut broader = queries.clone();
+    broader.push(DiscoveryQuery {
+        query: "Subject".into(),
+        phrase: true,
+        spacing: false,
+    });
+    assert!(fixture.recorded(&broader, BOUND.get()).is_none());
+    assert!(fixture.recorded(&queries, BOUND.get() + 1).is_none());
+    let rows = fixture.recorded(&queries, BOUND.get()).unwrap();
+    assert!(
+        !rows
+            .is_recorded_against(&json!({"role":"complete-retained-input","text":"Changed."}))
+            .unwrap()
+    );
+
+    std::fs::remove_file(fixture.root.join(owner(0))).unwrap();
+    assert!(!build(rows).stands_recorded(&fixture.root).unwrap());
+    fixture.write(0, "", "has its own declared scope.");
+    crate::commands::queue::rejections::write_refusal(
+        &fixture.root,
+        &fixture.task_id,
+        &fixture.cache_hash,
+    );
+    assert!(fixture.recorded(&queries, BOUND.get()).is_none());
 }
 
 #[test]
@@ -436,7 +565,7 @@ fn indivisible_candidates_report_typed_capacity_instead_of_clipping() {
         }),
         Some(ScreeningCapacity::Result { max_bytes: 128, .. })
     ));
-    let rows = Rows::build(&fixture.capture()).unwrap();
+    let rows = Rows::build(&fixture.capture(), BOUND).unwrap();
     let identity = SelectionIdentity {
         task_id: &fixture.task_id,
         cache_hash: &fixture.cache_hash,
@@ -636,7 +765,9 @@ fn retention_removes_whole_stores_of_retired_tasks_and_keeps_pending_and_staged_
     fixture.record(&request, inspect_first);
     let selection = fixture.selection();
     fixture.seal(&selection);
+    fixture.record_capture(&selection);
     let store = fixture.root.join(&selection.directory);
+    assert!(capture_path(&store).exists());
     let prune = |pending: &BTreeSet<(String, String)>| {
         let mut plan = MutationPlan::default();
         let prepared = plan_prune(&fixture.root, pending, pending, &BTreeSet::new(), &mut plan)?;

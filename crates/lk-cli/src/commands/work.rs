@@ -1007,7 +1007,7 @@ pub(super) fn task_context(
                 if let Some(reason) = screening.selection.admission_reason(config)? {
                     return Ok(json!({"status":"needs-admission", "context_revision":null,
                         "requires_screening":true,"resources":null,"reason":reason,
-                        "cost":screening.selection.cost(&screening.inventory.capture)?,
+                        "cost":screening.selection.cost()?,
                         "cost_command":["lore","work","cost","--task-id",task_id]}));
                 }
                 let progress = screening.selection.progress();
@@ -1015,7 +1015,7 @@ pub(super) fn task_context(
                     return Ok(json!({"status":"needs-screening","context_revision":null,
                         "requires_screening":true,"requires_source_work":false,"resources":null,
                         "progress":progress,
-                        "cost":screening.selection.cost(&screening.inventory.capture)?,
+                        "cost":screening.selection.cost()?,
                         "plan_command":["lore","work","select","--task-id",task_id],
                         "authority":"A ranked roster is not a semantic assessment, and matches it left out were not examined. Read and record each assigned candidate-card decision; a deferred card is read in full. `work select` seals a completely decided roster before evidence is read. Selected bodies still require full evidence inspection before publication."}));
                 }
@@ -1322,6 +1322,52 @@ fn screening_controlled(
     screening_with_inventory(root, config, config_revision, inventory)
 }
 
+/// The source `rows` are screened against: the retained input whole when every row fits beside
+/// it, otherwise the completed observations of its source Work, or the readiness that source
+/// still lacks.
+fn screening_source(
+    root: &Path,
+    config: &lk_core::config::Config,
+    config_revision: &str,
+    identity: &selection::SelectionIdentity<'_>,
+    bounds: selection::ScreeningLimits,
+    source: &mut Prepared,
+    rows: &selection::Rows,
+) -> miette::Result<Result<(Value, Option<Value>), SourceReadiness>> {
+    let whole = retained_source(source);
+    let fits = rows.is_empty()
+        || source_characters(source)? <= lk_core::semantic::INSPECTION_CHARACTERS.get()
+            && selection::Selection::source_fits(identity, &whole, rows, bounds)?;
+    if fits {
+        return Ok(Ok((whole, None)));
+    }
+    let work = expected(root, source, config, config_revision)?;
+    let observed = if work.is_planned(root)? {
+        work.result_if_complete_with_guards(root, &source.resources)
+            .map_err(|error| match error.downcast_ref::<state::InputCapacity>() {
+                Some(capacity) => selection::ScreeningCapacity::SourceInput {
+                    required_bytes: capacity.actual_bytes,
+                    max_bytes: capacity.max_bytes,
+                }
+                .into(),
+                None => error,
+            })?
+    } else {
+        None
+    };
+    let Some((result, guards)) = observed else {
+        return Ok(Err(SourceReadiness::NeedsObservations(Box::new(work))));
+    };
+    source.pages.extend(guards);
+    if result["output"]["unresolved"]
+        .as_array()
+        .is_some_and(|values| !values.is_empty())
+    {
+        return Ok(Err(SourceReadiness::Blocked(work.plan.id)));
+    }
+    Ok(Ok((observed_source(source, &result), Some(result))))
+}
+
 fn screening_with_inventory(
     root: &Path,
     config: &lk_core::config::Config,
@@ -1350,51 +1396,52 @@ fn screening_with_inventory(
         max_input_bytes: bounds.max_input_bytes,
         max_result_bytes: bounds.max_result_bytes,
     };
+    let queries = inventory.capture.queries.clone();
+    let max_query_candidates = config
+        .execution
+        .effective_work()
+        .into_diagnostic()?
+        .max_query_candidates;
     let prepared = (|| -> miette::Result<SourceReadiness> {
-        let rows = selection::Rows::build(&inventory.capture)?;
-        let whole = retained_source(&inventory.source);
-        let fits = rows.is_empty()
-            || source_characters(&inventory.source)?
-                <= lk_core::semantic::INSPECTION_CHARACTERS.get()
-                && selection::Selection::source_fits(&identity, &whole, &rows, bounds)?;
-        let (source, observations) = if fits {
-            (whole, None)
-        } else {
-            let work = expected(root, &mut inventory.source, config, config_revision)?;
-            let observed = if work.is_planned(root)? {
-                work.result_if_complete_with_guards(root, &inventory.source.resources)
-                    .map_err(|error| match error.downcast_ref::<state::InputCapacity>() {
-                        Some(capacity) => selection::ScreeningCapacity::SourceInput {
-                            required_bytes: capacity.actual_bytes,
-                            max_bytes: capacity.max_bytes,
-                        }
-                        .into(),
-                        None => error,
-                    })?
-            } else {
-                None
-            };
-            let Some((result, guards)) = observed else {
-                return Ok(SourceReadiness::NeedsObservations(Box::new(work)));
-            };
-            inventory.source.pages.extend(guards);
-            if result["output"]["unresolved"]
-                .as_array()
-                .is_some_and(|values| !values.is_empty())
+        // The roster this task recorded beside its evidence is screened again while it stands,
+        // so a new capture's ranking or a candidate's rewritten card leaves its decisions alone.
+        if let Some(rows) =
+            selection::Rows::recorded(root, &identity, &queries, max_query_candidates)?
+        {
+            let mut source = inventory.source.clone();
+            if let Ok((screened, observations)) = screening_source(
+                root,
+                config,
+                config_revision,
+                &identity,
+                bounds,
+                &mut source,
+                &rows,
+            )? && rows.is_recorded_against(&screened)?
             {
-                return Ok(SourceReadiness::Blocked(work.plan.id));
+                let selection =
+                    selection::Selection::build(root, &identity, screened, &queries, rows, bounds)?;
+                if selection.stands_recorded(root)? {
+                    inventory.source = source;
+                    return Ok(SourceReadiness::Ready(Box::new(selection), observations));
+                }
             }
-            (observed_source(&inventory.source, &result), Some(result))
-        };
-        selection::Selection::build(
+        }
+        let rows = selection::Rows::build(&inventory.capture, max_query_candidates)?;
+        let (source, observations) = match screening_source(
             root,
+            config,
+            config_revision,
             &identity,
-            source,
-            &inventory.capture.queries,
-            rows,
             bounds,
-        )
-        .map(|selection| SourceReadiness::Ready(Box::new(selection), observations))
+            &mut inventory.source,
+            &rows,
+        )? {
+            Ok(screened) => screened,
+            Err(readiness) => return Ok(readiness),
+        };
+        selection::Selection::build(root, &identity, source, &queries, rows, bounds)
+            .map(|selection| SourceReadiness::Ready(Box::new(selection), observations))
     })();
     Ok(match prepared {
         Ok(SourceReadiness::Ready(selection, source_observations)) => {
@@ -1937,11 +1984,7 @@ fn admitted_task(
         reviews,
         read,
     )?;
-    prepared.roster = Some(
-        screening
-            .selection
-            .roster_binding(&screening.inventory.capture)?,
-    );
+    prepared.roster = Some(screening.selection.roster_binding()?);
     Ok(prepared)
 }
 
@@ -5613,7 +5656,7 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
                 ScreeningPreparation::Candidates(screening) => {
                     let reason = screening.selection.admission_reason(&config)?;
                     json!({"status":if reason.is_some() {"needs-admission"} else {"admitted"},
-                    "cost":screening.selection.cost(&screening.inventory.capture)?,"reason":reason,
+                    "cost":screening.selection.cost()?,"reason":reason,
                     "max_screening_batches":config.execution.effective_work().into_diagnostic()?.max_screening_batches,
                     "authority":"Compact UTF-8 JSON bytes and exact packet counts for the undecided candidates, not tokens, billed cost, latency or semantic relevance. Each query lists the pages it matched and how many the ranked roster carries; unrostered matches were not examined. Unknown candidates remain incomplete; deferred ones are read in full."})
                 }
@@ -6492,6 +6535,14 @@ mod tests {
             .unwrap(),
             admitted.revision(&config_revision).unwrap()
         );
+        let mut recording = admitted.clone();
+        persist_prepared(&session, &config, &config_revision, &mut recording).unwrap();
+        let RosterAdmission::Bound(bound) =
+            with_current_roster(&root, &config, &config_revision, &evidence, &read).unwrap()
+        else {
+            panic!("the roster recorded beside its evidence Work stands beside a later candidate");
+        };
+        assert_eq!(bound.roster.as_ref().unwrap().selection, binding);
         std::fs::remove_file(root.join(later)).unwrap();
         let mut plan = MutationPlan::default();
         roster.seal.plan(&root, &mut plan).unwrap();

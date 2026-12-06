@@ -139,9 +139,10 @@ and fully read. The source, the selected owners and their scoped reviews stay pi
 through publication; a change to any of them requires rereading and a regenerated
 result, never a retagged one. A candidate that was not selected is bound by the card
 that was judged: its later edits, new matches and owner or alias changes do not
-invalidate a result drafted against the sealed roster. They return as undecided cards
-before the next draft, and `work context` reports `needs-screening` again until the
-current roster is decided and sealed.
+invalidate a result drafted against the sealed roster. Once a persisted evidence Work has
+recorded the roster it admitted, later drafts screen that roster again while it stands;
+before that, they return as undecided cards before the next draft, and `work context`
+reports `needs-screening` again until the current roster is decided and sealed.
 
 Ready context reports `resource_count` and `part_count`. When `requires_bounded_work`
 is true, `resources` is null: execute `plan_command` and complete the bounded-work
