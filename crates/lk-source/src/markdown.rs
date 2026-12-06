@@ -1163,17 +1163,36 @@ fn render_adf_children<'a>(node: &'a Value, events: &mut Vec<pulldown_cmark::Eve
     }
 }
 
+/// A list item holding one paragraph is tight: its inlines render without the paragraph. A
+/// paragraph that renders nothing is no content, so it leaves the item as tight as without it.
 fn render_adf_item_children<'a>(node: &'a Value, events: &mut Vec<pulldown_cmark::Event<'a>>) {
-    match node
+    let children = node
         .get("content")
         .and_then(Value::as_array)
-        .map(Vec::as_slice)
-    {
-        Some([paragraph]) if paragraph["type"] == "paragraph" => {
+        .into_iter()
+        .flatten()
+        .filter(|child| !is_blank_paragraph(child))
+        .collect::<Vec<_>>();
+    match children.as_slice() {
+        [paragraph] if paragraph["type"] == "paragraph" => {
             render_adf_children(paragraph, events);
         }
-        _ => render_adf_children(node, events),
+        children => {
+            for child in children {
+                render_adf(child, events);
+            }
+        }
     }
+}
+
+/// Whether `node` is a paragraph that [`representable_inlines`] leaves empty.
+fn is_blank_paragraph(node: &Value) -> bool {
+    if node["type"] != "paragraph" {
+        return false;
+    }
+    let mut events = Vec::new();
+    render_adf(node, &mut events);
+    representable_inlines(events).is_empty()
 }
 
 fn render_adf_table<'a>(node: &'a Value, events: &mut Vec<pulldown_cmark::Event<'a>>) {
@@ -1928,6 +1947,14 @@ mod tests {
                     {"type": "paragraph", "content": []},
                     {"type": "paragraph", "content": [text("취소.", &["strike"]), text("다음", &[])]}]}),
                 "<del>취소.</del>다음",
+            ),
+            (
+                json!({"type": "doc", "content": [
+                    {"type": "bulletList", "content": [{"type": "listItem", "content": [
+                        {"type": "paragraph", "content": [text("항목", &[])]},
+                        {"type": "paragraph", "content": [text(" ", &[])]}]}]},
+                    {"type": "paragraph", "content": [text("취소.", &["strike"]), text("다음", &[])]}]}),
+                "- 항목\n\n<del>취소.</del>다음",
             ),
         ] {
             assert_eq!(adf_to_markdown(&adf).unwrap(), expected, "{adf}");
