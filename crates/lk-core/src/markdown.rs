@@ -20,7 +20,8 @@ pub const OPTIONS: Options = Options::ENABLE_TABLES
 /// Formatting no delimiter form can express where it stands, such as strikethrough closing
 /// between punctuation and a letter in unspaced scripts, is written as inline HTML (`<del>`,
 /// `<strong>`, `<em>`), which CommonMark readers render with the same meaning; a document
-/// whose formatting delimiters can express keeps them.
+/// whose formatting delimiters can express keeps them. The serializer checks only blocks that
+/// hold delimiters, so that form stands only where it reads back as the events it wrote.
 pub fn serialize(
     events: &[Event<'_>],
     parser_options: Options,
@@ -50,10 +51,22 @@ pub fn serialize(
             if !formatted {
                 return Err(pulldown_cmark_to_cmark::Error::Unrepresentable);
             }
-            serialize_events(&events, parser_options, formatting)
+            let output = serialize_events(&events, parser_options, formatting)?;
+            if reads_back(&output, &events, parser_options) {
+                Ok(output)
+            } else {
+                Err(pulldown_cmark_to_cmark::Error::Unrepresentable)
+            }
         }
         result => result,
     }
+}
+
+/// Whether `output` parses to `events`, adjacent text merged as the serializer's own check does.
+fn reads_back(output: &str, events: &[Event<'_>], parser_options: Options) -> bool {
+    use pulldown_cmark::utils::TextMergeStream;
+    TextMergeStream::new(MarkdownInput::from_text(output).events(parser_options))
+        .eq(TextMergeStream::new(events.iter().cloned()))
 }
 
 fn serialize_events(
@@ -1130,6 +1143,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(output, "<del>취소.</del>다음");
+    }
+
+    /// Inline HTML stands in only for formatting: a document the serializer cannot write for
+    /// another reason, here a link title's pipe that would split its table cell, is refused
+    /// rather than written without that formatting's round-trip check.
+    #[test]
+    fn a_document_unrepresentable_beyond_its_formatting_is_refused() {
+        use super::{OPTIONS, serialize};
+        let markdown = "| head |\n| --- |\n| *bold* [link](note.md \"A&#124;B\") |\n";
+        let events = pulldown_cmark::Parser::new_ext(markdown, OPTIONS).collect::<Vec<_>>();
+        assert!(matches!(
+            serialize(&events, OPTIONS, Default::default()),
+            Err(pulldown_cmark_to_cmark::Error::Unrepresentable)
+        ));
     }
 
     #[test]

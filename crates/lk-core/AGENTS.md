@@ -78,7 +78,9 @@ config loading and the shared filesystem primitives intentionally perform I/O.
   including whitespace, without allowing metadata to introduce Markdown structure.
   Formatting no delimiter form expresses where it stands (strikethrough closing before a
   letter, as unspaced scripts write it) is written as inline HTML of the same meaning, so a
-  source document is never dropped as unrepresentable for its formatting.
+  source document is never dropped as unrepresentable for its formatting alone. That output
+  stands only where it parses back to the events written: the serializer checks only blocks
+  holding delimiters, and a document unrepresentable for another reason stays refused.
 - `markdown::render_fragment` resolves each independent source before composition,
   contains EOF syntax and namespaces footnotes by its caller-supplied source identity.
   Page embedding supplies its minimum heading level; source assembly retains H1.
