@@ -316,7 +316,7 @@ fn section_request(
     }
     if events.is_some() {
         rules = format!(
-            "{rules}\n\nThis request lists the section's events in `events`, each with its heading and inline links. Return every event heading, in order, in `body`. List the zero-based index of each event outside the source's focus in `off_focus` (null when none): Rust writes that event's heading, its 🔗 source link and a one-sentence statement that it is outside the focus in place of whatever `body` holds under it. Every other event keeps its 🔗 source link."
+            "{rules}\n\nThis request lists the section's events in `events`, each with its `index`, heading and inline links. Return every event heading, in order, in `body`. List the `index` of each event outside the source's focus in `off_focus` (null when none): Rust writes that event's heading, its 🔗 source link and a one-sentence statement that it is outside the focus in place of whatever `body` holds under it. Every other event keeps its 🔗 source link."
         );
     }
     Ok(json!({
@@ -737,8 +737,8 @@ mod tests {
         let request = json!({
             "work":{"context":{"purpose":{"parameters":{"locale":"en", "focus":"Infrastructure"}}}},
             "events":[
-                {"heading":"### Kept","inline_links":["[🔗 Source](https://a.invalid)","[Comments](https://c.invalid)"]},
-                {"heading":"### Elsewhere","inline_links":["[🔗 Source](https://b.invalid)"]},
+                {"index":0,"heading":"### Kept","inline_links":["[🔗 Source](https://a.invalid)","[Comments](https://c.invalid)"]},
+                {"index":1,"heading":"### Elsewhere","inline_links":["[🔗 Source](https://b.invalid)"]},
             ],
         });
         let reply = |body: &str, off_focus: Value| {

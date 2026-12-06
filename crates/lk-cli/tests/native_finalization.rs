@@ -75,6 +75,7 @@ if kind in ['finalize-section','whole-section']:
         events=request['events']
         body='원문이 설명한 결정이며 실제 배포는 확인되지 않았다.'
         if events is not None:
+            assert [e['index'] for e in events]==list(range(len(events)))
             if mode=='reversed-events': events=list(reversed(events))
             body='\n\n'.join(e['heading']+'\n\n'+body+'\n'+'\n'.join(e['inline_links']) for e in events)
         if mode=='targeted-source':

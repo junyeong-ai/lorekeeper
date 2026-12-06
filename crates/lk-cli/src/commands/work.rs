@@ -4443,7 +4443,7 @@ fn refinement_events(
                 links.push(format!("[{}]({})", link.raw_text, link.raw_destination));
                 None
             });
-            json!({"heading":body[heading.range.clone()].trim_end(), "inline_links":links})
+            json!({"index":index, "heading":body[heading.range.clone()].trim_end(), "inline_links":links})
         })
         .collect::<Vec<_>>();
     Ok(json!(events))
