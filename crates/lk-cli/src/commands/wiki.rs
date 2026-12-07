@@ -1361,8 +1361,8 @@ fn prepare_discovery_snapshot(
     dirs: &lk_core::config::VaultDirs,
     follow_links: bool,
 ) -> Result<lk_vault::SearchSnapshot, lk_vault::VaultError> {
-    // The search inventory reads the pages the citation capture just read; keeping the
-    // capture's texts spares those second opens. Final verification reads afresh.
+    // The search inventory and the final verification read the pages the citation capture
+    // just read; keeping the capture's texts spares opening again a page that keeps its stamp.
     let read = lk_vault::ReadControl::default().with_page_reuse();
     let captured = lk_graph::backlinks::capture_concept_citations_controlled(
         session.root(),

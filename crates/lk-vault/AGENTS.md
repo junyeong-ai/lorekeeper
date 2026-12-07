@@ -189,7 +189,10 @@ canonical; SQLite navigation is derived.
   (`search::CollectionFiles`) and builds its vocabulary from that listing's concept
   collection before traversing the same files. A run's supervising `ReadControl` may supply
   a body an earlier read returned while the file keeps its device, inode, size, mtime and
-  ctime, never one changed within the settling window before that read (`read.rs`):
+  ctime, never one changed within the settling window before that read (`read.rs`). A write
+  that leaves all five unchanged (a filesystem without reliable timestamps, a store through a
+  shared mapping whose page was already dirty) is invisible to that check until a later
+  process, whose control starts empty, reads the file afresh:
   `page_text` for discovery traversals, vault scans, the review inventory, work selection
   and backlink planning, `kept_file_bytes` for other files selection reads, such as pending
   queue files. A whole read is held only for a file the control keeps: its stamp, taken before the
@@ -292,12 +295,13 @@ cards keep their bytes and recorded decisions their keys.
   `immutable=1`. A leftover log, a hot journal (`READONLY_ROLLBACK`/`READONLY_RECOVERY`)
   and any other failure keep their error. Immutable reading takes no locks, so it assumes
   no concurrent writer refreshes the same index through another, writable mount.
-  Final graph verification may supply exact file revisions and verified page owners
-  for overlapping search inputs. Enumerate the complete search inventory independently,
-  check owners and read uncovered paths; never reuse initial or prior-phase proofs.
-  Refresh reads its citation capture and search inventory through one page-keeping
-  control, so the inventory does not open again the pages the capture read; final
-  verification reads afresh.
+  Final graph verification may supply file revisions and verified page owners for
+  overlapping search inputs. Enumerate the complete graph and search inventories again,
+  check owners and revalidate every file; never reuse an earlier phase's revisions without
+  that check. Refresh reads its capture, search inventory and verification through one
+  page-keeping control: a file that keeps the stamp it was read at keeps those bytes, any
+  other is read again. A write that check cannot see (read surfaces above) reaches the
+  snapshot at the next refresh that completes, since each starts from an empty control.
   Projection/schema changes bump snapshot version.
   Citation capture drift uses the shared typed error, rather than an I/O string.
   Preserve its bounded diagnostics through callbacks without changing the commit

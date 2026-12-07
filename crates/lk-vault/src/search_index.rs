@@ -200,9 +200,9 @@ pub fn prepare_search_with_citations(
     )
 }
 
-/// Share exact file reads from the provider's final graph verification. The callback
-/// must freshly validate its complete capture and return only revisions read in that
-/// phase. Search still enumerates its full independent inventory, checks physical
+/// Share file revisions from the provider's final graph verification. The callback
+/// must validate its complete capture again and return only revisions that validation
+/// checked. Search still enumerates its full independent inventory, checks physical
 /// owners and reads every selected file not covered by that verification. The inventory
 /// and its reviews are read through `read`, so a control that kept the provider's capture
 /// texts does not open those pages again.
@@ -282,7 +282,7 @@ fn prepare_search_inner(
         if current == (snapshot.clone(), context.clone(), VERSION) {
             let verified = verify(&selected_revisions)?;
             if citations.is_some() {
-                verify_selected_capture(root, dirs, &selected_revisions, &verified)?;
+                verify_selected_capture(root, dirs, &selected_revisions, &verified, read)?;
             }
             connection.execute(
                 "UPDATE snapshot SET verified_at = ?1",
@@ -596,7 +596,7 @@ fn prepare_search_inner(
     transaction.execute_batch("PRAGMA optimize=0x10002;")?;
     let verified = verify(&selected_revisions)?;
     if citations.is_some() {
-        verify_selected_capture(root, dirs, &selected_revisions, &verified)?;
+        verify_selected_capture(root, dirs, &selected_revisions, &verified, read)?;
     }
     let verified_at = jiff::Timestamp::now();
     transaction.execute("DELETE FROM snapshot", [])?;
@@ -644,24 +644,26 @@ fn remove_page(connection: &Connection, id: i64, path: &str) -> Result<(), Vault
 
 /// Search and graph have deliberately different inventories. Guard the selected search
 /// collection itself, including additions invisible to graph policy, without adopting that
-/// collection as the graph's existence or citation-source universe.
+/// collection as the graph's existence or citation-source universe. Files are read through
+/// `read`, so a file that keeps the stamp the capture read it at keeps its captured bytes.
 fn verify_selected_capture(
     root: &Path,
     dirs: &VaultDirs,
     selected: &[(PathBuf, String)],
     verified: &BTreeMap<PathBuf, VerifiedFileRevision>,
+    read: &crate::ReadControl,
 ) -> Result<(), VaultError> {
     verify_selected_capture_with(root, dirs, selected, verified, |path| {
-        crate::ReadControl::default().read_to_string(path)
+        Ok(read.page_text(path)?.0)
     })
 }
 
-fn verify_selected_capture_with(
+fn verify_selected_capture_with<T: std::ops::Deref<Target = str>>(
     root: &Path,
     dirs: &VaultDirs,
     selected: &[(PathBuf, String)],
     verified: &BTreeMap<PathBuf, VerifiedFileRevision>,
-    mut read: impl FnMut(&Path) -> Result<String, VaultError>,
+    mut read: impl FnMut(&Path) -> Result<T, VaultError>,
 ) -> Result<(), VaultError> {
     let mut remaining = selected
         .iter()
@@ -2823,15 +2825,47 @@ mod tests {
     fn citation_capture_guards_the_selected_search_inventory_separately() {
         let root = tempfile::tempdir().unwrap();
         let dirs = VaultDirs::default();
-        verify_selected_capture(root.path(), &dirs, &[], &BTreeMap::new()).unwrap();
+        verify_selected_capture(
+            root.path(),
+            &dirs,
+            &[],
+            &BTreeMap::new(),
+            &crate::ReadControl::default(),
+        )
+        .unwrap();
         let path = PathBuf::from("wiki/documents/.drafts/hidden.md");
         let raw = "---\ntype: document\n---\nSearchable hidden draft.\n";
         write(root.path(), path.to_str().unwrap(), raw);
-        assert!(verify_selected_capture(root.path(), &dirs, &[], &BTreeMap::new()).is_err());
+        assert!(
+            verify_selected_capture(
+                root.path(),
+                &dirs,
+                &[],
+                &BTreeMap::new(),
+                &crate::ReadControl::default()
+            )
+            .is_err()
+        );
         let selected = vec![(path.clone(), lk_core::concept::file_revision(raw))];
-        verify_selected_capture(root.path(), &dirs, &selected, &BTreeMap::new()).unwrap();
+        verify_selected_capture(
+            root.path(),
+            &dirs,
+            &selected,
+            &BTreeMap::new(),
+            &crate::ReadControl::default(),
+        )
+        .unwrap();
         std::fs::write(root.path().join(&path), raw.replace("draft", "revision")).unwrap();
-        assert!(verify_selected_capture(root.path(), &dirs, &selected, &BTreeMap::new()).is_err());
+        assert!(
+            verify_selected_capture(
+                root.path(),
+                &dirs,
+                &selected,
+                &BTreeMap::new(),
+                &crate::ReadControl::default()
+            )
+            .is_err()
+        );
     }
 
     fn verified_files(
@@ -2911,8 +2945,14 @@ mod tests {
                 "invalid-utf8" => std::fs::write(root.path().join(hidden), [0xff]).unwrap(),
                 _ => unreachable!(),
             }
-            let refused = verify_selected_capture(root.path(), &dirs, &selected, &verified)
-                .expect_err(change);
+            let refused = verify_selected_capture(
+                root.path(),
+                &dirs,
+                &selected,
+                &verified,
+                &crate::ReadControl::default(),
+            )
+            .expect_err(change);
             assert_eq!(
                 matches!(refused, VaultError::CitationCapture(_)),
                 !change.starts_with("invalid"),
@@ -2978,16 +3018,41 @@ mod tests {
             "wiki/documents/.drafts/tasks.md",
             "---\ntype: task-board\n---\nTasks.\n",
         );
-        verify_selected_capture(root.path(), &dirs, &selected, &verified).unwrap();
+        verify_selected_capture(
+            root.path(),
+            &dirs,
+            &selected,
+            &verified,
+            &crate::ReadControl::default(),
+        )
+        .unwrap();
         verified.get_mut(Path::new(path)).unwrap().file_revision = "different".into();
-        assert!(verify_selected_capture(root.path(), &dirs, &selected, &verified).is_err());
+        assert!(
+            verify_selected_capture(
+                root.path(),
+                &dirs,
+                &selected,
+                &verified,
+                &crate::ReadControl::default()
+            )
+            .is_err()
+        );
         let verified = verified_files(root.path(), &selected);
         write(
             root.path(),
             "wiki/documents/.drafts/tasks.md",
             "---\ntype: task-board\nknowledge_status: invalid\n---\nTasks.\n",
         );
-        assert!(verify_selected_capture(root.path(), &dirs, &selected, &verified).is_err());
+        assert!(
+            verify_selected_capture(
+                root.path(),
+                &dirs,
+                &selected,
+                &verified,
+                &crate::ReadControl::default()
+            )
+            .is_err()
+        );
     }
 
     #[cfg(unix)]
@@ -3003,10 +3068,26 @@ mod tests {
         std::os::unix::fs::symlink("../../authored/first.md", root.path().join(alias)).unwrap();
         let selected = [(PathBuf::from(alias), lk_core::concept::file_revision(raw))];
         let verified = verified_files(root.path(), &selected);
-        verify_selected_capture(root.path(), &dirs, &selected, &verified).unwrap();
+        verify_selected_capture(
+            root.path(),
+            &dirs,
+            &selected,
+            &verified,
+            &crate::ReadControl::default(),
+        )
+        .unwrap();
         std::fs::remove_file(root.path().join(alias)).unwrap();
         std::os::unix::fs::symlink("../../authored/second.md", root.path().join(alias)).unwrap();
-        assert!(verify_selected_capture(root.path(), &dirs, &selected, &verified).is_err());
+        assert!(
+            verify_selected_capture(
+                root.path(),
+                &dirs,
+                &selected,
+                &verified,
+                &crate::ReadControl::default()
+            )
+            .is_err()
+        );
         std::fs::remove_file(root.path().join(alias)).unwrap();
         let first = "wiki/documents/first.md";
         let second = "wiki/documents/second.md";
@@ -3019,7 +3100,14 @@ mod tests {
             verified[Path::new(first)].owner,
             verified[Path::new(second)].owner
         );
-        verify_selected_capture(root.path(), &dirs, &selected, &verified).unwrap();
+        verify_selected_capture(
+            root.path(),
+            &dirs,
+            &selected,
+            &verified,
+            &crate::ReadControl::default(),
+        )
+        .unwrap();
     }
 
     #[test]

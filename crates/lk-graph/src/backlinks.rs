@@ -767,6 +767,7 @@ pub struct CapturedConceptCitations {
     root: PathBuf,
     dirs: VaultDirs,
     follow_links: bool,
+    read: lk_vault::ReadControl,
     file_revisions: BTreeMap<PathBuf, Option<String>>,
     resolutions: BTreeMap<PathBuf, Option<PathBuf>>,
     projection: lk_vault::ConceptCitationProjection,
@@ -786,13 +787,15 @@ impl CapturedConceptCitations {
     /// Revalidate graph inputs and their overlapping selected search bytes before SQLite
     /// publication. Search separately guards its own inventory, which can include addresses
     /// excluded by graph scan policy (for example hidden descendants).
+    /// The capture is taken again through the control it was read with: a file that keeps
+    /// the stamp it was read at keeps those bytes, and any other file is read again.
     /// This detects drift; it does not freeze external editors after the final check.
     pub fn verify(&self, selected: &[(PathBuf, String)]) -> Result<(), GraphError> {
         self.verify_capture(selected).map(|_| ())
     }
 
-    /// Return the fresh graph verification's exact file reads for overlapping search
-    /// inputs. The search owner must still validate its complete independent inventory.
+    /// Return the graph verification's file revisions for overlapping search inputs. The
+    /// search owner must still validate its complete independent inventory.
     pub fn verify_file_revisions(
         &self,
         selected: &[(PathBuf, String)],
@@ -841,7 +844,12 @@ impl CapturedConceptCitations {
                 )));
             }
         }
-        let current = capture_concept_citations(&self.root, &self.dirs, self.follow_links)?;
+        let current = capture_concept_citations_controlled(
+            &self.root,
+            &self.dirs,
+            self.follow_links,
+            &self.read,
+        )?;
         if current.projection != self.projection {
             return Err(GraphError::CaptureChanged(Box::new(
                 self.capture_change(&current),
@@ -866,7 +874,8 @@ pub fn capture_concept_citations(
 }
 
 /// [`capture_concept_citations`] read through `read`: under a control that keeps page texts, a
-/// later phase of the same capture (navigation's search inventory) does not open them again.
+/// later phase of the same capture (navigation's search inventory, the final verification)
+/// does not open again a page that keeps its stamp.
 pub fn capture_concept_citations_controlled(
     root: &Path,
     dirs: &VaultDirs,
@@ -923,6 +932,7 @@ pub fn capture_concept_citations_controlled(
         root,
         dirs: dirs.clone(),
         follow_links,
+        read: read.clone(),
         file_revisions: scanned.file_revisions,
         resolutions,
         projection: lk_vault::ConceptCitationProjection {
@@ -2352,29 +2362,41 @@ mod tests {
 
     #[test]
     fn captured_graph_drift_identifies_changed_page_without_source_text() {
-        let root = tempfile::tempdir().unwrap();
-        let dirs = VaultDirs::default();
-        write_owner_test_concept(root.path());
-        let path = root.path().join("wiki/concepts/topic.md");
-        let before = std::fs::read_to_string(&path).unwrap();
-        let captured = capture_concept_citations(root.path(), &dirs, false).unwrap();
-        std::fs::write(&path, format!("{before}\nPrivate authored text.\n")).unwrap();
-        let error = captured.verify(&[]).unwrap_err();
-        let GraphError::CaptureChanged(change) = &error else {
-            panic!("{error}");
-        };
-        let value = serde_json::to_value(change).unwrap();
-        assert_eq!(value["phase"], "graph");
-        assert_eq!(value["pages"]["changed"], 1);
-        assert_eq!(
-            value["examples"][0]["path"]["path"],
-            "wiki/concepts/topic.md"
-        );
-        assert!(!error.to_string().contains("Private authored text."));
-        assert!(!error.to_string().contains(root.path().to_str().unwrap()));
-        let vault = error.into_vault_error();
-        assert!(matches!(&vault, lk_vault::VaultError::CitationCapture(_)));
-        assert!(!vault.to_string().contains("I/O error"));
+        // A capture verified through the page-keeping control it was read with still rereads
+        // the page whose stamp changed.
+        for reuse in [false, true] {
+            let read = if reuse {
+                lk_vault::ReadControl::default().with_immediate_page_reuse()
+            } else {
+                lk_vault::ReadControl::default()
+            };
+            let root = tempfile::tempdir().unwrap();
+            let dirs = VaultDirs::default();
+            write_owner_test_concept(root.path());
+            let path = root.path().join("wiki/concepts/topic.md");
+            let before = std::fs::read_to_string(&path).unwrap();
+            let captured =
+                capture_concept_citations_controlled(root.path(), &dirs, false, &read).unwrap();
+            assert_eq!(read.kept_page_count() > 0, reuse);
+            captured.verify(&[]).unwrap();
+            std::fs::write(&path, format!("{before}\nPrivate authored text.\n")).unwrap();
+            let error = captured.verify(&[]).unwrap_err();
+            let GraphError::CaptureChanged(change) = &error else {
+                panic!("{error}");
+            };
+            let value = serde_json::to_value(change).unwrap();
+            assert_eq!(value["phase"], "graph");
+            assert_eq!(value["pages"]["changed"], 1);
+            assert_eq!(
+                value["examples"][0]["path"]["path"],
+                "wiki/concepts/topic.md"
+            );
+            assert!(!error.to_string().contains("Private authored text."));
+            assert!(!error.to_string().contains(root.path().to_str().unwrap()));
+            let vault = error.into_vault_error();
+            assert!(matches!(&vault, lk_vault::VaultError::CitationCapture(_)));
+            assert!(!vault.to_string().contains("I/O error"));
+        }
     }
 
     #[test]
