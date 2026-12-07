@@ -1084,7 +1084,7 @@ impl Selection {
             )?
             .map(|(_, _, rejections)| rejections),
             answers: crate::commands::work::host::HostAnswers::load(root)?,
-            rejudgments: crate::commands::work::rejudgment::Rejudgments::load(root)?,
+            rejudgments: crate::commands::work::rejudgment::Rejudgments::load(root),
             directory,
             contract_revision: identity.contract_revision.into(),
             source,

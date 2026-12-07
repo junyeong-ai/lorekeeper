@@ -526,7 +526,7 @@ pub(super) fn admission(
     }
     let hold = GENERATION.hold(&action);
     Ok(
-        match super::rejudgment::Rejudgments::load(root)?.standing(&hold, action.reason) {
+        match super::rejudgment::Rejudgments::load(root).standing(&hold, action.reason) {
             Some(reason) => Admission::Deferred(reason),
             None => Admission::Single,
         },

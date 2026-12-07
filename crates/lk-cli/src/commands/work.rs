@@ -2743,7 +2743,7 @@ fn prepare_task_in_session(
                     }
                     state::Blockers::Standing(due) => {
                         return Ok(TaskWork::Admission {
-                            reason: format!("{blocked}; asked again automatically after {due}"),
+                            reason: format!("{blocked}; {due}"),
                         }
                         .into());
                     }
@@ -2893,7 +2893,7 @@ fn prepare_task_in_session(
         state::Blockers::Standing(due) => {
             return Ok(TaskWork::Admission {
                 reason: format!(
-                    "unresolved work concerns in work {} prevent its finalization; asked again automatically after {due}",
+                    "unresolved work concerns in work {} prevent its finalization; {due}",
                     work.plan.id
                 ),
             }

@@ -4,7 +4,7 @@
 //! Once that re-judgment comes due its node is asked again: the observation is stored here as
 //! the one a new answer replaces, and stays its node's record until that answer is recorded.
 use super::*;
-use crate::commands::work::rejudgment::{HoldKey, HoldRecord, Rejudgments};
+use crate::commands::work::rejudgment::{HoldKey, HoldRecord, Rejudgment, Rejudgments};
 
 const SCHEMA: &str = "inspection-reobservations-v1";
 
@@ -173,7 +173,7 @@ impl Work {
             return Ok(());
         }
         let key = blocker_hold(&self.plan.id, &output.node_id, &output.input_revision);
-        let renewed = Rejudgments::load(root)?.has_time(&key);
+        let renewed = Rejudgments::load(root).has_time(&key);
         HoldRecord::new(key, renewed).record(root)
     }
 }
@@ -183,9 +183,9 @@ impl Work {
 pub(crate) enum Blockers {
     /// Its completion reports none, or is not one a re-observation may replace.
     Clear,
-    /// Every observation that reports blockers of its own stands until its re-judgment; the
-    /// first of them comes due at this time.
-    Standing(jiff::Timestamp),
+    /// Every observation that reports blockers of its own stands until its re-judgment, the
+    /// first of them until this one.
+    Standing(Rejudgment),
     /// The observations whose re-judgment came due are asked again once `plan` publishes.
     Due(MutationPlan),
 }
@@ -221,8 +221,8 @@ impl Work {
             .iter()
             .map(|question| question.id.as_str())
             .collect::<BTreeSet<_>>();
-        let rejudgments = Rejudgments::load(root)?;
-        let mut standing: Option<jiff::Timestamp> = None;
+        let rejudgments = Rejudgments::load(root);
+        let mut standing: Option<Rejudgment> = None;
         let mut asked = Vec::new();
         for node in &evaluated.nodes {
             let Some(stored) = evaluated.current.get(&node.id) else {
@@ -243,7 +243,7 @@ impl Work {
             }
             let key = blocker_hold(&self.plan.id, &node.id, &stored.output.input_revision);
             if let Some(due) = rejudgments.next(&key) {
-                standing = Some(standing.map_or(due, |first| first.min(due)));
+                standing = standing.into_iter().chain([due]).min();
                 continue;
             }
             asked.push((
@@ -334,8 +334,10 @@ mod tests {
     }
 
     fn standing(work: &Work, root: &Path, source: &[SemanticResource]) -> jiff::Timestamp {
-        let Blockers::Standing(due) = work.plan_blocker_rejudgment(root, source).unwrap() else {
-            panic!("expected a standing re-judgment");
+        let Blockers::Standing(Rejudgment::At(due)) =
+            work.plan_blocker_rejudgment(root, source).unwrap()
+        else {
+            panic!("expected a timed standing re-judgment");
         };
         due
     }

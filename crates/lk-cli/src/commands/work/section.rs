@@ -123,7 +123,7 @@ pub(in crate::commands) fn prepare_controlled(
         }
         let hold = SECTION.hold(&action);
         if let Some(reason) =
-            super::rejudgment::Rejudgments::load(root)?.standing(&hold, action.reason)
+            super::rejudgment::Rejudgments::load(root).standing(&hold, action.reason)
         {
             return Ok(Preparation::NeedsAction(reason));
         }

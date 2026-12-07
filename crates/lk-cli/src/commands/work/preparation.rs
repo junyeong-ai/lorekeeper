@@ -438,7 +438,7 @@ impl Binding {
                 reason
             }
             Disposition::NeedsAction { reason } => {
-                let Some(reason) = super::rejudgment::Rejudgments::load(root)?.standing(
+                let Some(reason) = super::rejudgment::Rejudgments::load(root).standing(
                     &self.action_hold(),
                     format!("{reason}; use {retry} after diagnosis"),
                 ) else {

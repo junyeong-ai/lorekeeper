@@ -88,11 +88,11 @@ pub(super) fn path(work: &Work) -> miette::Result<PathBuf> {
     work_path(&work.plan.id, "inspection-refinements.json")
 }
 
-/// Whether the action this sidecar retains for a request still holds it; one whose
-/// re-judgment came due was asked again, and its new answer replaces it.
+/// Whether the action this sidecar retains for a request still holds it by its recorded time;
+/// one whose re-judgment came due was asked again, and its new answer replaces it.
 fn is_standing(work: &Work, root: &Path, request_revision: &str) -> miette::Result<bool> {
-    Ok(crate::commands::work::rejudgment::Rejudgments::load(root)?
-        .next(&inspection::inspection_hold(
+    Ok(crate::commands::work::rejudgment::Rejudgments::load(root)
+        .held_until(&inspection::inspection_hold(
             &work.plan.id,
             request_revision,
         ))

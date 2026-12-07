@@ -137,7 +137,7 @@ impl Work {
         };
         let request_revision =
             lk_core::rss_original::digest(&serde_json::to_vec(request).map_err(fail)?);
-        Ok(super::super::rejudgment::Rejudgments::load(root)?
+        Ok(super::super::rejudgment::Rejudgments::load(root)
             .standing(&finalization_hold(&self.plan.id, &request_revision), reason))
     }
 
@@ -201,8 +201,8 @@ impl Work {
             .find(|prior| prior.request_revision == action.request_revision);
         // A hold that came due was asked again, and its new answer replaces it.
         if prior.is_some_and(|prior| prior != &action)
-            && super::super::rejudgment::Rejudgments::load(root)?
-                .next(&key)
+            && super::super::rejudgment::Rejudgments::load(root)
+                .held_until(&key)
                 .is_some()
         {
             return Err(fail(

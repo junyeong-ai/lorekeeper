@@ -337,7 +337,11 @@ impl HoldRecords<'_> {
 
 impl InspectionHolds {
     /// The hold admission keeps: the judgments whose re-judgment is not due, else the failure.
-    fn standing(self, rejudgments: &Rejudgments) -> Option<String> {
+    fn standing(self, root: &Path) -> Option<String> {
+        if self.judgments.is_empty() {
+            return self.failure;
+        }
+        let rejudgments = Rejudgments::load(root);
         let mut timed: Vec<(HoldKey, Vec<String>)> = Vec::new();
         for (key, reason) in self.judgments {
             match timed.iter_mut().find(|(timed, _)| *timed == key) {
@@ -415,7 +419,7 @@ impl Work {
     ) -> miette::Result<Option<String>> {
         Ok(self
             .inspection_holds(root, request, contract)?
-            .standing(&Rejudgments::load(root)?))
+            .standing(root))
     }
 
     /// The Work's progress, and the hold that keeps it from being asked now: a standing hold of
@@ -445,7 +449,6 @@ impl Work {
             attempts: attempts.as_ref(),
             answers: &answers,
         };
-        let rejudgments = Rejudgments::load(root)?;
         let ready = super::attempts::probe_first(&progress.ready, attempts.as_ref(), &answers);
         for id in ready {
             if ready.first() != Some(id)
@@ -475,7 +478,7 @@ impl Work {
                 .map_err(NodeInputError::report)?;
             if let Some(reason) = records
                 .holds(self, &request, &contract(&request)?)?
-                .standing(&rejudgments)
+                .standing(root)
             {
                 return Ok((progress, Some(reason)));
             }

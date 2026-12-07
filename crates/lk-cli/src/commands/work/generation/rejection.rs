@@ -298,7 +298,7 @@ pub(in crate::commands::work) fn held(
         Cause::Invocation { failure, exhausted } => HostAnswers::load(root)?
             .standing(&identity(&receipt), failure, *exhausted)
             .reason(failure, &retry),
-        Cause::Proposal { .. } => Rejudgments::load(root)?.standing(
+        Cause::Proposal { .. } => Rejudgments::load(root).standing(
             &proposal_hold(&receipt),
             format!(
                 "{}; retained native generation input {}; use {retry} after diagnosis",

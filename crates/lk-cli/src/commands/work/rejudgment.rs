@@ -9,7 +9,9 @@
 //! keep its screening back) is timed the same way. The ledger is operational state written
 //! after the hold it times publishes: a hold it has no time for (recorded before the ledger,
 //! dropped beyond its bound, or published just before a failed write) is due at once, which
-//! costs one call and never holds a request longer.
+//! costs one call and never holds a request longer. A ledger that cannot be read keeps every
+//! hold it times standing and is never written over, so its damage holds back only requests
+//! already held, never work without a hold.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -39,6 +41,27 @@ pub(in crate::commands) fn due(held_at: Timestamp, rejudgments: u32) -> Timestam
     held_at
         .checked_add(interval(rejudgments))
         .unwrap_or(Timestamp::MAX)
+}
+
+/// When a standing semantic hold is asked again. Holds of one ledger are all timed or all
+/// unreadable, so the earliest of them is their minimum.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Rejudgment {
+    At(Timestamp),
+    /// Once the ledger, unreadable for this reason, is repaired.
+    Unreadable(String),
+}
+
+impl std::fmt::Display for Rejudgment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::At(due) => write!(f, "asked again automatically after {due}"),
+            Self::Unreadable(error) => write!(
+                f,
+                "not asked again automatically while {PATH} cannot be read ({error}); removing it asks each held request again once"
+            ),
+        }
+    }
 }
 
 /// A semantic hold as the ledger names it: the store holding it and the exact request it
@@ -90,77 +113,65 @@ struct Stored {
     holds: BTreeMap<String, Held>,
 }
 
+enum Ledger {
+    Read(BTreeMap<String, Held>),
+    Unreadable(String),
+}
+
 /// The semantic holds' times, read once with the time they are judged at.
 pub(in crate::commands) struct Rejudgments {
-    holds: BTreeMap<String, Held>,
+    ledger: Ledger,
     now: Timestamp,
 }
 
 impl Rejudgments {
-    pub(in crate::commands) fn load(root: &Path) -> miette::Result<Self> {
+    pub(in crate::commands) fn load(root: &Path) -> Self {
         Self::load_at(root, Timestamp::now())
     }
 
-    fn load_at(root: &Path, now: Timestamp) -> miette::Result<Self> {
-        let path = lk_vault::page_path(root, Path::new(PATH)).into_diagnostic()?;
-        let raw = match std::fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
-                std::fs::read(&path).into_diagnostic()?
-            }
-            Ok(_) => {
-                return Err(miette::miette!(
-                    "semantic re-judgments must be a direct regular file"
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self {
-                    holds: BTreeMap::new(),
-                    now,
-                });
-            }
-            Err(error) => return Err(error).into_diagnostic(),
-        };
-        if raw.len() > MAX_BYTES {
-            return Err(miette::miette!(
-                "semantic re-judgments exceed their storage bound"
-            ));
-        }
-        let value = lk_core::json::decode_object(&raw).into_diagnostic()?;
-        let stored: Stored = serde_json::from_value(value)
-            .map_err(|_| miette::miette!("invalid semantic re-judgment fields"))?;
-        if stored.schema != SCHEMA
-            || !stored
-                .holds
-                .keys()
-                .all(|key| lk_core::rss_original::is_valid_digest(key))
-        {
-            return Err(miette::miette!("invalid semantic re-judgment schema"));
-        }
-        Ok(Self {
-            holds: stored.holds,
+    fn load_at(root: &Path, now: Timestamp) -> Self {
+        Self {
+            ledger: match read(root) {
+                Ok(holds) => Ledger::Read(holds),
+                Err(error) => Ledger::Unreadable(error.to_string()),
+            },
             now,
-        })
+        }
     }
 
     /// When the hold `key` names is asked again, or `None` when it is due now: a hold the
     /// ledger has no time for is due at once.
-    pub(in crate::commands) fn next(&self, key: &HoldKey) -> Option<Timestamp> {
-        self.holds
-            .get(&key.0)
-            .map(|held| due(held.held_at, held.rejudgments))
-            .filter(|due| self.now < *due)
+    pub(in crate::commands) fn next(&self, key: &HoldKey) -> Option<Rejudgment> {
+        match &self.ledger {
+            Ledger::Read(holds) => holds
+                .get(&key.0)
+                .map(|held| due(held.held_at, held.rejudgments))
+                .filter(|due| self.now < *due)
+                .map(Rejudgment::At),
+            Ledger::Unreadable(error) => Some(Rejudgment::Unreadable(error.clone())),
+        }
+    }
+
+    /// Until when the hold `key` names stands by its recorded time: `None` once due, without a
+    /// time, or under an unreadable ledger. A store refuses a different answer to a held request
+    /// only before this time, since admission sends no request while its hold stands, so such an
+    /// answer was asked by a writer that found the hold due.
+    pub(in crate::commands) fn held_until(&self, key: &HoldKey) -> Option<Timestamp> {
+        match self.next(key)? {
+            Rejudgment::At(due) => Some(due),
+            Rejudgment::Unreadable(_) => None,
+        }
     }
 
     /// Whether the ledger keeps a time for the hold `key` names, due or not.
     pub(in crate::commands) fn has_time(&self, key: &HoldKey) -> bool {
-        self.holds.contains_key(&key.0)
+        matches!(&self.ledger, Ledger::Read(holds) if holds.contains_key(&key.0))
     }
 
     /// `reason` while the hold `key` names stands, naming when it is asked again; `None` once
     /// it is due, so its request is asked again.
     pub(in crate::commands) fn standing(&self, key: &HoldKey, reason: String) -> Option<String> {
-        self.next(key)
-            .map(|due| format!("{reason}; asked again automatically after {due}"))
+        self.next(key).map(|next| format!("{reason}; {next}"))
     }
 
     /// Records that the request `key` names was held now. `renewed` says its store held the
@@ -176,73 +187,112 @@ impl Rejudgments {
     }
 
     fn record_at(root: &Path, key: &HoldKey, renewed: bool, now: Timestamp) -> miette::Result<()> {
-        let mut ledger = Self::load_at(root, now)?;
+        let ledger = Self::load_at(root, now);
         if renewed && ledger.next(key).is_some() {
             return Ok(());
         }
+        // An unreadable ledger is left for its repair; every hold it times stands until then.
+        let Ledger::Read(mut holds) = ledger.ledger else {
+            return Ok(());
+        };
         let rejudgments = if renewed {
-            ledger
-                .holds
+            holds
                 .get(&key.0)
                 .map_or(1, |held| held.rejudgments.saturating_add(1))
         } else {
             0
         };
-        ledger.holds.insert(
+        holds.insert(
             key.0.clone(),
             Held {
-                held_at: ledger.now,
+                held_at: now,
                 rejudgments,
             },
         );
-        while ledger.holds.len() > MAX_HOLDS {
-            let earliest = ledger
-                .holds
+        while holds.len() > MAX_HOLDS {
+            let earliest = holds
                 .iter()
                 .min_by_key(|(_, held)| held.held_at)
                 .map(|(key, _)| key.clone())
                 .expect("a ledger beyond its bound holds entries");
-            ledger.holds.remove(&earliest);
+            holds.remove(&earliest);
         }
-        ledger.store(root)
+        store(root, holds)
     }
 
     /// Forgets the time of the hold `key` names, which an explicit retry cleared: the hold
     /// recorded next for its request is timed afresh, even if that record is interrupted.
     pub(in crate::commands) fn forget(root: &Path, key: &HoldKey) -> miette::Result<()> {
-        let mut ledger = Self::load(root)?;
-        if ledger.holds.remove(&key.0).is_none() {
+        let Ledger::Read(mut holds) = Self::load(root).ledger else {
+            return Ok(());
+        };
+        if holds.remove(&key.0).is_none() {
             return Ok(());
         }
-        ledger.store(root)
+        store(root, holds)
     }
 
     /// Moves the hold `key` names back by `elapsed`, as if it had been held that much earlier.
     #[cfg(test)]
     pub(in crate::commands) fn age(root: &Path, key: &HoldKey, elapsed: SignedDuration) {
-        let mut ledger = Self::load(root).unwrap();
-        let held = ledger.holds.get_mut(&key.0).unwrap();
+        let mut holds = read(root).unwrap();
+        let held = holds.get_mut(&key.0).unwrap();
         held.held_at = held.held_at.checked_sub(elapsed).unwrap();
-        ledger.store(root).unwrap();
+        store(root, holds).unwrap();
     }
+}
 
-    fn store(&self, root: &Path) -> miette::Result<()> {
-        let path = lk_vault::writable_page_path(root, Path::new(PATH)).into_diagnostic()?;
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).into_diagnostic()?;
+fn read(root: &Path) -> miette::Result<BTreeMap<String, Held>> {
+    let path = lk_vault::page_path(root, Path::new(PATH)).into_diagnostic()?;
+    let raw = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+            std::fs::read(&path).into_diagnostic()?
         }
-        let raw = serde_json::to_vec(&Stored {
-            schema: SCHEMA.into(),
-            holds: self.holds.clone(),
-        })
-        .into_diagnostic()?;
-        if raw.len() > MAX_BYTES {
+        Ok(_) => {
             return Err(miette::miette!(
-                "semantic re-judgments exceed their storage bound"
+                "semantic re-judgments must be a direct regular file"
             ));
         }
-        lk_core::fs::write_atomic(&path, &raw, None).into_diagnostic()
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(BTreeMap::new());
+        }
+        Err(error) => return Err(error).into_diagnostic(),
+    };
+    if raw.len() > MAX_BYTES {
+        return Err(miette::miette!(
+            "semantic re-judgments exceed their storage bound"
+        ));
     }
+    let value = lk_core::json::decode_object(&raw).into_diagnostic()?;
+    let stored: Stored = serde_json::from_value(value)
+        .map_err(|_| miette::miette!("invalid semantic re-judgment fields"))?;
+    if stored.schema != SCHEMA
+        || !stored
+            .holds
+            .keys()
+            .all(|key| lk_core::rss_original::is_valid_digest(key))
+    {
+        return Err(miette::miette!("invalid semantic re-judgment schema"));
+    }
+    Ok(stored.holds)
+}
+
+fn store(root: &Path, holds: BTreeMap<String, Held>) -> miette::Result<()> {
+    let path = lk_vault::writable_page_path(root, Path::new(PATH)).into_diagnostic()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).into_diagnostic()?;
+    }
+    let raw = serde_json::to_vec(&Stored {
+        schema: SCHEMA.into(),
+        holds,
+    })
+    .into_diagnostic()?;
+    if raw.len() > MAX_BYTES {
+        return Err(miette::miette!(
+            "semantic re-judgments exceed their storage bound"
+        ));
+    }
+    lk_core::fs::write_atomic(&path, &raw, None).into_diagnostic()
 }
 
 #[cfg(test)]
@@ -268,7 +318,7 @@ mod tests {
     fn a_semantic_hold_stands_until_due_and_each_renewal_holds_it_longer() {
         let root = tempfile::tempdir().unwrap();
         let key = HoldKey::new("store", &["work", "request"]);
-        let ledger = |now| Rejudgments::load_at(root.path(), now).unwrap();
+        let ledger = |now| Rejudgments::load_at(root.path(), now);
         assert_eq!(
             ledger(at(0)).standing(&key, "held".into()),
             None,
@@ -285,17 +335,20 @@ mod tests {
         );
         assert_eq!(ledger(at(10 + DAY)).standing(&key, "held".into()), None);
         record(at(10 + DAY), true);
-        assert_eq!(ledger(at(10 + DAY)).next(&key), Some(at(10 + 3 * DAY)));
+        assert_eq!(
+            ledger(at(10 + DAY)).next(&key),
+            Some(Rejudgment::At(at(10 + 3 * DAY)))
+        );
         record(at(10 + DAY + 5), true);
         assert_eq!(
             ledger(at(10 + DAY)).next(&key),
-            Some(at(10 + 3 * DAY)),
+            Some(Rejudgment::At(at(10 + 3 * DAY))),
             "a hold recorded again while it stands keeps its time"
         );
         record(at(10 + 3 * DAY), false);
         assert_eq!(
             ledger(at(10 + 3 * DAY)).next(&key),
-            Some(at(10 + 4 * DAY)),
+            Some(Rejudgment::At(at(10 + 4 * DAY))),
             "a hold its store did not hold before starts afresh"
         );
         Rejudgments::forget(root.path(), &key).unwrap();
@@ -307,33 +360,55 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let key = HoldKey::new("store", &["legacy"]);
         Rejudgments::record(root.path(), &key, true).unwrap();
-        let ledger = Rejudgments::load(root.path()).unwrap();
-        let next = ledger.next(&key).unwrap();
+        let Some(Rejudgment::At(next)) = Rejudgments::load(root.path()).next(&key) else {
+            panic!("a renewal is timed");
+        };
         assert!(next > Timestamp::now() + SignedDuration::from_hours(47));
     }
 
     #[test]
     fn a_ledger_beyond_its_bound_drops_its_earliest_holds() {
         let root = tempfile::tempdir().unwrap();
-        let mut ledger = Rejudgments::load(root.path()).unwrap();
-        for index in 0..MAX_HOLDS {
-            ledger.holds.insert(
-                HoldKey::new("store", &[&index.to_string()]).0,
-                Held {
-                    held_at: at(i64::try_from(index).unwrap()),
-                    rejudgments: 0,
-                },
-            );
-        }
-        ledger.store(root.path()).unwrap();
+        let holds = (0..MAX_HOLDS)
+            .map(|index| {
+                (
+                    HoldKey::new("store", &[&index.to_string()]).0,
+                    Held {
+                        held_at: at(i64::try_from(index).unwrap()),
+                        rejudgments: 0,
+                    },
+                )
+            })
+            .collect();
+        store(root.path(), holds).unwrap();
         Rejudgments::record(root.path(), &HoldKey::new("store", &["new"]), false).unwrap();
-        let ledger = Rejudgments::load(root.path()).unwrap();
-        assert_eq!(ledger.holds.len(), MAX_HOLDS);
-        assert!(!ledger.holds.contains_key(&HoldKey::new("store", &["0"]).0));
+        let holds = read(root.path()).unwrap();
+        assert_eq!(holds.len(), MAX_HOLDS);
+        assert!(!holds.contains_key(&HoldKey::new("store", &["0"]).0));
+        assert!(holds.contains_key(&HoldKey::new("store", &["new"]).0));
+    }
+
+    #[test]
+    fn an_unreadable_ledger_keeps_every_hold_it_times_standing_and_is_left_for_repair() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(PATH);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"{\"schema\":").unwrap();
+        let key = HoldKey::new("store", &["request"]);
+        let reason = Rejudgments::load(root.path())
+            .standing(&key, "held".into())
+            .unwrap();
         assert!(
-            ledger
-                .holds
-                .contains_key(&HoldKey::new("store", &["new"]).0)
+            reason.starts_with(&format!("held; not asked again automatically while {PATH}")),
+            "{reason}"
         );
+        assert_eq!(
+            Rejudgments::load(root.path()).held_until(&key),
+            None,
+            "a store's answer to a request it was asked is not refused for the damage"
+        );
+        Rejudgments::record(root.path(), &key, false).unwrap();
+        Rejudgments::forget(root.path(), &key).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"schema\":");
     }
 }

@@ -341,7 +341,7 @@ impl Work {
         let hold = inspection_hold(&self.plan.id, &key);
         // A rejection whose re-judgment came due was asked again, and its new answer replaces it.
         if (records.entries.contains_key(&key) || records.historical.contains_key(&key))
-            && Rejudgments::load(root)?.next(&hold).is_some()
+            && Rejudgments::load(root).held_until(&hold).is_some()
         {
             return Err(fail(
                 "observation rejection already retained for this exact request",

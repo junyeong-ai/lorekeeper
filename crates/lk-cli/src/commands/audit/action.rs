@@ -58,7 +58,7 @@ impl Snapshot {
         let Some(reason) = self.reason(binding) else {
             return Ok(None);
         };
-        Ok(crate::commands::work::rejudgment::Rejudgments::load(root)?
+        Ok(crate::commands::work::rejudgment::Rejudgments::load(root)
             .standing(&binding.hold(), reason.to_owned()))
     }
 }

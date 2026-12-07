@@ -157,12 +157,16 @@ paths:
   ledger (`Rejudgments::standing`) and a due hold admits its request; the plan recording a
   hold returns its `HoldRecord`, recorded once that plan publishes and before anything reads
   the hold back; a renewal of the same request counts one more re-judgment; and a store that
-  refuses a different answer to a held request refuses it only while the hold stands, so a
-  due request's new answer replaces the earlier one. A judgment that came due leaves a host
+  refuses a different answer to a held request refuses it only before the hold's recorded
+  time comes (`Rejudgments::held_until`), so a due request's new answer replaces the earlier
+  one. A judgment that came due leaves a host
   failure of the same request to hold it, and a changed input or an explicit retry still acts
   at once. The ledger is operational state bounded to the 4096 latest holds; a hold it has no
   time for (recorded before it, dropped beyond its bound, or published just before a failed
-  write) is due at once and costs one call.
+  write) is due at once and costs one call. A ledger that cannot be read keeps every hold it
+  times standing (`Rejudgment::Unreadable`, named in the hold's reason) and is never written
+  over, so its damage holds back only requests already held while work without a hold goes
+  on; removing it asks each held request again once.
 - `work retry` clears only a current operational hold; `work hold` suspends an exact ready
   node without invoking a host or granting refinement. Both use fresh Work/input guards; dry
   runs publish/recover nothing and invoke no host.

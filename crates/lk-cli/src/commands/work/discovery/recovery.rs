@@ -203,7 +203,7 @@ pub(in crate::commands::work) fn admission(
     else {
         return Ok(Admission::Changed);
     };
-    Ok(super::super::rejudgment::Rejudgments::load(root)?
+    Ok(super::super::rejudgment::Rejudgments::load(root)
         .standing(&hold(task, &request_revision), receipt.reason)
         .map_or(Admission::Changed, Admission::Blocked))
 }
@@ -321,8 +321,8 @@ fn plan_record(
         .any(|r| r.request_revision == request_revision);
     // A request whose re-judgment came due was asked again, and its new answer replaces it.
     if renewed {
-        if super::super::rejudgment::Rejudgments::load(root)?
-            .next(&key)
+        if super::super::rejudgment::Rejudgments::load(root)
+            .held_until(&key)
             .is_some()
         {
             return Err(miette::miette!(
