@@ -2734,7 +2734,7 @@ fn result_identity_capacity_defers_without_calls_and_preserves_independent_work(
         for stage in report["stages"].as_array().unwrap() {
             observed_capacity |= stage["detail"]
                 .as_str()
-                .is_some_and(|detail| detail.contains("native result envelope"));
+                .is_some_and(|detail| detail.contains("the smallest complete native result"));
         }
         assert!(observed_capacity, "{report}");
     }

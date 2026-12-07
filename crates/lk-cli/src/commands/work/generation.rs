@@ -369,7 +369,7 @@ impl std::fmt::Display for ResultCapacity {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "native result envelope requires at least {} bytes, above max_result_bytes {}; retained for explicit capacity adjustment",
+            "the smallest complete native result takes {} bytes, above max_result_bytes {}; retained for explicit capacity adjustment",
             self.minimum_bytes, self.max_result_bytes
         )
     }

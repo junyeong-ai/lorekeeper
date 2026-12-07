@@ -17,10 +17,8 @@ pub(in crate::commands) struct Section {
 pub(in crate::commands) enum Preparation {
     Ready(Box<Section>),
     NeedsAction(String),
-    Capacity {
-        request_bytes: usize,
-        max_input_bytes: usize,
-    },
+    /// Why no whole request of the section fits its bounds.
+    Capacity(String),
 }
 
 impl Section {
@@ -96,14 +94,24 @@ pub(in crate::commands) fn prepare_controlled(
         result,
         request,
         max_response_bytes,
-    } = whole_request(root, config, config_revision, &task, &prepared)?;
+    } = match whole_request(root, config, config_revision, &task, &prepared) {
+        Ok(whole) => whole,
+        Err(error)
+            if error
+                .downcast_ref::<super::generation::ResultCapacity>()
+                .is_some() =>
+        {
+            return Ok(Preparation::Capacity(error.to_string()));
+        }
+        Err(error) => return Err(error),
+    };
     let bounds = super::limits(config)?;
     let request_bytes = serde_json::to_vec(&request).into_diagnostic()?.len();
     if request_bytes > bounds.max_input_bytes {
-        return Ok(Preparation::Capacity {
-            request_bytes,
-            max_input_bytes: bounds.max_input_bytes,
-        });
+        return Ok(Preparation::Capacity(format!(
+            "complete section request needs {request_bytes} bytes, above max_input_bytes {}; the next plan routes it to bounded Work when that route fits",
+            bounds.max_input_bytes
+        )));
     }
     if let Some((_, action)) = read_action(root, task_id, &task.cache_hash)?
         && action.request_revision == digest(&request)?
@@ -169,17 +177,14 @@ fn whole_request(
         context_revision: Some(prepared.revision(config_revision)?),
         body: String::new(),
     };
-    let envelope = serde_json::to_vec(&result).into_diagnostic()?.len();
-    let max_response_bytes = super::limits(config)?
-        .max_result_bytes
-        .checked_sub(envelope)
-        .and_then(|limit| {
-            limit.checked_add(crate::commands::execution::finalization::empty_response_bytes())
-        })
-        .ok_or_else(|| miette::miette!("section result identity exceeds max_result_bytes"))?;
     let events = (task.kind == lk_queue::TaskKind::RefineEvents)
         .then(|| super::refinement_events(root, prepared, task))
         .transpose()?;
+    let max_response_bytes = max_response_bytes(
+        &result,
+        events.as_ref(),
+        super::limits(config)?.max_result_bytes,
+    )?;
     let input = json!({"context":{"subject":prepared.subject,"purpose":prepared.context["purpose"]},
         "context_revision":prepared.revision(config_revision)?,"resources":prepared.resources});
     let request = crate::commands::execution::finalization::whole_request(
@@ -192,6 +197,36 @@ fn whole_request(
         request,
         max_response_bytes,
     })
+}
+
+/// What the complete reply of `result`, a section result with an empty body, may take under
+/// `max_result_bytes`: its `max_response_bytes`, beyond an empty response. A refinement's body
+/// holds every one of its `events`' headings, each on a line of its own, so a result bound below
+/// those headings and the result's identity leaves no reply that completes it: a
+/// `ResultCapacity`, refused before any call on either route.
+pub(super) fn max_response_bytes(
+    result: &lk_queue::SectionResult,
+    events: Option<&Value>,
+    max_result_bytes: usize,
+) -> miette::Result<usize> {
+    let envelope = serde_json::to_vec(result).into_diagnostic()?.len();
+    let headings = events
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|event| event["heading"].as_str().expect("native event heading"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let minimum_bytes = envelope + serde_json::to_string(&headings).into_diagnostic()?.len() - 2;
+    if minimum_bytes > max_result_bytes {
+        return Err(super::generation::ResultCapacity {
+            minimum_bytes,
+            max_result_bytes,
+        }
+        .into());
+    }
+    Ok(max_result_bytes - envelope
+        + crate::commands::execution::finalization::empty_response_bytes())
 }
 
 /// The bytes of `task`'s complete whole-input request. A section whose request does not fit
@@ -761,5 +796,127 @@ mod tests {
                 assert_eq!(std::fs::read(path).unwrap(), raw);
             }
         }
+    }
+
+    #[test]
+    fn a_refinement_reply_holds_every_event_heading_on_a_line_of_its_own() {
+        let result = lk_queue::SectionResult {
+            task_id: "task".into(),
+            cache_hash: "cache".into(),
+            target_revision: "target".into(),
+            context_revision: None,
+            body: String::new(),
+        };
+        let envelope = serde_json::to_vec(&result).unwrap().len();
+        let empty = crate::commands::execution::finalization::empty_response_bytes();
+        assert_eq!(
+            max_response_bytes(&result, None, envelope).unwrap(),
+            empty,
+            "a result without events may complete with an empty body"
+        );
+        let events = json!([{"index":0,"heading":"### \"Quoted\" event"},{"index":1,"heading":"### Second"}]);
+        let floor = serde_json::to_string("### \"Quoted\" event\n### Second")
+            .unwrap()
+            .len()
+            - 2;
+        assert_eq!(
+            max_response_bytes(&result, Some(&events), envelope + floor).unwrap(),
+            empty + floor,
+            "a bound that holds the headings, as JSON string bytes, admits them"
+        );
+        let error = max_response_bytes(&result, Some(&events), envelope + floor - 1).unwrap_err();
+        assert!(
+            error
+                .downcast_ref::<super::super::generation::ResultCapacity>()
+                .is_some()
+        );
+    }
+
+    /// A pending refinement of `count` events, each heading over a hundred bytes.
+    #[cfg(unix)]
+    fn events_fixture(root: &Path, count: usize) -> lk_queue::QueueTask {
+        let queue = root.join(".lorekeeper/queue");
+        std::fs::create_dir_all(&queue).unwrap();
+        std::fs::create_dir_all(root.join("wiki/documents")).unwrap();
+        let target = "wiki/documents/events.md";
+        let text = (0..count)
+            .map(|index| {
+                format!(
+                    "### Event {index} {}\n\nAn observation.\n[Original](https://example.com/{index})\n",
+                    "x".repeat(100)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let task = lk_queue::QueueLlmClient::new(queue.clone()).build_task(
+            "fixture",
+            lk_queue::TaskKind::RefineEvents,
+            serde_json::from_value::<lk_queue::SummarizeRequest>(json!({"text":text,"max_sentences":3,
+                "locale":"en","source_type":"manual","target":{"vault_path":target,"anchor":"## Events","kind":"daily-refine-events"}})).unwrap(),
+        );
+        std::fs::write(
+            root.join(target),
+            format!(
+                "---\ntype: {}\ntitle: Events\nllm_inputs:\n  {}: {}\n---\n# Events\n\n## Events\n\n{text}\n## Content\n{text}",
+                task.target.kind.page_format(),
+                task.target.kind.llm_inputs_key(),
+                task.cache_hash
+            ),
+        )
+        .unwrap();
+        lk_queue::write_tasks_atomic(&queue.join("tasks.jsonl"), std::slice::from_ref(&task))
+            .unwrap();
+        task
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_refinement_whose_event_headings_its_result_cannot_hold_is_never_asked() {
+        use super::super::TaskWork;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let task = events_fixture(&root, 12);
+        let (config, revision) = load_summary_config(&root, 1 << 20);
+        let route = || {
+            let session = lk_vault::MutationSession::acquire(&root).unwrap();
+            super::super::prepare_task(&session, &config, &revision, &task.task_id)
+                .unwrap()
+                .work
+        };
+        let capacity = "the smallest complete native result takes";
+        let TaskWork::Admission { reason } = route() else {
+            panic!("a refinement its result bound cannot hold is deferred");
+        };
+        assert!(reason.starts_with(capacity), "{reason}");
+        assert!(!root.join(".lorekeeper/work").exists(), "and saves no plan");
+        assert!(matches!(
+            prepare(&root, &config, &revision, &task.task_id).unwrap(),
+            Preparation::Capacity(reason) if reason.starts_with(capacity)
+        ));
+
+        let session = lk_vault::MutationSession::acquire(&root).unwrap();
+        let mut prepared =
+            super::super::task_for_plan(&root, &config, &revision, &task.task_id, None).unwrap();
+        let work =
+            super::super::persist_prepared(&session, &config, &revision, &mut prepared).unwrap();
+        while let (_, Some(request)) = work.prepare_inspection(&root, &prepared.resources).unwrap()
+        {
+            let output = super::super::state::WorkOutput {
+                work_id: work.plan.id.clone(),
+                node_id: request["node_id"].as_str().unwrap().into(),
+                input_revision: request["input_revision"].as_str().unwrap().into(),
+                summary: "Each event is an observation.".into(),
+                findings: Vec::new(),
+                source_questions: Vec::new(),
+                unresolved: Vec::new(),
+                resolutions: Vec::new(),
+            };
+            work.record(&session, output, &prepared.resources).unwrap();
+        }
+        drop(session);
+        let TaskWork::Admission { reason } = route() else {
+            panic!("an explicitly planned Work is held at its finalization");
+        };
+        assert!(reason.starts_with(capacity), "{reason}");
     }
 }

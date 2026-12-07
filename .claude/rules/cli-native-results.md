@@ -83,6 +83,10 @@ paths:
   focus or a lost source link is an invalid body, held as a rejected reply; so is any
   complete section body, refined or not, beyond the body bytes its result allows, since a
   shorter envelope (`"off_focus":[]`, or none) fits the reply limit with a longer body.
+  Every complete refined body holds each event heading on a line of its own, so a result
+  bound below those headings and the result's identity admits no reply: both routes
+  refuse it before any call or inspection (`section::max_response_bytes`, a typed
+  `ResultCapacity`), until the bound or the events change.
   Synthesis has no such typed disposition: telling unsupported claims, evidence gaps and
   processing blockers apart stays with its instruction.
 - Discovery recovery journals the extraction discovery recipe and its

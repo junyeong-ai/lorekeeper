@@ -2810,8 +2810,23 @@ fn prepare_task_in_session(
         {
             if super::execution::finalization::supports(task.kind) {
                 work.whole_input_bytes(&prepared.resources)?;
+                // Both routes answer with the same result, so a result bound one of them cannot
+                // meet (each reads the events as its own capture found them) defers the section.
+                let deferred = |error: miette::Report| {
+                    if error.downcast_ref::<generation::ResultCapacity>().is_some() {
+                        Ok(TaskWork::Admission {
+                            reason: error.to_string(),
+                        }
+                        .into())
+                    } else {
+                        Err(error)
+                    }
+                };
                 let whole =
-                    section::whole_request_bytes(root, config, config_revision, task, read)?;
+                    match section::whole_request_bytes(root, config, config_revision, task, read) {
+                        Ok(whole) => whole,
+                        Err(error) => return deferred(error),
+                    };
                 if whole <= work.max_input_bytes {
                     return Ok(TaskWork::WholeInput {
                         native: None,
@@ -2822,7 +2837,11 @@ fn prepare_task_in_session(
                 // Only a bounded route that fits earns a plan: a plan outlives the scoped reviews
                 // and limits it was judged under, so one saved for a section neither route can
                 // answer would keep the section from its whole route once that fits again.
-                let floor = section_floor(root, config, config_revision, task, &work, &prepared)?;
+                let floor =
+                    match section_floor(root, config, config_revision, task, &work, &prepared) {
+                        Ok(floor) => floor,
+                        Err(error) => return deferred(error),
+                    };
                 if floor >= work.max_input_bytes {
                     return Ok(TaskWork::Admission {
                         reason: format!(
@@ -4428,14 +4447,7 @@ fn bounded_floor_reason(
     prepared: &Prepared,
 ) -> miette::Result<Option<String>> {
     let floor = if super::execution::finalization::supports(task.kind) {
-        Ok(Some(section_floor(
-            root,
-            config,
-            config_revision,
-            task,
-            work,
-            prepared,
-        )?))
+        section_floor(root, config, config_revision, task, work, prepared).map(Some)
     } else {
         native::bounded_floor(
             config,
@@ -4560,17 +4572,11 @@ fn section_finalization_request(
         target_revision: target_revision.clone(),
         body: String::new(),
     };
-    let envelope_bytes = serde_json::to_vec(&result).into_diagnostic()?.len();
-    let response_bytes = super::execution::finalization::empty_response_bytes();
-    let max_response_bytes = work
-        .plan
-        .max_result_bytes
-        .checked_sub(envelope_bytes)
-        .and_then(|limit| limit.checked_add(response_bytes))
-        .ok_or_else(|| miette::miette!("section result identity exceeds max_result_bytes"))?;
     let events = (task.kind == lk_queue::TaskKind::RefineEvents)
         .then(|| refinement_events(root, prepared, task))
         .transpose()?;
+    let max_response_bytes =
+        section::max_response_bytes(&result, events.as_ref(), work.plan.max_result_bytes)?;
     let review_resources = scope
         .resources
         .iter()
@@ -4740,7 +4746,7 @@ fn prepare_section_finalization(
     completed: Value,
     kind: state::CompletionKind,
 ) -> miette::Result<FinalizationPreparation> {
-    let (scope, result, request) = section_finalization_request(
+    let (scope, result, request) = match section_finalization_request(
         root,
         config,
         config_revision,
@@ -4748,7 +4754,13 @@ fn prepare_section_finalization(
         work,
         prepared,
         &completed,
-    )?;
+    ) {
+        Ok(request) => request,
+        Err(error) if error.downcast_ref::<generation::ResultCapacity>().is_some() => {
+            return Ok(FinalizationPreparation::NeedsAction(error.to_string()));
+        }
+        Err(error) => return Err(error),
+    };
     let request_bytes = serde_json::to_vec(&request).into_diagnostic()?.len();
     let max_input_bytes = config
         .execution
