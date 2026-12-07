@@ -93,7 +93,7 @@ a repair (`task … is unreadable` or `… is invalid-request`, naming the task)
 reports from its own queue reading until a plan reads the queue again. `queue_deferred_count` counts them all, a failed
 planning attempt leaves both as they were, and the `queue dependencies` stage names only
 the first target the plan deferred. A held target waits for the source publication, the
-explicit action or the repair its reasons name.
+explicit action, the repair or the time it is asked again that its reasons name.
 
 A recorded review is not a redone synthesis. `audit` lists each assessment this run recorded
 with its `disposition`, `applied_syntheses` counts the syntheses it published, and

@@ -294,7 +294,8 @@ paths:
   then derive the same zero-call hold without rewriting retained Work. Missing,
   invalid or unreadable dependencies remain fatal, even alongside a stale review.
 - A section `needs-action` response records an exact request-bound action receipt;
-  unchanged requests defer before invocation, while independent work continues. Changed
+  unchanged requests defer before invocation until the receipt's re-judgment comes due
+  (cli-native-holds.md), while independent work continues. Changed
   requests can be reconsidered; valid sealed results restage before checking the
   receipt. Corrupt receipts refuse. Retention validates stored receipt identity without
   requiring historical generation rules to match current ones. Interactive finalizers

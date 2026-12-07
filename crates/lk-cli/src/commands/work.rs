@@ -4073,7 +4073,7 @@ fn native_finalization_hold(
     request: &Value,
     completed: &Value,
 ) -> miette::Result<Option<FinalizationHold>> {
-    let action = work.load_finalization_action_for(root, request, &completed["result_revision"])?;
+    let action = work.standing_finalization_action(root, request, &completed["result_revision"])?;
     // Discovery recovery holds the whole task; the other two hold only this request.
     if let Some(reason) = discovery::recovery::blocked(root, task, request)? {
         return Ok(Some(FinalizationHold::DiscoveryRecovery(reason)));
@@ -4274,7 +4274,7 @@ fn audit_frontier(
     .held(root)?
     .is_some()
         || work
-            .load_finalization_action_for(root, &request, &completed["result_revision"])?
+            .standing_finalization_action(root, &request, &completed["result_revision"])?
             .is_some();
     Ok((!held).then_some(ResultFinalization {
         request,
@@ -4589,7 +4589,7 @@ fn prepare_finalization_from_capture(
             &request,
         )?
         .held(root)?
-        .or(work.load_finalization_action_for(
+        .or(work.standing_finalization_action(
             root,
             &request,
             &completed["result_revision"],
@@ -4700,8 +4700,11 @@ fn prepare_section_finalization(
         &work.plan.subject_revision,
         Some(generation::rejection::completion(&completed)?),
     )?
-    .or(work.load_finalization_action(root, &request)?)
-    {
+    .or(work.standing_finalization_action(
+        root,
+        &request,
+        &request["work"]["result_revision"],
+    )?) {
         return Ok(FinalizationPreparation::NeedsAction(reason));
     }
     if completed["output"]["unresolved"]
@@ -4949,7 +4952,7 @@ pub(super) fn finish_result(
             Ok(ResultFinish::ReviewRecorded(path))
         }
         generation::Outcome::NeedsAction(reason) => {
-            let mut plan = work.plan_finalization_action_for(
+            let (mut plan, hold) = work.plan_finalization_action_for(
                 root,
                 &prepared.resources,
                 &completed,
@@ -4959,6 +4962,7 @@ pub(super) fn finish_result(
             )?;
             prepared.guard_pages(&mut plan);
             session.apply(plan).map_err(crate::commands::typed_error)?;
+            hold.record(root)?;
             Ok(ResultFinish::NeedsAction(reason))
         }
         generation::Outcome::Complete(value) => {
@@ -5000,7 +5004,7 @@ pub(super) fn record_finalization_action(
             state::Standing::Answered => return Ok(SectionFinish::Answered),
             state::Standing::Changed => return Err(section_changed()),
         };
-    let mut plan = work.plan_finalization_action_for(
+    let (mut plan, hold) = work.plan_finalization_action_for(
         root,
         &prepared.resources,
         &section.completed,
@@ -5011,6 +5015,7 @@ pub(super) fn record_finalization_action(
     prepared.guard_pages(&mut plan);
     section.scope.guard_pages(&mut plan);
     session.apply(plan).map_err(crate::commands::typed_error)?;
+    hold.record(root)?;
     Ok(SectionFinish::Recorded)
 }
 

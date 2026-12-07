@@ -279,8 +279,9 @@ roster and fresh scoped reviews to a host that returns only `{status: complete, 
 needs-action, body: null, reason}`; Rust checks, seals and stages the body. Review
 changes before publication reject the draft, and an oversized final request defers that
 Work without clipping reviews. A `needs-action` receipt holds the exact unchanged
-request: an explicit guarded `work finish` can resolve the task, and a verified sealed
-result restages normally. Native extraction and synthesis use
+request until it is asked again, a day after it was held, then two, four and seven days
+after each repeat: an explicit guarded `work finish` can resolve the task sooner, and a
+verified sealed result restages normally. Native extraction and synthesis use
 [prepared native results](native-input.md).
 
 ## Finalize

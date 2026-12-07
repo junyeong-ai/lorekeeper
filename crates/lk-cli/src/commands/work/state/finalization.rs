@@ -90,6 +90,7 @@ impl CapturedActions {
 }
 
 impl Work {
+    #[cfg(test)]
     pub fn load_finalization_action(
         &self,
         root: &Path,
@@ -122,6 +123,24 @@ impl Work {
         Ok(Some(action.reason.clone()))
     }
 
+    /// The needs-action holding this finalization request while it stands: `None` once its
+    /// re-judgment came due (`work::rejudgment`), so the request is asked again.
+    pub fn standing_finalization_action(
+        &self,
+        root: &Path,
+        request: &Value,
+        completion_revision: &Value,
+    ) -> miette::Result<Option<String>> {
+        let Some(reason) = self.load_finalization_action_for(root, request, completion_revision)?
+        else {
+            return Ok(None);
+        };
+        let request_revision =
+            lk_core::rss_original::digest(&serde_json::to_vec(request).map_err(fail)?);
+        Ok(super::super::rejudgment::Rejudgments::load(root)?
+            .standing(&finalization_hold(&self.plan.id, &request_revision), reason))
+    }
+
     #[cfg(test)]
     pub fn plan_finalization_action(
         &self,
@@ -131,14 +150,15 @@ impl Work {
         request: &Value,
         reason: String,
     ) -> miette::Result<MutationPlan> {
-        self.plan_finalization_action_for(
+        let (plan, _hold) = self.plan_finalization_action_for(
             root,
             resources,
             expected,
             request,
             reason,
             CompletionKind::Root,
-        )
+        )?;
+        Ok(plan)
     }
 
     pub(in crate::commands::work) fn plan_finalization_action_for(
@@ -149,7 +169,7 @@ impl Work {
         request: &Value,
         reason: String,
         kind: CompletionKind,
-    ) -> miette::Result<MutationPlan> {
+    ) -> miette::Result<(MutationPlan, super::super::rejudgment::HoldRecord)> {
         let completed = self.capture_native_completion(root, resources, kind)?;
         if completed.result() != expected {
             return Err(fail(
@@ -174,15 +194,22 @@ impl Work {
         FinalizationAction::decode(&raw, self)?;
         let path = work_path(&self.plan.id, "finalization-action.json")?;
         let captured = CapturedActions::load(root, self)?;
-        if captured
+        let key = finalization_hold(&self.plan.id, &action.request_revision);
+        let prior = captured
             .actions
             .iter()
-            .any(|prior| prior.request_revision == action.request_revision && prior != &action)
+            .find(|prior| prior.request_revision == action.request_revision);
+        // A hold that came due was asked again, and its new answer replaces it.
+        if prior.is_some_and(|prior| prior != &action)
+            && super::super::rejudgment::Rejudgments::load(root)?
+                .next(&key)
+                .is_some()
         {
             return Err(fail(
                 "conflicting finalization actions for the same request",
             ));
         }
+        let hold = super::super::rejudgment::HoldRecord::new(key, prior.is_some());
         let history_path = work_path(&self.plan.id, "finalization-action-history.json")?;
         let mut plan = MutationPlan::default();
         completed.plan_read_guards(&mut plan);
@@ -197,16 +224,31 @@ impl Work {
                     actions: BTreeMap::new(),
                 },
             };
-            history.actions.insert(
-                lk_core::rss_original::digest(before.as_bytes()),
-                before.clone(),
-            );
-            let after = encoded(&history)?;
-            if captured.history.as_deref() == Some(after.as_str()) {
-                plan.require(history_path, after, lk_vault::Pin::Editable);
-            } else {
-                plan.publish_expected(root, history_path, captured.history, after)
-                    .map_err(fail)?;
+            // The history keeps the actions of the Work's other requests, which still hold
+            // them; a new judgment of the same request replaces its earlier one.
+            history.actions.retain(|_, kept| {
+                FinalizationAction::decode(kept, self)
+                    .is_ok_and(|kept| kept.request_revision != action.request_revision)
+            });
+            if FinalizationAction::decode(before, self)?.request_revision != action.request_revision
+            {
+                history.actions.insert(
+                    lk_core::rss_original::digest(before.as_bytes()),
+                    before.clone(),
+                );
+            }
+            match captured.history {
+                Some(before) if history.actions.is_empty() => plan.remove(history_path, before),
+                None if history.actions.is_empty() => plan.require_absent(history_path),
+                before => {
+                    let after = encoded(&history)?;
+                    if before.as_deref() == Some(after.as_str()) {
+                        plan.require(history_path, after, lk_vault::Pin::Editable);
+                    } else {
+                        plan.publish_expected(root, history_path, before, after)
+                            .map_err(fail)?;
+                    }
+                }
             }
         } else {
             match captured.history {
@@ -220,14 +262,74 @@ impl Work {
             plan.publish_expected(root, path, captured.active, raw)
                 .map_err(fail)?;
         }
-        Ok(plan)
+        Ok((plan, hold))
     }
+}
+
+/// A bounded finalization's needs-action as the re-judgment ledger names it.
+fn finalization_hold(work_id: &str, request_revision: &str) -> super::super::rejudgment::HoldKey {
+    super::super::rejudgment::HoldKey::new("finalization-action", &[work_id, request_revision])
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::tests::{context, finish, limits, resources};
     use super::*;
+
+    #[test]
+    fn a_needs_action_stands_until_its_rejudgment_and_a_new_answer_renews_it() {
+        let root = tempfile::tempdir().unwrap();
+        let session = MutationSession::acquire(root.path()).unwrap();
+        let source = resources();
+        let work =
+            Work::create(&session, &source, "subject", context("subject"), limits()).unwrap();
+        finish(&work, &session, &source);
+        let completed = work.result(root.path(), &source).unwrap();
+        let request = json!({"work":completed});
+        let record = |reason: &str| {
+            let (plan, hold) = work.plan_finalization_action_for(
+                root.path(),
+                &source,
+                &completed,
+                &request,
+                reason.into(),
+                CompletionKind::Root,
+            )?;
+            session.apply(plan).unwrap();
+            hold.record(root.path())
+        };
+        let standing = || {
+            work.standing_finalization_action(root.path(), &request, &completed["result_revision"])
+                .unwrap()
+        };
+        let key = finalization_hold(
+            &work.plan.id,
+            &lk_core::rss_original::digest(&serde_json::to_vec(&request).unwrap()),
+        );
+        let day = jiff::SignedDuration::from_hours(24);
+        record("First judgment.").unwrap();
+        assert!(
+            standing()
+                .unwrap()
+                .starts_with("First judgment.; asked again automatically after")
+        );
+        assert!(
+            record("Another judgment.").is_err(),
+            "a standing hold refuses a different answer to its request"
+        );
+        super::super::super::rejudgment::Rejudgments::age(root.path(), &key, day);
+        assert_eq!(standing(), None, "a day later its request is asked again");
+        record("Second judgment.").unwrap();
+        let reason = standing().unwrap();
+        assert!(reason.starts_with("Second judgment.;"), "{reason}");
+        super::super::super::rejudgment::Rejudgments::age(root.path(), &key, day);
+        assert!(
+            standing().is_some(),
+            "a renewed hold stands for two days, not one"
+        );
+        super::super::super::rejudgment::Rejudgments::age(root.path(), &key, day);
+        assert_eq!(standing(), None);
+    }
 
     #[test]
     fn replacement_retains_exact_actions_and_guards_both_files() {

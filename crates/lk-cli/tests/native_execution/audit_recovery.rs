@@ -206,9 +206,13 @@ fn bounded_audit_actions_are_guarded_and_unchanged_holds_spend_no_calls() {
     assert_eq!(report["semantic_calls"], 0, "{report}");
     assert_eq!(report["halted"], false, "{report}");
     assert_eq!(report["audit_deferred_count"], 1, "{report}");
-    assert_eq!(
-        report["audit_deferred"][0]["reasons"][0],
-        "Required scoped evidence needs an explicit decision.",
+    assert!(
+        report["audit_deferred"][0]["reasons"][0]
+            .as_str()
+            .unwrap()
+            .starts_with(
+                "Required scoped evidence needs an explicit decision.; asked again automatically after"
+            ),
         "{report}"
     );
     assert_eq!(bounded_calls(&fixture).len(), calls.len());
