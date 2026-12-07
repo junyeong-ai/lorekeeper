@@ -664,25 +664,25 @@ fn stored_state_refuses_ambiguous_or_foreign_bytes() {
 
 #[cfg(unix)]
 #[test]
-fn holds_name_exact_requests_and_clear_only_by_explicit_retry() {
+fn holds_name_exact_requests_and_clear_by_retry_or_their_rejudgment() {
     let fixture = Fixture::new(2);
     let selection = fixture.selection();
     let request = selection.next_request().unwrap().unwrap();
     assert!(selection.hold_reason(&request).unwrap().is_none());
     assert!(selection.plan_retry(&fixture.root).is_err());
-    fixture.apply(
-        plan_rejection(
-            &fixture.root,
-            &request,
-            ScreeningRejection::ReferenceCoverage {
-                missing: 1,
-                duplicate: 0,
-                unknown: 1,
-                response_revision: "d".repeat(64),
-            },
-        )
-        .unwrap(),
-    );
+    let (plan, hold) = plan_rejection(
+        &fixture.root,
+        &request,
+        ScreeningRejection::ReferenceCoverage {
+            missing: 1,
+            duplicate: 0,
+            unknown: 1,
+            response_revision: "d".repeat(64),
+        },
+    )
+    .unwrap();
+    fixture.apply(plan);
+    hold.record(&fixture.root).unwrap();
     let failure = || crate::commands::work::state::InvocationFailure::Exited {
         engine: lk_core::execution::AgentEngine::Codex,
         code: 97,
@@ -760,7 +760,21 @@ fn holds_name_exact_requests_and_clear_only_by_explicit_retry() {
             .unwrap()
             .is_none()
     );
-    assert!(fixture.selection().hold_reason(&request).unwrap().is_some());
+    let semantic = fixture.selection();
+    assert!(semantic.hold_reason(&request).unwrap().is_some());
+    crate::commands::work::rejudgment::Rejudgments::age(
+        &fixture.root,
+        &semantic
+            .rejections
+            .as_ref()
+            .unwrap()
+            .semantic_hold(&request.request_revision),
+        jiff::SignedDuration::from_hours(24),
+    );
+    assert!(
+        fixture.selection().hold_reason(&request).unwrap().is_none(),
+        "a day later the rejected request is asked again"
+    );
 
     fixture.write(2, "", "has its own declared scope.");
     let grown = fixture.selection();

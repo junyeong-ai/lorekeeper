@@ -1794,8 +1794,9 @@ pub(super) fn record_screenings(
                     }
                     ScreeningResponse::Rejected { rejection, .. } => {
                         let reason = rejection.to_string();
-                        let plan = selection::plan_rejection(root, &request, rejection)?;
+                        let (plan, hold) = selection::plan_rejection(root, &request, rejection)?;
                         session.apply(plan).map_err(crate::commands::typed_error)?;
+                        hold.record(root)?;
                         Ok(ScreeningRecordOutcome::Rejected(reason))
                     }
                 }

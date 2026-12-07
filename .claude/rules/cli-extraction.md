@@ -70,7 +70,8 @@ paths:
   outlives contract changes; it also records the exact request revision, so only a repeat
   of that request after the host answered exhausts it (cli-native-holds.md). Either hold
   records no decisions, defers only that task at
-  that packet and spends no call on the unchanged request; undecided candidates remain
+  that packet and spends no call on the unchanged request until it is released (the semantic
+  hold when its re-judgment comes due); undecided candidates remain
   incomplete and independent targets continue. A hold no longer applies once the
   undecided rows change. `work select-retry --task-id ID` clears only the current
   packet's operational hold, guarded by the ledger it read; `--dry-run` writes nothing.

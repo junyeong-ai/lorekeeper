@@ -707,6 +707,7 @@ pub(super) struct Selection {
     ledger: CapturedLedger,
     rejections: Option<rejection::Rejections>,
     answers: crate::commands::work::host::HostAnswers,
+    rejudgments: crate::commands::work::rejudgment::Rejudgments,
 }
 
 /// How far one discovery query reached when its roster was captured: every page it matched
@@ -1083,6 +1084,7 @@ impl Selection {
             )?
             .map(|(_, _, rejections)| rejections),
             answers: crate::commands::work::host::HostAnswers::load(root)?,
+            rejudgments: crate::commands::work::rejudgment::Rejudgments::load(root)?,
             directory,
             contract_revision: identity.contract_revision.into(),
             source,

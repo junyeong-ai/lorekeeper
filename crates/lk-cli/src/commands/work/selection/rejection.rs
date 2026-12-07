@@ -2,6 +2,7 @@ use super::*;
 #[cfg(unix)]
 use crate::commands::work::host::{HeldRequest, HoldScope, PendingHold, Standing};
 use crate::commands::work::host::{HoldIdentity, HostAnswers};
+use crate::commands::work::rejudgment::{HoldKey, HoldRecord, Rejudgments};
 
 const SCHEMA: &str = "screening-rejections-v1";
 
@@ -183,15 +184,30 @@ impl Rejections {
         }
     }
 
+    /// A semantic hold as the re-judgment ledger names it: the task's exact request.
+    pub(super) fn semantic_hold(&self, request_revision: &str) -> HoldKey {
+        HoldKey::new(
+            "screening-rejection",
+            &[&self.task_id, &self.cache_hash, request_revision],
+        )
+    }
+
+    /// The hold that keeps `request` from being sent: its semantic hold until that comes due
+    /// for re-judgment, then its packet's host failure.
     fn hold_reason(
         &self,
         request: &Request,
         answers: &HostAnswers,
+        rejudgments: &Rejudgments,
     ) -> miette::Result<Option<String>> {
         if let Some(hold) = &self.semantic
             && hold.request_revision == request.request_revision
+            && let Some(reason) = rejudgments.standing(
+                &self.semantic_hold(&hold.request_revision),
+                hold.rejection.to_string(),
+            )
         {
-            return Ok(Some(hold.rejection.to_string()));
+            return Ok(Some(reason));
         }
         if let Some(hold) = &self.operational
             && hold.input_revision == request.input_revision()?
@@ -250,7 +266,7 @@ impl Selection {
     /// Why this exact request must not be sent again, if a retained hold names it.
     pub fn hold_reason(&self, request: &Request) -> miette::Result<Option<String>> {
         match &self.rejections {
-            Some(rejections) => rejections.hold_reason(request, &self.answers),
+            Some(rejections) => rejections.hold_reason(request, &self.answers, &self.rejudgments),
             None => Ok(None),
         }
     }
@@ -280,14 +296,24 @@ pub(in crate::commands::work) fn plan_rejection(
     root: &Path,
     request: &Request,
     rejection: ScreeningRejection,
-) -> miette::Result<MutationPlan> {
-    plan_update(root, request, |rejections| {
+) -> miette::Result<(MutationPlan, HoldRecord)> {
+    let mut hold = None;
+    let plan = plan_update(root, request, |rejections| {
+        let renewed = rejections
+            .semantic
+            .as_ref()
+            .is_some_and(|prior| prior.request_revision == request.request_revision);
+        hold = Some(HoldRecord::new(
+            rejections.semantic_hold(&request.request_revision),
+            renewed,
+        ));
         rejections.semantic = Some(SemanticHold {
             request_revision: request.request_revision.clone(),
             rejection,
         });
         Ok(())
-    })
+    })?;
+    Ok((plan, hold.expect("a recorded rejection is timed")))
 }
 
 #[cfg(unix)]
