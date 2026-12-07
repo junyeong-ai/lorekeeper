@@ -118,13 +118,15 @@ pub(crate) fn scan_vault_with_revisions(
     scan_pages(root, follow_links, &read, |path| read.read_to_string(path))
 }
 
-/// [`scan_vault`] under a caller's cancellation, reading every page afresh.
+/// [`scan_vault`] under a caller's cancellation. Pages are read with
+/// [`lk_vault::ReadControl::page_text`], so under a control that keeps page texts a page that
+/// keeps its stamp is not opened again; a caller publishing from the scan guards current bytes.
 pub fn scan_vault_controlled(
     root: &Path,
     follow_links: bool,
     read: &lk_vault::ReadControl,
 ) -> Result<Vec<ScannedPage>, GraphError> {
-    Ok(scan_pages(root, follow_links, read, |path| read.read_to_string(path))?.pages)
+    Ok(scan_pages(root, follow_links, read, |path| Ok(read.page_text(path)?.0))?.pages)
 }
 
 /// A walk's failure: an entry a writer removed while the vault was enumerated, or a traversal that
@@ -1205,6 +1207,22 @@ mod tests {
             VaultExistence::build_at(root.path(), &scanned.pages, &VaultDirs::default()).unwrap();
         assert!(existence.is_resolvable("wiki/documents/unreadable.md"));
         assert_eq!(std::fs::read(root.path().join(path)).unwrap(), [0xff]);
+    }
+
+    #[test]
+    fn a_rescan_under_a_page_keeping_control_reads_the_pages_that_changed() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("wiki/concepts")).unwrap();
+        let page = root.path().join("wiki/concepts/topic.md");
+        std::fs::write(&page, "# Topic\n").unwrap();
+        let read = lk_vault::ReadControl::default().with_immediate_page_reuse();
+        let first = scan_vault_controlled(root.path(), false, &read).unwrap();
+        assert!(first[0].outgoing.is_empty());
+        assert_eq!(read.kept_page_count(), 1);
+        std::fs::write(&page, "# Topic\n\n[Other](other.md)\n").unwrap();
+        let second = scan_vault_controlled(root.path(), false, &read).unwrap();
+        assert_eq!(second[0].outgoing.len(), 1);
+        assert_ne!(first[0].revision, second[0].revision);
     }
 
     #[test]

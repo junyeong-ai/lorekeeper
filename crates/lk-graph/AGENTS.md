@@ -15,6 +15,10 @@ and CLI discovery, not a second graph authority.
 - Keep three views distinct: scanned existence, configured link sources, and
   analysis pages. Excluded pages can still resolve and be repointed. Scope prefixes
   are folded consistently; do not let an analysis filter hide broken source links.
+- Vault scans (`VaultViews::resolve`, `scan_vault_controlled`) read pages with
+  `ReadControl::page_text`: under a page-keeping control, a page that keeps its stamp is not
+  opened again within the run. A scan states what exists and what links where; whoever
+  publishes from it guards the current bytes of the pages it derives from.
 - A page removed beneath or after its scan invalidates it (`VaultError::PageRemoved`): a write
   derived without that page would miss what it holds once it is back. A page that is there and
   cannot be read retains its address and an explicit `PageReadError`, never an empty-success
@@ -258,8 +262,7 @@ belong to exploration reviews, not a machine-persisted callout inferred by locat
   `graph backlinks-sync` plans from its scan's texts: it scans through a page-keeping
   `ReadControl`, and the planner reads concept and source pages with `page_text`. The
   plan guards the current bytes of every page it derives from, so kept texts never
-  decide what publishes. Reads shared with audit, and in-process recording scans
-  (`scan_vault_controlled`), read afresh.
+  decide what publishes. Reads shared with audit read afresh.
   Symlink spellings share one verified source owner; hard-link entries remain distinct.
   Concept target spellings share evidence by verified owner without changing link
   occurrences or declared RSS selections; hard-link targets remain distinct.

@@ -125,6 +125,16 @@ impl ReadControl {
         self
     }
 
+    /// How many page texts this control keeps: a read that bypassed reuse keeps none.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn kept_page_count(&self) -> usize {
+        self.page_texts.as_ref().map_or(0, |kept| {
+            kept.entries
+                .lock()
+                .map_or(0, |entries| entries.contents.len())
+        })
+    }
+
     /// A page's complete text for discovery or work selection, and whether an earlier read
     /// supplied it: the kept text when this control keeps the page, otherwise a read of the
     /// current file. Callers that guard publication or record evidence read with
