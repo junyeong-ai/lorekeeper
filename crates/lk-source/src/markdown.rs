@@ -1306,15 +1306,16 @@ fn stand_as_paragraph(events: &mut Vec<pulldown_cmark::Event<'_>>, start: usize)
     }
 }
 
-/// A list's items, a task item's text opening with its marker. A list nested directly in a
-/// list, as ADF nests a task list, belongs to the item before it, where CommonMark nests it.
+/// A list's items. A task's marker opens its first paragraph, as CommonMark reads it, or stands
+/// alone in a task opening with none. A list nested directly in a list, as ADF nests a task
+/// list, belongs to the item before it, where CommonMark nests it.
 fn render_adf_items<'a>(list: &'a Value, events: &mut Vec<pulldown_cmark::Event<'a>>) {
     use pulldown_cmark::{Event, Tag, TagEnd};
     let mut open = false;
     for child in adf_children(list) {
         let item = matches!(
             child["type"].as_str(),
-            Some("listItem" | "taskItem" | "decisionItem")
+            Some("listItem" | "taskItem" | "blockTaskItem" | "decisionItem")
         );
         if item && open {
             events.push(Event::End(TagEnd::Item));
@@ -1324,17 +1325,22 @@ fn render_adf_items<'a>(list: &'a Value, events: &mut Vec<pulldown_cmark::Event<
             open = true;
         }
         let start = events.len();
-        if child["type"] == "taskItem" {
-            events.push(Event::TaskListMarker(
-                adf_attr(child, "state") == Some("DONE"),
-            ));
-        }
         if item {
             render_adf_children(child, events);
         } else {
             render_adf(child, events);
         }
         stand_as_paragraph(events, start);
+        if matches!(child["type"].as_str(), Some("taskItem" | "blockTaskItem")) {
+            let at = match events.get(start) {
+                Some(Event::Start(Tag::Paragraph)) => start + 1,
+                _ => start,
+            };
+            events.insert(
+                at,
+                Event::TaskListMarker(adf_attr(child, "state") == Some("DONE")),
+            );
+        }
     }
     if open {
         events.push(Event::End(TagEnd::Item));
@@ -2448,6 +2454,14 @@ mod tests {
                     {"type": "media", "attrs": {"type": "file", "id": "1", "collection": "jira"}},
                     {"type": "caption", "content": [text("a ", &[]), text("b", &["strong"])]}]})],
                 "a **b**",
+            ),
+            (
+                vec![json!({"type": "taskList", "content": [
+                    {"type": "blockTaskItem", "attrs": {"state": "DONE"}, "content": [
+                        paragraph_node(vec![text("ship", &["strong"])])]},
+                    {"type": "blockTaskItem", "attrs": {"state": "TODO"}, "content": [
+                        paragraph_node(vec![text("a", &[])]), paragraph_node(vec![text("b", &[])])]}]})],
+                "- [x] **ship**\n\n- [ ] a\n  \n  b",
             ),
             (
                 vec![json!({"type": "taskList", "content": [

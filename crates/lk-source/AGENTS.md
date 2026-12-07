@@ -150,8 +150,8 @@ Use parser/token-state behavior, not regex replacement of arbitrary markup.
   renders nothing (an empty paragraph, an attachment) is none; neither provider displays them.
   ADF output takes the block structure CommonMark reads back. A node rendering inline content
   where a block belongs (a card's link, each card its own) is a paragraph, as is a task or
-  decision item's text, which drops the spaces CommonMark reads after a task marker as its
-  separator; a marker alone opens none. A list nested directly in a list belongs to the item
+  decision item's text. A task's marker, block tasks included, opens its first paragraph,
+  dropping the spaces CommonMark reads after it as its separator; a marker alone opens none. A list nested directly in a list belongs to the item
   before it, and a list is tight unless an item holds more than one block (`canonical_blocks`),
   as only a loose list can separate two blocks of an item by the blank line some pairs need. A
   loose list keeps every item's paragraphs, a tight one none. A Slack list item is one line, so
