@@ -113,7 +113,12 @@ pub(in crate::commands) fn prepare_controlled(
                 "section action context differs from its request"
             ));
         }
-        return Ok(Preparation::NeedsAction(action.reason));
+        let hold = SECTION.hold(&action);
+        if let Some(reason) =
+            super::rejudgment::Rejudgments::load(root)?.standing(&hold, action.reason)
+        {
+            return Ok(Preparation::NeedsAction(reason));
+        }
     }
     let binding = super::preparation::Binding::build(
         super::preparation::Key::WholeSection {
@@ -293,8 +298,9 @@ pub(in crate::commands) fn finish(
         )));
     };
     let path = action_path(&section.result.task_id, &section.result.cache_hash);
-    let before =
-        read_action(root, &section.result.task_id, &section.result.cache_hash)?.map(|(raw, _)| raw);
+    let prior = read_action(root, &section.result.task_id, &section.result.cache_hash)?;
+    let prior_hold = prior.as_ref().map(|(_, action)| SECTION.hold(action));
+    let before = prior.map(|(raw, _)| raw);
     let mut plan = lk_vault::MutationPlan::default();
     current.prepared.guard_pages(&mut plan);
     match response {
@@ -309,6 +315,8 @@ pub(in crate::commands) fn finish(
                 reason: reason.clone(),
                 exhausted: false,
             };
+            let hold = SECTION.hold(&action);
+            let renewed = prior_hold == Some(hold.clone());
             plan.publish_expected(
                 root,
                 path,
@@ -318,6 +326,7 @@ pub(in crate::commands) fn finish(
             .into_diagnostic()?;
             read.check().into_diagnostic()?;
             session.apply(plan).map_err(crate::commands::typed_error)?;
+            super::rejudgment::HoldRecord::new(hold, renewed).record(root)?;
             Ok(Some(reason))
         }
         crate::commands::execution::finalization::SectionResponse::Complete(body) => {

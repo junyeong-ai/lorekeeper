@@ -44,6 +44,18 @@ pub(super) const REVIEW_REFUSAL: Store = Store {
     directory: ".lorekeeper/queue/review-refusals",
 };
 impl Store {
+    /// The hold `action` keeps, as the re-judgment ledger names it: its task's exact request.
+    pub fn hold(&self, action: &Action) -> super::rejudgment::HoldKey {
+        super::rejudgment::HoldKey::new(
+            self.directory,
+            &[
+                &action.task_id,
+                &action.cache_hash,
+                &action.request_revision,
+            ],
+        )
+    }
+
     pub fn path(&self, task_id: &str, cache_hash: &str) -> PathBuf {
         let identity = serde_json::to_vec(&(task_id, cache_hash)).expect("identity serializes");
         PathBuf::from(self.directory).join(format!("{}.json", blake3::hash(&identity).to_hex()))

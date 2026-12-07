@@ -106,7 +106,7 @@ ends the run the same way; inputs the host changed before failing are prepared a
 A tool-enabled reply attributed to its task or audit subject that breaks its result
 contract holds only that input: a task as a generation rejection, an audit subject as an
 assessment preparation hold. Its peers still publish, and the hold stays until the input
-changes or its retry command clears it. Unknown failures, failed process
+changes, its retry command clears it or it is asked again. Unknown failures, failed process
 cleanup and replies the run cannot attribute (a wrong result count, a whole-input
 assessment's missing or repeated subject reference, output that is not the result JSON)
 remain fatal.

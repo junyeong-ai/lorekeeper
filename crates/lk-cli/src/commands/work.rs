@@ -4895,7 +4895,7 @@ pub(super) fn finish_result(
             let mut plan = lk_vault::MutationPlan::default();
             capture.plan_read_guards(&mut plan);
             prepared.guard_pages(&mut plan);
-            let reason = generation::rejection::plan_record(
+            let (reason, hold) = generation::rejection::plan_record(
                 root,
                 generation::rejection::Binding {
                     task: &task,
@@ -4907,6 +4907,9 @@ pub(super) fn finish_result(
                 &mut plan,
             )?;
             session.apply(plan).map_err(crate::commands::typed_error)?;
+            if let Some(hold) = hold {
+                hold.record(root)?;
+            }
             Ok(ResultFinish::Rejected(reason))
         }
         generation::Outcome::NeedsDiscovery(recovery, reason) => {
@@ -5154,7 +5157,7 @@ pub(super) fn hold_result(
                 }
                 Err(error) => return Err(error),
             };
-            let reason = generation::rejection::plan_record(
+            let (reason, _) = generation::rejection::plan_record(
                 root,
                 generation::rejection::Binding {
                     task: &task,
@@ -5276,7 +5279,7 @@ fn record_section_hold(
     let mut plan = lk_vault::MutationPlan::default();
     prepared.guard_pages(&mut plan);
     section.scope.guard_pages(&mut plan);
-    let reason = generation::rejection::plan_record(
+    let (reason, hold) = generation::rejection::plan_record(
         root,
         generation::rejection::Binding {
             task: &task,
@@ -5288,6 +5291,9 @@ fn record_section_hold(
         &mut plan,
     )?;
     session.apply(plan).map_err(crate::commands::typed_error)?;
+    if let Some(hold) = hold {
+        hold.record(root)?;
+    }
     Ok(state::RequestHold::Held(format!(
         "{}: {reason}",
         task.task_id

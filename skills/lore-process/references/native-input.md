@@ -36,9 +36,9 @@ examined only the rostered pages. Where a query matched more pages than it roste
 the rest were never examined, so neither `owners` nor the roster is the complete
 related knowledge; `needs-discovery` with narrower queries reaches them.
 
-An unknown reference holds only that task’s exact input without another automatic call.
-So does a selected result that publication guards refuse while its captured input is still
-current. A changed input instead discards the answer and prepares one fresh request.
+An unknown reference holds only that task’s exact input until it is asked again
+([native holds](bounded-work.md#native-holds-and-retries)). So does a selected result that
+publication guards refuse while its captured input is still current. A changed input instead discards the answer and prepares one fresh request.
 An operator can inspect the reported input revision and retained rejection, then explicitly
 clear it with `lore work retry-generation --task-id ID --input-revision REVISION`.
 Native consumers return their assigned values and leave retry control to the operator.

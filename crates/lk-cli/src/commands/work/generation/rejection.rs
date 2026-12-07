@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::super::host::{HeldRequest, HoldIdentity, HoldScope, HostAnswers, PendingHold};
+use super::super::rejudgment::{HoldKey, HoldRecord, Rejudgments};
 use super::super::state::InvocationFailure;
 use super::super::{Subject, Work};
 
@@ -297,11 +298,29 @@ pub(in crate::commands::work) fn held(
         Cause::Invocation { failure, exhausted } => HostAnswers::load(root)?
             .standing(&identity(&receipt), failure, *exhausted)
             .reason(failure, &retry),
-        Cause::Proposal { .. } => Some(format!(
-            "{}; retained native generation input {}; use {retry} after diagnosis",
-            receipt.cause, receipt.input_revision
-        )),
+        Cause::Proposal { .. } => Rejudgments::load(root)?.standing(
+            &proposal_hold(&receipt),
+            format!(
+                "{}; retained native generation input {}; use {retry} after diagnosis",
+                receipt.cause, receipt.input_revision
+            ),
+        ),
     })
+}
+
+/// A refused proposal's hold as the re-judgment ledger names it: the task and the input it
+/// holds, whichever contract asked it.
+fn proposal_hold(receipt: &Receipt) -> HoldKey {
+    let input = serde_json::to_string(&receipt.input).expect("input serializes");
+    HoldKey::new(
+        "generation-proposal",
+        &[
+            &receipt.task_id,
+            &receipt.cache_hash,
+            &receipt.input_revision,
+            &input,
+        ],
+    )
 }
 
 fn identity(receipt: &Receipt) -> HoldIdentity {
@@ -387,12 +406,14 @@ pub(in crate::commands::work) struct Binding<'a> {
     pub request: &'a Value,
 }
 
+/// Plans the receipt holding the task's input for `cause`, and returns its reason with the
+/// re-judgment a refused proposal records once `plan` publishes.
 pub(in crate::commands::work) fn plan_record(
     root: &Path,
     binding: Binding<'_>,
     cause: Cause,
     plan: &mut lk_vault::MutationPlan,
-) -> miette::Result<String> {
+) -> miette::Result<(String, Option<HoldRecord>)> {
     let Binding {
         task,
         work,
@@ -433,6 +454,10 @@ pub(in crate::commands::work) fn plan_record(
         *exhausted =
             HostAnswers::load(root)?.settle(failure, Some((prior_failure, *prior_exhausted)));
     }
+    let prior_hold = prior
+        .as_ref()
+        .filter(|(_, prior)| matches!(prior.cause, Cause::Proposal { .. }))
+        .map(|(_, prior)| proposal_hold(prior));
     let before = prior.map(|(raw, _)| raw);
     let receipt = Receipt {
         schema: Schema::V2,
@@ -451,7 +476,12 @@ pub(in crate::commands::work) fn plan_record(
     );
     plan.publish_expected(root, destination, before, raw)
         .into_diagnostic()?;
-    Ok(reason)
+    let hold = matches!(receipt.cause, Cause::Proposal { .. }).then(|| {
+        let key = proposal_hold(&receipt);
+        let renewed = prior_hold.as_ref() == Some(&key);
+        HoldRecord::new(key, renewed)
+    });
+    Ok((reason, hold))
 }
 
 pub(in crate::commands::work) fn plan_retry(
@@ -529,7 +559,32 @@ mod tests {
         });
         let destination = path(&task);
         std::fs::create_dir_all(directory.path().join(destination.parent().unwrap())).unwrap();
+        let held: Receipt = serde_json::from_value(receipt.clone()).unwrap();
+        Rejudgments::record(directory.path(), &proposal_hold(&held), false).unwrap();
         (directory, task, destination, receipt)
+    }
+
+    #[test]
+    fn a_refused_proposal_is_asked_again_once_its_rejudgment_is_due() {
+        let (directory, task, destination, receipt) = fixture();
+        let root = directory.path();
+        std::fs::write(
+            root.join(&destination),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
+        let reason = held(root, &task, &"b".repeat(64), None).unwrap().unwrap();
+        assert!(
+            reason.contains("asked again automatically after"),
+            "{reason}"
+        );
+        let held_receipt: Receipt = serde_json::from_value(receipt).unwrap();
+        Rejudgments::age(
+            root,
+            &proposal_hold(&held_receipt),
+            jiff::SignedDuration::from_hours(24),
+        );
+        assert_eq!(held(root, &task, &"b".repeat(64), None).unwrap(), None);
     }
 
     #[test]
