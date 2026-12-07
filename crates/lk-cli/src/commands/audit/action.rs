@@ -33,12 +33,33 @@ pub(in crate::commands) struct Snapshot {
 }
 
 #[cfg(unix)]
+impl Binding<'_> {
+    /// This subject's needs-action as the re-judgment ledger names it: the exact context and
+    /// contract it answered.
+    fn hold(&self) -> crate::commands::work::rejudgment::HoldKey {
+        crate::commands::work::rejudgment::HoldKey::new(
+            "audit-action",
+            &[self.path, self.context_revision, self.contract_revision],
+        )
+    }
+}
+
+#[cfg(unix)]
 impl Snapshot {
     pub fn reason(&self, binding: &Binding<'_>) -> Option<&str> {
         (self.receipt.path == binding.path
             && self.receipt.context_revision == binding.context_revision
             && self.receipt.contract_revision == binding.contract_revision)
             .then_some(self.receipt.reason.as_str())
+    }
+
+    /// The needs-action holding `binding` until its re-judgment comes due.
+    pub fn standing(&self, root: &Path, binding: &Binding<'_>) -> miette::Result<Option<String>> {
+        let Some(reason) = self.reason(binding) else {
+            return Ok(None);
+        };
+        Ok(crate::commands::work::rejudgment::Rejudgments::load(root)?
+            .standing(&binding.hold(), reason.to_owned()))
     }
 }
 
@@ -168,6 +189,8 @@ pub(in crate::commands) fn response_limit(binding: &Binding<'_>) -> miette::Resu
         .ok_or_else(|| miette::miette!("audit action identity exceeds its storage bound"))
 }
 
+/// Plans the needs-action holding `binding`, with the re-judgment it records once `mutation`
+/// publishes.
 #[cfg(unix)]
 pub(in crate::commands) fn plan_hold(
     root: &Path,
@@ -175,10 +198,14 @@ pub(in crate::commands) fn plan_hold(
     reason: String,
     before: Option<&Snapshot>,
     mutation: &mut lk_vault::MutationPlan,
-) -> miette::Result<()> {
+) -> miette::Result<crate::commands::work::rejudgment::HoldRecord> {
     if reason.trim().is_empty() {
         return Err(miette::miette!("audit action requires a nonblank reason"));
     }
+    let hold = crate::commands::work::rejudgment::HoldRecord::new(
+        binding.hold(),
+        before.is_some_and(|before| before.reason(&binding).is_some()),
+    );
     if let Some(before) = before
         && before.reason(&binding) == Some(reason.as_str())
     {
@@ -187,7 +214,7 @@ pub(in crate::commands) fn plan_hold(
             before.raw.clone(),
             lk_vault::Pin::Editable,
         );
-        return Ok(());
+        return Ok(hold);
     }
     let receipt = receipt(&binding, reason, jiff::Timestamp::now().as_second());
     let raw = serde_json::to_string(&receipt).into_diagnostic()?;
@@ -201,7 +228,8 @@ pub(in crate::commands) fn plan_hold(
             before.map(|snapshot| snapshot.raw.clone()),
             raw,
         )
-        .into_diagnostic()
+        .into_diagnostic()?;
+    Ok(hold)
 }
 
 pub(in crate::commands) fn guard_completed(
@@ -299,6 +327,56 @@ mod tests {
         assert!(root.join(path(subject)).exists());
         assert_eq!(prune(&root, Some(&session), 2).unwrap(), 1);
         assert!(!root.join(path(subject)).exists());
+    }
+
+    #[test]
+    fn a_needs_action_stands_until_its_rejudgment_and_a_repeat_holds_it_longer() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let subject = "wiki/documents/subject.md";
+        let revision = "a".repeat(64);
+        let binding = || Binding {
+            path: subject,
+            context_revision: &revision,
+            contract_revision: &revision,
+        };
+        let session = lk_vault::MutationSession::acquire(root).unwrap();
+        let hold = |reason: &str| {
+            let mut mutation = lk_vault::MutationPlan::default();
+            let before = read(root, subject).unwrap();
+            let hold = plan_hold(
+                root,
+                binding(),
+                reason.into(),
+                before.as_ref(),
+                &mut mutation,
+            )
+            .unwrap();
+            session.apply(mutation).unwrap();
+            hold.record(root).unwrap();
+        };
+        let standing = || {
+            read(root, subject)
+                .unwrap()
+                .unwrap()
+                .standing(root, &binding())
+                .unwrap()
+        };
+        let day = jiff::SignedDuration::from_hours(24);
+        hold("Decide the subject's scope.");
+        assert!(standing().is_some());
+        crate::commands::work::rejudgment::Rejudgments::age(root, &binding().hold(), day);
+        assert_eq!(
+            standing(),
+            None,
+            "a day later the subject is assessed again"
+        );
+        hold("Decide the subject's scope.");
+        crate::commands::work::rejudgment::Rejudgments::age(root, &binding().hold(), day);
+        assert!(
+            standing().is_some(),
+            "the same judgment again holds it for two days"
+        );
     }
 
     #[test]

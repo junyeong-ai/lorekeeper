@@ -338,8 +338,8 @@ marking an audit complete; clear one with `lore work retry-preparation --stage
 audit-discovery|audit-screening|audit-assessment --path PATH --input-revision HASH` as
 [bounded work](../../lore-process/references/bounded-work.md#native-holds-and-retries)
 describes. An unchanged whole-input `needs-action` stays held until its input or the
-assessment rules change; a valid explicit assessment clears it in the same publication
-journal. Durable open reviews are valid `follow-up` judgments, distinct from unfinished
+assessment rules change or it is asked again on the same schedule; a valid explicit
+assessment clears it in the same publication journal. Durable open reviews are valid `follow-up` judgments, distinct from unfinished
 processing.
 
 ## Operating budget and measurement

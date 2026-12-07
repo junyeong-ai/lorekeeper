@@ -312,6 +312,8 @@ pub(in crate::commands) struct WholeSubject {
     stored_work: Option<String>,
     contract_revision: String,
     action: Option<crate::commands::audit::action::Snapshot>,
+    /// The needs-action holding this exact input until its re-judgment comes due.
+    action_hold: Option<String>,
     /// The hold of its whole assessment's attempt while its Work has recorded no progress;
     /// recorded progress forces the bounded route, whose requests carry their own holds.
     attempt: Option<String>,
@@ -327,10 +329,7 @@ impl WholeSubject {
     }
 
     pub fn hold(&self) -> Option<&str> {
-        self.action
-            .as_ref()
-            .and_then(|action| action.reason(&self.binding()))
-            .or(self.attempt.as_deref())
+        self.action_hold.as_deref().or(self.attempt.as_deref())
     }
 
     pub fn same_input(&self, other: &Self) -> bool {
@@ -361,7 +360,7 @@ impl WholeSubject {
         root: &std::path::Path,
         reason: String,
         mutation: &mut lk_vault::MutationPlan,
-    ) -> miette::Result<()> {
+    ) -> miette::Result<crate::commands::work::rejudgment::HoldRecord> {
         self.guard(mutation);
         crate::commands::audit::action::plan_hold(
             root,
@@ -423,14 +422,28 @@ pub(super) fn capture_prepared(
         Some(_) => None,
         None => assessment_binding(&prepared, &revision, None, &json!({}))?.held(root)?,
     };
+    let contract_revision = contract_revision()?;
+    let action = crate::commands::audit::action::read(root, &candidate.path)?;
+    let action_hold = match &action {
+        Some(action) => action.standing(
+            root,
+            &crate::commands::audit::action::Binding {
+                path: &candidate.path,
+                context_revision: &revision,
+                contract_revision: &contract_revision,
+            },
+        )?,
+        None => None,
+    };
     Ok(WholeSubject {
         attempt,
         revision,
         stored_work,
         prepared,
         candidate: candidate.clone(),
-        contract_revision: contract_revision()?,
-        action: crate::commands::audit::action::read(root, &candidate.path)?,
+        contract_revision,
+        action,
+        action_hold,
     })
 }
 
@@ -463,13 +476,16 @@ pub(super) fn processing_hold(
 ) -> miette::Result<Option<String>> {
     let revision = prepared.revision(config_revision)?;
     if let Some(action) = crate::commands::audit::action::read(root, &candidate.path)?
-        && let Some(reason) = action.reason(&crate::commands::audit::action::Binding {
-            path: &candidate.path,
-            context_revision: &revision,
-            contract_revision: &contract_revision()?,
-        })
+        && let Some(reason) = action.standing(
+            root,
+            &crate::commands::audit::action::Binding {
+                path: &candidate.path,
+                context_revision: &revision,
+                contract_revision: &contract_revision()?,
+            },
+        )?
     {
-        return Ok(Some(reason.to_owned()));
+        return Ok(Some(reason));
     }
     if work.has_recorded_progress(root)? {
         return Ok(None);

@@ -698,6 +698,7 @@ impl Runner<'_> {
             let mut actions = lk_vault::MutationPlan::default();
             let mut held = 0;
             let mut action_holds = Vec::new();
+            let mut action_records = Vec::new();
             let mut reply_holds = Vec::new();
             let mut completed = Vec::new();
             // The slots whose judgment answered a subject that a writer assessed, or inputs that
@@ -786,12 +787,13 @@ impl Runner<'_> {
                             self.failure("audit action readiness", error);
                             return;
                         }
-                        if let Err(error) =
-                            fresh.plan_hold(&self.root, reason.clone(), &mut actions)
-                        {
-                            self.record_work_step(metrics);
-                            self.failure("whole audit action", error);
-                            return;
+                        match fresh.plan_hold(&self.root, reason.clone(), &mut actions) {
+                            Ok(hold) => action_records.push(hold),
+                            Err(error) => {
+                                self.record_work_step(metrics);
+                                self.failure("whole audit action", error);
+                                return;
+                            }
                         }
                         held += 1;
                         action_holds.push((candidate.path.clone(), reason));
@@ -804,6 +806,11 @@ impl Runner<'_> {
             if let Err(error) = action_readiness
                 .guard(&mut actions)
                 .and_then(|()| session.apply(actions).map_err(typed_error))
+                .and_then(|()| {
+                    action_records
+                        .into_iter()
+                        .try_for_each(|hold| hold.record(&self.root))
+                })
             {
                 self.record_work_step(metrics);
                 self.failure("whole audit action publication", error);
