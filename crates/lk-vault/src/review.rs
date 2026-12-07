@@ -1331,7 +1331,8 @@ fn load_review_metadata(
     read.check()?;
     let content = crate::page_path(root, path)
         .map_err(VaultError::from)
-        .and_then(|path| read.read_to_string(&path));
+        .and_then(|path| read.page_text(&path))
+        .map(|(text, _)| text);
     review_metadata(root, path, content, read)
 }
 
@@ -1339,7 +1340,7 @@ fn load_review_metadata(
 fn review_metadata(
     root: &Path,
     path: &Path,
-    content: Result<String, VaultError>,
+    content: Result<impl AsRef<str>, VaultError>,
     read: &crate::ReadControl,
 ) -> Result<Option<ReviewMetadata>, VaultError> {
     let mut metadata = ReviewMetadata {
@@ -1350,7 +1351,7 @@ fn review_metadata(
         is_unedited_publication: false,
     };
     let page = match content.and_then(|content| {
-        parse_page(&content).map_err(|error| VaultError::Frontmatter(error.to_string()))
+        parse_page(content.as_ref()).map_err(|error| VaultError::Frontmatter(error.to_string()))
     }) {
         Ok(page) => page,
         Err(VaultError::Cancelled) => return Err(VaultError::Cancelled),
@@ -1396,8 +1397,7 @@ pub fn evaluate_review_publication(
     read: &crate::ReadControl,
 ) -> Result<Option<ReviewReport>, VaultError> {
     read.check()?;
-    let Some(metadata) = review_metadata(root, Path::new(path), Ok(content.to_owned()), read)?
-    else {
+    let Some(metadata) = review_metadata(root, Path::new(path), Ok(content), read)? else {
         return Ok(None);
     };
     evaluate_review(
