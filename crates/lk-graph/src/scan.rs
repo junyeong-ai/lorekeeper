@@ -114,8 +114,16 @@ pub(crate) fn scan_vault_with_revisions(
     root: &Path,
     follow_links: bool,
 ) -> Result<ScannedVault, GraphError> {
-    let read = lk_vault::ReadControl::default();
-    scan_pages(root, follow_links, &read, |path| read.read_to_string(path))
+    scan_vault_with_revisions_controlled(root, follow_links, &lk_vault::ReadControl::default())
+}
+
+/// [`scan_vault_with_revisions`] read through `read`, as [`scan_vault_controlled`] reads.
+pub(crate) fn scan_vault_with_revisions_controlled(
+    root: &Path,
+    follow_links: bool,
+    read: &lk_vault::ReadControl,
+) -> Result<ScannedVault, GraphError> {
+    scan_pages(root, follow_links, read, |path| Ok(read.page_text(path)?.0))
 }
 
 /// [`scan_vault`] under a caller's cancellation. Pages are read with
@@ -126,7 +134,7 @@ pub fn scan_vault_controlled(
     follow_links: bool,
     read: &lk_vault::ReadControl,
 ) -> Result<Vec<ScannedPage>, GraphError> {
-    Ok(scan_pages(root, follow_links, read, |path| Ok(read.page_text(path)?.0))?.pages)
+    Ok(scan_vault_with_revisions_controlled(root, follow_links, read)?.pages)
 }
 
 /// A walk's failure: an entry a writer removed while the vault was enumerated, or a traversal that

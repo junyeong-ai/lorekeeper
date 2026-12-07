@@ -295,6 +295,9 @@ cards keep their bytes and recorded decisions their keys.
   Final graph verification may supply exact file revisions and verified page owners
   for overlapping search inputs. Enumerate the complete search inventory independently,
   check owners and read uncovered paths; never reuse initial or prior-phase proofs.
+  Refresh reads its citation capture and search inventory through one page-keeping
+  control, so the inventory does not open again the pages the capture read; final
+  verification reads afresh.
   Projection/schema changes bump snapshot version.
   Citation capture drift uses the shared typed error, rather than an I/O string.
   Preserve its bounded diagnostics through callbacks without changing the commit

@@ -174,7 +174,9 @@ pub fn prepare_search(
     session: &MutationSession,
     dirs: &VaultDirs,
 ) -> Result<SearchSnapshot, VaultError> {
-    prepare_search_inner(session, dirs, None, |_| Ok(BTreeMap::new()))
+    prepare_search_inner(session, dirs, None, &crate::ReadControl::default(), |_| {
+        Ok(BTreeMap::new())
+    })
 }
 
 /// Include graph-authoritative citations in the same snapshot transaction. The provider's
@@ -186,31 +188,41 @@ pub fn prepare_search_with_citations(
     citations: &crate::ConceptCitationProjection,
     verify: impl FnOnce(&[(PathBuf, String)]) -> Result<(), VaultError>,
 ) -> Result<SearchSnapshot, VaultError> {
-    prepare_search_inner(session, dirs, Some(citations), |selected| {
-        verify(selected)?;
-        Ok(BTreeMap::new())
-    })
+    prepare_search_inner(
+        session,
+        dirs,
+        Some(citations),
+        &crate::ReadControl::default(),
+        |selected| {
+            verify(selected)?;
+            Ok(BTreeMap::new())
+        },
+    )
 }
 
 /// Share exact file reads from the provider's final graph verification. The callback
 /// must freshly validate its complete capture and return only revisions read in that
 /// phase. Search still enumerates its full independent inventory, checks physical
-/// owners and reads every selected file not covered by that verification.
+/// owners and reads every selected file not covered by that verification. The inventory
+/// and its reviews are read through `read`, so a control that kept the provider's capture
+/// texts does not open those pages again.
 pub fn prepare_search_with_verified_citations(
     session: &MutationSession,
     dirs: &VaultDirs,
     citations: &crate::ConceptCitationProjection,
+    read: &crate::ReadControl,
     verify: impl FnOnce(
         &[(PathBuf, String)],
     ) -> Result<BTreeMap<PathBuf, VerifiedFileRevision>, VaultError>,
 ) -> Result<SearchSnapshot, VaultError> {
-    prepare_search_inner(session, dirs, Some(citations), verify)
+    prepare_search_inner(session, dirs, Some(citations), read, verify)
 }
 
 fn prepare_search_inner(
     session: &MutationSession,
     dirs: &VaultDirs,
     citations: Option<&crate::ConceptCitationProjection>,
+    read: &crate::ReadControl,
     verify: impl FnOnce(
         &[(PathBuf, String)],
     ) -> Result<BTreeMap<PathBuf, VerifiedFileRevision>, VaultError>,
@@ -223,7 +235,7 @@ fn prepare_search_inner(
         .flat_map(|projection| &projection.concepts)
         .map(|concept| concept.path.as_path())
         .collect::<std::collections::BTreeSet<_>>();
-    super::search::visit_pages(root, dirs, true, |mut page, _| {
+    super::search::visit_pages_controlled(root, dirs, true, None, read, |mut page, _| {
         authored_revisions.insert(
             page.rel_path.clone(),
             lk_core::concept::source_revision(&page.page),
@@ -234,7 +246,7 @@ fn prepare_search_inner(
         pages.push(page);
         Ok(())
     })?;
-    super::search::attach_reviews(root, dirs, &mut pages)?;
+    super::search::attach_reviews(root, dirs, &mut pages, read)?;
     let provenance = crate::provenance_index::capture(root, dirs, &pages, &authored_revisions)?;
     // Body-search pagination retains traversal order; browse ties use PathBuf ordering.
     let mut ordered_paths = pages.iter().map(|page| &page.rel_path).collect::<Vec<_>>();
@@ -2924,8 +2936,12 @@ mod tests {
             prepare_search_with_citations(&session, &dirs, &projection, |_| Ok(())).unwrap();
         let rows = database_rows(root.path());
         write(root.path(), path, &raw.replace("Original", "Changed"));
-        let result =
-            prepare_search_with_verified_citations(&session, &dirs, &projection, |selected| {
+        let result = prepare_search_with_verified_citations(
+            &session,
+            &dirs,
+            &projection,
+            &crate::ReadControl::default(),
+            |selected| {
                 let verified = verified_files(
                     root.path(),
                     &selected
@@ -2936,7 +2952,8 @@ mod tests {
                 );
                 write(root.path(), hidden, &raw.replace("Original", "Late edit"));
                 Ok(verified)
-            });
+            },
+        );
         assert!(matches!(result, Err(VaultError::CitationCapture(_))));
         assert_eq!(database_rows(root.path()), rows);
         assert_eq!(

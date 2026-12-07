@@ -857,11 +857,27 @@ pub fn capture_concept_citations(
     dirs: &VaultDirs,
     follow_links: bool,
 ) -> Result<CapturedConceptCitations, GraphError> {
+    capture_concept_citations_controlled(
+        root,
+        dirs,
+        follow_links,
+        &lk_vault::ReadControl::default(),
+    )
+}
+
+/// [`capture_concept_citations`] read through `read`: under a control that keeps page texts, a
+/// later phase of the same capture (navigation's search inventory) does not open them again.
+pub fn capture_concept_citations_controlled(
+    root: &Path,
+    dirs: &VaultDirs,
+    follow_links: bool,
+    read: &lk_vault::ReadControl,
+) -> Result<CapturedConceptCitations, GraphError> {
     let root = root
         .canonicalize()
         .map_err(|error| GraphError::Io(error.to_string()))?;
-    let scanned = crate::scan::scan_vault_with_revisions(&root, follow_links)?;
-    let graph = CitationGraph::build(&scanned.pages, &root, dirs)?;
+    let scanned = crate::scan::scan_vault_with_revisions_controlled(&root, follow_links, read)?;
+    let graph = CitationGraph::build_controlled(&scanned.pages, &root, dirs, read)?;
     let concepts = graph.concepts(&scanned.pages, dirs, ConceptScope::All);
     let held = graph.held_concepts(&scanned.pages, dirs, ConceptScope::All);
     let mut addresses = BTreeSet::new();
@@ -2261,6 +2277,7 @@ mod tests {
                 &session,
                 &dirs,
                 captured.projection(),
+                &lk_vault::ReadControl::default(),
                 |selected| {
                     captured
                         .verify_file_revisions(selected)

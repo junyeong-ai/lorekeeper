@@ -1361,9 +1361,16 @@ fn prepare_discovery_snapshot(
     dirs: &lk_core::config::VaultDirs,
     follow_links: bool,
 ) -> Result<lk_vault::SearchSnapshot, lk_vault::VaultError> {
-    let captured =
-        lk_graph::backlinks::capture_concept_citations(session.root(), dirs, follow_links)
-            .map_err(lk_graph::GraphError::into_vault_error)?;
+    // The search inventory reads the pages the citation capture just read; keeping the
+    // capture's texts spares those second opens. Final verification reads afresh.
+    let read = lk_vault::ReadControl::default().with_page_reuse();
+    let captured = lk_graph::backlinks::capture_concept_citations_controlled(
+        session.root(),
+        dirs,
+        follow_links,
+        &read,
+    )
+    .map_err(lk_graph::GraphError::into_vault_error)?;
     if !captured.held().is_empty() {
         eprintln!(
             "Warning: {} concept(s) whose evidence is held are not captured until the RSS originals they cite are restored; `lore graph backlinks-sync` names them",
@@ -1374,6 +1381,7 @@ fn prepare_discovery_snapshot(
         session,
         dirs,
         captured.projection(),
+        &read,
         |selected| {
             captured
                 .verify_file_revisions(selected)

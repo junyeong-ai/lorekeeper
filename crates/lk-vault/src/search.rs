@@ -508,7 +508,7 @@ pub fn search(
         return super::search_index::search(vault_root, dirs, options, snapshot);
     }
     let mut pages = load_pages(vault_root, dirs, options.include_sources)?;
-    attach_reviews(vault_root, dirs, &mut pages)?;
+    attach_reviews(vault_root, dirs, &mut pages, &crate::ReadControl::default())?;
     let spellings = spellings_of(query_identity.as_deref(), &pages);
 
     Ok(search_pages(
@@ -1543,13 +1543,13 @@ pub(super) fn attach_reviews(
     root: &Path,
     dirs: &VaultDirs,
     pages: &mut [Page],
+    read: &crate::ReadControl,
 ) -> Result<(), VaultError> {
-    let mut reviews = crate::ReviewInventory::load(root, dirs)?;
-    let read = crate::ReadControl::default();
-    reviews.prepare_previews(&read)?;
+    let mut reviews = crate::ReviewInventory::load_controlled(root, dirs, read)?;
+    reviews.prepare_previews(read)?;
     for page in pages {
         let owner = crate::resolve_page_owner(root, &page.rel_path)?;
-        page.reviews = reviews.previews_for_owner(&owner.to_string_lossy(), &read)?;
+        page.reviews = reviews.previews_for_owner(&owner.to_string_lossy(), read)?;
         page.review_states = crate::ReviewCounts::default();
         for review in &page.reviews {
             page.review_states.record(review.effective_state, 1);
