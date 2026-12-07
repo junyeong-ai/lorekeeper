@@ -175,6 +175,17 @@ pub(in crate::commands::work) enum Admission {
     Blocked(String),
 }
 
+/// A recorded request's hold as the re-judgment ledger names it: the task's exact request.
+#[cfg(unix)]
+fn hold(task: &QueueTask, request_revision: &str) -> super::super::rejudgment::HoldKey {
+    super::super::rejudgment::HoldKey::new(
+        "discovery-recovery",
+        &[&task.task_id, &task.cache_hash, request_revision],
+    )
+}
+
+/// How `request` stands against the task's recovery history: a request that already asked
+/// for discovery is blocked until its re-judgment comes due.
 #[cfg(unix)]
 pub(in crate::commands::work) fn admission(
     root: &Path,
@@ -185,13 +196,16 @@ pub(in crate::commands::work) fn admission(
         return Ok(Admission::New);
     };
     let request_revision = revision(request)?;
-    Ok(history
+    let Some(receipt) = history
         .receipts
         .into_iter()
         .find(|receipt| receipt.request_revision == request_revision)
-        .map_or(Admission::Changed, |receipt| {
-            Admission::Blocked(receipt.reason)
-        }))
+    else {
+        return Ok(Admission::Changed);
+    };
+    Ok(super::super::rejudgment::Rejudgments::load(root)?
+        .standing(&hold(task, &request_revision), receipt.reason)
+        .map_or(Admission::Changed, Admission::Blocked))
 }
 
 #[cfg(unix)]
@@ -238,8 +252,9 @@ pub(in crate::commands::work) fn record(
             return Err(miette::miette!("queue claim unavailable: {error}"));
         }
     };
-    let plan = plan_record(root, binding, recovery, reason, plan)?;
-    session.apply(plan).map_err(crate::commands::typed_error)
+    let (plan, hold) = plan_record(root, binding, recovery, reason, plan)?;
+    session.apply(plan).map_err(crate::commands::typed_error)?;
+    hold.record(root)
 }
 
 #[cfg(unix)]
@@ -249,7 +264,7 @@ fn plan_record(
     recovery: Recovery,
     reason: String,
     mut plan: MutationPlan,
-) -> miette::Result<MutationPlan> {
+) -> miette::Result<(MutationPlan, super::super::rejudgment::HoldRecord)> {
     let task = binding.task;
     crate::commands::queue::guard_current_task(root, task, &mut plan)?;
     let Subject::Queue {
@@ -299,14 +314,24 @@ fn plan_record(
         ),
     };
     let request_revision = revision(binding.request)?;
-    if history
+    let key = hold(task, &request_revision);
+    let renewed = history
         .receipts
         .iter()
-        .any(|r| r.request_revision == request_revision)
-    {
-        return Err(miette::miette!(
-            "discovery recovery request already recorded"
-        ));
+        .any(|r| r.request_revision == request_revision);
+    // A request whose re-judgment came due was asked again, and its new answer replaces it.
+    if renewed {
+        if super::super::rejudgment::Rejudgments::load(root)?
+            .next(&key)
+            .is_some()
+        {
+            return Err(miette::miette!(
+                "discovery recovery request already recorded"
+            ));
+        }
+        history
+            .receipts
+            .retain(|r| r.request_revision != request_revision);
     }
     for (path, content) in &binding.prepared.pages {
         if *path != recipe_path {
@@ -356,7 +381,10 @@ fn plan_record(
     }
     plan.publish_expected(root, receipt_path, raw, after)
         .into_diagnostic()?;
-    Ok(plan)
+    Ok((
+        plan,
+        super::super::rejudgment::HoldRecord::new(key, renewed),
+    ))
 }
 
 pub(super) fn retire(root: &Path, task: &QueueTask, plan: &mut MutationPlan) -> miette::Result<()> {
@@ -448,7 +476,11 @@ mod tests {
             resources::task(self.root(), &self.config, &self.task.task_id).unwrap()
         }
 
-        fn plan(&self, prepared: &Prepared, request: &Value) -> MutationPlan {
+        fn plan(
+            &self,
+            prepared: &Prepared,
+            request: &Value,
+        ) -> (MutationPlan, super::super::super::rejudgment::HoldRecord) {
             plan_record(
                 self.root(),
                 Binding {
@@ -507,7 +539,11 @@ mod tests {
         .unwrap();
         let prepared = fixture.prepared();
         session
-            .apply(fixture.plan(&prepared, &json!({"actual_request":"before"})))
+            .apply(
+                fixture
+                    .plan(&prepared, &json!({"actual_request":"before"}))
+                    .0,
+            )
             .unwrap();
         let refreshed =
             resources::source_task(root, &fixture.config, &fixture.task.task_id).unwrap();
@@ -551,7 +587,7 @@ mod tests {
                 let fixture = Fixture::new();
                 let root = fixture.root();
                 let session = MutationSession::acquire(root).unwrap();
-                let plan = fixture.plan(&fixture.prepared(), &json!({"request":"actual"}));
+                let (plan, _) = fixture.plan(&fixture.prepared(), &json!({"request":"actual"}));
                 let encoded =
                     |value: &Value| format!("{}\n", serde_json::to_string(value).unwrap());
                 let revision =
@@ -588,7 +624,8 @@ mod tests {
                 assert!(
                     blocked(root, &fixture.task, &json!({"request":"actual"}))
                         .unwrap()
-                        .is_some()
+                        .is_none(),
+                    "a record interrupted before its re-judgment time is due at once"
                 );
                 assert!(
                     super::super::current(root, &fixture.task)
@@ -600,14 +637,40 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_request_is_asked_again_once_its_rejudgment_is_due() {
+        let fixture = Fixture::new();
+        let root = fixture.root();
+        let session = MutationSession::acquire(root).unwrap();
+        let request = json!({"actual_request":"before"});
+        let record = || {
+            let (plan, hold) = fixture.plan(&fixture.prepared(), &request);
+            session.apply(plan).unwrap();
+            hold.record(root).unwrap();
+        };
+        record();
+        assert!(blocked(root, &fixture.task, &request).unwrap().is_some());
+        super::super::super::rejudgment::Rejudgments::age(
+            root,
+            &hold(&fixture.task, &revision(&request).unwrap()),
+            jiff::SignedDuration::from_hours(24),
+        );
+        assert!(blocked(root, &fixture.task, &request).unwrap().is_none());
+        record();
+        assert!(
+            blocked(root, &fixture.task, &request).unwrap().is_some(),
+            "the same answer again replaces its receipt and holds the request anew"
+        );
+    }
+
+    #[test]
     fn recovery_history_cleanup_preserves_live_references_and_refuses_corruption() {
         let fixture = Fixture::new();
         let root = fixture.root();
         let session = MutationSession::acquire(root).unwrap();
         let request = json!({"actual_request":"before"});
-        session
-            .apply(fixture.plan(&fixture.prepared(), &request))
-            .unwrap();
+        let (plan, hold) = fixture.plan(&fixture.prepared(), &request);
+        session.apply(plan).unwrap();
+        hold.record(root).unwrap();
         let pending = [(
             fixture.task.task_id.clone(),
             fixture.task.cache_hash.clone(),

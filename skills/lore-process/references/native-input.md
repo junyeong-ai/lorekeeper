@@ -168,7 +168,8 @@ replans through normal admission. It reuses Source Work only if its exact source
 scope remains current; changed knowledge scope needs a fresh plan. Existing paid
 observations remain retained. Recovery grants no observation, seal, publication or
 semantic approval. Identical requests and exact request cycles defer without another
-call. Never infer queries from an earlier action reason or edit recovery receipts.
+call until they are asked again ([native holds](bounded-work.md#native-holds-and-retries)).
+Never infer queries from an earlier action reason or edit recovery receipts.
 Changed scope or review publication requires fresh preparation and regeneration,
 never new guards on old prose. A synthesis that needs a durable review returns
 `needs-review` rather than holding. Return `needs-action` for other required steps.
