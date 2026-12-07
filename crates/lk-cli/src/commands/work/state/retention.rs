@@ -718,7 +718,8 @@ mod tests {
                     "historical contract",
                     "Read required.".into(),
                 )
-                .unwrap();
+                .unwrap()
+                .0;
             session.apply(plan).unwrap();
             let directory = root.path().join(work_path(&work.plan.id, "").unwrap());
             let cutoff = jiff::Timestamp::now().as_second() + 1;

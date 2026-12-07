@@ -88,6 +88,17 @@ pub(super) fn path(work: &Work) -> miette::Result<PathBuf> {
     work_path(&work.plan.id, "inspection-refinements.json")
 }
 
+/// Whether the action this sidecar retains for a request still holds it; one whose
+/// re-judgment came due was asked again, and its new answer replaces it.
+fn is_standing(work: &Work, root: &Path, request_revision: &str) -> miette::Result<bool> {
+    Ok(crate::commands::work::rejudgment::Rejudgments::load(root)?
+        .next(&inspection::inspection_hold(
+            &work.plan.id,
+            request_revision,
+        ))
+        .is_some())
+}
+
 fn characters(ranges: &[SemanticRange]) -> miette::Result<usize> {
     ranges.iter().try_fold(0usize, |count, range| {
         range
@@ -378,6 +389,7 @@ impl Refinements {
         };
         if let Some(prior) = self.actions.get(&record.action.request_revision)
             && prior != &record
+            && is_standing(work, root, &record.action.request_revision)?
         {
             return Err(fail(
                 "refinement action cannot replace a different retained response",
@@ -567,6 +579,7 @@ impl Work {
                 .actions
                 .get(&action.request_revision)
                 .is_some_and(|prior| prior != &record)
+                && is_standing(self, root, &action.request_revision)?
             {
                 return Err(fail(
                     "refinement request cannot replace its captured response",
@@ -786,7 +799,7 @@ mod tests {
 
     fn hold(work: &Work, session: &MutationSession, resources: &[SemanticResource], node: &str) {
         let request = work.input(session.root(), node, resources).unwrap();
-        let mutation = work
+        let (mutation, hold) = work
             .plan_inspection_action(
                 session.root(),
                 resources,
@@ -796,6 +809,7 @@ mod tests {
             )
             .unwrap();
         session.apply(mutation).unwrap();
+        hold.record(session.root()).unwrap();
     }
 
     #[test]
@@ -1486,7 +1500,8 @@ mod tests {
                 "contract",
                 "A fresh exact hold.".into(),
             )
-            .unwrap();
+            .unwrap()
+            .0;
         conflicting.require_absent(path.clone());
         assert!(session.apply(conflicting).is_err());
         assert_eq!(
@@ -1541,7 +1556,7 @@ mod tests {
                     )
                 }
             };
-            let stale = action_plan().unwrap();
+            let stale = action_plan().unwrap().0;
             let (refinement, _) = work
                 .plan_refinement(root.path(), &resources, parent, 1000, |_| {
                     Ok("contract".into())
@@ -1564,7 +1579,7 @@ mod tests {
                     .exists()
             );
             assert!(work.progress(root.path(), &resources).is_ok());
-            session.apply(action_plan().unwrap()).unwrap();
+            session.apply(action_plan().unwrap().0).unwrap();
             assert_eq!(before, std::fs::read(&legacy).unwrap());
             assert!(
                 work.load_inspection_hold(root.path(), &request, "contract")

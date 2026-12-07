@@ -125,9 +125,11 @@ still too large but shorter than its draft becomes the next draft, so a node is 
 condense at most three times; one that did not shrink, or the third, holds the node. A root observation whose bounded
 queue finalizer exceeds the input bound is asked again the same way, its recorded
 observation the draft, within its recorded size less the excess, which also bounds any
-observation recorded for that input later. Otherwise the node stays
-incomplete and the unchanged request is not sent again. A corrected observation enters only through guarded
-`lore work record`. Never edit Work, action, receipt or screening files under
+observation recorded for that input later. A node held this way, by a rejection, or by a
+`needs-action` or `needs-smaller-inspection` the Work could not take is held by one judgment
+of its exact request: that request is asked again a day after it was held, then two, four
+and seven days after each repeat, and a new answer replaces the earlier one. A corrected
+observation enters only through guarded `lore work record`. Never edit Work, action, receipt or screening files under
 `.lorekeeper/` to bypass a guard; published-Work retention owns their cleanup.
 
 ## Refine a held inspection

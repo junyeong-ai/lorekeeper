@@ -389,7 +389,8 @@ mod tests {
                     },
                     answer,
                 )
-                .unwrap();
+                .unwrap()
+                .0;
             session.apply(plan).unwrap();
         };
         let next = || {
@@ -438,6 +439,7 @@ mod tests {
                 Some(answer(summary)),
             )
             .unwrap()
+            .0
         };
         let compactions = root.path().join(path(&work).unwrap());
         let stored = std::fs::read(&compactions).unwrap();
@@ -500,7 +502,8 @@ mod tests {
                         },
                         Some(answer),
                     )
-                    .unwrap(),
+                    .unwrap()
+                    .0,
                 )
                 .unwrap();
             next()
@@ -579,7 +582,8 @@ mod tests {
                     ..answered.clone()
                 }),
             )
-            .unwrap();
+            .unwrap()
+            .0;
         session.apply(refusal).unwrap();
         assert_eq!(std::fs::read(&compactions).unwrap(), stored);
         assert_eq!(work.input(root.path(), &node, &source).unwrap(), request);
@@ -665,7 +669,8 @@ mod tests {
                 },
                 None,
             )
-            .unwrap();
+            .unwrap()
+            .0;
         session.apply(refusal).unwrap();
         let asked = work.input(root.path(), &node, &source).unwrap();
         assert_eq!(asked["input_revision"], changed["input_revision"]);
@@ -713,7 +718,8 @@ mod tests {
                     },
                     Some(answer),
                 )
-                .unwrap();
+                .unwrap()
+                .0;
             session.apply(plan).unwrap();
         };
         let next = || work.input(root.path(), &node, &source).unwrap();
@@ -782,18 +788,19 @@ mod tests {
             previous - excess
         );
         // An answer over that room is refused under it, though it exceeds the result bound.
-        work.plan_inspection_capacity(
-            root.path(),
-            &source,
-            &request,
-            "contract",
-            OutputCapacity {
-                actual_bytes: previous,
-                max_bytes: previous - excess,
-            },
-            None,
-        )
-        .unwrap();
+        let _refused = work
+            .plan_inspection_capacity(
+                root.path(),
+                &source,
+                &request,
+                "contract",
+                OutputCapacity {
+                    actual_bytes: previous,
+                    max_bytes: previous - excess,
+                },
+                None,
+            )
+            .unwrap();
         let compact = WorkOutput {
             summary: "Read.".into(),
             ..answered
@@ -920,7 +927,8 @@ mod tests {
                     ..answered.clone()
                 }),
             )
-            .unwrap();
+            .unwrap()
+            .0;
         session.apply(refusal).unwrap();
         assert_eq!(std::fs::read(&compactions).unwrap(), stored);
         assert_eq!(work.input(root.path(), &node, &source).unwrap(), request);

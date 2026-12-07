@@ -162,7 +162,10 @@ paths:
   (recorded before it, dropped beyond its bound, or published just before a failed write) is
   due at once and costs one call. Covered: bounded and frontier finalizer needs-actions
   (`state::finalization`), whose replaced judgment of the same request leaves the history the
-  Work's other requests keep.
+  Work's other requests keep; inspection-node holds (`state::inspection`: observation
+  rejections, needs-actions, refusals for size and refinement requests the Work could not
+  take), timed under one key per exact request so a renewal by another of them counts too,
+  and whose judgment, once due, leaves a host failure of the same request to hold it.
 - `work retry` clears only a current operational hold; `work hold` suspends an exact ready
   node without invoking a host or granting refinement. Both use fresh Work/input guards; dry
   runs publish/recover nothing and invoke no host.

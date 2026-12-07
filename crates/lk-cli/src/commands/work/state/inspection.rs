@@ -1,4 +1,6 @@
 use super::*;
+use crate::commands::work::host::HostAnswers;
+use crate::commands::work::rejudgment::{HoldKey, HoldRecord, Rejudgments};
 
 mod rejection;
 pub(super) use rejection::path as rejection_path;
@@ -151,7 +153,7 @@ impl InspectionActions {
         contract: &str,
     ) -> miette::Result<Option<InspectionAction>> {
         if self
-            .reason(work, request, contract, InspectionActionUse::Refinement)?
+            .judgment(work, request, contract, InspectionActionUse::Refinement)?
             .is_none()
         {
             return Ok(None);
@@ -213,13 +215,14 @@ impl InspectionActions {
         Ok(actions)
     }
 
-    fn reason(
+    /// The action holding `request`, with the request it was recorded for.
+    fn judgment(
         &self,
         work: &Work,
         request: &Value,
         contract: &str,
         usage: InspectionActionUse,
-    ) -> miette::Result<Option<String>> {
+    ) -> miette::Result<Option<(HoldKey, String)>> {
         let Some(node) = request["node_id"].as_str() else {
             return Err(fail("inspection request has no node identity"));
         };
@@ -241,9 +244,12 @@ impl InspectionActions {
                     .ok_or_else(|| fail("inspection request is not an object"))?
                     .remove("input_revision");
                 if revision(&input)? == action.input_revision {
-                    return Ok(Some(format!(
-                        "legacy input remains held under its saved action; the native contract no longer matches, so explicit action is required: {}",
-                        action.reason
+                    return Ok(Some((
+                        inspection_hold(&work.plan.id, &action.request_revision),
+                        format!(
+                            "legacy input remains held under its saved action; the native contract no longer matches, so explicit action is required: {}",
+                            action.reason
+                        ),
                     )));
                 }
             }
@@ -254,7 +260,10 @@ impl InspectionActions {
         {
             return Err(fail("inspection action identity differs from its request"));
         }
-        Ok(Some(action.reason.clone()))
+        Ok(Some((
+            inspection_hold(&work.plan.id, &action.request_revision),
+            action.reason.clone(),
+        )))
     }
 }
 
@@ -262,41 +271,155 @@ pub(super) fn request_revision(request: &Value, contract: &str) -> miette::Resul
     revision(&json!({"request":request,"contract":contract}))
 }
 
+/// An inspection request's semantic hold as the re-judgment ledger names it, whichever record
+/// holds it: an observation rejection, a needs-action, a refusal for size or a refinement
+/// request the Work could not take.
+pub(super) fn inspection_hold(work_id: &str, request_revision: &str) -> HoldKey {
+    HoldKey::new("inspection-hold", &[work_id, request_revision])
+}
+
+/// The records that can hold one Work's inspection requests, each read once.
+struct HoldRecords<'a> {
+    rejected: Option<&'a ObservationRejections>,
+    refinements: Option<&'a super::refinement::Refinements>,
+    actions: Option<&'a InspectionActions>,
+    attempts: Option<&'a super::attempts::InspectionAttempts>,
+    answers: &'a HostAnswers,
+}
+
+/// What holds one inspection request: the judgments of it, each standing until its
+/// re-judgment comes due, and its host's failure, which stands as its host's answers decide.
+struct InspectionHolds {
+    judgments: Vec<(HoldKey, String)>,
+    failure: Option<String>,
+}
+
+impl HoldRecords<'_> {
+    /// Every record holding `request`. A request asked again after one judgment can be held by
+    /// another kind of judgment, so each store's is reported.
+    fn holds(
+        &self,
+        work: &Work,
+        request: &Value,
+        contract: &str,
+    ) -> miette::Result<InspectionHolds> {
+        let mut judgments = Vec::new();
+        if let Some(rejected) = self.rejected
+            && let Some(reason) = rejected.reason(work, request, contract)?
+        {
+            judgments.push((
+                inspection_hold(&work.plan.id, &request_revision(request, contract)?),
+                reason,
+            ));
+        }
+        if let Some(refinements) = self.refinements
+            && let Some(action) = refinements.action(work, request, contract)?
+        {
+            judgments.push((
+                inspection_hold(&work.plan.id, &action.request_revision),
+                action.reason,
+            ));
+        }
+        if let Some(actions) = self.actions
+            && let Some(judgment) =
+                actions.judgment(work, request, contract, InspectionActionUse::Admission)?
+        {
+            judgments.push(judgment);
+        }
+        let failure = self
+            .attempts
+            .map(|attempts| attempts.reason(request, contract, self.answers))
+            .transpose()?
+            .flatten();
+        Ok(InspectionHolds { judgments, failure })
+    }
+}
+
+impl InspectionHolds {
+    /// The hold admission keeps: the judgments whose re-judgment is not due, else the failure.
+    fn standing(self, rejudgments: &Rejudgments) -> Option<String> {
+        let mut timed: Vec<(HoldKey, Vec<String>)> = Vec::new();
+        for (key, reason) in self.judgments {
+            match timed.iter_mut().find(|(timed, _)| *timed == key) {
+                Some((_, reasons)) => reasons.push(reason),
+                None => timed.push((key, vec![reason])),
+            }
+        }
+        let standing = timed
+            .into_iter()
+            .filter_map(|(key, reasons)| rejudgments.standing(&key, reasons.join("; ")))
+            .collect::<Vec<_>>();
+        if standing.is_empty() {
+            self.failure
+        } else {
+            Some(standing.join("; "))
+        }
+    }
+
+    #[cfg(test)]
+    fn recorded(self) -> Option<String> {
+        if self.judgments.is_empty() {
+            return self.failure;
+        }
+        Some(
+            self.judgments
+                .into_iter()
+                .map(|(_, reason)| reason)
+                .collect::<Vec<_>>()
+                .join("; "),
+        )
+    }
+}
+
 impl Work {
+    fn inspection_holds(
+        &self,
+        root: &Path,
+        request: &Value,
+        contract: &str,
+    ) -> miette::Result<InspectionHolds> {
+        let actions = read_optional(root, &work_path(&self.plan.id, "inspection-actions.json")?)?
+            .map(|raw| InspectionActions::decode(&raw, self))
+            .transpose()?;
+        let captured = self.capture_refinements(root)?;
+        let rejected = ObservationRejections::load(root, self, &captured.nodes)?;
+        let attempts = super::attempts::InspectionAttempts::load(root, self, &captured.nodes)?;
+        HoldRecords {
+            rejected: rejected.as_ref().map(|(_, _, rejected)| rejected),
+            refinements: captured.state.as_ref(),
+            actions: actions.as_ref(),
+            attempts: attempts.as_ref(),
+            answers: &HostAnswers::load(root)?,
+        }
+        .holds(self, request, contract)
+    }
+
+    /// Whatever holds `request`, a judgment whose re-judgment came due included.
+    #[cfg(test)]
     pub fn load_inspection_hold(
         &self,
         root: &Path,
         request: &Value,
         contract: &str,
     ) -> miette::Result<Option<String>> {
-        let actions = read_optional(root, &work_path(&self.plan.id, "inspection-actions.json")?)?
-            .map(|raw| InspectionActions::decode(&raw, self))
-            .transpose()?;
-        let captured = self.capture_refinements(root)?;
-        let rejected = ObservationRejections::load(root, self, &captured.nodes)?;
-        if let Some((_, _, rejected)) = rejected
-            && let Some(reason) = rejected.reason(self, request, contract)?
-        {
-            return Ok(Some(reason));
-        }
-        if let Some(refinements) = captured.state
-            && let Some(action) = refinements.action(self, request, contract)?
-        {
-            return Ok(Some(action.reason));
-        }
-        if let Some(actions) = actions
-            && let Some(reason) =
-                actions.reason(self, request, contract, InspectionActionUse::Admission)?
-        {
-            return Ok(Some(reason));
-        }
-        let answers = crate::commands::work::host::HostAnswers::load(root)?;
-        super::attempts::InspectionAttempts::load(root, self, &captured.nodes)?
-            .map(|timeouts| timeouts.reason(request, contract, &answers))
-            .transpose()
-            .map(Option::flatten)
+        Ok(self.inspection_holds(root, request, contract)?.recorded())
     }
 
+    /// The hold that keeps `request` from being asked now: a judgment of it only until its
+    /// re-judgment comes due (`work::rejudgment`).
+    pub fn standing_inspection_hold(
+        &self,
+        root: &Path,
+        request: &Value,
+        contract: &str,
+    ) -> miette::Result<Option<String>> {
+        Ok(self
+            .inspection_holds(root, request, contract)?
+            .standing(&Rejudgments::load(root)?))
+    }
+
+    /// The Work's progress, and the hold that keeps it from being asked now: a standing hold of
+    /// its first ready node or of any ready node a record holds.
     pub fn prepare_inspection_admission(
         &self,
         root: &Path,
@@ -313,9 +436,17 @@ impl Work {
             .map(|pinned| ObservationRejections::decode(&pinned.raw, self, &evaluated.nodes))
             .transpose()?;
         let progress = evaluated.progress()?;
-        let timeouts = super::attempts::InspectionAttempts::load(root, self, &evaluated.nodes)?;
-        let answers = crate::commands::work::host::HostAnswers::load(root)?;
-        let ready = super::attempts::probe_first(&progress.ready, timeouts.as_ref(), &answers);
+        let attempts = super::attempts::InspectionAttempts::load(root, self, &evaluated.nodes)?;
+        let answers = HostAnswers::load(root)?;
+        let records = HoldRecords {
+            rejected: rejected.as_ref(),
+            refinements: evaluated.refinements.as_ref(),
+            actions: actions.as_ref(),
+            attempts: attempts.as_ref(),
+            answers: &answers,
+        };
+        let rejudgments = Rejudgments::load(root)?;
+        let ready = super::attempts::probe_first(&progress.ready, attempts.as_ref(), &answers);
         for id in ready {
             if ready.first() != Some(id)
                 && !actions
@@ -328,9 +459,9 @@ impl Work {
                 && !rejected
                     .as_ref()
                     .is_some_and(|rejected| rejected.has_node(id))
-                && !timeouts
+                && !attempts
                     .as_ref()
-                    .is_some_and(|timeouts| timeouts.has_node(id))
+                    .is_some_and(|attempts| attempts.has_node(id))
             {
                 continue;
             }
@@ -342,28 +473,9 @@ impl Work {
             let request = self
                 .node_request(node, &evaluated)
                 .map_err(NodeInputError::report)?;
-            if let Some(rejected) = &rejected
-                && let Some(reason) = rejected.reason(self, &request, &contract(&request)?)?
-            {
-                return Ok((progress, Some(reason)));
-            }
-            if let Some(refinements) = &evaluated.refinements
-                && let Some(action) = refinements.action(self, &request, &contract(&request)?)?
-            {
-                return Ok((progress, Some(action.reason)));
-            }
-            if let Some(actions) = &actions
-                && let Some(reason) = actions.reason(
-                    self,
-                    &request,
-                    &contract(&request)?,
-                    InspectionActionUse::Admission,
-                )?
-            {
-                return Ok((progress, Some(reason)));
-            }
-            if let Some(timeouts) = &timeouts
-                && let Some(reason) = timeouts.reason(&request, &contract(&request)?, &answers)?
+            if let Some(reason) = records
+                .holds(self, &request, &contract(&request)?)?
+                .standing(&rejudgments)
             {
                 return Ok((progress, Some(reason)));
             }
@@ -383,7 +495,7 @@ impl Work {
         request: &Value,
         contract: &str,
         reason: String,
-    ) -> miette::Result<MutationPlan> {
+    ) -> miette::Result<(MutationPlan, HoldRecord)> {
         self.plan_inspection_block(
             root,
             resources,
@@ -402,7 +514,7 @@ impl Work {
         contract: &str,
         capacity: OutputCapacity,
         draft: Option<WorkOutput>,
-    ) -> miette::Result<MutationPlan> {
+    ) -> miette::Result<(MutationPlan, HoldRecord)> {
         let mut action = InspectionAction::build(request, contract, capacity.to_string())?;
         action.capacity = Some(capacity);
         self.plan_inspection_block(root, resources, request, contract, action, draft)
@@ -417,7 +529,7 @@ impl Work {
         contract: &str,
         reason: String,
         response: RefinementResponse,
-    ) -> miette::Result<MutationPlan> {
+    ) -> miette::Result<(MutationPlan, HoldRecord)> {
         let mut action = InspectionAction::build(request, contract, reason)?;
         action.refinement_request = Some(response);
         self.plan_inspection_block(root, resources, request, contract, action, None)
@@ -431,8 +543,14 @@ impl Work {
         contract: &str,
         action: InspectionAction,
         draft: Option<WorkOutput>,
-    ) -> miette::Result<MutationPlan> {
+    ) -> miette::Result<(MutationPlan, HoldRecord)> {
         action.validate(self)?;
+        let hold = inspection_hold(&self.plan.id, &action.request_revision);
+        let renewed = self
+            .inspection_holds(root, request, contract)?
+            .judgments
+            .iter()
+            .any(|(held, _)| *held == hold);
         let evaluated = self.evaluate(root, resources)?;
         let node = evaluated
             .nodes
@@ -512,7 +630,7 @@ impl Work {
             }
             (None, None) => {}
         }
-        Ok(plan)
+        Ok((plan, HoldRecord::new(hold, renewed)))
     }
 
     /// Records `action` for the ready node `request` asks, in the refinement sidecar once the
@@ -607,7 +725,8 @@ mod tests {
                         "old-native-contract",
                         "Explicit legacy action.".into(),
                     )
-                    .unwrap(),
+                    .unwrap()
+                    .0,
                 )
                 .unwrap();
             let path = root
@@ -639,6 +758,76 @@ mod tests {
     }
 
     #[test]
+    fn a_judged_hold_is_asked_again_when_due_while_its_host_failure_still_holds() {
+        let root = tempfile::tempdir().unwrap();
+        let session = MutationSession::acquire(root.path()).unwrap();
+        let source = resources();
+        let work =
+            Work::create(&session, &source, "subject", context("subject"), limits()).unwrap();
+        let request = work
+            .prepare_inspection(root.path(), &source)
+            .unwrap()
+            .1
+            .unwrap();
+        let contract = "contract";
+        let key = inspection_hold(
+            &work.plan.id,
+            &request_revision(&request, contract).unwrap(),
+        );
+        let day = jiff::SignedDuration::from_hours(24);
+        let hold = |reason: &str| {
+            let (plan, hold) = work
+                .plan_inspection_action(root.path(), &source, &request, contract, reason.into())
+                .unwrap();
+            session.apply(plan).unwrap();
+            hold.record(root.path()).unwrap();
+        };
+        let standing = || {
+            work.standing_inspection_hold(root.path(), &request, contract)
+                .unwrap()
+        };
+        hold("First judgment.");
+        assert!(
+            standing()
+                .unwrap()
+                .starts_with("First judgment.; asked again automatically after")
+        );
+        Rejudgments::age(root.path(), &key, day);
+        assert_eq!(standing(), None, "a day later its request is asked again");
+        hold("Second judgment.");
+        assert!(standing().unwrap().starts_with("Second judgment.;"));
+        Rejudgments::age(root.path(), &key, day);
+        assert!(
+            standing().is_some(),
+            "a renewed hold stands for two days, not one"
+        );
+        Rejudgments::age(root.path(), &key, day);
+        assert_eq!(standing(), None);
+        let (plan, _) = work
+            .plan_inspection_attempt(
+                root.path(),
+                &source,
+                &request,
+                contract,
+                super::super::AttemptUpdate::Failed(super::super::InvocationFailure::TimedOut {
+                    engine: lk_core::execution::AgentEngine::Codex,
+                    host: Some(super::super::HostEnd {
+                        profile: "codex".into(),
+                        at: jiff::Timestamp::now(),
+                        probe_failures: 0,
+                        rejudgments: 0,
+                    }),
+                }),
+            )
+            .unwrap();
+        session.apply(plan).unwrap();
+        assert!(
+            standing().unwrap().contains("session timeout"),
+            "a judgment that came due leaves its request to its host's failure"
+        );
+    }
+
+    #[test]
     fn admission_checks_exact_actions_on_current_ready_nodes_without_writes() {
         let root = tempfile::tempdir().unwrap();
         let session = MutationSession::acquire(root.path()).unwrap();
@@ -656,18 +845,17 @@ mod tests {
         let (progress, requests) = work.prepare_inspections(root.path(), &source, 2).unwrap();
         assert_eq!(requests.len(), 2);
         let request = &requests[1];
-        session
-            .apply(
-                work.plan_inspection_action(
-                    root.path(),
-                    &source,
-                    request,
-                    "contract-1",
-                    "Explicit action.".into(),
-                )
-                .unwrap(),
+        let (plan, hold) = work
+            .plan_inspection_action(
+                root.path(),
+                &source,
+                request,
+                "contract-1",
+                "Explicit action.".into(),
             )
             .unwrap();
+        session.apply(plan).unwrap();
+        hold.record(root.path()).unwrap();
         let path = root
             .path()
             .join(work_path(&work.plan.id, "inspection-actions.json").unwrap());
@@ -677,7 +865,10 @@ mod tests {
             .unwrap();
         assert_eq!(current.ready, progress.ready);
         assert_eq!(current.completed, progress.completed);
-        assert_eq!(hold.as_deref(), Some("Explicit action."));
+        assert!(
+            hold.unwrap()
+                .starts_with("Explicit action.; asked again automatically after")
+        );
         assert!(
             work.prepare_inspection_admission(root.path(), &source, |_| Ok("contract-2".into()),)
                 .unwrap()
@@ -730,7 +921,8 @@ mod tests {
                     "contract-1",
                     "Explicit processing action.".into(),
                 )
-                .unwrap();
+                .unwrap()
+                .0;
             session.apply(plan).unwrap();
         }
         for request in &requests {
@@ -844,7 +1036,8 @@ mod tests {
                     "contract",
                     "Action required.".into(),
                 )
-                .unwrap();
+                .unwrap()
+                .0;
             let plan_revision = lk_core::concept::file_revision(&encoded(&plan).unwrap());
             let plan = serde_json::to_value(plan).unwrap();
             let steps = plan["steps"].as_array().unwrap();

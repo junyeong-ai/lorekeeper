@@ -2995,7 +2995,7 @@ fn inspection_admission(
 ) -> miette::Result<Option<String>> {
     match work.prepare_inspection(root, resources) {
         #[cfg(unix)]
-        Ok((_, Some(request))) => work.load_inspection_hold(
+        Ok((_, Some(request))) => work.standing_inspection_hold(
             root,
             &request,
             &super::execution::observation::contract_revision(&request)?,
@@ -3470,7 +3470,7 @@ pub(super) fn inspection_action(
     id: &str,
     request: &Value,
 ) -> miette::Result<Option<String>> {
-    state::Work::load(root, id)?.load_inspection_hold(
+    state::Work::load(root, id)?.standing_inspection_hold(
         root,
         request,
         &super::execution::observation::contract_revision(request)?,
@@ -3814,12 +3814,14 @@ fn record_prepared_inspections(
                             state::ObservationRecordPlan::Rejected {
                                 mut mutation,
                                 violation,
+                                hold,
                             } => {
                                 let reason = format!("{violation}; no observation was recorded");
                                 prepared.guard_pages(&mut mutation);
                                 session
                                     .apply(mutation)
                                     .map_err(crate::commands::typed_error)?;
+                                hold.record(root)?;
                                 Ok(match violation {
                                     state::ObservationViolation::Text(_) => {
                                         InspectionRecordOutcome::InvalidText(reason)
@@ -3834,7 +3836,7 @@ fn record_prepared_inspections(
                     response => {
                         let revision =
                             super::execution::observation::contract_revision(&reply.request)?;
-                        let (mut plan, outcome) = match response {
+                        let (mut plan, outcome, hold) = match response {
                             InspectionResponse::InvocationFailed(failure) => {
                                 let (plan, held) = work.plan_inspection_attempt(
                                     root,
@@ -3844,7 +3846,11 @@ fn record_prepared_inspections(
                                     state::AttemptUpdate::Failed(failure),
                                 )?;
                                 let reason = held.expect("a recorded failure holds its request");
-                                (plan, InspectionRecordOutcome::InvocationFailed(reason))
+                                (
+                                    plan,
+                                    InspectionRecordOutcome::InvocationFailed(reason),
+                                    None,
+                                )
                             }
                             InspectionResponse::SmallerInspection { reason, response } => {
                                 match work.plan_native_refinement(
@@ -3860,6 +3866,7 @@ fn record_prepared_inspections(
                                         InspectionRecordOutcome::Refined {
                                             added_nodes: preview.added_nodes(),
                                         },
+                                        None,
                                     ),
                                     Err(error) => {
                                         let Some(capacity) =
@@ -3867,48 +3874,51 @@ fn record_prepared_inspections(
                                         else {
                                             return Err(error);
                                         };
+                                        let (plan, hold) = work.plan_inspection_refinement_hold(
+                                            root,
+                                            &prepared.resources,
+                                            &reply.request,
+                                            &revision,
+                                            reason,
+                                            response,
+                                        )?;
                                         (
-                                            work.plan_inspection_refinement_hold(
-                                                root,
-                                                &prepared.resources,
-                                                &reply.request,
-                                                &revision,
-                                                reason,
-                                                response,
-                                            )?,
+                                            plan,
                                             InspectionRecordOutcome::Rejected(capacity.to_string()),
+                                            Some(hold),
                                         )
                                     }
                                 }
                             }
-                            InspectionResponse::NeedsAction(reason) => (
-                                work.plan_inspection_action(
+                            InspectionResponse::NeedsAction(reason) => {
+                                let (plan, hold) = work.plan_inspection_action(
                                     root,
                                     &prepared.resources,
                                     &reply.request,
                                     &revision,
                                     reason.clone(),
-                                )?,
-                                InspectionRecordOutcome::Deferred(reason),
-                            ),
+                                )?;
+                                (plan, InspectionRecordOutcome::Deferred(reason), Some(hold))
+                            }
                             InspectionResponse::Capacity { capacity, draft } => {
                                 let reason = capacity.to_string();
-                                (
-                                    work.plan_inspection_capacity(
-                                        root,
-                                        &prepared.resources,
-                                        &reply.request,
-                                        &revision,
-                                        capacity,
-                                        draft.map(|draft| *draft),
-                                    )?,
-                                    InspectionRecordOutcome::Rejected(reason),
-                                )
+                                let (plan, hold) = work.plan_inspection_capacity(
+                                    root,
+                                    &prepared.resources,
+                                    &reply.request,
+                                    &revision,
+                                    capacity,
+                                    draft.map(|draft| *draft),
+                                )?;
+                                (plan, InspectionRecordOutcome::Rejected(reason), Some(hold))
                             }
                             InspectionResponse::Complete(_) => unreachable!(),
                         };
                         prepared.guard_pages(&mut plan);
                         session.apply(plan).map_err(crate::commands::typed_error)?;
+                        if let Some(hold) = hold {
+                            hold.record(root)?;
+                        }
                         Ok(outcome)
                     }
                 }
@@ -6790,7 +6800,7 @@ mod tests {
             } else {
                 file_revision("older-native-contract")
             };
-            let mutation = work
+            let (mutation, hold) = work
                 .plan_inspection_action(
                     root.path(),
                     &resources,
@@ -6800,6 +6810,7 @@ mod tests {
                 )
                 .unwrap();
             session.apply(mutation).unwrap();
+            hold.record(root.path()).unwrap();
             let action = root
                 .path()
                 .join(".lorekeeper/work")

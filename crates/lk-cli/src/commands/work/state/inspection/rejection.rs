@@ -28,6 +28,7 @@ pub(crate) enum ObservationRecordPlan {
     Rejected {
         mutation: MutationPlan,
         violation: ObservationViolation,
+        hold: HoldRecord,
     },
 }
 
@@ -217,11 +218,6 @@ impl ObservationRejections {
                 ObservationViolation::Evidence(error) => error.validate(node, bound)?,
             }
         }
-        if historical.keys().any(|key| entries.contains_key(key)) {
-            return Err(fail(
-                "observation rejection duplicates a historical request",
-            ));
-        }
         Ok(Self {
             work_id,
             entries,
@@ -252,6 +248,7 @@ impl ObservationRejections {
             .any(|entry| entry.node_id == node)
     }
 
+    /// The rejection holding `request`: a current entry renewing a historical one supersedes it.
     pub(crate) fn reason(
         &self,
         work: &Work,
@@ -341,11 +338,20 @@ impl Work {
             },
         };
         let key = request_revision(request, contract)?;
-        if records.entries.contains_key(&key) || records.historical.contains_key(&key) {
+        let hold = inspection_hold(&self.plan.id, &key);
+        // A rejection whose re-judgment came due was asked again, and its new answer replaces it.
+        if (records.entries.contains_key(&key) || records.historical.contains_key(&key))
+            && Rejudgments::load(root)?.next(&hold).is_some()
+        {
             return Err(fail(
                 "observation rejection already retained for this exact request",
             ));
         }
+        let renewed = self
+            .inspection_holds(root, request, contract)?
+            .judgments
+            .iter()
+            .any(|(held, _)| *held == hold);
         if matches!(violation, ObservationViolation::Evidence(_)) && !records.version_two {
             records.version_two = true;
             if let Some(raw) = &before {
@@ -394,6 +400,7 @@ impl Work {
         Ok(ObservationRecordPlan::Rejected {
             mutation,
             violation,
+            hold: HoldRecord::new(hold, renewed),
         })
     }
 }
@@ -418,6 +425,25 @@ mod tests {
                     Err(fail("test expected an authored rejection"))
                 }
             }
+        }
+
+        /// Records an authored rejection as a native run does: published, then timed.
+        fn reject(
+            &self,
+            session: &MutationSession,
+            resources: &[SemanticResource],
+            request: &Value,
+            contract: &str,
+            candidate: ObservationCandidate,
+        ) {
+            let ObservationRecordPlan::Rejected { mutation, hold, .. } = self
+                .plan_native_observation(session.root(), resources, request, contract, candidate)
+                .unwrap()
+            else {
+                panic!("test expected an authored rejection");
+            };
+            session.apply(mutation).unwrap();
+            hold.record(session.root()).unwrap();
         }
     }
 
@@ -473,7 +499,8 @@ mod tests {
                     "legacy-contract",
                     "Explicit old action.".into(),
                 )
-                .unwrap(),
+                .unwrap()
+                .0,
             )
             .unwrap();
         let action = root
@@ -541,12 +568,7 @@ mod tests {
         assert!(session.apply(mutation).is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"{}");
         std::fs::remove_file(&target).unwrap();
-        session
-            .apply(
-                work.rejection_plan(root.path(), &source, request, &contract, reply(request))
-                    .unwrap(),
-            )
-            .unwrap();
+        work.reject(&session, &source, request, &contract, reply(request));
         let first = std::fs::read_to_string(&target).unwrap();
         assert!(
             work.load_inspection_hold(root.path(), request, &contract)
@@ -567,12 +589,7 @@ mod tests {
                 .is_err()
         );
         assert_eq!(std::fs::read_to_string(&target).unwrap(), first);
-        session
-            .apply(
-                work.rejection_plan(root.path(), &source, request, &changed, reply(request))
-                    .unwrap(),
-            )
-            .unwrap();
+        work.reject(&session, &source, request, &changed, reply(request));
         let old: Value = serde_json::from_str(&first).unwrap();
         let raw = std::fs::read_to_string(&target).unwrap();
         let new: Value = serde_json::from_str(&raw).unwrap();
@@ -694,6 +711,96 @@ mod tests {
     }
 
     #[test]
+    fn a_rejection_whose_rejudgment_came_due_is_replaced_by_its_new_answer() {
+        let root = tempfile::tempdir().unwrap();
+        let session = MutationSession::acquire(root.path()).unwrap();
+        let source = resources();
+        let work =
+            Work::create(&session, &source, "subject", context("subject"), limits()).unwrap();
+        let request = work
+            .prepare_inspection(root.path(), &source)
+            .unwrap()
+            .1
+            .unwrap();
+        let contract = "a".repeat(64);
+        let key = inspection_hold(
+            &work.plan.id,
+            &request_revision(&request, &contract).unwrap(),
+        );
+        work.reject(&session, &source, &request, &contract, reply(&request));
+        assert!(
+            work.rejection_plan(
+                root.path(),
+                &source,
+                &request,
+                &contract,
+                evidence_reply(&request)
+            )
+            .is_err(),
+            "a standing rejection refuses another answer to its request"
+        );
+        Rejudgments::age(root.path(), &key, jiff::SignedDuration::from_hours(24));
+        assert_eq!(
+            work.standing_inspection_hold(root.path(), &request, &contract)
+                .unwrap(),
+            None
+        );
+        work.reject(
+            &session,
+            &source,
+            &request,
+            &contract,
+            evidence_reply(&request),
+        );
+        let raw = std::fs::read_to_string(root.path().join(path(&work).unwrap())).unwrap();
+        let records = ObservationRejections::decode(&raw, &work, &work.nodes().unwrap()).unwrap();
+        assert_eq!(records.entries.len() + records.historical.len(), 2);
+        assert_eq!(
+            work.load_inspection_hold(root.path(), &request, &contract)
+                .unwrap(),
+            records.reason(&work, &request, &contract).unwrap(),
+        );
+        assert!(matches!(
+            records
+                .entries
+                .get(&request_revision(&request, &contract).unwrap()),
+            Some(Rejection {
+                violation: ObservationViolation::Evidence(_),
+                ..
+            })
+        ));
+        Rejudgments::age(root.path(), &key, jiff::SignedDuration::from_hours(24));
+        assert!(
+            work.standing_inspection_hold(root.path(), &request, &contract)
+                .unwrap()
+                .is_some(),
+            "a renewed rejection stands for two days"
+        );
+        Rejudgments::age(root.path(), &key, jiff::SignedDuration::from_hours(24));
+        let (plan, hold) = work
+            .plan_inspection_action(
+                root.path(),
+                &source,
+                &request,
+                &contract,
+                "Decide which edition governs.".into(),
+            )
+            .unwrap();
+        session.apply(plan).unwrap();
+        hold.record(root.path()).unwrap();
+        let reason = work
+            .standing_inspection_hold(root.path(), &request, &contract)
+            .unwrap()
+            .unwrap();
+        assert!(
+            reason.contains("Decide which edition governs.")
+                && reason.contains("no observation was recorded")
+                && reason.matches("asked again automatically").count() == 1,
+            "a later judgment of another kind is reported beside the earlier one: {reason}"
+        );
+    }
+
+    #[test]
     fn evidence_history_retains_exact_legacy_bytes_and_matches_both_contracts() {
         let root = tempfile::tempdir().unwrap();
         let session = MutationSession::acquire(root.path()).unwrap();
@@ -710,30 +817,20 @@ mod tests {
         let request = &requests[0];
         let old_contract = "a".repeat(64);
         let contract = "b".repeat(64);
-        session
-            .apply(
-                work.rejection_plan(root.path(), &source, request, &old_contract, reply(request))
-                    .unwrap(),
-            )
-            .unwrap();
+        work.reject(&session, &source, request, &old_contract, reply(request));
         let target = root.path().join(path(&work).unwrap());
         let legacy = std::fs::read_to_string(&target).unwrap();
         assert_eq!(
             serde_json::from_str::<Value>(&legacy).unwrap()["schema"],
             "observation-rejections-v1"
         );
-        session
-            .apply(
-                work.rejection_plan(
-                    root.path(),
-                    &source,
-                    request,
-                    &contract,
-                    evidence_reply(request),
-                )
-                .unwrap(),
-            )
-            .unwrap();
+        work.reject(
+            &session,
+            &source,
+            request,
+            &contract,
+            evidence_reply(request),
+        );
         let raw = std::fs::read_to_string(&target).unwrap();
         let value: Value = serde_json::from_str(&raw).unwrap();
         assert_eq!(value["schema"], "observation-rejections-v2");
@@ -786,13 +883,20 @@ mod tests {
         corrupted = value.clone();
         corrupted["entries"][key]["violation"]["reference"]["resource"] = 0.into();
         assert!(ObservationRejections::decode(&corrupted.to_string(), &work, &nodes).is_err());
-        corrupted = value.clone();
+        let mut renewed = value.clone();
         let historical_key = records.historical.keys().next().unwrap();
-        corrupted["entries"]
+        let mut renewal = value["entries"][key].clone();
+        renewal["contract_revision"] = old_contract.clone().into();
+        renewed["entries"]
             .as_object_mut()
             .unwrap()
-            .insert(historical_key.clone(), value["entries"][key].clone());
-        assert!(ObservationRejections::decode(&corrupted.to_string(), &work, &nodes).is_err());
+            .insert(historical_key.clone(), renewal);
+        let renewed = ObservationRejections::decode(&renewed.to_string(), &work, &nodes).unwrap();
+        assert_eq!(
+            renewed.reason(&work, request, &old_contract).unwrap(),
+            records.reason(&work, request, &contract).unwrap(),
+            "a current rejection renewing a historical one supersedes it"
+        );
         let mut bounded = work.clone();
         bounded.max_input_bytes = raw.len();
         ObservationRejections::decode(&raw, &bounded, &nodes).unwrap();
@@ -912,6 +1016,7 @@ mod tests {
         let ObservationRecordPlan::Rejected {
             mutation,
             violation: ObservationViolation::Evidence(_),
+            ..
         } = work
             .plan_native_observation(root.path(), &source, &request, &"a".repeat(64), candidate)
             .unwrap()

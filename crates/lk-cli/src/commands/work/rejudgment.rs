@@ -55,7 +55,7 @@ impl HoldKey {
 
 /// A hold a plan records, timed in the ledger once that plan publishes.
 #[must_use = "record the hold once its plan publishes"]
-pub(in crate::commands) struct HoldRecord {
+pub(crate) struct HoldRecord {
     key: HoldKey,
     renewed: bool,
 }

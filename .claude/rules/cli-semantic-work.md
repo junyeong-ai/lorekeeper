@@ -225,8 +225,9 @@ paths:
   the displayed citation roster. Use one fresh evaluation to choose recording or
   rejection. Guard exact requests, contracts and captured responses; stored corruption
   and unknown failures remain strict. Preserve old paid bytes and exact v1 receipt
-  snapshots when adding v2 evidence entries. Bound append-only history and keep
-  unchanged holds zero-call.
+  snapshots when adding v2 evidence entries. Bound append-only history. An unchanged hold
+  costs no call until its re-judgment comes due (cli-native-holds.md); the rejection that
+  renews it supersedes its request's earlier entry, current or historical.
 - Saved section finalizers capture fresh scoped reviews separately from source-only
   Work; guard the complete final request after the host and its context again at apply.
   Do not incorporate reviews into old Work identities or rewrite paid nodes to acquire
@@ -255,7 +256,8 @@ paths:
   the existing byte-budgeted reduction owner, preserve complete original coverage, and
   retain legacy audit v1 and queue v2 sidecars without converting paid bytes;
   earlier readers refuse unsupported formats. Refuse refined cross-Work reuse without its complete
-  closure. Never infer splits from action prose or retry unchanged holds automatically.
+  closure. Never infer splits from action prose; an unchanged hold is sent again only when
+  its re-judgment comes due.
 - New-policy original Inspect alone may return `needs-smaller-inspection`. Retain its
   exact request/contract/captured response and one strictly smaller expansion atomically
   using v3 sidecars; keep old original-action files unchanged. Children, Reduce and condensation
