@@ -95,7 +95,10 @@ REVISION are the retained input values the failed run reported.
 A confirmed session timeout, a numeric nonzero exit or a signal Lore did not send (an
 upgrade replacing the host, the system reclaiming memory) ends an invocation unanswered.
 Unanswered tool-free inspect/reduce invocations and unusable replies hold the node's exact
-input across contract changes. A wave with only
+input across contract changes. A hold that needs diagnosis (an unusable reply, or a request
+that failed again after its host answered others) is asked again automatically a day after
+it was held, then two, four and seven days after each repeat; its retry command asks at
+once. A wave with only
 invocation failures ends the run without pausing the scheduled operation; independent
 successful results stay saved. An unanswered tool-enabled result host or section finalizer
 holds each task of its exact request and

@@ -819,6 +819,7 @@ mod tests {
                     profile: "codex".into(),
                     at: jiff::Timestamp::now(),
                     probe_failures: 0,
+                    rejudgments: 0,
                 }),
             })
         };

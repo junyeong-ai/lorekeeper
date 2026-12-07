@@ -328,7 +328,8 @@ fn an_unanswered_hold_is_probed_then_released_once_by_an_answer_and_exhausted_by
     assert!(
         stage(&exhausted, "queue dependencies")
             .iter()
-            .any(|detail| detail.contains("again after the host answered; diagnose the request")),
+            .any(|detail| detail
+                .contains("again after the host answered; asked again automatically after")),
         "{exhausted}"
     );
 }

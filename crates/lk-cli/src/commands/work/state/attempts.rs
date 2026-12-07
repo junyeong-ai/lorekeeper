@@ -28,6 +28,11 @@ pub(crate) struct HostEnd {
     /// was no probe.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub probe_failures: u32,
+    /// How many times in a row this request, held for diagnosis (an unusable reply, or a
+    /// failure after its host answered others), was asked again once that hold came due and
+    /// held again; it spaces the next re-judgment (`work::rejudgment::interval`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rejudgments: u32,
 }
 
 fn is_zero(value: &u32) -> bool {
@@ -684,6 +689,7 @@ mod tests {
                     profile: "codex".into(),
                     at: jiff::Timestamp::now(),
                     probe_failures: 0,
+                    rejudgments: 0,
                 }),
             }),
             AttemptUpdate::Hold("Review the failed host before another invocation.".into()),
@@ -779,6 +785,7 @@ mod tests {
                             profile: "codex".into(),
                             at: jiff::Timestamp::now(),
                             probe_failures: 0,
+                            rejudgments: 0,
                         }),
                     }),
                 )
@@ -818,7 +825,9 @@ mod tests {
         assert_eq!(hold(), None);
         fail_again();
         let exhausted = hold().unwrap();
-        assert!(exhausted.contains("again after the host answered; diagnose the request"));
+        assert!(
+            exhausted.contains("again after the host answered; asked again automatically after")
+        );
         answer();
         assert_eq!(hold(), Some(exhausted));
         let (plan, _) = work
@@ -916,6 +925,7 @@ mod tests {
                         profile: "codex".into(),
                         at: jiff::Timestamp::now(),
                         probe_failures: 0,
+                        rejudgments: 0,
                     }),
                 }),
             )
@@ -981,6 +991,7 @@ mod tests {
                     profile: "codex".into(),
                     at: jiff::Timestamp::now(),
                     probe_failures: 0,
+                    rejudgments: 0,
                 }),
             })
         };
@@ -1075,6 +1086,7 @@ mod tests {
                         profile: "codex".into(),
                         at: jiff::Timestamp::now(),
                         probe_failures: 0,
+                        rejudgments: 0,
                     }),
                 }),
             )

@@ -117,6 +117,8 @@ pub(in crate::commands) struct HostAnswers {
     probe: Option<Probe>,
     #[cfg(unix)]
     recovery_due: std::collections::BTreeSet<ProbeScope>,
+    /// When the ledger was read, which decides whether a hold held for diagnosis came due.
+    now: Timestamp,
 }
 
 /// The hosts a run has invoked: the profiles it reached, and their engines for holds that
@@ -202,11 +204,13 @@ impl Standing {
                 ))
             )),
             Self::NeedsDiagnosis { repeated: true } => Some(format!(
-                "{failure} again after the host answered; diagnose the request, then use {retry}"
+                "{failure} again after the host answered; asked again automatically after {}, or diagnose the request, then use {retry}",
+                next_rejudgment(failure.host())
             )),
-            Self::NeedsDiagnosis { repeated: false } => {
-                Some(format!("{failure}; diagnose the host, then use {retry}"))
-            }
+            Self::NeedsDiagnosis { repeated: false } => Some(format!(
+                "{failure}; asked again automatically after {}, or diagnose the host, then use {retry}",
+                next_rejudgment(failure.host())
+            )),
         }
     }
 }
@@ -220,6 +224,14 @@ pub(in crate::commands) fn probe_backoff(probe_failures: u32) -> jiff::SignedDur
     const MAX_MINUTES: i64 = 24 * 60;
     let doublings = probe_failures.saturating_sub(1).min(16);
     jiff::SignedDuration::from_mins((FIRST_MINUTES << doublings).min(MAX_MINUTES))
+}
+
+/// When a request held for diagnosis after failing on `host` is asked again. A hold that kept
+/// no host is due at once, as such a legacy hold follows any answer.
+pub(in crate::commands) fn next_rejudgment(host: Option<&HostEnd>) -> Timestamp {
+    host.map_or(Timestamp::MIN, |host| {
+        super::rejudgment::due(host.at, host.rejudgments)
+    })
 }
 
 /// When a hold that failed on `host` may next be probed, if a failed probe spaced it.
@@ -368,7 +380,10 @@ impl HostAnswers {
                 ));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self::default());
+                return Ok(Self {
+                    now: Timestamp::now(),
+                    ..Self::default()
+                });
             }
             Err(error) => return Err(error).into_diagnostic(),
         };
@@ -387,6 +402,7 @@ impl HostAnswers {
             probe: stored.probe,
             #[cfg(unix)]
             recovery_due: stored.recovery_due,
+            now: Timestamp::now(),
         })
     }
 
@@ -438,8 +454,12 @@ impl HostAnswers {
         exhausted: bool,
     ) -> Standing {
         if !failure.is_unanswered() || exhausted {
-            return Standing::NeedsDiagnosis {
-                repeated: exhausted,
+            return if self.now >= next_rejudgment(failure.host()) {
+                Standing::Released
+            } else {
+                Standing::NeedsDiagnosis {
+                    repeated: exhausted,
+                }
             };
         }
         if self.is_probe(identity, failure.host().map(|host| host.at))
@@ -455,16 +475,30 @@ impl HostAnswers {
     /// exhausts the request: an unanswered failure after an answer of the prior hold's host
     /// released it. A failure while the prior hold still awaited an answer was its probe: it
     /// renews the hold, and `failure` records one more consecutive probe failure, which spaces
-    /// the next probe (`probe_backoff`).
+    /// the next probe (`probe_backoff`). A prior hold for diagnosis was asked again once its
+    /// re-judgment came due: a failure that needs diagnosis again (unusable, or unanswered after
+    /// an exhausted hold) records one more re-judgment, which spaces the next one.
     #[cfg(unix)]
     pub(in crate::commands) fn settle(
         &self,
         failure: &mut InvocationFailure,
         prior: Option<(&InvocationFailure, bool)>,
     ) -> bool {
-        let Some((prior, false)) = prior.filter(|(prior, _)| prior.is_unanswered()) else {
+        let Some((prior, prior_exhausted)) = prior else {
             return false;
         };
+        if !prior.is_unanswered() || prior_exhausted {
+            let exhausted = prior_exhausted && failure.is_unanswered();
+            if (exhausted || !failure.is_unanswered())
+                && let Some(host) = failure.host_mut()
+            {
+                host.rejudgments = prior
+                    .host()
+                    .map_or(0, |host| host.rejudgments)
+                    .saturating_add(1);
+            }
+            return exhausted;
+        }
         let released = self.answered_since(Some(prior.engine()), host_key(prior.host()));
         self.settle_renewal(failure, released, prior.host())
     }
@@ -768,6 +802,7 @@ mod tests {
             profile: profile.into(),
             at: at(seconds).unwrap(),
             probe_failures: 0,
+            rejudgments: 0,
         })
     }
 
@@ -834,6 +869,60 @@ mod tests {
             answers.standing(&identity(), &unusable, false),
             Standing::NeedsDiagnosis { repeated: false }
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hold_for_diagnosis_is_asked_again_once_due_and_held_longer_each_time() {
+        const DAY: i64 = 86_400;
+        let unusable = |seconds| InvocationFailure::InvalidResponse {
+            engine: AgentEngine::Codex,
+            revision: "a".repeat(64),
+            bytes: 2,
+            host: host("synthesis", seconds),
+        };
+        let answers = |now| HostAnswers {
+            now: at(now).unwrap(),
+            ..HostAnswers::default()
+        };
+        let held = Standing::NeedsDiagnosis { repeated: false };
+        let first = unusable(10);
+        assert_eq!(
+            answers(10 + DAY - 1).standing(&identity(), &first, false),
+            held
+        );
+        assert_eq!(
+            answers(10 + DAY).standing(&identity(), &first, false),
+            Standing::Released
+        );
+        assert!(
+            held.reason(&first, "retry")
+                .unwrap()
+                .contains("asked again automatically after 1970-01-02T00:00:10Z")
+        );
+        let mut again = unusable(10 + DAY);
+        assert!(!answers(10 + DAY).settle(&mut again, Some((&first, false))));
+        assert_eq!(again.host().unwrap().rejudgments, 1);
+        assert_eq!(
+            answers(10 + 3 * DAY - 1).standing(&identity(), &again, false),
+            held
+        );
+        assert_eq!(
+            answers(10 + 3 * DAY).standing(&identity(), &again, false),
+            Standing::Released
+        );
+
+        let exhausted = exited(host("synthesis", 10));
+        assert_eq!(
+            answers(10 + DAY).standing(&identity(), &exhausted, true),
+            Standing::Released
+        );
+        let mut repeat = exited(host("synthesis", 10 + DAY));
+        assert!(
+            answers(10 + DAY).settle(&mut repeat, Some((&exhausted, true))),
+            "failing unanswered again after its re-judgment exhausts it again"
+        );
+        assert_eq!(repeat.host().unwrap().rejudgments, 1);
     }
 
     #[cfg(unix)]
@@ -976,6 +1065,7 @@ mod tests {
                         profile: "spaced".into(),
                         at: at(900).unwrap(),
                         probe_failures: 1,
+                        rejudgments: 0,
                     }),
                     ..hold("spaced", "spaced", &current, 900)
                 },

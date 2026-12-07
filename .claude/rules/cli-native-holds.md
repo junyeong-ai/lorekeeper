@@ -61,9 +61,13 @@ paths:
 - A hold recorded before its host was kept follows any answer of its engine. A pending hold
   whose host answered after its failure no longer holds: the request is admitted once more,
   the retry an operator makes after diagnosing the host. Failing again without an answer
-  after that release exhausts the hold until the explicit retry command clears it; a changed
-  input or request is a fresh judgment. Unusable answers and semantic holds are never
-  released this way. When planning finds nothing admissible, a queue drain (or a knowledge
+  after that release exhausts the hold; a changed input or request is a fresh judgment.
+  Neither an exhausted hold nor an unusable answer is released by an answer: each is asked
+  again once its re-judgment comes due, a day after the failure that held it, then two, four
+  and seven days after each repeat (`work::rejudgment`, counted in `HostEnd.rejudgments`), so
+  a request held for its own sake costs at most one call per interval; the explicit retry
+  command still asks at once. A hold recorded before its host was kept is due at once.
+  Semantic holds are never released by an answer. When planning finds nothing admissible, a queue drain (or a knowledge
   audit, for its subjects) releases as a probe the oldest pending hold whose request is
   still current, whose host has not answered since and which this run has not invoked yet;
   if replanning still admits no call, that probe is withdrawn and the next oldest is tried,
@@ -143,8 +147,8 @@ paths:
   releases it at once. The backoff has no terminal cutoff by design: a run sends at most one
   probe and a hold at most one probe per 24 hours, and a multi-day outage must not exhaust
   holds that only await their host. Hold reasons name the state: pending holds are retried
-  automatically once the host answers; exhausted and unusable ones need diagnosis and the
-  named retry command.
+  automatically once the host answers; exhausted and unusable ones name when they are asked
+  again automatically, and the retry command that asks at once after diagnosis.
 - `work retry` clears only a current operational hold; `work hold` suspends an exact ready
   node without invoking a host or granting refinement. Both use fresh Work/input guards; dry
   runs publish/recover nothing and invoke no host.

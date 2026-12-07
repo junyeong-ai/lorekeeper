@@ -22,6 +22,7 @@ pub(super) mod native;
 pub(super) mod preparation;
 mod publication;
 mod receipt;
+mod rejudgment;
 mod resources;
 #[cfg(unix)]
 mod review;

@@ -599,8 +599,23 @@ mod tests {
             serde_json::to_vec(&receipt).unwrap(),
         )
         .unwrap();
+        assert!(
+            held(root, &task, &"b".repeat(64), None).unwrap().is_none(),
+            "an exhausted hold that kept no failure time is due for re-judgment at once"
+        );
+        receipt["cause"]["failure"]["host"] =
+            json!({"profile":"codex","at":jiff::Timestamp::now()});
+        std::fs::write(
+            root.join(&destination),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
         let reason = held(root, &task, &"b".repeat(64), None).unwrap().unwrap();
         assert!(reason.contains("again after the host answered"), "{reason}");
+        assert!(
+            reason.contains("asked again automatically after"),
+            "{reason}"
+        );
         let mut guarded = json!({"kind":"proposal","reply_revision":proposal["cause"]["reply_revision"],
             "reply_bytes":proposal["cause"]["reply_bytes"],"reply":proposal["cause"]["reply"],
             "rejection":{"reason":"publication-guard","kind":"evidence-scope-changed","detail":"owner left the captured scope"}});

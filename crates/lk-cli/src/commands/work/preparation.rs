@@ -694,6 +694,7 @@ mod tests {
                         profile: "codex".into(),
                         at: jiff::Timestamp::now(),
                         probe_failures: 0,
+                        rejudgments: 0,
                     }),
                 });
             session
@@ -734,6 +735,7 @@ mod tests {
                                         profile: "codex".into(),
                                         at: jiff::Timestamp::now(),
                                         probe_failures: 0,
+                                        rejudgments: 0,
                                     }),
                                 },
                             ),
@@ -851,6 +853,7 @@ mod tests {
                                     profile: "codex".into(),
                                     at: jiff::Timestamp::now(),
                                     probe_failures: 0,
+                                    rejudgments: 0,
                                 }),
                             },
                         ),

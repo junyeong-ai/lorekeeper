@@ -1809,6 +1809,7 @@ mod native {
                     profile: execution.profile.clone(),
                     at: finished_at,
                     probe_failures: 0,
+                    rejudgments: 0,
                 })
         }
 
