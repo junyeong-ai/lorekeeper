@@ -232,10 +232,18 @@ fn serialize_events(
             replacements.push((at..range.end, encoded));
         }
     }
-    replacements.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
+    // Events list a link before the image it holds, while the text writes the image's metadata
+    // first, so restore in text order, in one forward copy that moves each byte once.
+    replacements.sort_by_key(|(range, _)| range.start);
+    let mut restored = String::with_capacity(output.len());
+    let mut copied = 0;
     for (range, metadata) in replacements {
-        output.replace_range(range, &metadata);
+        restored.push_str(&output[copied..range.start]);
+        restored.push_str(&metadata);
+        copied = range.end;
     }
+    restored.push_str(&output[copied..]);
+    let output = restored;
     // The encoded metadata bypassed the writer's checks, so every link and image must read back
     // with exactly the destination and title written for it.
     let written = MarkdownInput::from_text(&output)

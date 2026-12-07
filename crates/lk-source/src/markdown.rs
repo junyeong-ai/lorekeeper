@@ -1034,7 +1034,8 @@ fn representable_inlines(events: Vec<pulldown_cmark::Event<'_>>) -> Vec<pulldown
     let mut open = Vec::new();
     // The text of the open code block, whose line endings may span its text nodes.
     let mut code_block: Option<String> = None;
-    for event in events {
+    // Text nodes merge first, so each run is joined once rather than copied per node.
+    for event in pulldown_cmark::TextMergeStream::new(events.into_iter()) {
         match &event {
             Event::Start(tag)
                 if !matches!(tag, Tag::Emphasis | Tag::Strong | Tag::Strikethrough) =>
