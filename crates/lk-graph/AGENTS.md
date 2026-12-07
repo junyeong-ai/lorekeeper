@@ -130,7 +130,12 @@ and CLI discovery, not a second graph authority.
   the review inventory, lexical discovery over the knowledge inventory, the RSS originals of
   pages citing their subjects) still can; corpus
   coverage is aggregated by `coverage`. A page the scan could not read keeps what is recorded
-  for it. Recording keeps pending first-discovery order without deriving: recorded subjects
+  for it. Recording discards the retained state (assessment, discovery, screening, scope,
+  currency, pending order) of an address its scan holds no subject at only as that entry is
+  now: an absent entry, or a regular file read afresh as no subject (under a guard on those
+  bytes), loses it; anything else (a page that reads as a subject, an unreadable page, a link
+  or other entry, an address that no longer resolves) keeps it and guards nothing, so it never
+  refuses an unrelated recording. Recording keeps pending first-discovery order without deriving: recorded subjects
   leave it, and subjects of the automatic kinds without a receipt join it in path order where
   first seen, while one whose assessed inputs changed joins it when native admission journals
   the plan that derived it. Reuse prepared lexical discovery only after verifying its

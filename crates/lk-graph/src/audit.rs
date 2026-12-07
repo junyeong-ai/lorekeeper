@@ -4381,6 +4381,47 @@ pub struct AuditRecordResult {
     pub reviews: Vec<String>,
 }
 
+/// Whether a recording may discard the retained audit state of `path`, an address its scan holds
+/// no subject at. The entry is inspected afresh: only an absent entry, or a regular file that
+/// reads as no subject, loses its state, and a file's discard guards the bytes it was decided on,
+/// so an edit before the journal refuses the recording instead of losing another subject's paid
+/// assessment, discovery or screening. Anything else keeps its state and guards nothing, so it
+/// never refuses an unrelated recording: a page that reads as a subject (the scan's text of it was
+/// stale), one that cannot be read, a link or other entry, or an address that no longer resolves.
+fn discards_subject_state(
+    root: &Path,
+    dirs: &VaultDirs,
+    path: &str,
+    plan: &mut MutationPlan,
+    read: &lk_vault::ReadControl,
+) -> Result<bool, GraphError> {
+    read.check().map_err(GraphError::from)?;
+    let Ok(full) = lk_vault::page_path(root, Path::new(path)) else {
+        return Ok(false);
+    };
+    match full.symlink_metadata() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Ok(entry) if entry.file_type().is_file() => {}
+        _ => return Ok(false),
+    }
+    // Opened without following a link and only as a regular file, so an entry replaced since its
+    // inspection keeps its state instead of blocking the recording or guarding a link.
+    let Ok(file) = lk_core::fs::open_regular_file(&full) else {
+        return Ok(false);
+    };
+    let mut raw = String::new();
+    if std::io::Read::read_to_string(&mut &file, &mut raw).is_err() {
+        return Ok(false);
+    }
+    read.check().map_err(GraphError::from)?;
+    let page = crate::scan::parse_content(&full, root, &raw);
+    if subject_kinds(std::slice::from_ref(&page), dirs).contains_key(Path::new(path)) {
+        return Ok(false);
+    }
+    plan.require(path, raw, lk_vault::Pin::Editable);
+    Ok(true)
+}
+
 /// Records `results`, each assessment against the inputs it read. The reviews `results` carries
 /// publish in the same journal, each at its address or the next vacant one for its title, and
 /// complete the scope of the follow-ups naming them: their validation, stored reviews and currency
@@ -4567,8 +4608,31 @@ pub fn record_with_guard_controlled(
         .filter(|page| page.read_error.is_some())
         .map(|page| page.path.as_path())
         .collect::<BTreeSet<_>>();
-    let exists =
-        |path: &String| kinds.contains_key(Path::new(path)) || unreadable.contains(Path::new(path));
+    let mut retained = BTreeSet::new();
+    let recorded_paths = receipts
+        .entries
+        .keys()
+        .chain(receipts.discovery.keys())
+        .chain(receipts.selection_assessments.keys())
+        .chain(receipts.scopes.keys())
+        .chain(receipts.currency.keys())
+        .chain(receipts.pending.iter())
+        .filter(|path| {
+            !kinds.contains_key(Path::new(path.as_str()))
+                && !unreadable.contains(Path::new(path.as_str()))
+        })
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    for path in recorded_paths {
+        if !discards_subject_state(root, dirs, &path, &mut plan, read)? {
+            retained.insert(path);
+        }
+    }
+    let exists = |path: &String| {
+        kinds.contains_key(Path::new(path))
+            || unreadable.contains(Path::new(path))
+            || retained.contains(path)
+    };
     receipts.entries.retain(|path, _| exists(path));
     receipts.discovery.retain(|path, _| exists(path));
     receipts
@@ -7085,6 +7149,101 @@ mod tests {
             receipts.entries.contains_key(b) && receipts.currency.contains_key(b),
             "a page that could not be read keeps its assessment"
         );
+    }
+
+    #[test]
+    fn recording_discards_another_subjects_state_only_as_its_page_reads_now() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = VaultDirs::default();
+        // B holds an assessment; C, never assessed, holds only its pending place.
+        let (a, b, c) = (
+            "wiki/concepts/a.md",
+            "wiki/concepts/b.md",
+            "wiki/concepts/c.md",
+        );
+        let (concept, note) = (
+            "---\ntype: concept\n---\nA claim.\n",
+            "---\ntype: note\n---\nA claim.\n",
+        );
+        for path in [a, b, c] {
+            write(root.path(), path, concept);
+        }
+        let session = MutationSession::acquire(root.path()).unwrap();
+        let record_one = |path: &str| {
+            let pages = scan(root.path());
+            let selected = plan_selected(
+                root.path(),
+                &dirs,
+                *ALL,
+                &pages,
+                1,
+                &[path.into()],
+                u64::MAX,
+            )
+            .unwrap();
+            (
+                pages,
+                AuditResults::from(vec![assessment(&selected.candidates[0])]),
+            )
+        };
+        let receipts = || load(root.path()).unwrap().1;
+        let recorded = |path: &str| {
+            let receipts = receipts();
+            receipts.entries.contains_key(path) && receipts.currency.contains_key(path)
+        };
+        let discarded = |path: &str| {
+            let receipts = receipts();
+            !receipts.entries.contains_key(path)
+                && !receipts.currency.contains_key(path)
+                && !receipts.scopes.contains_key(path)
+        };
+        let pending = |path: &str| receipts().pending.iter().any(|listed| listed == path);
+        let (pages, results) = record_one(b);
+        record(&session, &dirs, *ALL, &pages, results, u64::MAX).unwrap();
+        assert!(pending(c));
+
+        // A scan whose text of B and C is stale (both read as subjects again) keeps their state.
+        write(root.path(), b, note);
+        write(root.path(), c, note);
+        let (stale, results) = record_one(a);
+        write(root.path(), b, concept);
+        write(root.path(), c, concept);
+        record(&session, &dirs, *ALL, &stale, results, u64::MAX).unwrap();
+        assert!(recorded(a));
+        assert!(
+            recorded(b),
+            "a page that reads as a subject keeps its assessment"
+        );
+        assert!(pending(c), "and its pending place");
+
+        // A link at B keeps B's state and guards nothing, so it never refuses A's recording.
+        #[cfg(unix)]
+        {
+            write(root.path(), "notes/other.md", note);
+            std::fs::remove_file(root.path().join(b)).unwrap();
+            std::os::unix::fs::symlink("../../notes/other.md", root.path().join(b)).unwrap();
+            let (pages, results) = record_one(a);
+            record(&session, &dirs, *ALL, &pages, results, u64::MAX).unwrap();
+            assert!(recorded(b));
+            std::fs::remove_file(root.path().join(b)).unwrap();
+            write(root.path(), b, concept);
+        }
+
+        // A page that no longer holds a subject, or is gone, loses it.
+        write(root.path(), b, note);
+        let (pages, results) = record_one(a);
+        record(&session, &dirs, *ALL, &pages, results, u64::MAX).unwrap();
+        assert!(discarded(b));
+        write(root.path(), b, concept);
+        let (pages, results) = record_one(b);
+        record(&session, &dirs, *ALL, &pages, results, u64::MAX).unwrap();
+        assert!(recorded(b));
+        std::fs::remove_file(root.path().join(b)).unwrap();
+        std::fs::remove_file(root.path().join(c)).unwrap();
+        let (pages, results) = record_one(a);
+        record(&session, &dirs, *ALL, &pages, results, u64::MAX).unwrap();
+        assert!(discarded(b));
+        assert!(!pending(c));
     }
 
     #[test]

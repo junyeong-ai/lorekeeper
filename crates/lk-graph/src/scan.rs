@@ -448,7 +448,7 @@ fn parse_file(path: &Path, root: &Path) -> Result<ScannedPage, String> {
     Ok(parse_content(path, root, &raw))
 }
 
-fn parse_content(path: &Path, root: &Path, raw: &str) -> ScannedPage {
+pub(crate) fn parse_content(path: &Path, root: &Path, raw: &str) -> ScannedPage {
     // A page's links live in its BODY, so the body comes from the page's own delimiters and a
     // frontmatter that does not parse costs only the title. Taking the whole page as unreadable
     // instead loses every link it wrote: a broken one goes unreported, and each page it cited
