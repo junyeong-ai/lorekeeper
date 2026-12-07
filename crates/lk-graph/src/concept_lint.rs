@@ -76,28 +76,37 @@ pub struct ConceptCollection {
 /// lint's output is deterministic without re-sorting), and the pages there that declare another
 /// format. The single disk pass behind the concept lints uses the same validated inventory as
 /// name routing. A page with malformed frontmatter retains its address, with no category, names
-/// or body. A missing concepts dir is not an error.
+/// or body. A missing concepts dir is not an error. Pages are read with
+/// [`lk_vault::ReadControl::page_text`], so under a control that keeps page texts a page the
+/// graph scan already read is not opened again.
 pub fn scan_concept_collection(
     vault_root: &Path,
     wiki_dir: &str,
+    read: &lk_vault::ReadControl,
 ) -> Result<ConceptCollection, GraphError> {
     let concepts_dir = Path::new(wiki_dir).join(lk_core::vault_path::CONCEPTS_SUBDIR);
-    let inventory = lk_vault::load_markdown_inventory(vault_root, &concepts_dir)
-        .map_err(|error| GraphError::Io(format!("walk concepts: {error}")))?;
+    let inventory = lk_vault::load_markdown_inventory_controlled(vault_root, &concepts_dir, read)
+        .map_err(|error| match error {
+        lk_vault::VaultError::Cancelled => GraphError::Cancelled,
+        error => GraphError::Io(format!("walk concepts: {error}")),
+    })?;
 
     let mut pages = Vec::new();
     let mut non_concept = Vec::new();
     for rel_path in inventory.owners {
         let path = lk_vault::page_path(vault_root, &rel_path)
             .map_err(|error| GraphError::Io(format!("read concept: {error}")))?;
-        let raw = match std::fs::read_to_string(&path) {
-            Ok(s) => s,
-            Err(e) => match lk_vault::page_read_failure(vault_root, &rel_path, e) {
-                lk_vault::VaultError::Io(e) => {
-                    return Err(GraphError::Io(format!("read {}: {e}", path.display())));
+        let raw = match read.page_text(&path) {
+            Ok((text, _)) => text,
+            Err(lk_vault::VaultError::Io(e)) => {
+                match lk_vault::page_read_failure(vault_root, &rel_path, e) {
+                    lk_vault::VaultError::Io(e) => {
+                        return Err(GraphError::Io(format!("read {}: {e}", path.display())));
+                    }
+                    removed => return Err(GraphError::from(removed)),
                 }
-                removed => return Err(GraphError::from(removed)),
-            },
+            }
+            Err(error) => return Err(GraphError::from(error)),
         };
         let file_stem = path
             .file_stem()
@@ -558,7 +567,9 @@ mod tests {
 
     /// Read the concept pages the way the CLI does — once, before the lints run.
     fn scan(root: &Path) -> Vec<ConceptPage> {
-        scan_concept_collection(root, "wiki").unwrap().concepts
+        scan_concept_collection(root, "wiki", &lk_vault::ReadControl::default())
+            .unwrap()
+            .concepts
     }
 
     #[test]
@@ -703,7 +714,9 @@ mod tests {
             tmp.path().join("wiki/concepts/nested/dangling.md"),
         )
         .unwrap();
-        assert!(scan_concept_collection(tmp.path(), "wiki").is_err());
+        assert!(
+            scan_concept_collection(tmp.path(), "wiki", &lk_vault::ReadControl::default()).is_err()
+        );
     }
 
     #[test]

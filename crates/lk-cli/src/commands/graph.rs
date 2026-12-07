@@ -261,10 +261,11 @@ fn lint_report(
     rc: &ResolvedConfig,
     g: &graph::WikiGraph,
     views: &scan::VaultViews,
+    read: &lk_vault::ReadControl,
 ) -> miette::Result<output::LintReport> {
     // Read the concepts collection once; the concept lints are pure functions over the result
     // rather than each re-walking `{wiki}/concepts/`.
-    let collection = concept_lint::scan_concept_collection(&rc.root, &rc.vault_dirs.wiki)
+    let collection = concept_lint::scan_concept_collection(&rc.root, &rc.vault_dirs.wiki, read)
         .map_err(super::typed_error)?;
     let concept_pages = &collection.concepts;
 
@@ -314,7 +315,7 @@ pub(crate) fn lint(
     root_override: Option<PathBuf>,
 ) -> miette::Result<output::LintReport> {
     let (rc, _) = resolve_config_full(opts, root_override).map_err(miette::Report::msg)?;
-    lint_resolved(&rc, &lk_vault::ReadControl::default())
+    lint_resolved(&rc, &lk_vault::ReadControl::default().with_page_reuse())
 }
 
 /// The lint verdict for a native run's vault, read through the run's control.
@@ -336,7 +337,7 @@ fn lint_resolved(
     let views = scan::VaultViews::resolve(&rc.root, &rc.graph, &rc.vault_dirs, read)
         .map_err(super::typed_error)?;
     let g = graph::WikiGraph::build_with_existence(&views.pages, &views.existence, &rc.vault_dirs);
-    lint_report(rc, &g, &views)
+    lint_report(rc, &g, &views, read)
 }
 
 /// `graph backlinks-sync` under a native run's writer session, read through the run's control.
@@ -582,8 +583,9 @@ fn run_resolved(
     }
 
     // Reconciliation reads every concept and source page again to plan its guarded
-    // publication; keeping the scan's texts spares those second opens.
-    let read = if matches!(cmd, GraphCommand::BacklinksSync { .. }) {
+    // publication, and lint reads the concepts collection again for its concept checks;
+    // keeping the scan's texts spares those second opens.
+    let read = if matches!(cmd, GraphCommand::BacklinksSync { .. } | GraphCommand::Lint) {
         lk_vault::ReadControl::default().with_page_reuse()
     } else {
         lk_vault::ReadControl::default()
@@ -725,7 +727,7 @@ fn run_resolved(
             false
         }
         GraphCommand::Lint => {
-            let report = lint_report(&rc, &g, &views).map_err(|error| error.to_string())?;
+            let report = lint_report(&rc, &g, &views, &read).map_err(|error| error.to_string())?;
             let violated = report.violations.count() > 0;
             if json {
                 output::print_json(&report, violated || !report.errors.is_empty())?;

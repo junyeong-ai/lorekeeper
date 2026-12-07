@@ -22,7 +22,7 @@ pub fn load_markdown_inventory(
     load_markdown_inventory_controlled(root, rel_dir, &crate::ReadControl::default())
 }
 
-pub(crate) fn load_markdown_inventory_controlled(
+pub fn load_markdown_inventory_controlled(
     root: &Path,
     rel_dir: &Path,
     read: &crate::ReadControl,
