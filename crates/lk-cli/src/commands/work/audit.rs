@@ -383,10 +383,14 @@ impl WholeSubject {
     ) -> miette::Result<super::preparation::Binding> {
         self.guard(mutation);
         let binding = assessment_binding(&self.prepared, &self.revision, None, request)?;
-        mutation.extend(binding.plan_record(
-            root,
-            super::preparation::Disposition::invocation_failed(failure),
-        )?);
+        mutation.extend(
+            binding
+                .plan_record(
+                    root,
+                    super::preparation::Disposition::invocation_failed(failure),
+                )?
+                .0,
+        );
         Ok(binding)
     }
 }

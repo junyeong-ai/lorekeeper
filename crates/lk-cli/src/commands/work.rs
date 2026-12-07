@@ -5182,7 +5182,9 @@ pub(super) fn hold_result(
                 &result.request,
             )?;
             plan.extend(
-                binding.plan_record(root, preparation::Disposition::invocation_failed(failure))?,
+                binding
+                    .plan_record(root, preparation::Disposition::invocation_failed(failure))?
+                    .0,
             );
             session.apply(plan).map_err(crate::commands::typed_error)?;
             let reason = binding
@@ -7422,7 +7424,7 @@ mod tests {
                 host: None,
             });
         session
-            .apply(held.plan_record(&root, failure).unwrap())
+            .apply(held.plan_record(&root, failure).unwrap().0)
             .unwrap();
         let attempts = root.join(".lorekeeper/audit-preparation-attempts");
         assert_eq!(std::fs::read_dir(&attempts).unwrap().count(), 1);

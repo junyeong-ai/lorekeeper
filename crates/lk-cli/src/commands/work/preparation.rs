@@ -438,7 +438,13 @@ impl Binding {
                 reason
             }
             Disposition::NeedsAction { reason } => {
-                format!("{reason}; use {retry} after diagnosis")
+                let Some(reason) = super::rejudgment::Rejudgments::load(root)?.standing(
+                    &self.action_hold(),
+                    format!("{reason}; use {retry} after diagnosis"),
+                ) else {
+                    return Ok(None);
+                };
+                reason
             }
         };
         Ok(Some(format!(
@@ -447,14 +453,45 @@ impl Binding {
         )))
     }
 
+    /// A needs-action's hold as the re-judgment ledger names it: this exact input under the
+    /// contract it answered.
+    fn action_hold(&self) -> super::rejudgment::HoldKey {
+        let key = serde_json::to_string(&self.key).expect("preparation key serializes");
+        super::rejudgment::HoldKey::new(
+            "preparation-action",
+            &[
+                &key,
+                &self.subject,
+                &self.subject_revision,
+                &self.input_revision,
+                &self.contract_revision,
+            ],
+        )
+    }
+
+    /// Plans this input's attempt, with the re-judgment a needs-action records once the plan
+    /// publishes.
     pub fn plan_record(
         &self,
         root: &Path,
         mut disposition: Disposition,
-    ) -> miette::Result<MutationPlan> {
+    ) -> miette::Result<(MutationPlan, Option<super::rejudgment::HoldRecord>)> {
         if self.held(root)?.is_some() {
             return Err(miette::miette!("preparation already has a current hold"));
         }
+        let hold = matches!(disposition, Disposition::NeedsAction { .. }).then(|| {
+            let renewed = matches!(
+                self.retained(root),
+                Ok(Some((
+                    _,
+                    Receipt {
+                        disposition: Disposition::NeedsAction { .. },
+                        ..
+                    }
+                )))
+            );
+            super::rejudgment::HoldRecord::new(self.action_hold(), renewed)
+        });
         if let Disposition::InvocationFailed {
             failure, exhausted, ..
         } = &mut disposition
@@ -495,7 +532,7 @@ impl Binding {
         let mut plan = MutationPlan::default();
         plan.publish_expected(root, path, before, raw)
             .into_diagnostic()?;
-        Ok(plan)
+        Ok((plan, hold))
     }
 }
 
@@ -698,7 +735,7 @@ mod tests {
                     }),
                 });
             session
-                .apply(binding.plan_record(root, failure).unwrap())
+                .apply(binding.plan_record(root, failure).unwrap().0)
                 .unwrap();
             let raw = std::fs::read(root.join(key.path())).unwrap();
             let changed_contract = Binding::build(
@@ -740,7 +777,8 @@ mod tests {
                                 },
                             ),
                         )
-                        .unwrap(),
+                        .unwrap()
+                        .0,
                 )
                 .unwrap();
             assert!(
@@ -786,7 +824,7 @@ mod tests {
     }
 
     /// A needs-action answered the request it was asked, so a changed instruction contract
-    /// asks again, while an unchanged one stays held without a call.
+    /// asks again, while an unchanged one stays held without a call until its re-judgment.
     #[test]
     fn a_needs_action_holds_only_under_the_contract_it_answered() {
         let directory = tempfile::tempdir().unwrap();
@@ -813,16 +851,27 @@ mod tests {
         let action = || Disposition::NeedsAction {
             reason: "The subject page could not be read.".into(),
         };
-        session
-            .apply(bind("old").plan_record(root, action()).unwrap())
-            .unwrap();
+        let record = |contract| {
+            let (plan, hold) = bind(contract).plan_record(root, action()).unwrap();
+            session.apply(plan).unwrap();
+            hold.unwrap().record(root).unwrap();
+        };
+        record("old");
         assert!(bind("old").held(root).unwrap().is_some());
         assert!(bind("new").held(root).unwrap().is_none());
-        session
-            .apply(bind("new").plan_record(root, action()).unwrap())
-            .unwrap();
+        record("new");
         assert!(bind("new").held(root).unwrap().is_some());
         assert!(bind("old").held(root).unwrap().is_none());
+        assert!(bind("new").plan_record(root, action()).is_err());
+        let day = jiff::SignedDuration::from_hours(24);
+        super::super::rejudgment::Rejudgments::age(root, &bind("new").action_hold(), day);
+        assert!(bind("new").held(root).unwrap().is_none());
+        record("new");
+        super::super::rejudgment::Rejudgments::age(root, &bind("new").action_hold(), day);
+        assert!(
+            bind("new").held(root).unwrap().is_some(),
+            "a renewed needs-action stands for two days"
+        );
     }
 
     #[test]
@@ -858,7 +907,8 @@ mod tests {
                             },
                         ),
                     )
-                    .unwrap(),
+                    .unwrap()
+                    .0,
             )
             .unwrap();
         let path = root.join(key.path());

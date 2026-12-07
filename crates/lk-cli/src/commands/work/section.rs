@@ -257,7 +257,7 @@ pub(in crate::commands) fn hold(
         Err(error) if super::is_work_input_changed(&error) => return Ok(RequestHold::Changed),
         Err(error) => return Err(error),
     };
-    let mut plan = current.binding.plan_record(
+    let (mut plan, _) = current.binding.plan_record(
         session.root(),
         super::preparation::Disposition::invocation_failed(failure),
     )?;

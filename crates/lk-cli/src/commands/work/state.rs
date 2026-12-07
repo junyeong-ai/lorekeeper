@@ -2980,7 +2980,8 @@ mod tests {
                 .apply(
                     binding
                         .plan_record(root.path(), Disposition::invocation_failed(failure))
-                        .unwrap(),
+                        .unwrap()
+                        .0,
                 )
                 .unwrap();
         };
