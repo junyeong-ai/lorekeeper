@@ -568,7 +568,6 @@ pub(in crate::commands) fn plan_supersede(
     Ok(())
 }
 
-#[cfg(unix)]
 /// A needs-action's hold as the re-judgment ledger names it: the stage's exact input under the
 /// contract it answered.
 fn action_hold(
@@ -593,6 +592,7 @@ fn action_hold(
 
 /// Plans the removal of the stage's attempt, with the re-judgment timer a needs-action leaves to
 /// forget once the plan publishes.
+#[cfg(unix)]
 pub(in crate::commands) fn plan_retry(
     root: &Path,
     key: &Key,

@@ -757,6 +757,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn a_judged_hold_is_asked_again_when_due_while_its_host_failure_still_holds() {
         let root = tempfile::tempdir().unwrap();

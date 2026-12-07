@@ -2,7 +2,9 @@ use super::*;
 #[cfg(unix)]
 use crate::commands::work::host::{HeldRequest, HoldScope, PendingHold, Standing};
 use crate::commands::work::host::{HoldIdentity, HostAnswers};
-use crate::commands::work::rejudgment::{HoldKey, HoldRecord, Rejudgments};
+#[cfg(unix)]
+use crate::commands::work::rejudgment::HoldRecord;
+use crate::commands::work::rejudgment::{HoldKey, Rejudgments};
 
 const SCHEMA: &str = "screening-rejections-v1";
 
