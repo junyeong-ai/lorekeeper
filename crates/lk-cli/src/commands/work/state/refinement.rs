@@ -599,7 +599,7 @@ impl Work {
         let mut original_canonical_request_bytes = None;
         let parent_output = output_path(&self.plan.id, node_id)?;
         if !already_refined && !evaluated.raw.contains_key(&parent_output) {
-            mutation.require_absent(parent_output);
+            mutation.require_absent(parent_output.clone());
         }
         if !already_refined {
             if !matches!(node.kind, NodeKind::Inspect { .. }) || !evaluated.ready.contains(&node.id)
@@ -703,10 +703,32 @@ impl Work {
         };
         let target = path(self)?;
         let before = evaluated.raw.get(&target).map(|pinned| pinned.raw.clone());
+        // A ready inspection that still holds an observation was asked again in its place; its
+        // refinement replaces that observation with its parts' and settles what asked again.
+        let replaced = (!already_refined)
+            .then(|| {
+                evaluated
+                    .raw
+                    .get(&parent_output)
+                    .map(|pinned| pinned.raw.clone())
+            })
+            .flatten();
+        let reobserved = evaluated.reobservations.contains(node_id).then(|| {
+            (
+                evaluated.reobservations.clone(),
+                evaluated.reobservations_raw.clone(),
+            )
+        });
         for (dependency, raw) in evaluated.raw {
-            if dependency != target {
+            if dependency != target && (replaced.is_none() || dependency != parent_output) {
                 mutation.require_pinned(dependency, raw);
             }
+        }
+        if let Some(raw) = replaced {
+            mutation.remove(parent_output, raw);
+        }
+        if let Some((reobservations, Some(raw))) = reobserved {
+            reobservations.plan_settle(self, root, raw, node_id, &mut mutation)?;
         }
         match legacy_before {
             Some(raw) => mutation.require(legacy_path, raw, lk_vault::Pin::Retained),
@@ -810,6 +832,104 @@ mod tests {
             .unwrap();
         session.apply(mutation).unwrap();
         hold.record(session.root()).unwrap();
+    }
+
+    #[test]
+    fn a_reobserved_inspection_refines_in_place_of_its_observation() {
+        let root = tempfile::tempdir().unwrap();
+        let session = MutationSession::acquire(root.path()).unwrap();
+        let resources = vec![SemanticResource {
+            address: "wiki/documents/source.md".into(),
+            revision: "source".into(),
+            authority: SemanticAuthority::Page,
+            text: "Condition, exception and attributable evidence.🙂\n\n".repeat(1400),
+        }];
+        let context = json!({"subject":{"kind":"audit","path":"wiki/documents/source.md",
+            "file_revision":"a".repeat(64),"input_revision":"b".repeat(64)},
+            "purpose":{"kind":"audit","locale":"en"},"output_contract":"audit"});
+        let work = Work::build_partitioned(
+            &resources,
+            "native-subject",
+            context,
+            WorkLimits {
+                max_input_bytes: 16000,
+                max_result_bytes: 1200,
+            },
+            Partition::Inspection,
+        )
+        .unwrap()
+        .persist(&session, lk_vault::MutationPlan::default())
+        .unwrap();
+        let part = work.plan.parts[0].clone();
+        loop {
+            let progress = work.progress(root.path(), &resources).unwrap();
+            if progress.complete {
+                break;
+            }
+            for id in progress.ready {
+                let mut observation =
+                    super::super::tests::draft(&work, root.path(), &id, &resources);
+                if id == part.id {
+                    observation.unresolved.push(WorkQuestion {
+                        id: format!("{id}:blocker"),
+                        question: "Required processing input is missing.".into(),
+                        evidence: vec![part.ranges[0].clone()],
+                    });
+                }
+                work.record(&session, observation, &resources).unwrap();
+            }
+        }
+        let request = work.input(root.path(), &part.id, &resources).unwrap();
+        crate::commands::work::rejudgment::Rejudgments::age(
+            root.path(),
+            &super::super::reobservation::blocker_hold(
+                &work.plan.id,
+                &part.id,
+                request["input_revision"].as_str().unwrap(),
+            ),
+            jiff::SignedDuration::from_hours(24),
+        );
+        let super::super::Blockers::Due(plan) = work
+            .plan_blocker_rejudgment(root.path(), &resources)
+            .unwrap()
+        else {
+            panic!("the blocking observation is due");
+        };
+        session.apply(plan).unwrap();
+        let (_, requests) = work
+            .prepare_inspections(root.path(), &resources, 1)
+            .unwrap();
+        let request = &requests[0];
+        assert_eq!(request["node_id"], part.id.as_str());
+        assert_eq!(request["inspection"]["can_refine"], true);
+        let (mutation, _) = work
+            .plan_native_refinement(
+                root.path(),
+                &resources,
+                request,
+                "contract",
+                "Smaller reading units requested.".into(),
+                inspection::RefinementResponse {
+                    response_revision: lk_core::rss_original::digest(b"smaller units"),
+                    response_json_bytes: 180,
+                },
+            )
+            .unwrap();
+        session.apply(mutation).unwrap();
+        let work = Work::load(root.path(), &work.plan.id).unwrap();
+        assert!(!work.progress(root.path(), &resources).unwrap().complete);
+        assert!(
+            !root
+                .path()
+                .join(output_path(&work.plan.id, &part.id).unwrap())
+                .exists()
+        );
+        assert!(
+            !root
+                .path()
+                .join(super::super::reobservation::path(&work).unwrap())
+                .exists()
+        );
     }
 
     #[test]

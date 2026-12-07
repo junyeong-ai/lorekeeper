@@ -151,6 +151,11 @@ impl Rejudgments {
             .filter(|due| self.now < *due)
     }
 
+    /// Whether the ledger keeps a time for the hold `key` names, due or not.
+    pub(in crate::commands) fn has_time(&self, key: &HoldKey) -> bool {
+        self.holds.contains_key(&key.0)
+    }
+
     /// `reason` while the hold `key` names stands, naming when it is asked again; `None` once
     /// it is due, so its request is asked again.
     pub(in crate::commands) fn standing(&self, key: &HoldKey, reason: String) -> Option<String> {

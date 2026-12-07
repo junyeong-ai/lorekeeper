@@ -1,0 +1,397 @@
+//! Re-observations. A recorded observation that reports processing blockers of its own
+//! (`unresolved` items no child handed it) keeps a queue task from using its Work's completion,
+//! and is one judgment of its node's input, timed when it is recorded (`work::rejudgment`).
+//! Once that re-judgment comes due its node is asked again: the observation is stored here as
+//! the one a new answer replaces, and stays its node's record until that answer is recorded.
+use super::*;
+use crate::commands::work::rejudgment::{HoldKey, HoldRecord, Rejudgments};
+
+const SCHEMA: &str = "inspection-reobservations-v1";
+
+pub(super) fn path(work: &Work) -> miette::Result<PathBuf> {
+    work_path(&work.plan.id, "inspection-reobservations.json")
+}
+
+/// The recorded observation of node input `input_revision` that a new answer replaces.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Reobservation {
+    pub input_revision: String,
+    pub replaces: String,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Reobservations {
+    schema: String,
+    work_id: String,
+    #[serde(deserialize_with = "crate::commands::work::receipt::unique_entries")]
+    nodes: BTreeMap<String, Reobservation>,
+}
+
+impl Reobservations {
+    /// The Work's stored re-observations and their bytes, empty when it holds none.
+    pub(super) fn load(
+        root: &Path,
+        work: &Work,
+        nodes: &[Node],
+    ) -> miette::Result<(Self, Option<String>)> {
+        let Some(raw) = read_optional(root, &path(work)?)? else {
+            return Ok((Self::default(), None));
+        };
+        let stored: Self = crate::commands::work::receipt::decode(&raw).map_err(fail)?;
+        if stored.schema != SCHEMA || stored.work_id != work.plan.id || stored.nodes.is_empty() {
+            return Err(fail("invalid inspection re-observation identity or schema"));
+        }
+        for (node, reobservation) in &stored.nodes {
+            if !nodes.iter().any(|candidate| &candidate.id == node) {
+                return Err(fail("inspection re-observation names an unknown work node"));
+            }
+            require_id(&reobservation.input_revision)?;
+            require_id(&reobservation.replaces)?;
+        }
+        Ok((stored, Some(raw)))
+    }
+
+    /// Whether `stored` is the observation a new answer to its node replaces.
+    pub(super) fn replaces(&self, node: &str, stored: &StoredOutput) -> bool {
+        self.nodes.get(node).is_some_and(|reobservation| {
+            reobservation.input_revision == stored.output.input_revision
+                && reobservation.replaces == stored.output_revision
+        })
+    }
+
+    pub(super) fn contains(&self, node: &str) -> bool {
+        self.nodes.contains_key(node)
+    }
+
+    /// Publishes `asked` as observations new answers replace, against the bytes this was loaded
+    /// from.
+    pub(super) fn plan_insert(
+        mut self,
+        work: &Work,
+        root: &Path,
+        before: Option<String>,
+        asked: impl IntoIterator<Item = (String, Reobservation)>,
+        mutation: &mut MutationPlan,
+    ) -> miette::Result<()> {
+        self.schema = SCHEMA.into();
+        self.work_id.clone_from(&work.plan.id);
+        self.nodes.extend(asked);
+        mutation
+            .publish_expected(root, path(work)?, before, encoded(&self)?)
+            .map_err(fail)
+    }
+
+    /// Retires `node`'s re-observation, which the answer recorded with `mutation` settles.
+    pub(super) fn plan_settle(
+        mut self,
+        work: &Work,
+        root: &Path,
+        before: String,
+        node: &str,
+        mutation: &mut MutationPlan,
+    ) -> miette::Result<()> {
+        self.nodes.remove(node);
+        if self.nodes.is_empty() {
+            mutation.remove(path(work)?, before);
+            return Ok(());
+        }
+        mutation
+            .publish_expected(root, path(work)?, Some(before), encoded(&self)?)
+            .map_err(fail)
+    }
+}
+
+/// A node input's processing blockers as the re-judgment ledger names them.
+pub(super) fn blocker_hold(work_id: &str, node_id: &str, input_revision: &str) -> HoldKey {
+    HoldKey::new("observation-blocker", &[work_id, node_id, input_revision])
+}
+
+/// The processing blockers `output` reports that none of `children` handed it, by id.
+fn own_blockers<'a>(
+    output: &'a WorkOutput,
+    children: &[&WorkOutput],
+) -> miette::Result<Vec<&'a str>> {
+    let inherited = inherited_questions(children)?;
+    Ok(output
+        .unresolved
+        .iter()
+        .map(|question| question.id.as_str())
+        .filter(|id| !inherited.contains_key(id))
+        .collect())
+}
+
+/// The recorded observation each stored re-observation of Work `work_id` replaces, by node, for
+/// a probe scan that loads no Work.
+#[cfg(unix)]
+pub(super) fn replaced_outputs(
+    root: &Path,
+    work_id: &str,
+) -> miette::Result<BTreeMap<String, String>> {
+    let Some(raw) = read_optional(root, &work_path(work_id, "inspection-reobservations.json")?)?
+    else {
+        return Ok(BTreeMap::new());
+    };
+    let stored: Reobservations = crate::commands::work::receipt::decode(&raw).map_err(fail)?;
+    if stored.schema != SCHEMA || stored.work_id != work_id {
+        return Err(fail("invalid inspection re-observation identity or schema"));
+    }
+    Ok(stored
+        .nodes
+        .into_iter()
+        .map(|(node, reobservation)| (node, reobservation.replaces))
+        .collect())
+}
+
+impl Work {
+    /// Times the processing blockers `output`, its node's recorded observation, reports of its
+    /// own: a repeat for an input an earlier judgment held counts one more re-judgment.
+    pub fn record_blockers(&self, root: &Path, output: &WorkOutput) -> miette::Result<()> {
+        if output.unresolved.is_empty() {
+            return Ok(());
+        }
+        let nodes = self.capture_refinements(root)?.nodes;
+        let node = nodes
+            .iter()
+            .find(|node| node.id == output.node_id)
+            .ok_or_else(|| fail("recorded observation names an unknown node"))?;
+        let children = match &node.kind {
+            NodeKind::Inspect { .. } => Vec::new(),
+            NodeKind::Reduce { children } => children
+                .iter()
+                .map(|child| {
+                    let raw = read_optional(root, &output_path(&self.plan.id, child)?)?
+                        .ok_or_else(|| fail("a reduced child observation is missing"))?;
+                    serde_json::from_str::<StoredOutput>(&raw)
+                        .map(|stored| stored.output)
+                        .map_err(fail)
+                })
+                .collect::<miette::Result<Vec<_>>>()?,
+        };
+        if own_blockers(output, &children.iter().collect::<Vec<_>>())?.is_empty() {
+            return Ok(());
+        }
+        let key = blocker_hold(&self.plan.id, &output.node_id, &output.input_revision);
+        let renewed = Rejudgments::load(root)?.has_time(&key);
+        HoldRecord::new(key, renewed).record(root)
+    }
+}
+
+/// How the processing blockers a Work's completion reports stand.
+#[cfg(unix)]
+pub(crate) enum Blockers {
+    /// Its completion reports none, or is not one a re-observation may replace.
+    Clear,
+    /// Every observation that reports blockers of its own stands until its re-judgment; the
+    /// first of them comes due at this time.
+    Standing(jiff::Timestamp),
+    /// The observations whose re-judgment came due are asked again once `plan` publishes.
+    Due(MutationPlan),
+}
+
+#[cfg(unix)]
+impl Work {
+    /// Asks again the observations that report a processing blocker the completion still
+    /// carries once their re-judgment is due, so that completion is reached afresh; a blocker a
+    /// reduction above resolved keeps nothing back.
+    pub fn plan_blocker_rejudgment(
+        &self,
+        root: &Path,
+        resources: &[SemanticResource],
+    ) -> miette::Result<Blockers> {
+        let nodes = self.capture_refinements(root)?.nodes;
+        let top = &nodes.last().expect("nonempty work tree").id;
+        let Some(raw) = read_optional(root, &output_path(&self.plan.id, top)?)? else {
+            return Ok(Blockers::Clear);
+        };
+        let completion: StoredOutput = serde_json::from_str(&raw).map_err(fail)?;
+        if completion.output.unresolved.is_empty() {
+            return Ok(Blockers::Clear);
+        }
+        let evaluated = self.evaluate(root, resources)?;
+        if !evaluated.current.contains_key(top)
+            || self.guard_closed_observations(root, &evaluated, &mut MutationPlan::default())?
+        {
+            return Ok(Blockers::Clear);
+        }
+        let active = evaluated.current[top]
+            .output
+            .unresolved
+            .iter()
+            .map(|question| question.id.as_str())
+            .collect::<BTreeSet<_>>();
+        let rejudgments = Rejudgments::load(root)?;
+        let mut standing: Option<jiff::Timestamp> = None;
+        let mut asked = Vec::new();
+        for node in &evaluated.nodes {
+            let Some(stored) = evaluated.current.get(&node.id) else {
+                continue;
+            };
+            let children = match &node.kind {
+                NodeKind::Inspect { .. } => Vec::new(),
+                NodeKind::Reduce { children } => children
+                    .iter()
+                    .map(|id| &evaluated.current[id].output)
+                    .collect(),
+            };
+            if !own_blockers(&stored.output, &children)?
+                .iter()
+                .any(|id| active.contains(id))
+            {
+                continue;
+            }
+            let key = blocker_hold(&self.plan.id, &node.id, &stored.output.input_revision);
+            if let Some(due) = rejudgments.next(&key) {
+                standing = Some(standing.map_or(due, |first| first.min(due)));
+                continue;
+            }
+            asked.push((
+                node.id.clone(),
+                Reobservation {
+                    input_revision: stored.output.input_revision.clone(),
+                    replaces: stored.output_revision.clone(),
+                },
+            ));
+        }
+        if asked.is_empty() {
+            return Ok(standing.map_or(Blockers::Clear, Blockers::Standing));
+        }
+        let mut plan = MutationPlan::default();
+        super::attempts::InspectionAttempts::plan_retire(
+            self,
+            root,
+            &evaluated.nodes,
+            &asked
+                .iter()
+                .map(|(node, _)| node.as_str())
+                .collect::<Vec<_>>(),
+            &mut plan,
+        )?;
+        super::super::host::plan_supersede(root, self, &mut plan)?;
+        let (stored, before) = (
+            evaluated.reobservations.clone(),
+            evaluated.reobservations_raw.clone(),
+        );
+        for (path, raw) in evaluated.raw {
+            plan.require_pinned(path, raw);
+        }
+        stored.plan_insert(self, root, before, asked, &mut plan)?;
+        Ok(Blockers::Due(plan))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::super::tests::{context, draft, limits, resources};
+    use super::*;
+
+    fn answer(
+        work: &Work,
+        root: &Path,
+        source: &[SemanticResource],
+        node: &str,
+        blocked: bool,
+    ) -> WorkOutput {
+        let mut output = draft(work, root, node, source);
+        let part = &work.plan.parts[0];
+        if blocked && node == part.id {
+            output.unresolved.push(WorkQuestion {
+                id: format!("{node}:blocker"),
+                question: "Required processing input is missing.".into(),
+                evidence: vec![part.ranges[0].clone()],
+            });
+        }
+        output
+    }
+
+    fn complete(
+        work: &Work,
+        session: &MutationSession,
+        source: &[SemanticResource],
+        blocked: bool,
+    ) {
+        loop {
+            let progress = work.progress(session.root(), source).unwrap();
+            if progress.complete {
+                return;
+            }
+            for node in progress.ready {
+                let output = answer(work, session.root(), source, &node, blocked);
+                work.record(session, output, source).unwrap();
+            }
+        }
+    }
+
+    fn ask_again(work: &Work, session: &MutationSession, source: &[SemanticResource]) {
+        let Blockers::Due(plan) = work
+            .plan_blocker_rejudgment(session.root(), source)
+            .unwrap()
+        else {
+            panic!("expected a due re-judgment");
+        };
+        session.apply(plan).unwrap();
+    }
+
+    fn standing(work: &Work, root: &Path, source: &[SemanticResource]) -> jiff::Timestamp {
+        let Blockers::Standing(due) = work.plan_blocker_rejudgment(root, source).unwrap() else {
+            panic!("expected a standing re-judgment");
+        };
+        due
+    }
+
+    #[test]
+    fn a_blocking_observation_is_asked_again_when_due_and_its_answer_replaces_it() {
+        let root = tempfile::tempdir().unwrap();
+        let session = MutationSession::acquire(root.path()).unwrap();
+        let source = resources();
+        let work =
+            Work::create(&session, &source, "subject", context("subject"), limits()).unwrap();
+        let blocking = work.plan.parts[0].id.clone();
+        complete(&work, &session, &source, true);
+        let observation = root
+            .path()
+            .join(output_path(&work.plan.id, &blocking).unwrap());
+        let paid = std::fs::read(&observation).unwrap();
+        let hour = jiff::SignedDuration::from_hours(1);
+        assert!(
+            standing(&work, root.path(), &source) > jiff::Timestamp::now() + hour * 23,
+            "a blocking observation stands for a day after it is recorded"
+        );
+        let input = work.input(root.path(), &blocking, &source).unwrap();
+        let key = blocker_hold(
+            &work.plan.id,
+            &blocking,
+            input["input_revision"].as_str().unwrap(),
+        );
+        Rejudgments::age(root.path(), &key, hour * 24);
+        ask_again(&work, &session, &source);
+        assert_eq!(
+            work.progress(root.path(), &source).unwrap().ready,
+            std::slice::from_ref(&blocking)
+        );
+        assert_eq!(
+            std::fs::read(&observation).unwrap(),
+            paid,
+            "the observation stays its node's record until a new answer replaces it"
+        );
+        assert!(matches!(
+            work.plan_blocker_rejudgment(root.path(), &source).unwrap(),
+            Blockers::Clear
+        ));
+        complete(&work, &session, &source, true);
+        assert!(!root.path().join(path(&work).unwrap()).exists());
+        assert!(
+            standing(&work, root.path(), &source) > jiff::Timestamp::now() + hour * 47,
+            "the same blocking answer again stands for two days"
+        );
+        Rejudgments::age(root.path(), &key, hour * 48);
+        ask_again(&work, &session, &source);
+        complete(&work, &session, &source, false);
+        assert!(matches!(
+            work.plan_blocker_rejudgment(root.path(), &source).unwrap(),
+            Blockers::Clear
+        ));
+        assert_ne!(std::fs::read(&observation).unwrap(), paid);
+    }
+}

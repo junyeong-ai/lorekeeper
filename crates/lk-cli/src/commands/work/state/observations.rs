@@ -51,6 +51,15 @@ impl Origin {
         Ok(is_file(root, &work_path(&self.work_id, "plan.json")?)?
             && is_file(root, &output_path(&self.work_id, &self.node_id)?)?)
     }
+
+    /// Whether the indexed inspection reports processing blockers: a judgment its own Work asks
+    /// again, which another Work would only inherit and ask again under its own name.
+    fn reports_blockers(&self, root: &Path) -> miette::Result<bool> {
+        let raw = read_optional(root, &output_path(&self.work_id, &self.node_id)?)?
+            .ok_or_else(|| fail("indexed observation disappeared"))?;
+        let stored: StoredOutput = serde_json::from_str(&raw).map_err(fail)?;
+        Ok(!stored.output.unresolved.is_empty())
+    }
 }
 
 fn path(content_revision: &str) -> miette::Result<PathBuf> {
@@ -132,8 +141,8 @@ impl Work {
             .map_err(fail)
     }
 
-    /// Reuse the indexed observation of every unobserved unrefined inspection. Each
-    /// reuse is planned against the state the previous one published.
+    /// Reuse the indexed observation of every unobserved unrefined inspection, unless it reports
+    /// processing blockers. Each reuse is planned against the state the previous one published.
     pub fn reuse_recorded(
         &self,
         session: &MutationSession,
@@ -157,7 +166,7 @@ impl Work {
             else {
                 continue;
             };
-            if !origin.is_stored(root)? {
+            if !origin.is_stored(root)? || origin.reports_blockers(root)? {
                 continue;
             }
             let prior = Work::load(root, &origin.work_id)?;

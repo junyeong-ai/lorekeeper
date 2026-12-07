@@ -322,14 +322,14 @@ impl InspectionAttempts {
         self.entries.contains_key(id)
     }
 
-    /// Retires `node`'s retained attempt, which the observation now replaced had settled, so
-    /// the compaction request that asks the node again starts with no failure of its own.
+    /// Retires the retained attempts of `retired`, which the observations now replaced had
+    /// settled, so the requests that ask those nodes again start with no failure of their own.
     #[cfg(unix)]
     pub(super) fn plan_retire(
         work: &Work,
         root: &Path,
         nodes: &[Node],
-        node: &str,
+        retired: &[&str],
         mutation: &mut MutationPlan,
     ) -> miette::Result<()> {
         let path = path(work)?;
@@ -337,7 +337,11 @@ impl InspectionAttempts {
             return Ok(());
         };
         let mut attempts = Self::decode(&before, work, nodes)?;
-        if attempts.entries.remove(node).is_none() {
+        let held = attempts.entries.len();
+        attempts
+            .entries
+            .retain(|node, _| !retired.contains(&node.as_str()));
+        if attempts.entries.len() == held {
             return Ok(());
         }
         let after = encoded(&attempts)?;
@@ -497,14 +501,16 @@ pub(in crate::commands) fn pending_holds(root: &Path) -> miette::Result<Vec<Pend
             },
             _ => continue,
         };
-        let replaced = super::compaction::replaced_outputs(root, work_id)?;
+        let compacted = super::compaction::replaced_outputs(root, work_id)?;
+        let reobserved = super::reobservation::replaced_outputs(root, work_id)?;
         for (node_id, engine, host) in pending {
             // A node whose observation is recorded settled its request, whichever host
             // answered it; its retained attempt releases nothing. An observation a compaction
-            // replaces answers it no longer.
+            // or a re-observation replaces answers it no longer.
             if let Some(raw) = read_optional(root, &super::output_path(work_id, &node_id)?)? {
                 let stored: StoredOutput = serde_json::from_str(&raw).map_err(fail)?;
-                if replaced.get(&node_id) != Some(&stored.output_revision) {
+                let revision = Some(&stored.output_revision);
+                if compacted.get(&node_id) != revision && reobserved.get(&node_id) != revision {
                     continue;
                 }
             }

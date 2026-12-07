@@ -319,7 +319,9 @@ The command procedure below applies when no prepared native request is supplied.
    returned assessment with `lore wiki audit-record --file PATH`, or the queue result
    with `lore queue apply`.
 
-A queue result cannot publish with unresolved work concerns. A source's explicit
+A queue result cannot publish with unresolved work concerns. An observation that reports
+such a concern of its own is asked again on the [native holds](#native-holds-and-retries)
+schedule, and its new answer replaces it. A source's explicit
 uncertainty can be a correctly attributed finding; an unresolved work concern is
 a question still preventing the requested interpretation. An audit with such
 concerns requires `follow-up` and a current durable open scoped review. Reviews written

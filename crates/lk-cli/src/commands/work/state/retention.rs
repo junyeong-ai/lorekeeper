@@ -167,6 +167,7 @@ fn capture_retention(root: &Path, id: &str, cutoff: i64) -> miette::Result<Reten
         "finalization-action-history.json",
         "inspection-actions.json",
         "inspection-compactions.json",
+        "inspection-reobservations.json",
         "inspection-timeouts.json",
         "observation-rejections.json",
         "inspection-refinements.json",

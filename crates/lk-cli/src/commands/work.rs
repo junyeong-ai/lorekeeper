@@ -993,8 +993,8 @@ pub(super) fn task_context(
         };
         match screening(&root, config, config_revision, task_id, queries)? {
             ScreeningPreparation::Capacity(capacity) => return Err(capacity.into()),
-            ScreeningPreparation::SourceBlocked { work_id } => {
-                return Err(miette::miette!("{}", source_blocked_reason(&work_id)));
+            ScreeningPreparation::SourceBlocked { work, .. } => {
+                return Err(miette::miette!("{}", source_blocked_reason(&work.plan.id)));
             }
             ScreeningPreparation::Source { work, .. } => {
                 return Ok(
@@ -1248,8 +1248,10 @@ enum ScreeningPreparation {
     },
     Candidates(Box<Screening>),
     Capacity(selection::ScreeningCapacity),
+    /// The source Work's completion reports processing blockers.
     SourceBlocked {
-        work_id: String,
+        work: Box<Work>,
+        prepared: Box<Prepared>,
     },
 }
 
@@ -1257,7 +1259,7 @@ enum ScreeningPreparation {
 enum SourceReadiness {
     Ready(Box<selection::Selection>, Option<Value>),
     NeedsObservations(Box<Work>),
-    Blocked(String),
+    Blocked(Box<Work>),
 }
 
 fn source_blocked_reason(work_id: &str) -> String {
@@ -1364,7 +1366,7 @@ fn screening_source(
         .as_array()
         .is_some_and(|values| !values.is_empty())
     {
-        return Ok(Err(SourceReadiness::Blocked(work.plan.id)));
+        return Ok(Err(SourceReadiness::Blocked(Box::new(work))));
     }
     Ok(Ok((observed_source(source, &result), Some(result))))
 }
@@ -1466,7 +1468,10 @@ fn screening_with_inventory(
                 source_observations,
             }))
         }
-        Ok(SourceReadiness::Blocked(work_id)) => ScreeningPreparation::SourceBlocked { work_id },
+        Ok(SourceReadiness::Blocked(work)) => ScreeningPreparation::SourceBlocked {
+            work,
+            prepared: Box::new(inventory.source),
+        },
         Ok(SourceReadiness::NeedsObservations(work)) => ScreeningPreparation::Source {
             work,
             prepared: Box::new(inventory.source),
@@ -1519,8 +1524,8 @@ impl ScreeningPreparation {
         match self {
             Self::Candidates(screening) => Ok(screening),
             Self::Capacity(capacity) => Err(capacity.into()),
-            Self::SourceBlocked { work_id } => {
-                Err(miette::miette!("{}", source_blocked_reason(&work_id)))
+            Self::SourceBlocked { work, .. } => {
+                Err(miette::miette!("{}", source_blocked_reason(&work.plan.id)))
             }
             Self::Source { .. } => Err(miette::miette!(
                 "source observations are incomplete; resume lore work source-plan before candidate screening"
@@ -1917,8 +1922,10 @@ fn with_current_roster<'a>(
             ScreeningPreparation::Capacity(capacity) => {
                 return Ok(RosterAdmission::Changed(capacity.to_string()));
             }
-            ScreeningPreparation::SourceBlocked { work_id } => {
-                return Ok(RosterAdmission::Changed(source_blocked_reason(&work_id)));
+            ScreeningPreparation::SourceBlocked { work, .. } => {
+                return Ok(RosterAdmission::Changed(source_blocked_reason(
+                    &work.plan.id,
+                )));
             }
             ScreeningPreparation::Source { .. } => {
                 return Ok(RosterAdmission::Changed(
@@ -2667,6 +2674,18 @@ pub(super) fn prepare_tasks_with_audit(
     Ok((work, metrics))
 }
 
+/// Publishes the re-observation of the observations whose re-judgment came due, guarded by the
+/// task input `prepared` read.
+#[cfg(unix)]
+fn ask_blockers_again(
+    session: &lk_vault::MutationSession,
+    mut plan: lk_vault::MutationPlan,
+    prepared: &Prepared,
+) -> miette::Result<()> {
+    prepared.guard_pages(&mut plan);
+    session.apply(plan).map_err(crate::commands::typed_error)
+}
+
 fn prepare_task_in_session(
     session: &lk_vault::MutationSession,
     config: &lk_core::config::Config,
@@ -2707,11 +2726,32 @@ fn prepare_task_in_session(
             }
         };
         match selected {
-            ScreeningPreparation::SourceBlocked { work_id } => {
-                return Ok(TaskWork::Admission {
-                    reason: source_blocked_reason(&work_id),
+            ScreeningPreparation::SourceBlocked { work, prepared } => {
+                let blocked = source_blocked_reason(&work.plan.id);
+                #[cfg(unix)]
+                match work.plan_blocker_rejudgment(root, &prepared.resources)? {
+                    state::Blockers::Due(plan) => {
+                        let mut prepared = prepared;
+                        ask_blockers_again(session, plan, &prepared)?;
+                        persist_prepared(session, config, config_revision, &mut prepared)?;
+                        if let Some(reason) =
+                            inspection_admission(root, &work, &prepared.resources)?
+                        {
+                            return Ok(TaskWork::Admission { reason }.into());
+                        }
+                        return Ok(TaskWork::Source { id: work.plan.id }.into());
+                    }
+                    state::Blockers::Standing(due) => {
+                        return Ok(TaskWork::Admission {
+                            reason: format!("{blocked}; asked again automatically after {due}"),
+                        }
+                        .into());
+                    }
+                    state::Blockers::Clear => {}
                 }
-                .into());
+                #[cfg(not(unix))]
+                let _ = prepared;
+                return Ok(TaskWork::Admission { reason: blocked }.into());
             }
             ScreeningPreparation::Capacity(capacity) => {
                 return Ok(TaskWork::Admission {
@@ -2828,6 +2868,20 @@ fn prepare_task_in_session(
         }
     }
     persist_prepared(session, config, config_revision, &mut prepared)?;
+    #[cfg(unix)]
+    match work.plan_blocker_rejudgment(root, &prepared.resources)? {
+        state::Blockers::Clear => {}
+        state::Blockers::Standing(due) => {
+            return Ok(TaskWork::Admission {
+                reason: format!(
+                    "unresolved work concerns in work {} prevent its finalization; asked again automatically after {due}",
+                    work.plan.id
+                ),
+            }
+            .into());
+        }
+        state::Blockers::Due(plan) => ask_blockers_again(session, plan, &prepared)?,
+    }
     let mut preparation = TaskPreparation::from(TaskWork::Partitioned {
         id: work.plan.id.clone(),
     });
@@ -3798,6 +3852,7 @@ fn record_prepared_inspections(
                         }
                         let contract =
                             super::execution::observation::contract_revision(&reply.request)?;
+                        let recorded = candidate.output.clone();
                         match work.plan_native_observation(
                             root,
                             &prepared.resources,
@@ -3810,6 +3865,7 @@ fn record_prepared_inspections(
                                 session
                                     .apply(mutation)
                                     .map_err(crate::commands::typed_error)?;
+                                work.record_blockers(root, &recorded)?;
                                 Ok(InspectionRecordOutcome::Recorded)
                             }
                             state::ObservationRecordPlan::Rejected {
@@ -5820,8 +5876,8 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
         WorkCommand::Cost { task_id } => {
             match current_screening(&root, &config, &config_revision, &task_id)? {
                 ScreeningPreparation::Capacity(capacity) => return Err(capacity.into()),
-                ScreeningPreparation::SourceBlocked { work_id } => {
-                    return Err(miette::miette!("{}", source_blocked_reason(&work_id)));
+                ScreeningPreparation::SourceBlocked { work, .. } => {
+                    return Err(miette::miette!("{}", source_blocked_reason(&work.plan.id)));
                 }
                 ScreeningPreparation::Source { work, .. } => {
                     json!({"status":"needs-source-observations",
@@ -5840,8 +5896,8 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
         WorkCommand::Select { task_id } => {
             match current_screening(&root, &config, &config_revision, &task_id)? {
                 ScreeningPreparation::Capacity(capacity) => return Err(capacity.into()),
-                ScreeningPreparation::SourceBlocked { work_id } => {
-                    return Err(miette::miette!("{}", source_blocked_reason(&work_id)));
+                ScreeningPreparation::SourceBlocked { work, .. } => {
+                    return Err(miette::miette!("{}", source_blocked_reason(&work.plan.id)));
                 }
                 ScreeningPreparation::Source { work, mut prepared } => {
                     let session = super::publication::acquire_mutation_now(&root, &pin)?;
@@ -6068,7 +6124,8 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
                     .into_diagnostic()?;
             let session = super::publication::acquire_mutation_now(&root, &pin)?;
             let (work, prepared) = load(&root, &config, &config_revision, &output.work_id)?;
-            let mut mutation = work.plan_observation(&session, output, &prepared.resources)?;
+            let mut mutation =
+                work.plan_observation(&session, output.clone(), &prepared.resources)?;
             prepared.guard_pages(&mut mutation);
             // Recording writes no seal or closure receipt, so the closure read before it is the
             // one after it, and a corrupt seal refuses before anything is written.
@@ -6076,6 +6133,7 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
             session
                 .apply(mutation)
                 .map_err(crate::commands::typed_error)?;
+            work.record_blockers(&root, &output)?;
             let status = work.progress(&root, &prepared.resources)?;
             progress_value(&work, &prepared, status, &closure, 20, 0)
         }

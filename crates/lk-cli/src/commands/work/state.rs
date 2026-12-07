@@ -20,6 +20,7 @@ mod observations;
 mod output;
 mod presentation;
 mod refinement;
+mod reobservation;
 mod retention;
 #[cfg(unix)]
 pub(crate) use attempts::AttemptUpdate;
@@ -47,6 +48,8 @@ pub(in crate::commands) use presentation::{
 };
 #[cfg(unix)]
 pub(super) use refinement::RefinementPreview;
+#[cfg(unix)]
+pub(crate) use reobservation::Blockers;
 pub(super) use retention::is_empty_work_directory;
 pub(crate) use retention::prune_published;
 
@@ -354,6 +357,9 @@ struct Evaluation<'a> {
     refusals: BTreeMap<String, Vec<compaction::Compaction>>,
     /// The recorded observation a stored compaction replaces, by node: its draft.
     replaced: BTreeMap<String, WorkOutput>,
+    reobservations: reobservation::Reobservations,
+    /// The stored re-observations' bytes, which the answer settling one replaces.
+    reobservations_raw: Option<String>,
 }
 
 /// How a request prepared earlier stands now, judged under a claim that keeps every other writer
@@ -1778,6 +1784,8 @@ impl Work {
             raw.insert(path, Pinned::new(text, Pin::Editable));
         }
         let (compactions, compactions_raw) = compaction::Compactions::load(root, self, &nodes)?;
+        let (reobservations, reobservations_raw) =
+            reobservation::Reobservations::load(root, self, &nodes)?;
         let mut refusals: BTreeMap<String, Vec<compaction::Compaction>> = BTreeMap::new();
         let actions = read_optional(root, &work_path(&self.plan.id, "inspection-actions.json")?)?
             .map(|raw| inspection::InspectionActions::decode(&raw, self))
@@ -1847,6 +1855,8 @@ impl Work {
             } else if is_replaced {
                 replaced.insert(node.id.clone(), stored.output);
                 ready.push(node.id.clone());
+            } else if reobservations.replaces(&node.id, &stored) {
+                ready.push(node.id.clone());
             } else {
                 let child_outputs = children
                     .iter()
@@ -1869,6 +1879,8 @@ impl Work {
             compactions_raw,
             refusals,
             replaced,
+            reobservations,
+            reobservations_raw,
         })
     }
 
@@ -2050,7 +2062,7 @@ impl Work {
             self,
             root,
             &evaluated.nodes,
-            &node_id,
+            &[node_id.as_str()],
             &mut plan,
         )?;
         super::host::plan_supersede(root, self, &mut plan)?;
@@ -2241,8 +2253,9 @@ impl Work {
         output: WorkOutput,
         resources: &[SemanticResource],
     ) -> miette::Result<WorkProgress> {
-        let mutation = self.plan_observation(session, output, resources)?;
+        let mutation = self.plan_observation(session, output.clone(), resources)?;
         session.apply(mutation).map_err(fail)?;
+        self.record_blockers(session.root(), &output)?;
         self.progress(session.root(), resources)
     }
 
@@ -2369,6 +2382,19 @@ impl Work {
         }
         if !unchanged && stored.reused_from.is_none() {
             self.plan_observation_origin(root, node, &mut mutation)?;
+        }
+        if evaluated.reobservations.contains(&node.id) {
+            let before = evaluated
+                .reobservations_raw
+                .clone()
+                .ok_or_else(|| fail("stored re-observations have no stored bytes"))?;
+            evaluated.reobservations.clone().plan_settle(
+                self,
+                root,
+                before,
+                &node.id,
+                &mut mutation,
+            )?;
         }
         let rejected = inspection::rejection_path(self)?;
         if !evaluated.raw.contains_key(&rejected) {
