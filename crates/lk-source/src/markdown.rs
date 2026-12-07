@@ -962,7 +962,10 @@ pub fn adf_to_markdown(node: &Value) -> Result<String, crate::SourceError> {
 /// whitespace moves outside emphasis, strong and strikethrough spans, spans and paragraphs left
 /// empty disappear, and spaces and tabs ending a line drop. Those opening a task item's text
 /// drop too: the writer leaves them bare after the marker, where CommonMark reads them as its
-/// separator. Code keeps its characters and takes the line endings CommonMark reads back
+/// separator. The writer spells every line break as two spaces and a line ending, so a break
+/// opening or ending a block, or a task's text, reads as nothing and a second break in a row as
+/// a blank line: it ends a paragraph it stands directly in, and is one break anywhere else. A
+/// heading holds one line, so a break inside it reads as a space. Code keeps its characters and takes the line endings CommonMark reads back
 /// ([`code_block_text`], [`code_span_text`]).
 fn representable_inlines(events: Vec<pulldown_cmark::Event<'_>>) -> Vec<pulldown_cmark::Event<'_>> {
     use pulldown_cmark::{CowStr, Event, Tag, TagEnd};
@@ -983,6 +986,16 @@ fn representable_inlines(events: Vec<pulldown_cmark::Event<'_>>) -> Vec<pulldown
                 }
             }
             _ => output.push(Event::Text(text)),
+        }
+    }
+    fn trim_line_end(output: &mut Vec<Event<'_>>) {
+        if let Some(Event::Text(text)) = output.last_mut() {
+            let kept = text.trim_end_matches([' ', '\t']).len();
+            if kept == 0 {
+                output.pop();
+            } else {
+                *text = text[..kept].to_owned().into();
+            }
         }
     }
     fn take_whitespace(output: &mut Vec<Event<'_>>, at: usize, leading: bool) -> String {
@@ -1010,9 +1023,38 @@ fn representable_inlines(events: Vec<pulldown_cmark::Event<'_>>) -> Vec<pulldown
 
     let mut output = Vec::with_capacity(events.len());
     let mut spans = Vec::new();
+    // The block each open tag other than a span is, innermost last: a paragraph a line break
+    // may end, a heading that holds one line, or another tag.
+    #[derive(PartialEq)]
+    enum Open {
+        Paragraph,
+        Heading,
+        Other,
+    }
+    let mut open = Vec::new();
     // The text of the open code block, whose line endings may span its text nodes.
     let mut code_block: Option<String> = None;
     for event in events {
+        match &event {
+            Event::Start(tag)
+                if !matches!(tag, Tag::Emphasis | Tag::Strong | Tag::Strikethrough) =>
+            {
+                open.push(match tag {
+                    Tag::Paragraph => Open::Paragraph,
+                    Tag::Heading { .. } => Open::Heading,
+                    _ => Open::Other,
+                });
+            }
+            Event::End(tag)
+                if !matches!(
+                    tag,
+                    TagEnd::Emphasis | TagEnd::Strong | TagEnd::Strikethrough
+                ) =>
+            {
+                open.pop();
+            }
+            _ => {}
+        }
         match event {
             Event::Text(text) => match code_block.as_mut() {
                 Some(block) => block.push_str(&text),
@@ -1060,18 +1102,42 @@ fn representable_inlines(events: Vec<pulldown_cmark::Event<'_>>) -> Vec<pulldown
                 }
                 push_text(&mut output, trailing.into());
             }
-            Event::HardBreak
-            | Event::SoftBreak
-            | Event::End(
+            Event::HardBreak | Event::SoftBreak => {
+                trim_line_end(&mut output);
+                match output.last() {
+                    // A break opening a block, or a task's text after its marker, reads as
+                    // nothing: the writer's two-space break leaves its first line blank.
+                    None
+                    | Some(
+                        Event::Start(
+                            Tag::Paragraph | Tag::Heading { .. } | Tag::Item | Tag::TableCell,
+                        )
+                        | Event::TaskListMarker(_),
+                    ) => {}
+                    // A heading holds one line, so a break inside it reads as a space.
+                    _ if open.last() == Some(&Open::Heading) => {
+                        push_text(&mut output, " ".into());
+                    }
+                    // A second break leaves the writer's blank line, which ends a paragraph:
+                    // directly in one it ends that paragraph, anywhere else it is one break.
+                    Some(Event::HardBreak | Event::SoftBreak) => {
+                        if spans.is_empty() && open.last() == Some(&Open::Paragraph) {
+                            output.pop();
+                            output.push(Event::End(TagEnd::Paragraph));
+                            output.push(Event::Start(Tag::Paragraph));
+                        }
+                    }
+                    _ => output.push(event),
+                }
+            }
+            Event::End(
                 TagEnd::Paragraph | TagEnd::Heading(_) | TagEnd::Item | TagEnd::TableCell,
             ) => {
-                if let Some(Event::Text(text)) = output.last_mut() {
-                    let kept = text.trim_end_matches([' ', '\t']).len();
-                    if kept == 0 {
-                        output.pop();
-                    } else {
-                        *text = text[..kept].to_owned().into();
-                    }
+                // A break ending a block reads as nothing, as do the spaces before it.
+                trim_line_end(&mut output);
+                while matches!(output.last(), Some(Event::HardBreak | Event::SoftBreak)) {
+                    output.pop();
+                    trim_line_end(&mut output);
                 }
                 if matches!(event, Event::End(TagEnd::Paragraph)) {
                     match output.as_slice() {
@@ -1433,7 +1499,7 @@ fn render_adf_table<'a>(node: &'a Value, events: &mut Vec<pulldown_cmark::Event<
                 }
                 _ => render_adf_children(cell, &mut content),
             }
-            pulldown_cmark::html::push_html(&mut html, canonical_blocks(content).into_iter());
+            pulldown_cmark::html::push_html(&mut html, tight_lists(content).into_iter());
             html.push_str(&format!("</{tag}>"));
         }
         html.push_str("</tr>");
@@ -2200,6 +2266,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Line breaks take the shape CommonMark reads from the writer's two-space breaks: one
+    /// opening or ending a paragraph or a task's text is nothing, two in a row end the
+    /// paragraph, and one in a heading is a space, so a Jira paragraph with an empty line
+    /// converts beside its formatting. A table cell rendered as HTML keeps its breaks.
+    #[test]
+    fn adf_line_breaks_take_the_shape_commonmark_reads() {
+        let hard_break = || json!({"type": "hardBreak"});
+        let bold = || text("x", &["strong"]);
+        let y = || text("y", &[]);
+        for (content, expected) in [
+            (vec![bold(), hard_break(), y()], "**x**  \ny"),
+            (vec![bold(), hard_break(), hard_break(), y()], "**x**\n\ny"),
+            (
+                vec![bold(), hard_break(), hard_break(), hard_break(), y()],
+                "**x**\n\ny",
+            ),
+            (vec![hard_break(), bold()], "**x**"),
+            (vec![bold(), hard_break(), text(" ", &[])], "**x**"),
+        ] {
+            assert_eq!(
+                converted(&json!({"type": "doc", "content": [paragraph_node(content)]})),
+                expected
+            );
+        }
+        for (block, expected) in [
+            (
+                json!({"type": "bulletList", "content": [{"type": "listItem", "content": [
+                    paragraph_node(vec![bold(), hard_break(), hard_break(), y()])]}]}),
+                "- **x**\n  \n  y",
+            ),
+            (
+                json!({"type": "taskList", "content": [{"type": "taskItem", "attrs": {"state": "DONE"},
+                    "content": [hard_break(), bold()]}]}),
+                "- [x] **x**",
+            ),
+            (
+                json!({"type": "heading", "attrs": {"level": 3},
+                    "content": [bold(), hard_break(), hard_break(), y()]}),
+                "### **x** y",
+            ),
+        ] {
+            assert_eq!(
+                converted(&json!({"type": "doc", "content": [block]})),
+                expected
+            );
+        }
+        let spanned = converted(
+            &json!({"type": "doc", "content": [{"type": "table", "content": [
+            {"type": "tableRow", "content": [{"type": "tableCell", "attrs": {"colspan": 2},
+                "content": [paragraph_node(vec![bold(), hard_break(), hard_break(), y()])]}]}]}]}),
+        );
+        assert_eq!(spanned.matches("<br").count(), 2, "{spanned}");
     }
 
     /// A block without formatting converts beside a strikethrough only inline HTML can express
