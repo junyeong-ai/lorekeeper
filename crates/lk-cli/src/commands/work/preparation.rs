@@ -456,16 +456,12 @@ impl Binding {
     /// A needs-action's hold as the re-judgment ledger names it: this exact input under the
     /// contract it answered.
     fn action_hold(&self) -> super::rejudgment::HoldKey {
-        let key = serde_json::to_string(&self.key).expect("preparation key serializes");
-        super::rejudgment::HoldKey::new(
-            "preparation-action",
-            &[
-                &key,
-                &self.subject,
-                &self.subject_revision,
-                &self.input_revision,
-                &self.contract_revision,
-            ],
+        action_hold(
+            &self.key,
+            &self.subject,
+            &self.subject_revision,
+            &self.input_revision,
+            &self.contract_revision,
         )
     }
 
@@ -573,11 +569,35 @@ pub(in crate::commands) fn plan_supersede(
 }
 
 #[cfg(unix)]
+/// A needs-action's hold as the re-judgment ledger names it: the stage's exact input under the
+/// contract it answered.
+fn action_hold(
+    key: &Key,
+    subject: &str,
+    subject_revision: &str,
+    input_revision: &str,
+    contract_revision: &str,
+) -> super::rejudgment::HoldKey {
+    let key = serde_json::to_string(key).expect("preparation key serializes");
+    super::rejudgment::HoldKey::new(
+        "preparation-action",
+        &[
+            &key,
+            subject,
+            subject_revision,
+            input_revision,
+            contract_revision,
+        ],
+    )
+}
+
+/// Plans the removal of the stage's attempt, with the re-judgment timer a needs-action leaves to
+/// forget once the plan publishes.
 pub(in crate::commands) fn plan_retry(
     root: &Path,
     key: &Key,
     input_revision: &str,
-) -> miette::Result<MutationPlan> {
+) -> miette::Result<(MutationPlan, Option<super::rejudgment::HoldKey>)> {
     let path = key.path();
     let (raw, receipt) =
         read(root, &path)?.ok_or_else(|| miette::miette!("preparation has no retained attempt"))?;
@@ -596,7 +616,16 @@ pub(in crate::commands) fn plan_retry(
     let mut plan = MutationPlan::default();
     plan.require(Path::new(&receipt.subject), bytes, lk_vault::Pin::Editable);
     plan.remove(path, raw);
-    Ok(plan)
+    let timer = matches!(receipt.disposition, Disposition::NeedsAction { .. }).then(|| {
+        action_hold(
+            &receipt.key,
+            &receipt.subject,
+            &receipt.subject_revision,
+            &receipt.input_revision,
+            &receipt.contract_revision,
+        )
+    });
+    Ok((plan, timer))
 }
 
 fn entries(root: &Path, directory: &str) -> miette::Result<Vec<(PathBuf, String, Receipt)>> {
@@ -789,7 +818,11 @@ mod tests {
                     .contains("again after the host answered")
             );
             let raw = std::fs::read(root.join(key.path())).unwrap();
-            let preview = plan_retry(root, &key, &binding.input_revision).unwrap();
+            let (preview, timer) = plan_retry(root, &key, &binding.input_revision).unwrap();
+            assert!(
+                timer.is_none(),
+                "a failed invocation leaves no re-judgment timer"
+            );
             preview.validate_addresses(root).unwrap();
             assert_eq!(std::fs::read(root.join(key.path())).unwrap(), raw);
             std::fs::write(root.join(subject), "Changed source").unwrap();

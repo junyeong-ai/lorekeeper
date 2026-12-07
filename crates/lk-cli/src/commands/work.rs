@@ -5771,11 +5771,16 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
             };
             if dry_run {
                 prepare(&root)?
+                    .0
                     .validate_addresses(&root)
                     .into_diagnostic()?;
             } else {
                 let session = super::publication::acquire_mutation_now(&root, &pin)?;
-                session.apply(prepare(session.root())?).into_diagnostic()?;
+                let (plan, timer) = prepare(session.root())?;
+                session.apply(plan).into_diagnostic()?;
+                if let Some(timer) = timer {
+                    rejudgment::Rejudgments::forget(session.root(), &timer)?;
+                }
             }
             json!({"task_id":task_id,"input_revision":input_revision,"dry_run":dry_run})
         }
@@ -5839,11 +5844,16 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
             };
             if dry_run {
                 prepare(&root)?
+                    .0
                     .validate_addresses(&root)
                     .into_diagnostic()?;
             } else {
                 let session = super::publication::acquire_mutation_now(&root, &pin)?;
-                session.apply(prepare(session.root())?).into_diagnostic()?;
+                let (plan, timer) = prepare(session.root())?;
+                session.apply(plan).into_diagnostic()?;
+                if let Some(timer) = timer {
+                    rejudgment::Rejudgments::forget(session.root(), &timer)?;
+                }
             }
             json!({"task_id":task_id,"path":path,"input_revision":input_revision,"dry_run":dry_run})
         }

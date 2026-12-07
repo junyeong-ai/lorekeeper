@@ -484,13 +484,15 @@ pub(in crate::commands::work) fn plan_record(
     Ok((reason, hold))
 }
 
+/// Plans the removal of the task's receipt, with the re-judgment timer a refused proposal leaves
+/// to forget once the plan publishes.
 pub(in crate::commands::work) fn plan_retry(
     root: &Path,
     config: &lk_core::config::Config,
     config_revision: &str,
     task_id: &str,
     input_revision: &str,
-) -> miette::Result<lk_vault::MutationPlan> {
+) -> miette::Result<(lk_vault::MutationPlan, Option<HoldKey>)> {
     let task = crate::commands::queue::current_task(root, task_id)?;
     let destination = path(&task);
     let (raw, receipt) = read(root, &destination)?
@@ -515,7 +517,8 @@ pub(in crate::commands::work) fn plan_retry(
     let mut plan = lk_vault::MutationPlan::default();
     prepared.guard_pages(&mut plan);
     plan.remove(destination, raw);
-    Ok(plan)
+    let timer = matches!(receipt.cause, Cause::Proposal { .. }).then(|| proposal_hold(&receipt));
+    Ok((plan, timer))
 }
 
 pub(super) fn plan_prune(

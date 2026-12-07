@@ -207,6 +207,16 @@ impl Rejudgments {
         ledger.store(root)
     }
 
+    /// Forgets the time of the hold `key` names, which an explicit retry cleared: the hold
+    /// recorded next for its request is timed afresh, even if that record is interrupted.
+    pub(in crate::commands) fn forget(root: &Path, key: &HoldKey) -> miette::Result<()> {
+        let mut ledger = Self::load(root)?;
+        if ledger.holds.remove(&key.0).is_none() {
+            return Ok(());
+        }
+        ledger.store(root)
+    }
+
     /// Moves the hold `key` names back by `elapsed`, as if it had been held that much earlier.
     #[cfg(test)]
     pub(in crate::commands) fn age(root: &Path, key: &HoldKey, elapsed: SignedDuration) {
@@ -288,6 +298,8 @@ mod tests {
             Some(at(10 + 4 * DAY)),
             "a hold its store did not hold before starts afresh"
         );
+        Rejudgments::forget(root.path(), &key).unwrap();
+        assert!(!ledger(at(10 + 3 * DAY)).has_time(&key));
     }
 
     #[test]
