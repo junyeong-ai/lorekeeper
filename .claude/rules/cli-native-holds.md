@@ -149,23 +149,20 @@ paths:
   holds that only await their host. Hold reasons name the state: pending holds are retried
   automatically once the host answers; exhausted and unusable ones name when they are asked
   again automatically, and the retry command that asks at once after diagnosis.
-- A semantic hold (a needs-action or refusal a model gave its exact request) is one judgment
-  of that request, asked again on the same schedule: a day after it was held, then two, four
-  and seven days after each repeat. `.lorekeeper/queue/rejudgments.json`
-  (`semantic-rejudgments-v1`, `work::rejudgment`) keeps, per held request (its store and exact
-  request identity, digested), when it was held and how many consecutive re-judgments held it
-  again; hold records keep their formats. Admission reads a hold as released once it is due,
-  and a new answer to the same request replaces its earlier judgment and counts one more
-  re-judgment; a standing hold refuses a different answer as before, and a changed input or
-  an explicit retry still acts at once. The ledger is operational state written after the hold
-  it times publishes and bounded to the 4096 latest holds, so a hold it has no time for
-  (recorded before it, dropped beyond its bound, or published just before a failed write) is
-  due at once and costs one call. Covered: bounded and frontier finalizer needs-actions
-  (`state::finalization`), whose replaced judgment of the same request leaves the history the
-  Work's other requests keep; inspection-node holds (`state::inspection`: observation
-  rejections, needs-actions, refusals for size and refinement requests the Work could not
-  take), timed under one key per exact request so a renewal by another of them counts too,
-  and whose judgment, once due, leaves a host failure of the same request to hold it.
+- A semantic hold (a needs-action, refusal or processing blocker a model gave its exact
+  request) is one judgment of that request, asked again on the same schedule.
+  `.lorekeeper/queue/rejudgments.json` (`semantic-rejudgments-v1`, `work::rejudgment`) times
+  each by its store and exact request identity, digested, so hold records keep their formats.
+  Every store of semantic holds keeps one contract: admission reads its hold through the
+  ledger (`Rejudgments::standing`) and a due hold admits its request; the plan recording a
+  hold returns its `HoldRecord`, recorded once that plan publishes and before anything reads
+  the hold back; a renewal of the same request counts one more re-judgment; and a store that
+  refuses a different answer to a held request refuses it only while the hold stands, so a
+  due request's new answer replaces the earlier one. A judgment that came due leaves a host
+  failure of the same request to hold it, and a changed input or an explicit retry still acts
+  at once. The ledger is operational state bounded to the 4096 latest holds; a hold it has no
+  time for (recorded before it, dropped beyond its bound, or published just before a failed
+  write) is due at once and costs one call.
 - `work retry` clears only a current operational hold; `work hold` suspends an exact ready
   node without invoking a host or granting refinement. Both use fresh Work/input guards; dry
   runs publish/recover nothing and invoke no host.

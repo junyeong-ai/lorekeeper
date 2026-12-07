@@ -95,10 +95,13 @@ REVISION are the retained input values the failed run reported.
 A confirmed session timeout, a numeric nonzero exit or a signal Lore did not send (an
 upgrade replacing the host, the system reclaiming memory) ends an invocation unanswered.
 Unanswered tool-free inspect/reduce invocations and unusable replies hold the node's exact
-input across contract changes. A hold that needs diagnosis (an unusable reply, or a request
-that failed again after its host answered others) is asked again automatically a day after
-it was held, then two, four and seven days after each repeat; its retry command asks at
-once. A wave with only
+input across contract changes. A hold no host answer releases is asked again automatically a
+day after it was held, then two, four and seven days after each repeat: one that needs
+diagnosis (an unusable reply, or a request that failed again after its host answered
+others), and every model judgment that held its exact request (a needs-action, a rejected
+reply or proposal, a refusal for size, an observation reporting its own processing
+blockers). A new answer replaces the earlier judgment; a retry command asks at once. A wave
+with only
 invocation failures ends the run without pausing the scheduled operation; independent
 successful results stay saved. An unanswered tool-enabled result host or section finalizer
 holds each task of its exact request and
@@ -125,11 +128,8 @@ still too large but shorter than its draft becomes the next draft, so a node is 
 condense at most three times; one that did not shrink, or the third, holds the node. A root observation whose bounded
 queue finalizer exceeds the input bound is asked again the same way, its recorded
 observation the draft, within its recorded size less the excess, which also bounds any
-observation recorded for that input later. A node held this way, by a rejection, or by a
-`needs-action` or `needs-smaller-inspection` the Work could not take is held by one judgment
-of its exact request: that request is asked again a day after it was held, then two, four
-and seven days after each repeat, and a new answer replaces the earlier one. A corrected
-observation enters only through guarded `lore work record`. Never edit Work, action, receipt or screening files under
+observation recorded for that input later. Otherwise the node stays held until it is asked
+again. A corrected observation enters only through guarded `lore work record`. Never edit Work, action, receipt or screening files under
 `.lorekeeper/` to bypass a guard; published-Work retention owns their cleanup.
 
 ## Refine a held inspection
@@ -281,9 +281,8 @@ roster and fresh scoped reviews to a host that returns only `{status: complete, 
 needs-action, body: null, reason}`; Rust checks, seals and stages the body. Review
 changes before publication reject the draft, and an oversized final request defers that
 Work without clipping reviews. A `needs-action` receipt holds the exact unchanged
-request until it is asked again, a day after it was held, then two, four and seven days
-after each repeat: an explicit guarded `work finish` can resolve the task sooner, and a
-verified sealed result restages normally. Native extraction and synthesis use
+request until it is [asked again](#native-holds-and-retries): an explicit guarded
+`work finish` can resolve the task sooner, and a verified sealed result restages normally. Native extraction and synthesis use
 [prepared native results](native-input.md).
 
 ## Finalize

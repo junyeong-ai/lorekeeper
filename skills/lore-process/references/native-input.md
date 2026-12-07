@@ -109,7 +109,8 @@ finalizes current complete observations. Admission still requires a fitting full
 request, no processing blockers and fresh scope/configuration/completion guards.
 A changed finalizer contract can reconsider an earlier exact action; it does not
 retry or adopt the oversized root reply. The same finalizer request/action remains
-held without another call. If no current complete frontier can be admitted, the
+held until it is asked again ([native holds](bounded-work.md#native-holds-and-retries)).
+If no current complete frontier can be admitted, the
 Work stays incomplete and independent tasks may continue.
 
 ## Semantic response
