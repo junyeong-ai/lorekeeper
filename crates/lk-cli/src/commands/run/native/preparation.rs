@@ -277,8 +277,8 @@ impl Runner<'_> {
     }
 
     /// Holds `subject`'s discovery request for the reason its reply or host gave, unless another
-    /// writer recorded its discovery or changed it meanwhile. Returns the subject's outcome, or
-    /// none when the run stops.
+    /// writer recorded its discovery or changed it meanwhile, even after a peer's hold of the
+    /// same reply failed. Returns the subject's outcome, or none when the run stops.
     async fn hold_discovery(
         &mut self,
         subject: &DiscoverySubject,
@@ -288,7 +288,9 @@ impl Runner<'_> {
         metrics: &mut WorkStepMetrics,
     ) -> Option<WorkOutcome> {
         let started = Instant::now();
-        let (session, _) = self.mutation_session("discovery attempt recording").await?;
+        let (session, _) = self
+            .recording_session("discovery attempt recording")
+            .await?;
         let recorded = (|| -> miette::Result<RequestHold> {
             let _queue = task
                 .map(|_| {
@@ -653,9 +655,12 @@ impl Runner<'_> {
             }
         };
         // Every subject of the request either records its recipe or leaves this run's plans
-        // (held, or changed while its host ran), so replanning goes on with the rest.
+        // (held, or changed while its host ran), so replanning goes on with the rest. A hold
+        // that cannot be recorded stops the run after its peers' recipes are settled, wherever
+        // the session they record in can recover a journal that failure left pending.
         let mut settled = Vec::new();
         let mut complete = Vec::new();
+        let mut failed = false;
         for ((subject, binding), outcome) in subjects.into_iter().zip(bindings).zip(outcomes) {
             match outcome {
                 Ok(queries) => complete.push((subject, queries)),
@@ -663,21 +668,18 @@ impl Runner<'_> {
                     let held = self
                         .hold_discovery(&subject, &binding, None, disposition, &mut metrics)
                         .await;
-                    let Some(outcome) = held else {
-                        self.record_work_step(metrics);
-                        return false;
-                    };
-                    settled.push(outcome);
+                    failed |= held.is_none();
+                    settled.push(held.unwrap_or(WorkOutcome::Failed));
                 }
             }
         }
         if complete.is_empty() {
             metrics.outcome = discovery_outcome(&settled);
             self.record_work_step(metrics);
-            return true;
+            return !failed;
         }
         let started = Instant::now();
-        let Some((session, _)) = self.mutation_session("audit discovery recording").await else {
+        let Some((session, _)) = self.recording_session("audit discovery recording").await else {
             self.record_work_step(metrics);
             return false;
         };
@@ -749,6 +751,6 @@ impl Runner<'_> {
                 + started.elapsed().as_millis() as u64,
         );
         self.record_work_step(metrics);
-        true
+        !failed
     }
 }

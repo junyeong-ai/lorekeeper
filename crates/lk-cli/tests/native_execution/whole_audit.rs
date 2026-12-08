@@ -1,9 +1,15 @@
 use super::*;
 
 fn fixture(engine: &str) -> Fixture {
+    answering_fixture(engine, "")
+}
+
+/// Two subjects judged in one batch, `a-held` asking for an action, with `answer` run as the
+/// host answers.
+fn answering_fixture(engine: &str, answer: &str) -> Fixture {
     let behavior = RECORD_AUDIT.replace(
         "if '--output-last-message' in sys.argv:",
-        "for reply, subject in zip(value['results'], request['subjects']):\n    if subject['context']['subject']['path']=='wiki/concepts/a-held.md':\n        reply.update(status='needs-action',disposition=None,reason='The selected source requires an explicit decision.')\nif '--output-last-message' in sys.argv:",
+        &format!("for reply, subject in zip(value['results'], request['subjects']):\n    if subject['context']['subject']['path']=='wiki/concepts/a-held.md':\n        reply.update(status='needs-action',disposition=None,reason='The selected source requires an explicit decision.')\n{answer}if '--output-last-message' in sys.argv:"),
     );
     let fixture = Fixture::new(engine, 30, &behavior);
     let config = std::fs::read_to_string(&fixture.config).unwrap()
@@ -79,6 +85,35 @@ fn whole_actions_preserve_independent_progress_and_ignore_batch_peers_on_both_ho
         assert!(output.status.success(), "{report}");
         assert_eq!(report["semantic_calls"], 0, "{report}");
     }
+}
+
+#[test]
+fn a_hold_whose_time_cannot_be_written_stops_the_run_once_its_peer_is_assessed() {
+    let fixture = answering_fixture(
+        "codex",
+        &format!(
+            "if request.get('schema')=='native-audit-results-v1':\n    {REFUSE_QUEUE_WRITES}\n"
+        ),
+    );
+    let Some(report) = run_refusing_queue_writes(&fixture, "knowledge") else {
+        return;
+    };
+    assert_eq!(report["halted"], true, "{report}");
+    assert!(
+        report["stages"].as_array().unwrap().iter().any(|stage| {
+            stage["name"] == "whole audit action publication" && stage["state"] == "failed"
+        }),
+        "{report}"
+    );
+    assert!(action(&fixture).exists(), "the hold itself is published");
+    let output = fixture
+        .command()
+        .args(["wiki", "audit-plan"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let plan: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(plan["reviewed_current"], 1, "{plan}");
 }
 
 #[test]

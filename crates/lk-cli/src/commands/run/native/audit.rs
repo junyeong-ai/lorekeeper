@@ -803,52 +803,58 @@ impl Runner<'_> {
                     }
                 }
             }
-            if let Err(error) = action_readiness
+            // A hold that cannot be timed or read back once its plan published, or whose plan was
+            // refused before writing anything, stops the run only after the batch's assessments,
+            // which hold nothing of it, have recorded.
+            let mut failed = false;
+            let rejected = !reply_holds.is_empty();
+            match action_readiness
                 .guard(&mut actions)
                 .and_then(|()| session.apply(actions).map_err(typed_error))
-                .and_then(|()| {
-                    action_records
-                        .into_iter()
-                        .try_for_each(|hold| hold.record(&self.root))
-                })
             {
-                self.record_work_step(metrics);
-                self.failure("whole audit action publication", error);
-                return;
-            }
-            // A hold's stage is reported, and its subject counted, once its guarded plan
-            // published it.
-            for (path, reason) in action_holds {
-                self.deferred("whole audit action", format!("{path}: {reason}"));
-                self.count_audit_deferral(&path, None);
-            }
-            let rejected = !reply_holds.is_empty();
-            for (path, binding, detail) in reply_holds {
-                match binding.held(&self.root) {
-                    Ok(Some(reason)) => {
-                        self.deferred(
-                            "whole audit reply rejected",
-                            format!("{path}: {detail}; {reason}"),
-                        );
+                Ok(()) => {
+                    // A hold's stage is reported, and its subject counted, once its guarded plan
+                    // published it.
+                    self.result.work_telemetry.retained_progress.action_receipts += held;
+                    for (path, reason) in action_holds {
+                        self.deferred("whole audit action", format!("{path}: {reason}"));
                         self.count_audit_deferral(&path, None);
                     }
-                    Ok(None) => {
-                        self.record_work_step(metrics);
-                        self.failure(
-                            "whole audit reply hold",
-                            miette::miette!("audit assessment hold changed after recording"),
-                        );
-                        return;
+                    if let Err(error) = action_records
+                        .into_iter()
+                        .map(|hold| hold.record(&self.root))
+                        .fold(Ok(()), Result::and)
+                    {
+                        failed = true;
+                        self.failure("whole audit action publication", error);
                     }
-                    Err(error) => {
-                        self.record_work_step(metrics);
-                        self.failure("whole audit reply hold", error);
-                        return;
+                    for (path, binding, detail) in reply_holds {
+                        let reason = binding.held(&self.root).and_then(|reason| {
+                            reason.ok_or_else(|| {
+                                miette::miette!("audit assessment hold changed after recording")
+                            })
+                        });
+                        match reason {
+                            Ok(reason) => {
+                                self.deferred(
+                                    "whole audit reply rejected",
+                                    format!("{path}: {detail}; {reason}"),
+                                );
+                                self.count_audit_deferral(&path, None);
+                            }
+                            Err(error) => {
+                                failed = true;
+                                self.failure("whole audit reply hold", error);
+                            }
+                        }
                     }
+                }
+                Err(error) => {
+                    failed = true;
+                    self.failure("whole audit action publication", error);
                 }
             }
             drop(queue_claim);
-            self.result.work_telemetry.retained_progress.action_receipts += held;
             if answered {
                 metrics.outcome = WorkOutcome::AlreadyComplete;
             }
@@ -860,6 +866,9 @@ impl Runner<'_> {
             }
             if held > 0 {
                 metrics.outcome = WorkOutcome::NeedsAction;
+            }
+            if failed {
+                metrics.outcome = WorkOutcome::Failed;
             }
             if !completed.is_empty() {
                 let results = lk_graph::audit::AuditResults {
@@ -910,6 +919,9 @@ impl Runner<'_> {
             metrics.revalidation_record_duration_ms = Some(started.elapsed().as_millis() as u64);
             self.record_work_step(metrics);
             drop(session);
+            if failed {
+                return;
+            }
             if stale {
                 self.record("whole audit replanning", StageState::Skipped, Some("selected inputs changed; discard the old judgment and reread current inputs within the same run budget".into()));
             }

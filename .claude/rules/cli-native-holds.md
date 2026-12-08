@@ -163,10 +163,12 @@ paths:
   failure of the same request to hold it, and a changed input or an explicit retry still acts
   at once. The ledger is operational state bounded to the 4096 latest holds; a hold it has no
   time for (recorded before it, dropped beyond its bound, or published just before a failed
-  write) is due at once and costs one call. A ledger that cannot be read keeps every hold it
-  times standing (`Rejudgment::Unreadable`, named in the hold's reason) and is never written
-  over, so its damage holds back only requests already held while work without a hold goes
-  on; removing it asks each held request again once.
+  write) is due at once and costs one call. A failed write is local I/O: the run stops once
+  the other replies of the hold's step (a whole audit batch's assessments, an audit discovery
+  batch's recipes) are settled as they would be without it. A ledger that cannot be read
+  keeps every hold it times standing (`Rejudgment::Unreadable`, named in the hold's reason)
+  and is never written over, so its damage holds back only requests already held while work
+  without a hold goes on; removing it asks each held request again once.
 - `work retry` clears only a current operational hold; `work hold` suspends an exact ready
   node without invoking a host or granting refinement. Both use fresh Work/input guards; dry
   runs publish/recover nothing and invoke no host.
