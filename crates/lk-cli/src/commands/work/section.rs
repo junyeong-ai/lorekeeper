@@ -201,23 +201,20 @@ fn whole_request(
 
 /// What the complete reply of `result`, a section result with an empty body, may take under
 /// `max_result_bytes`: its `max_response_bytes`, beyond an empty response. A refinement's body
-/// holds every one of its `events`' headings, each on a line of its own, so a result bound below
-/// those headings and the result's identity leaves no reply that completes it: a
-/// `ResultCapacity`, refused before any call on either route.
+/// holds every one of its `events`' headings and source link destinations
+/// (`finalization::minimum_body_bytes`), so a result bound below that body and the result's
+/// identity leaves no reply that completes it: a `ResultCapacity`, refused before any call on
+/// either route.
 pub(super) fn max_response_bytes(
     result: &lk_queue::SectionResult,
     events: Option<&Value>,
     max_result_bytes: usize,
 ) -> miette::Result<usize> {
     let envelope = serde_json::to_vec(result).into_diagnostic()?.len();
-    let headings = events
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .map(|event| event["heading"].as_str().expect("native event heading"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let minimum_bytes = envelope + serde_json::to_string(&headings).into_diagnostic()?.len() - 2;
+    let minimum_bytes = envelope
+        + events.and_then(Value::as_array).map_or(0, |events| {
+            crate::commands::execution::finalization::minimum_body_bytes(events)
+        });
     if minimum_bytes > max_result_bytes {
         return Err(super::generation::ResultCapacity {
             minimum_bytes,
@@ -799,7 +796,7 @@ mod tests {
     }
 
     #[test]
-    fn a_refinement_reply_holds_every_event_heading_on_a_line_of_its_own() {
+    fn a_refinement_result_holds_its_shortest_complete_body() {
         let result = lk_queue::SectionResult {
             task_id: "task".into(),
             cache_hash: "cache".into(),
@@ -814,15 +811,16 @@ mod tests {
             empty,
             "a result without events may complete with an empty body"
         );
-        let events = json!([{"index":0,"heading":"### \"Quoted\" event"},{"index":1,"heading":"### Second"}]);
-        let floor = serde_json::to_string("### \"Quoted\" event\n### Second")
-            .unwrap()
-            .len()
-            - 2;
+        let events = json!([
+            {"index":0,"heading":"### Event","inline_links":["[🔗 Source](https://a.invalid)"]},
+        ]);
+        let floor = crate::commands::execution::finalization::minimum_body_bytes(
+            events.as_array().unwrap(),
+        );
         assert_eq!(
             max_response_bytes(&result, Some(&events), envelope + floor).unwrap(),
             empty + floor,
-            "a bound that holds the headings, as JSON string bytes, admits them"
+            "a bound that holds the shortest complete body admits it"
         );
         let error = max_response_bytes(&result, Some(&events), envelope + floor - 1).unwrap_err();
         assert!(
@@ -832,7 +830,8 @@ mod tests {
         );
     }
 
-    /// A pending refinement of `count` events, each heading over a hundred bytes.
+    /// A pending refinement of `count` events, each a short heading over a source link of more
+    /// than a hundred bytes.
     #[cfg(unix)]
     fn events_fixture(root: &Path, count: usize) -> lk_queue::QueueTask {
         let queue = root.join(".lorekeeper/queue");
@@ -842,7 +841,7 @@ mod tests {
         let text = (0..count)
             .map(|index| {
                 format!(
-                    "### Event {index} {}\n\nAn observation.\n[Original](https://example.com/{index})\n",
+                    "### Event {index}\n\nAn observation.\n[🔗 Source](https://example.com/{index}/{})\n",
                     "x".repeat(100)
                 )
             })
@@ -871,7 +870,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_refinement_whose_event_headings_its_result_cannot_hold_is_never_asked() {
+    fn a_refinement_whose_shortest_body_its_result_cannot_hold_is_never_asked() {
         use super::super::TaskWork;
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();

@@ -443,19 +443,6 @@ fn refine(request: &Value, body: String, off_focus: &[usize]) -> SectionResponse
             "off_focus must name distinct events by their index".into(),
         );
     }
-    let links = |markdown: &str| {
-        let mut links = Vec::new();
-        lk_core::link::rewrite_links_outside_code(markdown, |link| {
-            links.push((link.raw_text.to_owned(), link.destination.to_owned()));
-            None
-        });
-        links
-    };
-    let is_source = |text: &str| {
-        lk_core::i18n::Locale::ALL
-            .iter()
-            .any(|locale| text == format!("🔗 {}", locale.strings().original_link))
-    };
     let locale = lk_core::i18n::Locale::from_tag(
         request["work"]["context"]["purpose"]["parameters"]["locale"].as_str(),
     );
@@ -467,13 +454,7 @@ fn refine(request: &Value, body: String, off_focus: &[usize]) -> SectionResponse
         let end = headings
             .get(index + 1)
             .map_or(body.len(), |next| next.range.start);
-        let sources = event["inline_links"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-            .filter(|link| links(link).iter().any(|(text, _)| is_source(text)))
-            .collect::<Vec<_>>();
+        let sources = source_links(event);
         if declared.contains(&index) {
             refined.push_str(body[heading.range.clone()].trim_end());
             refined.push_str("\n\n");
@@ -489,12 +470,9 @@ fn refine(request: &Value, body: String, off_focus: &[usize]) -> SectionResponse
             continue;
         }
         let block = &body[heading.range.start..end];
-        let kept = links(block)
-            .into_iter()
-            .map(|(_, destination)| destination)
-            .collect::<std::collections::BTreeSet<_>>();
+        let kept = link_destinations(block);
         if let Some(lost) = sources.iter().find(|link| {
-            links(link)
+            inline_links(link)
                 .iter()
                 .any(|(_, destination)| !kept.contains(destination))
         }) {
@@ -508,6 +486,83 @@ fn refine(request: &Value, body: String, off_focus: &[usize]) -> SectionResponse
         Ok(()) => SectionResponse::Complete(refined),
         Err(error) => SectionResponse::InvalidBody(format!("invalid section body: {error}")),
     }
+}
+
+/// A lower bound of the compact JSON string bytes of every body `refine` accepts for `events`:
+/// each heading, exactly as given, on a line of its own and, on the line after it, an
+/// empty-text inline link, `[](…)`, to each distinct destination of its source links that the
+/// heading does not hold already, counted at one byte per destination character, the least
+/// any spelling of a character takes. A heading holds a destination it links or whose
+/// characters it contains, since a link reference definition beneath it can turn bracketed
+/// text in it into a link; only a heading spelling the destination otherwise inside such
+/// text, which Lore's escaped headings never hold, could link one unseen. The bound is exact
+/// for destinations a body can write as their own characters, as it can a URL without spaces
+/// or unbalanced parentheses; an off-focus event is written with its whole source links and
+/// a sentence.
+pub(in crate::commands) fn minimum_body_bytes(events: &[Value]) -> usize {
+    let text = |text: &str| serde_json::to_string(text).expect("text serializes").len() - 2;
+    let line_break = text("\n");
+    let events_bytes = events
+        .iter()
+        .map(|event| {
+            let heading = event["heading"].as_str().expect("native event heading");
+            let linked = link_destinations(heading);
+            let links = source_links(event)
+                .into_iter()
+                .flat_map(link_destinations)
+                .filter(|destination| {
+                    !linked.contains(destination) && !heading.contains(destination.as_str())
+                })
+                .collect::<std::collections::BTreeSet<_>>();
+            text(heading)
+                + if links.is_empty() {
+                    0
+                } else {
+                    line_break
+                        + links
+                            .iter()
+                            .map(|destination| "[]()".len() + destination.chars().count())
+                            .sum::<usize>()
+                }
+        })
+        .sum::<usize>();
+    events_bytes + line_break * events.len().saturating_sub(1)
+}
+
+/// `event`'s 🔗 source links: the inline links its template writes as `🔗 {original_link}`, in
+/// any locale.
+fn source_links(event: &Value) -> Vec<&str> {
+    event["inline_links"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|link| {
+            inline_links(link).iter().any(|(text, _)| {
+                lk_core::i18n::Locale::ALL
+                    .iter()
+                    .any(|locale| *text == format!("🔗 {}", locale.strings().original_link))
+            })
+        })
+        .collect()
+}
+
+/// The inline links of `markdown` as a refinement is judged by them: text and destination, as
+/// CommonMark reads them.
+fn inline_links(markdown: &str) -> Vec<(String, String)> {
+    let mut links = Vec::new();
+    lk_core::link::rewrite_links_outside_code(markdown, |link| {
+        links.push((link.raw_text.to_owned(), link.destination.to_owned()));
+        None
+    });
+    links
+}
+
+fn link_destinations(markdown: &str) -> std::collections::BTreeSet<String> {
+    inline_links(markdown)
+        .into_iter()
+        .map(|(_, destination)| destination)
+        .collect()
 }
 
 /// `response`, held as an invalid body when its complete body exceeds the bytes its section
@@ -837,6 +892,52 @@ mod tests {
             .0,
             SectionResponse::InvalidBody(_)
         ));
+    }
+
+    #[test]
+    fn the_shortest_refinement_links_each_source_destination_its_heading_does_not() {
+        let events = json!([
+            {"index":0,"heading":"### \"Quoted\" event","inline_links":[
+                "[🔗 Source](https://a.invalid/x)","[🔗 Source](<https://a.invalid/x>)","[Comments](https://c.invalid)"]},
+            {"index":1,"heading":"### [Linked](https://b.invalid)","inline_links":["[🔗 Source](https://b.invalid)"]},
+        ]);
+        let shortest =
+            "### \"Quoted\" event\n[](https://a.invalid/x)\n### [Linked](https://b.invalid)";
+        assert_eq!(
+            refine(&json!({"events": events}), shortest.into(), &[]),
+            SectionResponse::Complete(shortest.into())
+        );
+        assert_eq!(
+            minimum_body_bytes(events.as_array().unwrap()),
+            serde_json::to_string(shortest).unwrap().len() - 2
+        );
+        let events = json!([
+            {"index":0,"heading":"### Event","inline_links":["[🔗 Source](https://a.invalid/&nGt;)"]},
+        ]);
+        let spelled = "### Event\n[](https://a.invalid/&nGt;)";
+        assert_eq!(
+            refine(&json!({"events": events}), spelled.into(), &[]),
+            SectionResponse::Complete(spelled.into())
+        );
+        assert!(
+            minimum_body_bytes(events.as_array().unwrap())
+                <= serde_json::to_string(spelled).unwrap().len() - 2,
+            "an entity shorter than the characters it names stays above the bound"
+        );
+        let heading = "### [a][x](u \"[b](https://a.invalid)\")";
+        let events = json!([
+            {"index":0,"heading":heading,"inline_links":["[🔗 Source](https://a.invalid)"]},
+        ]);
+        let defined = format!("{heading}\n[x]: u");
+        assert_eq!(
+            refine(&json!({"events": events}), defined.clone(), &[]),
+            SectionResponse::Complete(defined.clone())
+        );
+        assert!(
+            minimum_body_bytes(events.as_array().unwrap())
+                <= serde_json::to_string(&defined).unwrap().len() - 2,
+            "a definition can make heading text the link it keeps"
+        );
     }
 
     #[test]
