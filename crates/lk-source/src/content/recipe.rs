@@ -129,7 +129,7 @@ const PARSER_IDENTITIES: &[(&str, &str)] = &[
     ("pulldown-cmark", "0.13.6"),
     ("pulldown-cmark-to-cmark", "23.0.3"),
     ("selectors", "0.41.0"),
-    ("serde", "1.0.229"),
+    ("serde", "1.0.230"),
     ("serde-saphyr", "2.2.0"),
     ("serde_json", "1.0.157"),
     ("unicode-normalization", "0.1.26"),
