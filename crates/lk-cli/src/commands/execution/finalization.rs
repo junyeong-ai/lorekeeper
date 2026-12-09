@@ -338,7 +338,7 @@ fn section_request(
     }
     if events.is_some() {
         rules = format!(
-            "{rules}\n\nThis request lists the section's events in `events`, each with its `index`, heading and inline links. Return `body` null and, in `events`, one entry for each listed event: its `index` as listed, and as `text` the event's refined Markdown text, without its heading or its 🔗 source link, or null when the event lies outside the source's focus. Rust writes each event's heading above the text whose `index` names it and its 🔗 source link below, and for a null text a one-sentence statement that the event is outside the focus."
+            "{rules}\n\nThis request lists the section's events in `events`, each with its `index`, heading and inline links. Return `body` null and, in `events`, one entry for each listed event: its `index` as listed, and as `text` the event's refined Markdown text, without its heading or its 🔗 source link, or null when the event lies outside the source's focus. Each text stands alone: it holds no `#`, `##` or `###` heading and no link reference or footnote definition (write links inline), and closes every block it opens, such as a code fence. Rust writes each event's heading above the text whose `index` names it and its 🔗 source link below, and for a null text a one-sentence statement that the event is outside the focus."
         );
     }
     Ok(json!({
@@ -433,9 +433,12 @@ pub(in crate::commands) fn decode_value(
 /// A refinement's body as Rust writes it from `texts`, each under the event its `index` names
 /// (`assembled`): a null text takes the locale's off-focus sentence. A reply whose indices do
 /// not name each listed event exactly once, a null text on a source without a focus, or a text
-/// that disturbs the heading sequence or a source link around it (a heading of its own, an
-/// unclosed fence) is an invalid body: a target-local hold of that exact request, never a fatal
-/// publication error.
+/// that does not stand alone between the heading and links Rust writes around it (a `#` to `###`
+/// heading, a link reference or footnote definition, a block it leaves open, a source link it
+/// disturbs) is an invalid body: a target-local hold of that exact request, never a fatal
+/// publication error. Each text is judged alone, since two texts together can hide a heading
+/// Rust writes (one opening a fence the next closes), or point one's links at the other's
+/// definitions, while the assembled body still shows every heading and source link.
 fn assemble(request: &Value, events: &[Value], texts: Vec<EventText>) -> SectionResponse {
     let mut by_index = std::collections::BTreeMap::new();
     for entry in texts {
@@ -472,6 +475,19 @@ fn assemble(request: &Value, events: &[Value], texts: Vec<EventText>) -> Section
         return SectionResponse::InvalidBody(
             "only a source with a focus has events outside it; every event is refined".into(),
         );
+    }
+    for (index, text) in texts.iter().enumerate() {
+        if let Some(text) = text.as_deref().map(trimmed)
+            && (lk_core::markdown::root_headings(text)
+                .iter()
+                .any(|heading| heading.level as usize <= 3)
+                || !lk_core::markdown::has_sibling_boundary(text)
+                || lk_core::markdown::has_document_definitions(text))
+        {
+            return SectionResponse::InvalidBody(format!(
+                "refined event {index} must stand alone: no `#` to `###` heading of its own, no link reference or footnote definition, and no block left open"
+            ));
+        }
     }
     let off_focus = lk_core::i18n::Locale::from_tag(parameters["locale"].as_str())
         .strings()
@@ -872,11 +888,29 @@ mod tests {
             ),
             (
                 json!([{"index":0,"text":"A.\n\n### Injected"},{"index":1,"text":"B."}]),
-                "heading sequence",
+                "stand alone",
             ),
             (
                 json!([{"index":0,"text":"A.\n\n```"},{"index":1,"text":"B."}]),
-                "heading sequence",
+                "stand alone",
+            ),
+            (
+                json!([
+                    {"index":0,"text":"A.\n\n[🔗 Source](https://a.invalid)\n\n```"},
+                    {"index":1,"text":"```\n\n### Elsewhere\n\nB.\n\n[🔗 Source](https://b.invalid)"}
+                ]),
+                "stand alone",
+            ),
+            (
+                json!([
+                    {"index":0,"text":"A [report][r].\n\n[r]: https://a.invalid/report"},
+                    {"index":1,"text":"B [report][r].\n\n[r]: https://b.invalid/report"}
+                ]),
+                "stand alone",
+            ),
+            (
+                json!([{"index":0,"text":"A.[^1]\n\n[^1]: A's note."},{"index":1,"text":"B.[^1]"}]),
+                "stand alone",
             ),
         ] {
             assert!(

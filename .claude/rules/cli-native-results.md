@@ -81,8 +81,11 @@ paths:
   it or the locale's off-focus sentence, and its `🔗` source links, so the reply carries no
   heading or link to preserve and a reply's order never moves a text to another event's
   sources. Indices that do not name each listed event exactly once, a null text on a source
-  without a focus, or a text that disturbs the headings or source links around it (a heading
-  of its own, an unclosed fence) is an invalid body, held as a rejected reply; so
+  without a focus, or a text that does not stand alone between the heading and links around
+  it (a `#` to `###` heading, a link reference or footnote definition, a block it leaves
+  open, a source link it disturbs), judged text by text since two texts can hide a heading
+  between them or point one's links at the other's definitions, is an invalid body,
+  held as a rejected reply; so
   is any complete section body, refined or not, beyond the body bytes its result allows,
   since a reply omitting a null field, or holding null where Rust writes a sentence, fits
   the reply limit with a longer body. What Rust writes around empty texts

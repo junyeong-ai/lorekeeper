@@ -424,6 +424,17 @@ pub fn has_sibling_boundary(fragment: &str) -> bool {
         .any(|heading| heading.level == HeadingLevel::H2 && heading.range.start == offset)
 }
 
+/// Whether `fragment` defines a link reference or footnote label. CommonMark resolves each
+/// label against its first definition in the whole document, so a fragment that defines one
+/// can change where the links and footnotes of fragments placed beside it point.
+pub fn has_document_definitions(fragment: &str) -> bool {
+    let input = MarkdownInput::from_text(fragment);
+    input.has_reference_definitions(OPTIONS)
+        || input
+            .events(OPTIONS)
+            .any(|event| matches!(event, Event::Start(Tag::FootnoteDefinition(_))))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SectionBodyError {
     #[error("section content must not introduce a sibling or parent heading")]
@@ -2075,6 +2086,20 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn document_definitions_are_link_reference_and_footnote_labels() {
+        for defined in ["[r]: https://a.invalid", "Text.[^1]\n\n[^1]: A note."] {
+            assert!(has_document_definitions(defined), "{defined}");
+        }
+        for plain in [
+            "[inline](https://a.invalid)",
+            "A [shortcut] and a note.[^1]",
+            "```\n[r]: https://a.invalid\n```",
+        ] {
+            assert!(!has_document_definitions(plain), "{plain}");
+        }
+    }
 
     #[test]
     fn scan_flags_inline_data_uri_image_with_line_number() {
