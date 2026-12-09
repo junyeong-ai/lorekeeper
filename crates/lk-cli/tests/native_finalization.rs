@@ -91,7 +91,8 @@ if kind in ['finalize-section','whole-section']:
         if mode=='oversized': body='x'*request['max_response_bytes']
         if mode=='empty': body=''
         if mode=='section-boundary': body='## Unexpected section\nEscaped body.'
-        output={'status':'complete','body':body,'reason':None} if texts is None else {'status':'complete','body':None,'reason':None,'events':texts}
+        output={'status':'complete','body':body,'reason':None} if texts is None else {'status':'complete','body':None,'reason':None,
+            'events':[{'index':e['index'],'text':t} for e,t in zip(events,texts)][::-1]}
         if mode=='forged-guards': output['task_id']='forged'
 else:
     questions=[]
@@ -406,10 +407,14 @@ fn bounded_sections_read_missing_retained_facts_without_replaying_paid_observati
     assert_eq!(fixture.source_snapshot(&plan), before);
     let page =
         std::fs::read_to_string(fixture.root().join("vault").join(task.target.vault_path)).unwrap();
+    let (first, second) = lk_vault::section_body(&page, "Events")
+        .unwrap()
+        .split_once("### Second event")
+        .unwrap();
     assert!(
-        lk_vault::section_body(&page, "Events")
-            .unwrap()
-            .contains("두 번째 이벤트에는 별도의 관찰이 기록되어 있다.")
+        first.contains("원문은 제안을 설명하며 배포 여부는 확인되지 않았다.")
+            && second.contains("두 번째 이벤트에는 별도의 관찰이 기록되어 있다."),
+        "a reply listing its events in reverse still writes each text under its own heading"
     );
     assert!(fixture.work_path(&plan, "seal.json").exists());
     assert!(fixture.work_path(&plan, "publication.json").exists());

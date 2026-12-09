@@ -218,7 +218,8 @@ pub(super) fn max_response_bytes(
         }
         .into());
     }
-    Ok(max_result_bytes - minimum_bytes + finalization::empty_response_bytes(events.map(Vec::len)))
+    Ok(max_result_bytes - minimum_bytes
+        + finalization::empty_response_bytes(events.map(Vec::as_slice)))
 }
 
 /// The bytes of `task`'s complete whole-input request. A section whose request does not fit
@@ -810,7 +811,7 @@ mod tests {
         let written = minimum_body_bytes(events.as_array().unwrap());
         assert_eq!(
             max_response_bytes(&result, Some(&events), envelope + written + 5).unwrap(),
-            empty_response_bytes(Some(1)) + 5,
+            empty_response_bytes(Some(events.as_array().unwrap())) + 5,
             "the reply takes the bytes the written events leave"
         );
         let error = max_response_bytes(&result, Some(&events), envelope + written - 1).unwrap_err();

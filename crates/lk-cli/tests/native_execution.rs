@@ -216,7 +216,7 @@ kind=work['context']['purpose']['task_kind']
 events=None
 if kind=='refine-events':
     body=None
-    events=['Retained source evidence.' for event in request['events']]
+    events=[{'index':event['index'],'text':'Retained source evidence.'} for event in request['events']]
 elif kind=='identify-themes':
     body=('### Evidence review\nThe evidence review task was completed.' if (root/'resume-period').exists()
           else '### Evidence review\nCompleted the evidence review task.')

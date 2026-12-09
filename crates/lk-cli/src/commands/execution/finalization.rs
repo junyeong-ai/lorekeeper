@@ -143,20 +143,40 @@ struct Response {
     status: String,
     body: Option<String>,
     reason: Option<String>,
-    /// A refinement's events in order: each one's refined text, or null when it lies outside
-    /// its source's focus. A refinement returns these in place of `body`; absent reads as null.
+    /// A refinement's events, each naming the listed event it refines. A refinement returns
+    /// these in place of `body`; absent reads as null.
     #[serde(default)]
-    events: Option<Vec<Option<String>>>,
+    events: Option<Vec<EventText>>,
+}
+
+/// One refined event: the `index` its request lists it under, and its refined text, or null
+/// when it lies outside its source's focus.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct EventText {
+    index: u64,
+    /// Required though nullable: an omitted text is no judgment that its event lies outside
+    /// the focus.
+    #[serde(deserialize_with = "Option::deserialize")]
+    text: Option<String>,
 }
 
 /// The bytes of a complete reply that writes nothing: an empty body or, for a refinement of
-/// `events` events, an empty text for each.
-pub(in crate::commands) fn empty_response_bytes(events: Option<usize>) -> usize {
+/// `events`, an empty text under each one's index.
+pub(in crate::commands) fn empty_response_bytes(events: Option<&[Value]>) -> usize {
     serde_json::to_vec(&Response {
         status: "complete".into(),
         body: events.is_none().then(String::new),
         reason: None,
-        events: events.map(|events| vec![Some(String::new()); events]),
+        events: events.map(|events| {
+            events
+                .iter()
+                .map(|event| EventText {
+                    index: event["index"].as_u64().expect("native event index"),
+                    text: Some(String::new()),
+                })
+                .collect()
+        }),
     })
     .expect("response serializes")
     .len()
@@ -318,7 +338,7 @@ fn section_request(
     }
     if events.is_some() {
         rules = format!(
-            "{rules}\n\nThis request lists the section's events in `events`, each with its `index`, heading and inline links. Return `body` null and, in `events`, one entry for each listed event in the same order: the event's refined Markdown text, without its heading or its 🔗 source link, or null when the event lies outside the source's focus. Rust writes each event's heading above its text and its 🔗 source link below it, and for a null entry a one-sentence statement that the event is outside the focus."
+            "{rules}\n\nThis request lists the section's events in `events`, each with its `index`, heading and inline links. Return `body` null and, in `events`, one entry for each listed event: its `index` as listed, and as `text` the event's refined Markdown text, without its heading or its 🔗 source link, or null when the event lies outside the source's focus. Rust writes each event's heading above the text whose `index` names it and its 🔗 source link below, and for a null text a one-sentence statement that the event is outside the focus."
         );
     }
     Ok(json!({
@@ -343,7 +363,9 @@ pub(in crate::commands) fn schema() -> Value {
     json!({"type":"object","additionalProperties":false,
             "properties":{"status":{"type":"string","enum":["complete","needs-action"]},
                 "body":{"type":["string","null"]},"reason":{"type":["string","null"]},
-                "events":{"type":["array","null"],"items":{"type":["string","null"]}}},
+                "events":{"type":["array","null"],"items":{"type":"object","additionalProperties":false,
+                    "properties":{"index":{"type":"integer","minimum":0},"text":{"type":["string","null"]}},
+                    "required":["index","text"]}}},
             "required":["status","body","reason","events"]})
 }
 
@@ -408,19 +430,40 @@ pub(in crate::commands) fn decode_value(
     Ok((output, bytes))
 }
 
-/// A refinement's body as Rust writes it from `texts`, one entry for each of `events` in order
-/// (`assembled`): a null entry takes the locale's off-focus sentence. A reply with another
-/// number of entries, a null entry on a source without a focus, or a text that disturbs the
-/// heading sequence or a source link around it (a heading of its own, an unclosed fence) is an
-/// invalid body: a target-local hold of that exact request, never a fatal publication error.
-fn assemble(request: &Value, events: &[Value], texts: Vec<Option<String>>) -> SectionResponse {
-    if texts.len() != events.len() {
-        return SectionResponse::InvalidBody(format!(
-            "a refinement returns one entry for each of its {} events, not {}",
-            events.len(),
-            texts.len()
-        ));
+/// A refinement's body as Rust writes it from `texts`, each under the event its `index` names
+/// (`assembled`): a null text takes the locale's off-focus sentence. A reply whose indices do
+/// not name each listed event exactly once, a null text on a source without a focus, or a text
+/// that disturbs the heading sequence or a source link around it (a heading of its own, an
+/// unclosed fence) is an invalid body: a target-local hold of that exact request, never a fatal
+/// publication error.
+fn assemble(request: &Value, events: &[Value], texts: Vec<EventText>) -> SectionResponse {
+    let mut by_index = std::collections::BTreeMap::new();
+    for entry in texts {
+        let index = entry.index;
+        if !events
+            .iter()
+            .any(|event| event["index"].as_u64() == Some(index))
+        {
+            return SectionResponse::InvalidBody(format!(
+                "a refinement names event {index}, which its request does not list"
+            ));
+        }
+        if by_index.insert(index, entry.text).is_some() {
+            return SectionResponse::InvalidBody(format!(
+                "a refinement names event {index} more than once"
+            ));
+        }
     }
+    let Some(texts) = events
+        .iter()
+        .map(|event| by_index.remove(&event["index"].as_u64().expect("native event index")))
+        .collect::<Option<Vec<_>>>()
+    else {
+        return SectionResponse::InvalidBody(format!(
+            "a refinement returns one entry for each of its {} events",
+            events.len()
+        ));
+    };
     let parameters = &request["work"]["context"]["purpose"]["parameters"];
     let focused = parameters["focus"]
         .as_str()
@@ -473,9 +516,6 @@ fn assemble(request: &Value, events: &[Value], texts: Vec<Option<String>>) -> Se
     }
 }
 
-/// The body Rust writes for `events` around `texts`, one for each event in order: its heading,
-/// its text and its 🔗 source links (the template's `🔗 {original_link}` links), each a
-/// paragraph of its own.
 /// An event's refined text as the body holds it. Trailing whitespace and leading blank lines
 /// carry nothing, nor does the first line's indentation short of the four columns that open an
 /// indented code block.
@@ -491,6 +531,9 @@ fn trimmed(text: &str) -> &str {
     }
 }
 
+/// The body Rust writes for `events` around `texts`, one for each event in order: its heading,
+/// its text and its 🔗 source links (the template's `🔗 {original_link}` links), each a
+/// paragraph of its own.
 fn assembled<'a>(events: &[Value], texts: impl Iterator<Item = &'a str>) -> String {
     let mut body = events
         .iter()
@@ -570,7 +613,7 @@ fn within_allowance(request: &Value, response: SectionResponse) -> SectionRespon
     let allowance = request["max_response_bytes"]
         .as_u64()
         .and_then(|limit| usize::try_from(limit).ok())
-        .and_then(|limit| limit.checked_sub(empty_response_bytes(events.map(Vec::len))))
+        .and_then(|limit| limit.checked_sub(empty_response_bytes(events.map(Vec::as_slice))))
         .map(|allowance| allowance + events.map_or(0, |events| minimum_body_bytes(events)));
     let body_bytes = serde_json::to_string(&body)
         .expect("a body serializes")
@@ -785,24 +828,56 @@ mod tests {
             .unwrap()
             .0
         };
+        let refined = SectionResponse::Complete(
+            "### Kept\n\nA refined finding.\n\n[🔗 Source](https://a.invalid)\n\n### Elsewhere\n\nThis item is outside the source's focus.\n\n[🔗 Source](https://b.invalid)\n".into(),
+        );
         assert_eq!(
-            reply(&request, json!([" A refined finding.\n", null])),
-            SectionResponse::Complete(
-                "### Kept\n\nA refined finding.\n\n[🔗 Source](https://a.invalid)\n\n### Elsewhere\n\nThis item is outside the source's focus.\n\n[🔗 Source](https://b.invalid)\n".into()
+            reply(
+                &request,
+                json!([{"index":0,"text":" A refined finding.\n"},{"index":1,"text":null}])
             ),
+            refined,
             "noise links may go, and an event outside the focus takes the locale's sentence"
         );
         assert_eq!(
-            reply(&request, json!(["\n    ### literal command", null])),
+            reply(
+                &request,
+                json!([{"index":1,"text":null},{"index":0,"text":"A refined finding."}])
+            ),
+            refined,
+            "each text is written under the event its index names, whatever the reply's order"
+        );
+        assert_eq!(
+            reply(
+                &request,
+                json!([{"index":0,"text":"\n    ### literal command"},{"index":1,"text":null}])
+            ),
             SectionResponse::Complete(
                 "### Kept\n\n    ### literal command\n\n[🔗 Source](https://a.invalid)\n\n### Elsewhere\n\nThis item is outside the source's focus.\n\n[🔗 Source](https://b.invalid)\n".into()
             ),
             "an indented code block keeps the indentation that makes it code"
         );
         for (events, refusal) in [
-            (json!(["Only one."]), "one entry for each"),
-            (json!(["A.\n\n### Injected", "B."]), "heading sequence"),
-            (json!(["A.\n\n```", "B."]), "heading sequence"),
+            (
+                json!([{"index":0,"text":"Only one."}]),
+                "one entry for each",
+            ),
+            (
+                json!([{"index":0,"text":"A."},{"index":0,"text":"B."}]),
+                "more than once",
+            ),
+            (
+                json!([{"index":0,"text":"A."},{"index":2,"text":"B."}]),
+                "does not list",
+            ),
+            (
+                json!([{"index":0,"text":"A.\n\n### Injected"},{"index":1,"text":"B."}]),
+                "heading sequence",
+            ),
+            (
+                json!([{"index":0,"text":"A.\n\n```"},{"index":1,"text":"B."}]),
+                "heading sequence",
+            ),
         ] {
             assert!(
                 matches!(
@@ -819,7 +894,10 @@ mod tests {
             .remove("focus");
         assert!(
             matches!(
-                reply(&unfocused, json!(["A.", null])),
+                reply(
+                    &unfocused,
+                    json!([{"index":0,"text":"A."},{"index":1,"text":null}])
+                ),
                 SectionResponse::InvalidBody(_)
             ),
             "a source without a focus has no event outside it"
@@ -830,8 +908,16 @@ mod tests {
                 &request,
             ),
             (
-                json!({"status":"complete","body":null,"reason":null,"events":["A."]}),
+                json!({"status":"complete","body":null,"reason":null,"events":[{"index":0,"text":"A."}]}),
                 &json!({}),
+            ),
+            (
+                json!({"status":"complete","body":null,"reason":null,"events":["A.", null]}),
+                &request,
+            ),
+            (
+                json!({"status":"complete","body":null,"reason":null,"events":[{"index":0,"text":"A."},{"index":1}]}),
+                &request,
             ),
         ] {
             assert!(decode_value(value, request).is_err());
@@ -843,11 +929,11 @@ mod tests {
         let events = json!([
             {"index":0,"heading":"### \"Quoted\"","inline_links":["[🔗 Source](https://a.invalid/&nGt;)"]},
         ]);
-        let request =
-            json!({"events":events,"max_response_bytes":empty_response_bytes(Some(1)) + 3});
+        let request = json!({"events":events,
+            "max_response_bytes":empty_response_bytes(Some(events.as_array().unwrap())) + 3});
         let reply = |text: &str| {
             decode_value(
-                json!({"status":"complete","body":null,"reason":null,"events":[text]}),
+                json!({"status":"complete","body":null,"reason":null,"events":[{"index":0,"text":text}]}),
                 &request,
             )
             .unwrap()

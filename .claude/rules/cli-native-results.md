@@ -74,13 +74,15 @@ paths:
   content the retained source never held (a feed's truncated excerpt) is a limit the body
   states, not a needs-action: no later run could supply it, so such an action would hold
   the section forever.
-  A native refine-events reply returns, in `events`, one entry for each listed event in
-  order: its refined text, or null when it lies outside the source's focus. Rust writes the
-  body around those entries (`execution/finalization.rs` `assemble`): each event's heading,
-  its text or the locale's off-focus sentence, and its `🔗` source links, so the reply
-  carries no heading, link or index to preserve. Another number of entries, a null entry on
-  a source without a focus, or a text that disturbs the headings or source links around it
-  (a heading of its own, an unclosed fence) is an invalid body, held as a rejected reply; so
+  A native refine-events reply returns, in `events`, one entry for each listed event: the
+  `index` the request lists it under and its refined `text`, or null when it lies outside the
+  source's focus. Rust writes the body around those texts in the listed order
+  (`execution/finalization.rs` `assemble`): each event's heading, the text whose index names
+  it or the locale's off-focus sentence, and its `🔗` source links, so the reply carries no
+  heading or link to preserve and a reply's order never moves a text to another event's
+  sources. Indices that do not name each listed event exactly once, a null text on a source
+  without a focus, or a text that disturbs the headings or source links around it (a heading
+  of its own, an unclosed fence) is an invalid body, held as a rejected reply; so
   is any complete section body, refined or not, beyond the body bytes its result allows,
   since a reply omitting a null field, or holding null where Rust writes a sentence, fits
   the reply limit with a longer body. What Rust writes around empty texts
