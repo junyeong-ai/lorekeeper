@@ -3,6 +3,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+use super::rejudgment::Judged;
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Action {
@@ -16,6 +18,24 @@ pub(super) struct Action {
     /// under this context on every finalization path.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub exhausted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judged: Option<Judged>,
+}
+
+impl Action {
+    /// The judgment this action records: a renewal of `prior`'s when it held the same task's
+    /// exact request, otherwise a first judgment.
+    pub fn judgment_after(&self, prior: Option<&Self>) -> Judged {
+        Judged::recorded(
+            prior
+                .filter(|prior| {
+                    prior.task_id == self.task_id
+                        && prior.cache_hash == self.cache_hash
+                        && prior.request_revision == self.request_revision
+                })
+                .map(|prior| prior.judged),
+        )
+    }
 }
 
 pub(super) fn digest(value: &Value) -> miette::Result<String> {
@@ -44,18 +64,6 @@ pub(super) const REVIEW_REFUSAL: Store = Store {
     directory: ".lorekeeper/queue/review-refusals",
 };
 impl Store {
-    /// The hold `action` keeps, as the re-judgment ledger names it: its task's exact request.
-    pub fn hold(&self, action: &Action) -> super::rejudgment::HoldKey {
-        super::rejudgment::HoldKey::new(
-            self.directory,
-            &[
-                &action.task_id,
-                &action.cache_hash,
-                &action.request_revision,
-            ],
-        )
-    }
-
     pub fn path(&self, task_id: &str, cache_hash: &str) -> PathBuf {
         let identity = serde_json::to_vec(&(task_id, cache_hash)).expect("identity serializes");
         PathBuf::from(self.directory).join(format!("{}.json", blake3::hash(&identity).to_hex()))
@@ -167,6 +175,7 @@ mod tests {
                 request_revision: "c".repeat(64),
                 reason: "An explicit review is required.".into(),
                 exhausted: false,
+                judged: None,
             };
             let path = store.path(&action.task_id, &action.cache_hash);
             let raw = serde_json::to_string(&action).unwrap();

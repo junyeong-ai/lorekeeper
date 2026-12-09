@@ -670,19 +670,19 @@ fn holds_name_exact_requests_and_clear_by_retry_or_their_rejudgment() {
     let request = selection.next_request().unwrap().unwrap();
     assert!(selection.hold_reason(&request).unwrap().is_none());
     assert!(selection.plan_retry(&fixture.root).is_err());
-    let (plan, hold) = plan_rejection(
-        &fixture.root,
-        &request,
-        ScreeningRejection::ReferenceCoverage {
-            missing: 1,
-            duplicate: 0,
-            unknown: 1,
-            response_revision: "d".repeat(64),
-        },
-    )
-    .unwrap();
-    fixture.apply(plan);
-    hold.record(&fixture.root).unwrap();
+    fixture.apply(
+        plan_rejection(
+            &fixture.root,
+            &request,
+            ScreeningRejection::ReferenceCoverage {
+                missing: 1,
+                duplicate: 0,
+                unknown: 1,
+                response_revision: "d".repeat(64),
+            },
+        )
+        .unwrap(),
+    );
     let failure = || crate::commands::work::state::InvocationFailure::Exited {
         engine: lk_core::execution::AgentEngine::Codex,
         code: 97,
@@ -762,13 +762,10 @@ fn holds_name_exact_requests_and_clear_by_retry_or_their_rejudgment() {
     );
     let semantic = fixture.selection();
     assert!(semantic.hold_reason(&request).unwrap().is_some());
-    crate::commands::work::rejudgment::Rejudgments::age(
-        &fixture.root,
-        &semantic
-            .rejections
-            .as_ref()
-            .unwrap()
-            .semantic_hold(&request.request_revision),
+    crate::commands::work::rejudgment::age(
+        &fixture
+            .root
+            .join(semantic.directory.join("rejections.json")),
         jiff::SignedDuration::from_hours(24),
     );
     assert!(

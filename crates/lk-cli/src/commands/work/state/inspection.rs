@@ -1,6 +1,6 @@
 use super::*;
 use crate::commands::work::host::HostAnswers;
-use crate::commands::work::rejudgment::{HoldKey, HoldRecord, Rejudgments};
+use crate::commands::work::rejudgment::Judged;
 
 mod rejection;
 pub(super) use rejection::path as rejection_path;
@@ -70,6 +70,8 @@ pub(super) struct InspectionAction {
         deserialize_with = "refinement_response"
     )]
     pub refinement_request: Option<RefinementResponse>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub judged: Option<Judged>,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -96,6 +98,7 @@ impl InspectionAction {
             reason,
             capacity: None,
             refinement_request: None,
+            judged: None,
         })
     }
 
@@ -222,7 +225,7 @@ impl InspectionActions {
         request: &Value,
         contract: &str,
         usage: InspectionActionUse,
-    ) -> miette::Result<Option<(HoldKey, String)>> {
+    ) -> miette::Result<Option<Judgment>> {
         let Some(node) = request["node_id"].as_str() else {
             return Err(fail("inspection request has no node identity"));
         };
@@ -244,13 +247,14 @@ impl InspectionActions {
                     .ok_or_else(|| fail("inspection request is not an object"))?
                     .remove("input_revision");
                 if revision(&input)? == action.input_revision {
-                    return Ok(Some((
-                        inspection_hold(&work.plan.id, &action.request_revision),
-                        format!(
+                    return Ok(Some(Judgment {
+                        request_revision: action.request_revision.clone(),
+                        judged: action.judged,
+                        reason: format!(
                             "legacy input remains held under its saved action; the native contract no longer matches, so explicit action is required: {}",
                             action.reason
                         ),
-                    )));
+                    }));
                 }
             }
             return Ok(None);
@@ -260,10 +264,11 @@ impl InspectionActions {
         {
             return Err(fail("inspection action identity differs from its request"));
         }
-        Ok(Some((
-            inspection_hold(&work.plan.id, &action.request_revision),
-            action.reason.clone(),
-        )))
+        Ok(Some(Judgment {
+            request_revision: action.request_revision.clone(),
+            judged: action.judged,
+            reason: action.reason.clone(),
+        }))
     }
 }
 
@@ -271,11 +276,13 @@ pub(super) fn request_revision(request: &Value, contract: &str) -> miette::Resul
     revision(&json!({"request":request,"contract":contract}))
 }
 
-/// An inspection request's semantic hold as the re-judgment ledger names it, whichever record
-/// holds it: an observation rejection, a needs-action, a refusal for size or a refinement
-/// request the Work could not take.
-pub(super) fn inspection_hold(work_id: &str, request_revision: &str) -> HoldKey {
-    HoldKey::new("inspection-hold", &[work_id, request_revision])
+/// One judgment holding an inspection request, whichever record keeps it: an observation
+/// rejection, a needs-action, a refusal for size or a refinement request the Work could not
+/// take.
+pub(super) struct Judgment {
+    pub request_revision: String,
+    pub judged: Option<Judged>,
+    pub reason: String,
 }
 
 /// The records that can hold one Work's inspection requests, each read once.
@@ -290,7 +297,7 @@ struct HoldRecords<'a> {
 /// What holds one inspection request: the judgments of it, each standing until its
 /// re-judgment comes due, and its host's failure, which stands as its host's answers decide.
 struct InspectionHolds {
-    judgments: Vec<(HoldKey, String)>,
+    judgments: Vec<Judgment>,
     failure: Option<String>,
 }
 
@@ -305,20 +312,22 @@ impl HoldRecords<'_> {
     ) -> miette::Result<InspectionHolds> {
         let mut judgments = Vec::new();
         if let Some(rejected) = self.rejected
-            && let Some(reason) = rejected.reason(work, request, contract)?
+            && let Some((reason, judged)) = rejected.reason(work, request, contract)?
         {
-            judgments.push((
-                inspection_hold(&work.plan.id, &request_revision(request, contract)?),
+            judgments.push(Judgment {
+                request_revision: request_revision(request, contract)?,
+                judged,
                 reason,
-            ));
+            });
         }
         if let Some(refinements) = self.refinements
             && let Some(action) = refinements.action(work, request, contract)?
         {
-            judgments.push((
-                inspection_hold(&work.plan.id, &action.request_revision),
-                action.reason,
-            ));
+            judgments.push(Judgment {
+                request_revision: action.request_revision,
+                judged: action.judged,
+                reason: action.reason,
+            });
         }
         if let Some(actions) = self.actions
             && let Some(judgment) =
@@ -336,28 +345,46 @@ impl HoldRecords<'_> {
 }
 
 impl InspectionHolds {
-    /// The hold admission keeps: the judgments whose re-judgment is not due, else the failure.
-    fn standing(self, root: &Path) -> Option<String> {
-        if self.judgments.is_empty() {
-            return self.failure;
-        }
-        let rejudgments = Rejudgments::load(root);
-        let mut timed: Vec<(HoldKey, Vec<String>)> = Vec::new();
-        for (key, reason) in self.judgments {
-            match timed.iter_mut().find(|(timed, _)| *timed == key) {
-                Some((_, reasons)) => reasons.push(reason),
-                None => timed.push((key, vec![reason])),
+    /// The hold admission keeps: the judgments of each request whose latest judgment stands,
+    /// since they judged that request on one schedule, else the failure.
+    fn standing(self) -> Option<String> {
+        let mut requests: Vec<(String, Option<Judged>, Vec<String>)> = Vec::new();
+        for judgment in self.judgments {
+            match requests
+                .iter_mut()
+                .find(|(revision, ..)| *revision == judgment.request_revision)
+            {
+                Some((_, judged, reasons)) => {
+                    *judged = (*judged).max(judgment.judged);
+                    reasons.push(judgment.reason);
+                }
+                None => requests.push((
+                    judgment.request_revision,
+                    judgment.judged,
+                    vec![judgment.reason],
+                )),
             }
         }
-        let standing = timed
+        let standing = requests
             .into_iter()
-            .filter_map(|(key, reasons)| rejudgments.standing(&key, reasons.join("; ")))
+            .filter_map(|(_, judged, reasons)| {
+                crate::commands::work::rejudgment::standing(judged, reasons.join("; "))
+            })
             .collect::<Vec<_>>();
         if standing.is_empty() {
             self.failure
         } else {
             Some(standing.join("; "))
         }
+    }
+
+    /// The latest judgment of the request `request_revision` names, when any record holds it.
+    pub(super) fn prior(&self, request_revision: &str) -> Option<Option<Judged>> {
+        self.judgments
+            .iter()
+            .filter(|judgment| judgment.request_revision == request_revision)
+            .map(|judgment| judgment.judged)
+            .max()
     }
 
     #[cfg(test)]
@@ -368,7 +395,7 @@ impl InspectionHolds {
         Some(
             self.judgments
                 .into_iter()
-                .map(|(_, reason)| reason)
+                .map(|judgment| judgment.reason)
                 .collect::<Vec<_>>()
                 .join("; "),
         )
@@ -417,9 +444,7 @@ impl Work {
         request: &Value,
         contract: &str,
     ) -> miette::Result<Option<String>> {
-        Ok(self
-            .inspection_holds(root, request, contract)?
-            .standing(root))
+        Ok(self.inspection_holds(root, request, contract)?.standing())
     }
 
     /// The Work's progress, and the hold that keeps it from being asked now: a standing hold of
@@ -478,7 +503,7 @@ impl Work {
                 .map_err(NodeInputError::report)?;
             if let Some(reason) = records
                 .holds(self, &request, &contract(&request)?)?
-                .standing(root)
+                .standing()
             {
                 return Ok((progress, Some(reason)));
             }
@@ -498,7 +523,7 @@ impl Work {
         request: &Value,
         contract: &str,
         reason: String,
-    ) -> miette::Result<(MutationPlan, HoldRecord)> {
+    ) -> miette::Result<MutationPlan> {
         self.plan_inspection_block(
             root,
             resources,
@@ -517,7 +542,7 @@ impl Work {
         contract: &str,
         capacity: OutputCapacity,
         draft: Option<WorkOutput>,
-    ) -> miette::Result<(MutationPlan, HoldRecord)> {
+    ) -> miette::Result<MutationPlan> {
         let mut action = InspectionAction::build(request, contract, capacity.to_string())?;
         action.capacity = Some(capacity);
         self.plan_inspection_block(root, resources, request, contract, action, draft)
@@ -532,7 +557,7 @@ impl Work {
         contract: &str,
         reason: String,
         response: RefinementResponse,
-    ) -> miette::Result<(MutationPlan, HoldRecord)> {
+    ) -> miette::Result<MutationPlan> {
         let mut action = InspectionAction::build(request, contract, reason)?;
         action.refinement_request = Some(response);
         self.plan_inspection_block(root, resources, request, contract, action, None)
@@ -544,16 +569,14 @@ impl Work {
         resources: &[SemanticResource],
         request: &Value,
         contract: &str,
-        action: InspectionAction,
+        mut action: InspectionAction,
         draft: Option<WorkOutput>,
-    ) -> miette::Result<(MutationPlan, HoldRecord)> {
+    ) -> miette::Result<MutationPlan> {
         action.validate(self)?;
-        let hold = inspection_hold(&self.plan.id, &action.request_revision);
-        let renewed = self
-            .inspection_holds(root, request, contract)?
-            .judgments
-            .iter()
-            .any(|(held, _)| *held == hold);
+        action.judged = Some(Judged::recorded(
+            self.inspection_holds(root, request, contract)?
+                .prior(&action.request_revision),
+        ));
         let evaluated = self.evaluate(root, resources)?;
         let node = evaluated
             .nodes
@@ -633,7 +656,7 @@ impl Work {
             }
             (None, None) => {}
         }
-        Ok((plan, HoldRecord::new(hold, renewed)))
+        Ok(plan)
     }
 
     /// Records `action` for the ready node `request` asks, in the refinement sidecar once the
@@ -728,8 +751,7 @@ mod tests {
                         "old-native-contract",
                         "Explicit legacy action.".into(),
                     )
-                    .unwrap()
-                    .0,
+                    .unwrap(),
                 )
                 .unwrap();
             let path = root
@@ -774,17 +796,23 @@ mod tests {
             .1
             .unwrap();
         let contract = "contract";
-        let key = inspection_hold(
-            &work.plan.id,
-            &request_revision(&request, contract).unwrap(),
-        );
+        let actions = root
+            .path()
+            .join(work_path(&work.plan.id, "inspection-actions.json").unwrap());
         let day = jiff::SignedDuration::from_hours(24);
         let hold = |reason: &str| {
-            let (plan, hold) = work
-                .plan_inspection_action(root.path(), &source, &request, contract, reason.into())
+            session
+                .apply(
+                    work.plan_inspection_action(
+                        root.path(),
+                        &source,
+                        &request,
+                        contract,
+                        reason.into(),
+                    )
+                    .unwrap(),
+                )
                 .unwrap();
-            session.apply(plan).unwrap();
-            hold.record(root.path()).unwrap();
         };
         let standing = || {
             work.standing_inspection_hold(root.path(), &request, contract)
@@ -796,16 +824,16 @@ mod tests {
                 .unwrap()
                 .starts_with("First judgment.; asked again automatically after")
         );
-        Rejudgments::age(root.path(), &key, day);
+        crate::commands::work::rejudgment::age(&actions, day);
         assert_eq!(standing(), None, "a day later its request is asked again");
         hold("Second judgment.");
         assert!(standing().unwrap().starts_with("Second judgment.;"));
-        Rejudgments::age(root.path(), &key, day);
+        crate::commands::work::rejudgment::age(&actions, day);
         assert!(
             standing().is_some(),
             "a renewed hold stands for two days, not one"
         );
-        Rejudgments::age(root.path(), &key, day);
+        crate::commands::work::rejudgment::age(&actions, day);
         assert_eq!(standing(), None);
         let (plan, _) = work
             .plan_inspection_attempt(
@@ -849,7 +877,7 @@ mod tests {
         let (progress, requests) = work.prepare_inspections(root.path(), &source, 2).unwrap();
         assert_eq!(requests.len(), 2);
         let request = &requests[1];
-        let (plan, hold) = work
+        let plan = work
             .plan_inspection_action(
                 root.path(),
                 &source,
@@ -859,7 +887,6 @@ mod tests {
             )
             .unwrap();
         session.apply(plan).unwrap();
-        hold.record(root.path()).unwrap();
         let path = root
             .path()
             .join(work_path(&work.plan.id, "inspection-actions.json").unwrap());
@@ -925,8 +952,7 @@ mod tests {
                     "contract-1",
                     "Explicit processing action.".into(),
                 )
-                .unwrap()
-                .0;
+                .unwrap();
             session.apply(plan).unwrap();
         }
         for request in &requests {
@@ -1040,8 +1066,7 @@ mod tests {
                     "contract",
                     "Action required.".into(),
                 )
-                .unwrap()
-                .0;
+                .unwrap();
             let plan_revision = lk_core::concept::file_revision(&encoded(&plan).unwrap());
             let plan = serde_json::to_value(plan).unwrap();
             let steps = plan["steps"].as_array().unwrap();

@@ -524,9 +524,8 @@ pub(super) fn admission(
     if action.request_revision != request_revision {
         return Ok(Admission::Single);
     }
-    let hold = GENERATION.hold(&action);
     Ok(
-        match super::rejudgment::Rejudgments::load(root).standing(&hold, action.reason) {
+        match super::rejudgment::standing(action.judged, action.reason) {
             Some(reason) => Admission::Deferred(reason),
             None => Admission::Single,
         },
@@ -641,7 +640,7 @@ pub(in crate::commands) fn hold_selected_controlled(
     };
     let mut plan = lk_vault::MutationPlan::default();
     prepared.guard_pages(&mut plan);
-    let (reason, _) = rejection::plan_record(
+    let reason = rejection::plan_record(
         root,
         rejection::Binding {
             task: &task,
@@ -673,18 +672,17 @@ pub(in crate::commands) fn finish_selected_controlled(
     else {
         return Ok(SelectedFinish::ScopeChanged);
     };
-    let prior = GENERATION.read(root, &task.task_id, &task.cache_hash)?;
-    let prior_hold = prior.as_ref().map(|(_, action)| GENERATION.hold(action));
-    let before = prior.map(|(raw, _)| raw);
+    let (before, prior) = GENERATION
+        .read(root, &task.task_id, &task.cache_hash)?
+        .unzip();
     let path = GENERATION.path(&task.task_id, &task.cache_hash);
     let mut plan = lk_vault::MutationPlan::default();
-    let mut hold = None;
     let (outcome, refused_review) =
         assemble_prepared(root, config, &task, &prepared, &work, reply.clone(), review)?;
     let reason = match outcome {
         Outcome::Rejected(reason) => {
             prepared.guard_pages(&mut plan);
-            let (reason, rejected) = rejection::plan_record(
+            let reason = rejection::plan_record(
                 root,
                 rejection::Binding {
                     task: &task,
@@ -695,7 +693,6 @@ pub(in crate::commands) fn finish_selected_controlled(
                 rejection::Cause::proposal(reply, reason)?,
                 &mut plan,
             )?;
-            hold = rejected;
             SelectedFinish::Rejected(reason)
         }
         Outcome::NeedsDiscovery(recovery, reason) => {
@@ -724,23 +721,17 @@ pub(in crate::commands) fn finish_selected_controlled(
         Outcome::ReviewDeferred(reason) => return Ok(SelectedFinish::ReviewDeferred(reason)),
         Outcome::NeedsAction(reason) => {
             prepared.guard_pages(&mut plan);
-            let action = |schema: &str, reason: String| -> miette::Result<Action> {
-                Ok(Action {
-                    schema: schema.into(),
-                    task_id: task.task_id.clone(),
-                    cache_hash: task.cache_hash.clone(),
-                    context_revision: work.plan.subject_revision.clone(),
-                    request_revision: digest(request)?,
-                    reason,
-                    exhausted: false,
-                })
+            let mut action = Action {
+                schema: GENERATION.schema.into(),
+                task_id: task.task_id.clone(),
+                cache_hash: task.cache_hash.clone(),
+                context_revision: work.plan.subject_revision.clone(),
+                request_revision: digest(request)?,
+                reason: reason.clone(),
+                exhausted: false,
+                judged: None,
             };
-            let action = action(GENERATION.schema, reason.clone())?;
-            let key = GENERATION.hold(&action);
-            hold = Some(super::rejudgment::HoldRecord::new(
-                key.clone(),
-                prior_hold == Some(key),
-            ));
+            action.judged = Some(action.judgment_after(prior.as_ref()));
             plan.publish_expected(
                 root,
                 path,
@@ -784,7 +775,7 @@ pub(in crate::commands) fn finish_selected_controlled(
                     kind: refusal.kind,
                     detail: refusal.detail.clone(),
                 };
-                let (reason, hold) = rejection::plan_record(
+                let reason = rejection::plan_record(
                     root,
                     rejection::Binding {
                         task: &task,
@@ -796,9 +787,6 @@ pub(in crate::commands) fn finish_selected_controlled(
                     &mut plan,
                 )?;
                 session.apply(plan).map_err(crate::commands::typed_error)?;
-                if let Some(hold) = hold {
-                    hold.record(root)?;
-                }
                 return Ok(SelectedFinish::Rejected(reason));
             }
             plan.extend(guards);
@@ -823,9 +811,6 @@ pub(in crate::commands) fn finish_selected_controlled(
         }
     };
     session.apply(plan).map_err(crate::commands::typed_error)?;
-    if let Some(hold) = hold {
-        hold.record(root)?;
-    }
     Ok(reason)
 }
 

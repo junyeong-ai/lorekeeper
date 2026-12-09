@@ -1024,8 +1024,7 @@ mod tests {
                 contract,
                 "An explicit source decision is required.".into(),
             )
-            .unwrap()
-            .0;
+            .unwrap();
         session.apply(semantic).unwrap();
         let paid = read_optional(
             root.path(),

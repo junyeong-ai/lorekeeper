@@ -164,7 +164,7 @@ impl Runner<'_> {
             let Some(current) = self.load_audit_candidate(path)? else {
                 return Ok(RequestHold::Changed);
             };
-            let (mut plan, hold) = binding.plan_record(session.root(), disposition.clone())?;
+            let mut plan = binding.plan_record(session.root(), disposition.clone())?;
             match lk_graph::audit::selection::guard_packet(
                 session.root(),
                 &self.config.vault.dirs,
@@ -192,9 +192,6 @@ impl Runner<'_> {
                 .check()
                 .map_err(typed_error)?;
             session.apply(plan).map_err(typed_error)?;
-            if let Some(hold) = hold {
-                hold.record(session.root())?;
-            }
             recorded_hold(session.root(), binding).map(RequestHold::Held)
         })();
         drop(session);
@@ -306,7 +303,7 @@ impl Runner<'_> {
                 Standing::Answered => return Ok(RequestHold::Answered),
                 Standing::Changed => return Ok(RequestHold::Changed),
             };
-            let (mut plan, hold) = binding.plan_record(session.root(), disposition.clone())?;
+            let mut plan = binding.plan_record(session.root(), disposition.clone())?;
             plan.require(Path::new(&subject.path), raw, lk_vault::Pin::Editable);
             if let Some(task) = task {
                 crate::commands::queue::guard_current_task(session.root(), task, &mut plan)?;
@@ -316,9 +313,6 @@ impl Runner<'_> {
                 .check()
                 .map_err(typed_error)?;
             session.apply(plan).map_err(typed_error)?;
-            if let Some(hold) = hold {
-                hold.record(session.root())?;
-            }
             recorded_hold(session.root(), binding).map(RequestHold::Held)
         })();
         drop(session);
@@ -439,9 +433,7 @@ impl Runner<'_> {
                 ) {
                     Ok(mut outcomes) => match outcomes.remove(0) {
                         Ok(Outcome::Complete(queries)) => Ok(queries),
-                        Ok(Outcome::NeedsAction(reason)) => {
-                            Err(Disposition::NeedsAction { reason })
-                        }
+                        Ok(Outcome::NeedsAction(reason)) => Err(Disposition::needs_action(reason)),
                         Err(breach) => {
                             Err(self.invalid_preparation_response(&breach.reply, &metrics))
                         }
@@ -615,7 +607,7 @@ impl Runner<'_> {
                         .map(|outcome| match outcome {
                             Ok(Outcome::Complete(queries)) => Ok(queries),
                             Ok(Outcome::NeedsAction(reason)) => {
-                                Err(Disposition::NeedsAction { reason })
+                                Err(Disposition::needs_action(reason))
                             }
                             Err(breach) => {
                                 Err(self.invalid_preparation_response(&breach.reply, &metrics))

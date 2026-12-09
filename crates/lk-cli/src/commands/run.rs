@@ -8552,9 +8552,9 @@ mod native {
                         ) {
                             Ok(execution::preparation::Outcome::Complete(output)) => Ok(output),
                             Ok(execution::preparation::Outcome::NeedsAction(reason)) => Err(
-                                crate::commands::work::preparation::Disposition::NeedsAction {
+                                crate::commands::work::preparation::Disposition::needs_action(
                                     reason,
-                                },
+                                ),
                             ),
                             Err(_) => Err(self.invalid_preparation_response(&response, &metrics)),
                         }

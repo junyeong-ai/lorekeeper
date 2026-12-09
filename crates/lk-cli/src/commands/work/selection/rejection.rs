@@ -2,9 +2,7 @@ use super::*;
 #[cfg(unix)]
 use crate::commands::work::host::{HeldRequest, HoldScope, PendingHold, Standing};
 use crate::commands::work::host::{HoldIdentity, HostAnswers};
-#[cfg(unix)]
-use crate::commands::work::rejudgment::HoldRecord;
-use crate::commands::work::rejudgment::{HoldKey, Rejudgments};
+use crate::commands::work::rejudgment::Judged;
 
 const SCHEMA: &str = "screening-rejections-v1";
 
@@ -100,6 +98,8 @@ impl miette::Diagnostic for ScreeningRejection {}
 struct SemanticHold {
     request_revision: String,
     rejection: ScreeningRejection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    judged: Option<Judged>,
 }
 
 /// A host that failed on this packet input. The hold outlives contract changes; only a
@@ -186,28 +186,17 @@ impl Rejections {
         }
     }
 
-    /// A semantic hold as the re-judgment ledger names it: the task's exact request.
-    pub(super) fn semantic_hold(&self, request_revision: &str) -> HoldKey {
-        HoldKey::new(
-            "screening-rejection",
-            &[&self.task_id, &self.cache_hash, request_revision],
-        )
-    }
-
     /// The hold that keeps `request` from being sent: its semantic hold until that comes due
     /// for re-judgment, then its packet's host failure.
     fn hold_reason(
         &self,
         request: &Request,
         answers: &HostAnswers,
-        rejudgments: &Rejudgments,
     ) -> miette::Result<Option<String>> {
         if let Some(hold) = &self.semantic
             && hold.request_revision == request.request_revision
-            && let Some(reason) = rejudgments.standing(
-                &self.semantic_hold(&hold.request_revision),
-                hold.rejection.to_string(),
-            )
+            && let Some(reason) =
+                crate::commands::work::rejudgment::standing(hold.judged, hold.rejection.to_string())
         {
             return Ok(Some(reason));
         }
@@ -268,7 +257,7 @@ impl Selection {
     /// Why this exact request must not be sent again, if a retained hold names it.
     pub fn hold_reason(&self, request: &Request) -> miette::Result<Option<String>> {
         match &self.rejections {
-            Some(rejections) => rejections.hold_reason(request, &self.answers, &self.rejudgments),
+            Some(rejections) => rejections.hold_reason(request, &self.answers),
             None => Ok(None),
         }
     }
@@ -298,24 +287,20 @@ pub(in crate::commands::work) fn plan_rejection(
     root: &Path,
     request: &Request,
     rejection: ScreeningRejection,
-) -> miette::Result<(MutationPlan, HoldRecord)> {
-    let mut hold = None;
-    let plan = plan_update(root, request, |rejections| {
-        let renewed = rejections
+) -> miette::Result<MutationPlan> {
+    plan_update(root, request, |rejections| {
+        let prior = rejections
             .semantic
             .as_ref()
-            .is_some_and(|prior| prior.request_revision == request.request_revision);
-        hold = Some(HoldRecord::new(
-            rejections.semantic_hold(&request.request_revision),
-            renewed,
-        ));
+            .filter(|prior| prior.request_revision == request.request_revision)
+            .map(|prior| prior.judged);
         rejections.semantic = Some(SemanticHold {
             request_revision: request.request_revision.clone(),
             rejection,
+            judged: Some(Judged::recorded(prior)),
         });
         Ok(())
-    })?;
-    Ok((plan, hold.expect("a recorded rejection is timed")))
+    })
 }
 
 #[cfg(unix)]

@@ -150,25 +150,24 @@ paths:
   automatically once the host answers; exhausted and unusable ones name when they are asked
   again automatically, and the retry command that asks at once after diagnosis.
 - A semantic hold (a needs-action, refusal or processing blocker a model gave its exact
-  request) is one judgment of that request, asked again on the same schedule.
-  `.lorekeeper/queue/rejudgments.json` (`semantic-rejudgments-v1`, `work::rejudgment`) times
-  each by its store and exact request identity, digested, so hold records keep their formats.
-  Every store of semantic holds keeps one contract: admission reads its hold through the
-  ledger (`Rejudgments::standing`) and a due hold admits its request; the plan recording a
-  hold returns its `HoldRecord`, recorded once that plan publishes and before anything reads
-  the hold back; a renewal of the same request counts one more re-judgment; and a store that
-  refuses a different answer to a held request refuses it only before the hold's recorded
-  time comes (`Rejudgments::held_until`), so a due request's new answer replaces the earlier
-  one. A judgment that came due leaves a host
-  failure of the same request to hold it, and a changed input or an explicit retry still acts
-  at once. The ledger is operational state bounded to the 4096 latest holds; a hold it has no
-  time for (recorded before it, dropped beyond its bound, or published just before a failed
-  write) is due at once and costs one call. A failed write is local I/O: the run stops once
-  the other replies of the hold's step (a whole audit batch's assessments, an audit discovery
-  batch's recipes) are settled as they would be without it. A ledger that cannot be read
-  keeps every hold it times standing (`Rejudgment::Unreadable`, named in the hold's reason)
-  and is never written over, so its damage holds back only requests already held while work
-  without a hold goes on; removing it asks each held request again once.
+  request) is one judgment of that request, asked again on the same schedule. The record that
+  holds it keeps that judgment (`work::rejudgment::Judged`: when it was made and how many
+  consecutive re-judgments held the request before), written by the plan that records the
+  hold, as an operational hold keeps its `HostEnd`; no other file times it, so a published hold
+  is timed and its time can fail only with it. Every store of semantic holds keeps one
+  contract: admission admits a held request once its judgment is due; a renewal of the same
+  request keeps a standing judgment and counts one more re-judgment once it came due; and a
+  store that refuses a different answer to a held request refuses it only before then, so a
+  due request's new answer replaces the earlier one. The judgments one inspection request meets
+  in its Work (an observation rejection, an inspection or refinement action) judge that request
+  on one schedule: the latest decides, and a new one renews it. A processing blocker's judgment
+  is kept in its Work's `inspection-reobservations.json` by the plan recording the observation
+  that reports it. A hold recorded without a judgment, before judgments were kept with holds,
+  is due at once, which costs one call and never holds a request longer. A judgment that came
+  due leaves a host failure of the same request to hold it, and a changed input or an explicit
+  retry still acts at once. A hold that cannot be recorded is local I/O: the run stops once the
+  other replies of the hold's step (a whole audit batch's assessments, an audit discovery
+  batch's recipes) are settled as they would be without it.
 - `work retry` clears only a current operational hold; `work hold` suspends an exact ready
   node without invoking a host or granting refinement. Both use fresh Work/input guards; dry
   runs publish/recover nothing and invoke no host.

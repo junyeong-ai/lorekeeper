@@ -321,30 +321,6 @@ fn write_audit_concept(fixture: &Fixture, name: &str) {
     record_discovery(fixture, &format!("wiki/concepts/{name}.md"));
 }
 
-/// Python a stub host runs as it answers: the vault's queue store refuses new entries, so
-/// replacing the re-judgment ledger there fails while every other store records.
-const REFUSE_QUEUE_WRITES: &str = "os.chmod(root/'vault/.lorekeeper/queue', 0o555)";
-
-/// Runs `operation` with a stub host that runs `REFUSE_QUEUE_WRITES`, restoring the store
-/// afterwards; `None` when a read-only directory refuses none of this user's writes (root).
-fn run_refusing_queue_writes(fixture: &Fixture, operation: &str) -> Option<serde_json::Value> {
-    let probe = fixture.root().join("read-only-probe");
-    std::fs::create_dir(&probe).unwrap();
-    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o555)).unwrap();
-    let refused = std::fs::write(probe.join("entry"), b"").is_err();
-    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o755)).unwrap();
-    if !refused {
-        return None;
-    }
-    let (_, report) = fixture.run(operation);
-    std::fs::set_permissions(
-        fixture.root().join("vault/.lorekeeper/queue"),
-        std::fs::Permissions::from_mode(0o755),
-    )
-    .unwrap();
-    Some(report)
-}
-
 fn record_discovery(fixture: &Fixture, path: &str) {
     let result = fixture
         .command()

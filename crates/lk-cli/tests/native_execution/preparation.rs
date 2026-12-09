@@ -116,51 +116,25 @@ print(json.dumps(value))
 ACTION
 "#;
 
-/// Two undiscovered subjects discovered in one batch, the first asking for an action, with
-/// `answer` run as the host answers.
-fn discovery_action_fixture(engine: &str, answer: &str) -> Fixture {
-    let behavior = RECORD_AUDIT.replace("    value={'subjects':rows}",
-        &format!("    rows[0]={{'subject_ref':rows[0]['subject_ref'],'status':'needs-action','queries':None,'reason':'The first subject requires an explicit source decision.'}}\n    value={{'subjects':rows}}\n{answer}"));
-    let fixture = Fixture::new(engine, 30, &behavior);
-    let config = std::fs::read_to_string(&fixture.config).unwrap()
-        + "\ngraph:\n  audit: {batch_size: 2, subjects: [concept, document]}\n";
-    std::fs::write(&fixture.config, config).unwrap();
-    let directory = fixture.root().join("vault/wiki/concepts");
-    std::fs::create_dir_all(&directory).unwrap();
-    for name in ["blocked-alpha", "ready-beta"] {
-        std::fs::write(
-            directory.join(format!("{name}.md")),
-            include_str!("../behaviour/corpus/small/vault/wiki/concepts/unlinked-note.md")
-                .replace("Unlinked note", name),
-        )
-        .unwrap();
-    }
-    fixture
-}
-
-#[test]
-fn a_discovery_hold_whose_time_cannot_be_written_stops_the_run_once_its_peer_records() {
-    let fixture = discovery_action_fixture("codex", &format!("    {REFUSE_QUEUE_WRITES}\n"));
-    let Some(report) = run_refusing_queue_writes(&fixture, "knowledge") else {
-        return;
-    };
-    assert_eq!(report["halted"], true, "{report}");
-    assert!(
-        report["stages"].as_array().unwrap().iter().any(|stage| {
-            stage["name"] == "discovery attempt recording" && stage["state"] == "failed"
-        }),
-        "{report}"
-    );
-    assert_eq!(
-        report["retained_progress"]["discovery_recipes"], 1,
-        "{report}"
-    );
-}
-
 #[test]
 fn discovery_action_preserves_independent_recipe_and_audit_publication() {
     for engine in ["codex", "claude-code"] {
-        let fixture = discovery_action_fixture(engine, "");
+        let behavior = RECORD_AUDIT.replace("    value={'subjects':rows}",
+            "    rows[0]={'subject_ref':rows[0]['subject_ref'],'status':'needs-action','queries':None,'reason':'The first subject requires an explicit source decision.'}\n    value={'subjects':rows}");
+        let fixture = Fixture::new(engine, 30, &behavior);
+        let config = std::fs::read_to_string(&fixture.config).unwrap()
+            + "\ngraph:\n  audit: {batch_size: 2, subjects: [concept, document]}\n";
+        std::fs::write(&fixture.config, config).unwrap();
+        let directory = fixture.root().join("vault/wiki/concepts");
+        std::fs::create_dir_all(&directory).unwrap();
+        for name in ["blocked-alpha", "ready-beta"] {
+            std::fs::write(
+                directory.join(format!("{name}.md")),
+                include_str!("../behaviour/corpus/small/vault/wiki/concepts/unlinked-note.md")
+                    .replace("Unlinked note", name),
+            )
+            .unwrap();
+        }
         let (_, report) = fixture.run("knowledge");
         assert_eq!(report["halted"], false, "{report}");
         assert_eq!(

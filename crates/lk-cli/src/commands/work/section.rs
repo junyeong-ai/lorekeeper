@@ -121,10 +121,7 @@ pub(in crate::commands) fn prepare_controlled(
                 "section action context differs from its request"
             ));
         }
-        let hold = SECTION.hold(&action);
-        if let Some(reason) =
-            super::rejudgment::Rejudgments::load(root).standing(&hold, action.reason)
-        {
+        if let Some(reason) = super::rejudgment::standing(action.judged, action.reason) {
             return Ok(Preparation::NeedsAction(reason));
         }
     }
@@ -287,7 +284,7 @@ pub(in crate::commands) fn hold(
         Err(error) if super::is_work_input_changed(&error) => return Ok(RequestHold::Changed),
         Err(error) => return Err(error),
     };
-    let (mut plan, _) = current.binding.plan_record(
+    let mut plan = current.binding.plan_record(
         session.root(),
         super::preparation::Disposition::invocation_failed(failure),
     )?;
@@ -328,15 +325,14 @@ pub(in crate::commands) fn finish(
         )));
     };
     let path = action_path(&section.result.task_id, &section.result.cache_hash);
-    let prior = read_action(root, &section.result.task_id, &section.result.cache_hash)?;
-    let prior_hold = prior.as_ref().map(|(_, action)| SECTION.hold(action));
-    let before = prior.map(|(raw, _)| raw);
+    let (before, prior) =
+        read_action(root, &section.result.task_id, &section.result.cache_hash)?.unzip();
     let mut plan = lk_vault::MutationPlan::default();
     current.prepared.guard_pages(&mut plan);
     match response {
         crate::commands::execution::finalization::SectionResponse::NeedsAction(reason)
         | crate::commands::execution::finalization::SectionResponse::InvalidBody(reason) => {
-            let action = Action {
+            let mut action = Action {
                 schema: SECTION.schema.into(),
                 task_id: section.result.task_id,
                 cache_hash: section.result.cache_hash,
@@ -344,9 +340,9 @@ pub(in crate::commands) fn finish(
                 request_revision: digest(&section.request)?,
                 reason: reason.clone(),
                 exhausted: false,
+                judged: None,
             };
-            let hold = SECTION.hold(&action);
-            let renewed = prior_hold == Some(hold.clone());
+            action.judged = Some(action.judgment_after(prior.as_ref()));
             plan.publish_expected(
                 root,
                 path,
@@ -356,7 +352,6 @@ pub(in crate::commands) fn finish(
             .into_diagnostic()?;
             read.check().into_diagnostic()?;
             session.apply(plan).map_err(crate::commands::typed_error)?;
-            super::rejudgment::HoldRecord::new(hold, renewed).record(root)?;
             Ok(Some(reason))
         }
         crate::commands::execution::finalization::SectionResponse::Complete(body) => {

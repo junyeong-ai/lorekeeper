@@ -360,7 +360,7 @@ impl WholeSubject {
         root: &std::path::Path,
         reason: String,
         mutation: &mut lk_vault::MutationPlan,
-    ) -> miette::Result<crate::commands::work::rejudgment::HoldRecord> {
+    ) -> miette::Result<()> {
         self.guard(mutation);
         crate::commands::audit::action::plan_hold(
             root,
@@ -382,14 +382,10 @@ impl WholeSubject {
     ) -> miette::Result<super::preparation::Binding> {
         self.guard(mutation);
         let binding = assessment_binding(&self.prepared, &self.revision, None, request)?;
-        mutation.extend(
-            binding
-                .plan_record(
-                    root,
-                    super::preparation::Disposition::invocation_failed(failure),
-                )?
-                .0,
-        );
+        mutation.extend(binding.plan_record(
+            root,
+            super::preparation::Disposition::invocation_failed(failure),
+        )?);
         Ok(binding)
     }
 }
@@ -425,14 +421,11 @@ pub(super) fn capture_prepared(
     let contract_revision = contract_revision()?;
     let action = crate::commands::audit::action::read(root, &candidate.path)?;
     let action_hold = match &action {
-        Some(action) => action.standing(
-            root,
-            &crate::commands::audit::action::Binding {
-                path: &candidate.path,
-                context_revision: &revision,
-                contract_revision: &contract_revision,
-            },
-        )?,
+        Some(action) => action.standing(&crate::commands::audit::action::Binding {
+            path: &candidate.path,
+            context_revision: &revision,
+            contract_revision: &contract_revision,
+        }),
         None => None,
     };
     Ok(WholeSubject {
@@ -476,14 +469,11 @@ pub(super) fn processing_hold(
 ) -> miette::Result<Option<String>> {
     let revision = prepared.revision(config_revision)?;
     if let Some(action) = crate::commands::audit::action::read(root, &candidate.path)?
-        && let Some(reason) = action.standing(
-            root,
-            &crate::commands::audit::action::Binding {
-                path: &candidate.path,
-                context_revision: &revision,
-                contract_revision: &contract_revision()?,
-            },
-        )?
+        && let Some(reason) = action.standing(&crate::commands::audit::action::Binding {
+            path: &candidate.path,
+            context_revision: &revision,
+            contract_revision: &contract_revision()?,
+        })
     {
         return Ok(Some(reason));
     }

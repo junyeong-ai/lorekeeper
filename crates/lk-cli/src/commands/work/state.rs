@@ -306,7 +306,7 @@ impl Consumption {
     }
 }
 
-#[derive(PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FinalizationAction {
     schema: String,
@@ -315,6 +315,8 @@ struct FinalizationAction {
     completion_revision: String,
     request_revision: String,
     reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    judged: Option<crate::commands::work::rejudgment::Judged>,
 }
 
 impl FinalizationAction {
@@ -2253,9 +2255,8 @@ impl Work {
         output: WorkOutput,
         resources: &[SemanticResource],
     ) -> miette::Result<WorkProgress> {
-        let mutation = self.plan_observation(session, output.clone(), resources)?;
+        let mutation = self.plan_observation(session, output, resources)?;
         session.apply(mutation).map_err(fail)?;
-        self.record_blockers(session.root(), &output)?;
         self.progress(session.root(), resources)
     }
 
@@ -2383,19 +2384,15 @@ impl Work {
         if !unchanged && stored.reused_from.is_none() {
             self.plan_observation_origin(root, node, &mut mutation)?;
         }
-        if evaluated.reobservations.contains(&node.id) {
-            let before = evaluated
-                .reobservations_raw
-                .clone()
-                .ok_or_else(|| fail("stored re-observations have no stored bytes"))?;
-            evaluated.reobservations.clone().plan_settle(
-                self,
-                root,
-                before,
-                &node.id,
-                &mut mutation,
-            )?;
-        }
+        evaluated.reobservations.plan_observation(
+            self,
+            root,
+            evaluated.reobservations_raw.clone(),
+            &stored.output,
+            evaluated.current.get(&node.id).map(|prior| &prior.output),
+            &children,
+            &mut mutation,
+        )?;
         let rejected = inspection::rejection_path(self)?;
         if !evaluated.raw.contains_key(&rejected) {
             mutation.require_absent(rejected);
@@ -3006,8 +3003,7 @@ mod tests {
                 .apply(
                     binding
                         .plan_record(root.path(), Disposition::invocation_failed(failure))
-                        .unwrap()
-                        .0,
+                        .unwrap(),
                 )
                 .unwrap();
         };

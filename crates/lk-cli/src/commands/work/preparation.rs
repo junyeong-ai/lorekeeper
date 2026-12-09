@@ -6,6 +6,8 @@ use lk_vault::{MutationPlan, MutationSession};
 use miette::IntoDiagnostic;
 use serde::{Deserialize, Serialize};
 
+use super::rejudgment::Judged;
+
 #[cfg(unix)]
 use lk_core::execution::ExecutionStage;
 
@@ -78,6 +80,8 @@ pub(in crate::commands) enum Disposition {
     },
     NeedsAction {
         reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        judged: Option<Judged>,
     },
 }
 
@@ -90,10 +94,18 @@ impl Disposition {
         }
     }
 
+    #[cfg(unix)]
+    pub(in crate::commands) fn needs_action(reason: String) -> Self {
+        Self::NeedsAction {
+            reason,
+            judged: None,
+        }
+    }
+
     fn validate(&self) -> miette::Result<()> {
         match self {
             Self::InvocationFailed { failure, .. } => failure.validate(),
-            Self::NeedsAction { reason } => {
+            Self::NeedsAction { reason, .. } => {
                 if reason.trim().is_empty()
                     || serde_json::to_vec(reason).into_diagnostic()?.len() > 256
                 {
@@ -437,9 +449,9 @@ impl Binding {
                 };
                 reason
             }
-            Disposition::NeedsAction { reason } => {
-                let Some(reason) = super::rejudgment::Rejudgments::load(root).standing(
-                    &self.action_hold(),
+            Disposition::NeedsAction { reason, judged } => {
+                let Some(reason) = super::rejudgment::standing(
+                    *judged,
                     format!("{reason}; use {retry} after diagnosis"),
                 ) else {
                     return Ok(None);
@@ -453,57 +465,38 @@ impl Binding {
         )))
     }
 
-    /// A needs-action's hold as the re-judgment ledger names it: this exact input under the
-    /// contract it answered.
-    fn action_hold(&self) -> super::rejudgment::HoldKey {
-        action_hold(
-            &self.key,
-            &self.subject,
-            &self.subject_revision,
-            &self.input_revision,
-            &self.contract_revision,
-        )
-    }
-
-    /// Plans this input's attempt, with the re-judgment a needs-action records once the plan
-    /// publishes.
+    /// Plans this input's attempt; a needs-action is judged with it, renewing the judgment of
+    /// the needs-action it replaces for the same input and contract.
     pub fn plan_record(
         &self,
         root: &Path,
         mut disposition: Disposition,
-    ) -> miette::Result<(MutationPlan, Option<super::rejudgment::HoldRecord>)> {
+    ) -> miette::Result<MutationPlan> {
         if self.held(root)?.is_some() {
             return Err(miette::miette!("preparation already has a current hold"));
         }
-        let hold = matches!(disposition, Disposition::NeedsAction { .. }).then(|| {
-            let renewed = matches!(
-                self.retained(root),
-                Ok(Some((
-                    _,
-                    Receipt {
-                        disposition: Disposition::NeedsAction { .. },
+        let prior = self.retained(root)?.map(|(_, receipt)| receipt.disposition);
+        match (&mut disposition, prior) {
+            (
+                Disposition::InvocationFailed { failure, exhausted },
+                Some(Disposition::InvocationFailed {
+                    failure: prior,
+                    exhausted: prior_exhausted,
+                }),
+            ) => {
+                *exhausted =
+                    HostAnswers::load(root)?.settle(failure, Some((&prior, prior_exhausted)));
+            }
+            (Disposition::NeedsAction { judged, .. }, prior) => {
+                *judged = Some(Judged::recorded(match prior {
+                    Some(Disposition::NeedsAction {
+                        judged: prior_judged,
                         ..
-                    }
-                )))
-            );
-            super::rejudgment::HoldRecord::new(self.action_hold(), renewed)
-        });
-        if let Disposition::InvocationFailed {
-            failure, exhausted, ..
-        } = &mut disposition
-            && let Some((
-                _,
-                Receipt {
-                    disposition:
-                        Disposition::InvocationFailed {
-                            failure: prior,
-                            exhausted: prior_exhausted,
-                        },
-                    ..
-                },
-            )) = self.retained(root)?
-        {
-            *exhausted = HostAnswers::load(root)?.settle(failure, Some((&prior, prior_exhausted)));
+                    }) => Some(prior_judged),
+                    _ => None,
+                }));
+            }
+            (Disposition::InvocationFailed { .. }, _) => {}
         }
         let path = self.key.path();
         let before = read(root, &path)?.map(|(raw, _)| raw);
@@ -528,7 +521,7 @@ impl Binding {
         let mut plan = MutationPlan::default();
         plan.publish_expected(root, path, before, raw)
             .into_diagnostic()?;
-        Ok((plan, hold))
+        Ok(plan)
     }
 }
 
@@ -568,36 +561,13 @@ pub(in crate::commands) fn plan_supersede(
     Ok(())
 }
 
-/// A needs-action's hold as the re-judgment ledger names it: the stage's exact input under the
-/// contract it answered.
-fn action_hold(
-    key: &Key,
-    subject: &str,
-    subject_revision: &str,
-    input_revision: &str,
-    contract_revision: &str,
-) -> super::rejudgment::HoldKey {
-    let key = serde_json::to_string(key).expect("preparation key serializes");
-    super::rejudgment::HoldKey::new(
-        "preparation-action",
-        &[
-            &key,
-            subject,
-            subject_revision,
-            input_revision,
-            contract_revision,
-        ],
-    )
-}
-
-/// Plans the removal of the stage's attempt, with the re-judgment timer a needs-action leaves to
-/// forget once the plan publishes.
+/// Plans the removal of the stage's attempt.
 #[cfg(unix)]
 pub(in crate::commands) fn plan_retry(
     root: &Path,
     key: &Key,
     input_revision: &str,
-) -> miette::Result<(MutationPlan, Option<super::rejudgment::HoldKey>)> {
+) -> miette::Result<MutationPlan> {
     let path = key.path();
     let (raw, receipt) =
         read(root, &path)?.ok_or_else(|| miette::miette!("preparation has no retained attempt"))?;
@@ -616,16 +586,7 @@ pub(in crate::commands) fn plan_retry(
     let mut plan = MutationPlan::default();
     plan.require(Path::new(&receipt.subject), bytes, lk_vault::Pin::Editable);
     plan.remove(path, raw);
-    let timer = matches!(receipt.disposition, Disposition::NeedsAction { .. }).then(|| {
-        action_hold(
-            &receipt.key,
-            &receipt.subject,
-            &receipt.subject_revision,
-            &receipt.input_revision,
-            &receipt.contract_revision,
-        )
-    });
-    Ok((plan, timer))
+    Ok(plan)
 }
 
 fn entries(root: &Path, directory: &str) -> miette::Result<Vec<(PathBuf, String, Receipt)>> {
@@ -764,7 +725,7 @@ mod tests {
                     }),
                 });
             session
-                .apply(binding.plan_record(root, failure).unwrap().0)
+                .apply(binding.plan_record(root, failure).unwrap())
                 .unwrap();
             let raw = std::fs::read(root.join(key.path())).unwrap();
             let changed_contract = Binding::build(
@@ -806,8 +767,7 @@ mod tests {
                                 },
                             ),
                         )
-                        .unwrap()
-                        .0,
+                        .unwrap(),
                 )
                 .unwrap();
             assert!(
@@ -818,11 +778,7 @@ mod tests {
                     .contains("again after the host answered")
             );
             let raw = std::fs::read(root.join(key.path())).unwrap();
-            let (preview, timer) = plan_retry(root, &key, &binding.input_revision).unwrap();
-            assert!(
-                timer.is_none(),
-                "a failed invocation leaves no re-judgment timer"
-            );
+            let preview = plan_retry(root, &key, &binding.input_revision).unwrap();
             preview.validate_addresses(root).unwrap();
             assert_eq!(std::fs::read(root.join(key.path())).unwrap(), raw);
             std::fs::write(root.join(subject), "Changed source").unwrap();
@@ -881,13 +837,11 @@ mod tests {
             .unwrap()
         };
         let session = MutationSession::acquire(root).unwrap();
-        let action = || Disposition::NeedsAction {
-            reason: "The subject page could not be read.".into(),
-        };
+        let action = || Disposition::needs_action("The subject page could not be read.".into());
         let record = |contract| {
-            let (plan, hold) = bind(contract).plan_record(root, action()).unwrap();
-            session.apply(plan).unwrap();
-            hold.unwrap().record(root).unwrap();
+            session
+                .apply(bind(contract).plan_record(root, action()).unwrap())
+                .unwrap();
         };
         record("old");
         assert!(bind("old").held(root).unwrap().is_some());
@@ -897,10 +851,11 @@ mod tests {
         assert!(bind("old").held(root).unwrap().is_none());
         assert!(bind("new").plan_record(root, action()).is_err());
         let day = jiff::SignedDuration::from_hours(24);
-        super::super::rejudgment::Rejudgments::age(root, &bind("new").action_hold(), day);
+        let attempt = root.join(bind("new").key.path());
+        super::super::rejudgment::age(&attempt, day);
         assert!(bind("new").held(root).unwrap().is_none());
         record("new");
-        super::super::rejudgment::Rejudgments::age(root, &bind("new").action_hold(), day);
+        super::super::rejudgment::age(&attempt, day);
         assert!(
             bind("new").held(root).unwrap().is_some(),
             "a renewed needs-action stands for two days"
@@ -940,8 +895,7 @@ mod tests {
                             },
                         ),
                     )
-                    .unwrap()
-                    .0,
+                    .unwrap(),
             )
             .unwrap();
         let path = root.join(key.path());

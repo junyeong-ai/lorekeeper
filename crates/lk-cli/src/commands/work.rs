@@ -1799,9 +1799,8 @@ pub(super) fn record_screenings(
                     }
                     ScreeningResponse::Rejected { rejection, .. } => {
                         let reason = rejection.to_string();
-                        let (plan, hold) = selection::plan_rejection(root, &request, rejection)?;
+                        let plan = selection::plan_rejection(root, &request, rejection)?;
                         session.apply(plan).map_err(crate::commands::typed_error)?;
-                        hold.record(root)?;
                         Ok(ScreeningRecordOutcome::Rejected(reason))
                     }
                 }
@@ -2743,7 +2742,7 @@ fn prepare_task_in_session(
                     }
                     state::Blockers::Standing(due) => {
                         return Ok(TaskWork::Admission {
-                            reason: format!("{blocked}; {due}"),
+                            reason: format!("{blocked}; asked again automatically after {due}"),
                         }
                         .into());
                     }
@@ -2893,7 +2892,7 @@ fn prepare_task_in_session(
         state::Blockers::Standing(due) => {
             return Ok(TaskWork::Admission {
                 reason: format!(
-                    "unresolved work concerns in work {} prevent its finalization; {due}",
+                    "unresolved work concerns in work {} prevent its finalization; asked again automatically after {due}",
                     work.plan.id
                 ),
             }
@@ -3871,7 +3870,6 @@ fn record_prepared_inspections(
                         }
                         let contract =
                             super::execution::observation::contract_revision(&reply.request)?;
-                        let recorded = candidate.output.clone();
                         match work.plan_native_observation(
                             root,
                             &prepared.resources,
@@ -3884,20 +3882,17 @@ fn record_prepared_inspections(
                                 session
                                     .apply(mutation)
                                     .map_err(crate::commands::typed_error)?;
-                                work.record_blockers(root, &recorded)?;
                                 Ok(InspectionRecordOutcome::Recorded)
                             }
                             state::ObservationRecordPlan::Rejected {
                                 mut mutation,
                                 violation,
-                                hold,
                             } => {
                                 let reason = format!("{violation}; no observation was recorded");
                                 prepared.guard_pages(&mut mutation);
                                 session
                                     .apply(mutation)
                                     .map_err(crate::commands::typed_error)?;
-                                hold.record(root)?;
                                 Ok(match violation {
                                     state::ObservationViolation::Text(_) => {
                                         InspectionRecordOutcome::InvalidText(reason)
@@ -3912,7 +3907,7 @@ fn record_prepared_inspections(
                     response => {
                         let revision =
                             super::execution::observation::contract_revision(&reply.request)?;
-                        let (mut plan, outcome, hold) = match response {
+                        let (mut plan, outcome) = match response {
                             InspectionResponse::InvocationFailed(failure) => {
                                 let (plan, held) = work.plan_inspection_attempt(
                                     root,
@@ -3922,11 +3917,7 @@ fn record_prepared_inspections(
                                     state::AttemptUpdate::Failed(failure),
                                 )?;
                                 let reason = held.expect("a recorded failure holds its request");
-                                (
-                                    plan,
-                                    InspectionRecordOutcome::InvocationFailed(reason),
-                                    None,
-                                )
+                                (plan, InspectionRecordOutcome::InvocationFailed(reason))
                             }
                             InspectionResponse::SmallerInspection { reason, response } => {
                                 match work.plan_native_refinement(
@@ -3942,7 +3933,6 @@ fn record_prepared_inspections(
                                         InspectionRecordOutcome::Refined {
                                             added_nodes: preview.added_nodes(),
                                         },
-                                        None,
                                     ),
                                     Err(error) => {
                                         let Some(capacity) =
@@ -3950,7 +3940,7 @@ fn record_prepared_inspections(
                                         else {
                                             return Err(error);
                                         };
-                                        let (plan, hold) = work.plan_inspection_refinement_hold(
+                                        let plan = work.plan_inspection_refinement_hold(
                                             root,
                                             &prepared.resources,
                                             &reply.request,
@@ -3961,24 +3951,23 @@ fn record_prepared_inspections(
                                         (
                                             plan,
                                             InspectionRecordOutcome::Rejected(capacity.to_string()),
-                                            Some(hold),
                                         )
                                     }
                                 }
                             }
                             InspectionResponse::NeedsAction(reason) => {
-                                let (plan, hold) = work.plan_inspection_action(
+                                let plan = work.plan_inspection_action(
                                     root,
                                     &prepared.resources,
                                     &reply.request,
                                     &revision,
                                     reason.clone(),
                                 )?;
-                                (plan, InspectionRecordOutcome::Deferred(reason), Some(hold))
+                                (plan, InspectionRecordOutcome::Deferred(reason))
                             }
                             InspectionResponse::Capacity { capacity, draft } => {
                                 let reason = capacity.to_string();
-                                let (plan, hold) = work.plan_inspection_capacity(
+                                let plan = work.plan_inspection_capacity(
                                     root,
                                     &prepared.resources,
                                     &reply.request,
@@ -3986,15 +3975,12 @@ fn record_prepared_inspections(
                                     capacity,
                                     draft.map(|draft| *draft),
                                 )?;
-                                (plan, InspectionRecordOutcome::Rejected(reason), Some(hold))
+                                (plan, InspectionRecordOutcome::Rejected(reason))
                             }
                             InspectionResponse::Complete(_) => unreachable!(),
                         };
                         prepared.guard_pages(&mut plan);
                         session.apply(plan).map_err(crate::commands::typed_error)?;
-                        if let Some(hold) = hold {
-                            hold.record(root)?;
-                        }
                         Ok(outcome)
                     }
                 }
@@ -4964,7 +4950,7 @@ pub(super) fn finish_result(
             let mut plan = lk_vault::MutationPlan::default();
             capture.plan_read_guards(&mut plan);
             prepared.guard_pages(&mut plan);
-            let (reason, hold) = generation::rejection::plan_record(
+            let reason = generation::rejection::plan_record(
                 root,
                 generation::rejection::Binding {
                     task: &task,
@@ -4976,9 +4962,6 @@ pub(super) fn finish_result(
                 &mut plan,
             )?;
             session.apply(plan).map_err(crate::commands::typed_error)?;
-            if let Some(hold) = hold {
-                hold.record(root)?;
-            }
             Ok(ResultFinish::Rejected(reason))
         }
         generation::Outcome::NeedsDiscovery(recovery, reason) => {
@@ -5034,7 +5017,7 @@ pub(super) fn finish_result(
             Ok(ResultFinish::ReviewRecorded(path))
         }
         generation::Outcome::NeedsAction(reason) => {
-            let (mut plan, hold) = work.plan_finalization_action_for(
+            let mut plan = work.plan_finalization_action_for(
                 root,
                 &prepared.resources,
                 &completed,
@@ -5044,7 +5027,6 @@ pub(super) fn finish_result(
             )?;
             prepared.guard_pages(&mut plan);
             session.apply(plan).map_err(crate::commands::typed_error)?;
-            hold.record(root)?;
             Ok(ResultFinish::NeedsAction(reason))
         }
         generation::Outcome::Complete(value) => {
@@ -5086,7 +5068,7 @@ pub(super) fn record_finalization_action(
             state::Standing::Answered => return Ok(SectionFinish::Answered),
             state::Standing::Changed => return Err(section_changed()),
         };
-    let (mut plan, hold) = work.plan_finalization_action_for(
+    let mut plan = work.plan_finalization_action_for(
         root,
         &prepared.resources,
         &section.completed,
@@ -5097,7 +5079,6 @@ pub(super) fn record_finalization_action(
     prepared.guard_pages(&mut plan);
     section.scope.guard_pages(&mut plan);
     session.apply(plan).map_err(crate::commands::typed_error)?;
-    hold.record(root)?;
     Ok(SectionFinish::Recorded)
 }
 
@@ -5226,7 +5207,7 @@ pub(super) fn hold_result(
                 }
                 Err(error) => return Err(error),
             };
-            let (reason, _) = generation::rejection::plan_record(
+            let reason = generation::rejection::plan_record(
                 root,
                 generation::rejection::Binding {
                     task: &task,
@@ -5251,9 +5232,7 @@ pub(super) fn hold_result(
                 &result.request,
             )?;
             plan.extend(
-                binding
-                    .plan_record(root, preparation::Disposition::invocation_failed(failure))?
-                    .0,
+                binding.plan_record(root, preparation::Disposition::invocation_failed(failure))?,
             );
             session.apply(plan).map_err(crate::commands::typed_error)?;
             let reason = binding
@@ -5350,7 +5329,7 @@ fn record_section_hold(
     let mut plan = lk_vault::MutationPlan::default();
     prepared.guard_pages(&mut plan);
     section.scope.guard_pages(&mut plan);
-    let (reason, hold) = generation::rejection::plan_record(
+    let reason = generation::rejection::plan_record(
         root,
         generation::rejection::Binding {
             task: &task,
@@ -5362,9 +5341,6 @@ fn record_section_hold(
         &mut plan,
     )?;
     session.apply(plan).map_err(crate::commands::typed_error)?;
-    if let Some(hold) = hold {
-        hold.record(root)?;
-    }
     Ok(state::RequestHold::Held(format!(
         "{}: {reason}",
         task.task_id
@@ -5783,16 +5759,11 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
             };
             if dry_run {
                 prepare(&root)?
-                    .0
                     .validate_addresses(&root)
                     .into_diagnostic()?;
             } else {
                 let session = super::publication::acquire_mutation_now(&root, &pin)?;
-                let (plan, timer) = prepare(session.root())?;
-                session.apply(plan).into_diagnostic()?;
-                if let Some(timer) = timer {
-                    rejudgment::Rejudgments::forget(session.root(), &timer)?;
-                }
+                session.apply(prepare(session.root())?).into_diagnostic()?;
             }
             json!({"task_id":task_id,"input_revision":input_revision,"dry_run":dry_run})
         }
@@ -5856,16 +5827,11 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
             };
             if dry_run {
                 prepare(&root)?
-                    .0
                     .validate_addresses(&root)
                     .into_diagnostic()?;
             } else {
                 let session = super::publication::acquire_mutation_now(&root, &pin)?;
-                let (plan, timer) = prepare(session.root())?;
-                session.apply(plan).into_diagnostic()?;
-                if let Some(timer) = timer {
-                    rejudgment::Rejudgments::forget(session.root(), &timer)?;
-                }
+                session.apply(prepare(session.root())?).into_diagnostic()?;
             }
             json!({"task_id":task_id,"path":path,"input_revision":input_revision,"dry_run":dry_run})
         }
@@ -6146,8 +6112,7 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
                     .into_diagnostic()?;
             let session = super::publication::acquire_mutation_now(&root, &pin)?;
             let (work, prepared) = load(&root, &config, &config_revision, &output.work_id)?;
-            let mut mutation =
-                work.plan_observation(&session, output.clone(), &prepared.resources)?;
+            let mut mutation = work.plan_observation(&session, output, &prepared.resources)?;
             prepared.guard_pages(&mut mutation);
             // Recording writes no seal or closure receipt, so the closure read before it is the
             // one after it, and a corrupt seal refuses before anything is written.
@@ -6155,7 +6120,6 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
             session
                 .apply(mutation)
                 .map_err(crate::commands::typed_error)?;
-            work.record_blockers(&root, &output)?;
             let status = work.progress(&root, &prepared.resources)?;
             progress_value(&work, &prepared, status, &closure, 20, 0)
         }
@@ -6889,7 +6853,7 @@ mod tests {
             } else {
                 file_revision("older-native-contract")
             };
-            let (mutation, hold) = work
+            let mutation = work
                 .plan_inspection_action(
                     root.path(),
                     &resources,
@@ -6899,7 +6863,6 @@ mod tests {
                 )
                 .unwrap();
             session.apply(mutation).unwrap();
-            hold.record(root.path()).unwrap();
             let action = root
                 .path()
                 .join(".lorekeeper/work")
@@ -7505,7 +7468,7 @@ mod tests {
                 host: None,
             });
         session
-            .apply(held.plan_record(&root, failure).unwrap().0)
+            .apply(held.plan_record(&root, failure).unwrap())
             .unwrap();
         let attempts = root.join(".lorekeeper/audit-preparation-attempts");
         assert_eq!(std::fs::read_dir(&attempts).unwrap().count(), 1);

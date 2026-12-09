@@ -88,15 +88,10 @@ pub(super) fn path(work: &Work) -> miette::Result<PathBuf> {
     work_path(&work.plan.id, "inspection-refinements.json")
 }
 
-/// Whether the action this sidecar retains for a request still holds it by its recorded time;
-/// one whose re-judgment came due was asked again, and its new answer replaces it.
-fn is_standing(work: &Work, root: &Path, request_revision: &str) -> miette::Result<bool> {
-    Ok(crate::commands::work::rejudgment::Rejudgments::load(root)
-        .held_until(&inspection::inspection_hold(
-            &work.plan.id,
-            request_revision,
-        ))
-        .is_some())
+/// Whether the action this sidecar retains still holds its request by its judgment; one whose
+/// re-judgment came due was asked again, and its new answer replaces it.
+fn is_standing(retained: &ActionRecord) -> bool {
+    crate::commands::work::rejudgment::held_until(retained.action.judged).is_some()
 }
 
 fn characters(ranges: &[SemanticRange]) -> miette::Result<usize> {
@@ -354,6 +349,7 @@ impl Refinements {
                 }),
                 capacity:Some(inspection::OutputCapacity { actual_bytes:usize::MAX,
                     max_bytes:work.plan.max_result_bytes }),
+                judged:Some(crate::commands::work::rejudgment::Judged::widest()),
             }
         }}))?
         .len()
@@ -389,7 +385,7 @@ impl Refinements {
         };
         if let Some(prior) = self.actions.get(&record.action.request_revision)
             && prior != &record
-            && is_standing(work, root, &record.action.request_revision)?
+            && is_standing(prior)
         {
             return Err(fail(
                 "refinement action cannot replace a different retained response",
@@ -578,8 +574,7 @@ impl Work {
             if state
                 .actions
                 .get(&action.request_revision)
-                .is_some_and(|prior| prior != &record)
-                && is_standing(self, root, &action.request_revision)?
+                .is_some_and(|prior| prior != &record && is_standing(prior))
             {
                 return Err(fail(
                     "refinement request cannot replace its captured response",
@@ -713,12 +708,10 @@ impl Work {
                     .map(|pinned| pinned.raw.clone())
             })
             .flatten();
-        let reobserved = evaluated.reobservations.contains(node_id).then(|| {
-            (
-                evaluated.reobservations.clone(),
-                evaluated.reobservations_raw.clone(),
-            )
-        });
+        let (reobservations, reobservations_raw) = (
+            evaluated.reobservations.clone(),
+            evaluated.reobservations_raw.clone(),
+        );
         for (dependency, raw) in evaluated.raw {
             if dependency != target && (replaced.is_none() || dependency != parent_output) {
                 mutation.require_pinned(dependency, raw);
@@ -727,8 +720,8 @@ impl Work {
         if let Some(raw) = replaced {
             mutation.remove(parent_output, raw);
         }
-        if let Some((reobservations, Some(raw))) = reobserved {
-            reobservations.plan_settle(self, root, raw, node_id, &mut mutation)?;
+        if !already_refined {
+            reobservations.plan_replaced(self, root, reobservations_raw, node_id, &mut mutation)?;
         }
         match legacy_before {
             Some(raw) => mutation.require(legacy_path, raw, lk_vault::Pin::Retained),
@@ -821,7 +814,7 @@ mod tests {
 
     fn hold(work: &Work, session: &MutationSession, resources: &[SemanticResource], node: &str) {
         let request = work.input(session.root(), node, resources).unwrap();
-        let (mutation, hold) = work
+        let mutation = work
             .plan_inspection_action(
                 session.root(),
                 resources,
@@ -831,7 +824,6 @@ mod tests {
             )
             .unwrap();
         session.apply(mutation).unwrap();
-        hold.record(session.root()).unwrap();
     }
 
     #[test]
@@ -879,14 +871,10 @@ mod tests {
                 work.record(&session, observation, &resources).unwrap();
             }
         }
-        let request = work.input(root.path(), &part.id, &resources).unwrap();
-        crate::commands::work::rejudgment::Rejudgments::age(
-            root.path(),
-            &super::super::reobservation::blocker_hold(
-                &work.plan.id,
-                &part.id,
-                request["input_revision"].as_str().unwrap(),
-            ),
+        crate::commands::work::rejudgment::age(
+            &root
+                .path()
+                .join(super::super::reobservation::path(&work).unwrap()),
             jiff::SignedDuration::from_hours(24),
         );
         let super::super::Blockers::Due(plan) = work
@@ -1620,8 +1608,7 @@ mod tests {
                 "contract",
                 "A fresh exact hold.".into(),
             )
-            .unwrap()
-            .0;
+            .unwrap();
         conflicting.require_absent(path.clone());
         assert!(session.apply(conflicting).is_err());
         assert_eq!(
@@ -1676,7 +1663,7 @@ mod tests {
                     )
                 }
             };
-            let stale = action_plan().unwrap().0;
+            let stale = action_plan().unwrap();
             let (refinement, _) = work
                 .plan_refinement(root.path(), &resources, parent, 1000, |_| {
                     Ok("contract".into())
@@ -1699,7 +1686,7 @@ mod tests {
                     .exists()
             );
             assert!(work.progress(root.path(), &resources).is_ok());
-            session.apply(action_plan().unwrap().0).unwrap();
+            session.apply(action_plan().unwrap()).unwrap();
             assert_eq!(before, std::fs::read(&legacy).unwrap());
             assert!(
                 work.load_inspection_hold(root.path(), &request, "contract")

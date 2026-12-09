@@ -96,15 +96,17 @@ impl Work {
         root: &Path,
         request: &Value,
     ) -> miette::Result<Option<String>> {
-        self.load_finalization_action_for(root, request, &request["work"]["result_revision"])
+        Ok(self
+            .finalization_action_for(root, request, &request["work"]["result_revision"])?
+            .map(|action| action.reason))
     }
 
-    pub fn load_finalization_action_for(
+    fn finalization_action_for(
         &self,
         root: &Path,
         request: &Value,
         completion_revision: &Value,
-    ) -> miette::Result<Option<String>> {
+    ) -> miette::Result<Option<FinalizationAction>> {
         let captured = CapturedActions::load(root, self)?;
         let request_revision =
             lk_core::rss_original::digest(&serde_json::to_vec(request).map_err(fail)?);
@@ -120,7 +122,7 @@ impl Work {
                 "finalization action completion differs from its request",
             ));
         }
-        Ok(Some(action.reason.clone()))
+        Ok(Some(action.clone()))
     }
 
     /// The needs-action holding this finalization request while it stands: `None` once its
@@ -131,14 +133,9 @@ impl Work {
         request: &Value,
         completion_revision: &Value,
     ) -> miette::Result<Option<String>> {
-        let Some(reason) = self.load_finalization_action_for(root, request, completion_revision)?
-        else {
-            return Ok(None);
-        };
-        let request_revision =
-            lk_core::rss_original::digest(&serde_json::to_vec(request).map_err(fail)?);
-        Ok(super::super::rejudgment::Rejudgments::load(root)
-            .standing(&finalization_hold(&self.plan.id, &request_revision), reason))
+        Ok(self
+            .finalization_action_for(root, request, completion_revision)?
+            .and_then(|action| super::super::rejudgment::standing(action.judged, action.reason)))
     }
 
     #[cfg(test)]
@@ -150,15 +147,14 @@ impl Work {
         request: &Value,
         reason: String,
     ) -> miette::Result<MutationPlan> {
-        let (plan, _hold) = self.plan_finalization_action_for(
+        self.plan_finalization_action_for(
             root,
             resources,
             expected,
             request,
             reason,
             CompletionKind::Root,
-        )?;
-        Ok(plan)
+        )
     }
 
     pub(in crate::commands::work) fn plan_finalization_action_for(
@@ -169,14 +165,14 @@ impl Work {
         request: &Value,
         reason: String,
         kind: CompletionKind,
-    ) -> miette::Result<(MutationPlan, super::super::rejudgment::HoldRecord)> {
+    ) -> miette::Result<MutationPlan> {
         let completed = self.capture_native_completion(root, resources, kind)?;
         if completed.result() != expected {
             return Err(fail(
                 "completed observations changed before recording required finalization action",
             ));
         }
-        let action = FinalizationAction {
+        let mut action = FinalizationAction {
             schema: match completed.kind() {
                 CompletionKind::Root => "bounded-finalization-action-v1",
                 CompletionKind::Frontier => "frontier-finalization-action-v1",
@@ -189,27 +185,27 @@ impl Work {
                 &serde_json::to_vec(request).map_err(fail)?,
             ),
             reason,
+            judged: None,
         };
-        let raw = encoded(&action)?;
-        FinalizationAction::decode(&raw, self)?;
         let path = work_path(&self.plan.id, "finalization-action.json")?;
         let captured = CapturedActions::load(root, self)?;
-        let key = finalization_hold(&self.plan.id, &action.request_revision);
         let prior = captured
             .actions
             .iter()
             .find(|prior| prior.request_revision == action.request_revision);
+        action.judged = Some(super::super::rejudgment::Judged::recorded(
+            prior.map(|prior| prior.judged),
+        ));
         // A hold that came due was asked again, and its new answer replaces it.
-        if prior.is_some_and(|prior| prior != &action)
-            && super::super::rejudgment::Rejudgments::load(root)
-                .held_until(&key)
-                .is_some()
-        {
+        if prior.is_some_and(|prior| {
+            prior != &action && super::super::rejudgment::held_until(prior.judged).is_some()
+        }) {
             return Err(fail(
                 "conflicting finalization actions for the same request",
             ));
         }
-        let hold = super::super::rejudgment::HoldRecord::new(key, prior.is_some());
+        let raw = encoded(&action)?;
+        FinalizationAction::decode(&raw, self)?;
         let history_path = work_path(&self.plan.id, "finalization-action-history.json")?;
         let mut plan = MutationPlan::default();
         completed.plan_read_guards(&mut plan);
@@ -262,13 +258,8 @@ impl Work {
             plan.publish_expected(root, path, captured.active, raw)
                 .map_err(fail)?;
         }
-        Ok((plan, hold))
+        Ok(plan)
     }
-}
-
-/// A bounded finalization's needs-action as the re-judgment ledger names it.
-fn finalization_hold(work_id: &str, request_revision: &str) -> super::super::rejudgment::HoldKey {
-    super::super::rejudgment::HoldKey::new("finalization-action", &[work_id, request_revision])
 }
 
 #[cfg(test)]
@@ -287,7 +278,7 @@ mod tests {
         let completed = work.result(root.path(), &source).unwrap();
         let request = json!({"work":completed});
         let record = |reason: &str| {
-            let (plan, hold) = work.plan_finalization_action_for(
+            let plan = work.plan_finalization_action_for(
                 root.path(),
                 &source,
                 &completed,
@@ -296,16 +287,15 @@ mod tests {
                 CompletionKind::Root,
             )?;
             session.apply(plan).unwrap();
-            hold.record(root.path())
+            miette::Result::<()>::Ok(())
         };
         let standing = || {
             work.standing_finalization_action(root.path(), &request, &completed["result_revision"])
                 .unwrap()
         };
-        let key = finalization_hold(
-            &work.plan.id,
-            &lk_core::rss_original::digest(&serde_json::to_vec(&request).unwrap()),
-        );
+        let active = root
+            .path()
+            .join(work_path(&work.plan.id, "finalization-action.json").unwrap());
         let day = jiff::SignedDuration::from_hours(24);
         record("First judgment.").unwrap();
         assert!(
@@ -317,17 +307,17 @@ mod tests {
             record("Another judgment.").is_err(),
             "a standing hold refuses a different answer to its request"
         );
-        super::super::super::rejudgment::Rejudgments::age(root.path(), &key, day);
+        super::super::super::rejudgment::age(&active, day);
         assert_eq!(standing(), None, "a day later its request is asked again");
         record("Second judgment.").unwrap();
         let reason = standing().unwrap();
         assert!(reason.starts_with("Second judgment.;"), "{reason}");
-        super::super::super::rejudgment::Rejudgments::age(root.path(), &key, day);
+        super::super::super::rejudgment::age(&active, day);
         assert!(
             standing().is_some(),
             "a renewed hold stands for two days, not one"
         );
-        super::super::super::rejudgment::Rejudgments::age(root.path(), &key, day);
+        super::super::super::rejudgment::age(&active, day);
         assert_eq!(standing(), None);
     }
 

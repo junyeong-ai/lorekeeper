@@ -698,7 +698,6 @@ impl Runner<'_> {
             let mut actions = lk_vault::MutationPlan::default();
             let mut held = 0;
             let mut action_holds = Vec::new();
-            let mut action_records = Vec::new();
             let mut reply_holds = Vec::new();
             let mut completed = Vec::new();
             // The slots whose judgment answered a subject that a writer assessed, or inputs that
@@ -787,13 +786,12 @@ impl Runner<'_> {
                             self.failure("audit action readiness", error);
                             return;
                         }
-                        match fresh.plan_hold(&self.root, reason.clone(), &mut actions) {
-                            Ok(hold) => action_records.push(hold),
-                            Err(error) => {
-                                self.record_work_step(metrics);
-                                self.failure("whole audit action", error);
-                                return;
-                            }
+                        if let Err(error) =
+                            fresh.plan_hold(&self.root, reason.clone(), &mut actions)
+                        {
+                            self.record_work_step(metrics);
+                            self.failure("whole audit action", error);
+                            return;
                         }
                         held += 1;
                         action_holds.push((candidate.path.clone(), reason));
@@ -803,9 +801,9 @@ impl Runner<'_> {
                     }
                 }
             }
-            // A hold that cannot be timed or read back once its plan published, or whose plan was
-            // refused before writing anything, stops the run only after the batch's assessments,
-            // which hold nothing of it, have recorded.
+            // A hold that cannot be read back once its plan published, or whose plan was refused
+            // before writing anything, stops the run only after the batch's assessments, which
+            // hold nothing of it, have recorded.
             let mut failed = false;
             let rejected = !reply_holds.is_empty();
             match action_readiness
@@ -819,14 +817,6 @@ impl Runner<'_> {
                     for (path, reason) in action_holds {
                         self.deferred("whole audit action", format!("{path}: {reason}"));
                         self.count_audit_deferral(&path, None);
-                    }
-                    if let Err(error) = action_records
-                        .into_iter()
-                        .map(|hold| hold.record(&self.root))
-                        .fold(Ok(()), Result::and)
-                    {
-                        failed = true;
-                        self.failure("whole audit action publication", error);
                     }
                     for (path, binding, detail) in reply_holds {
                         let reason = binding.held(&self.root).and_then(|reason| {

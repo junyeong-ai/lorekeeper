@@ -1,4 +1,5 @@
 use super::*;
+use crate::commands::work::rejudgment::Judged;
 
 pub(crate) struct ObservationCandidate {
     pub output: WorkOutput,
@@ -28,7 +29,6 @@ pub(crate) enum ObservationRecordPlan {
     Rejected {
         mutation: MutationPlan,
         violation: ObservationViolation,
-        hold: HoldRecord,
     },
 }
 
@@ -75,6 +75,8 @@ struct TextRejection {
     response_revision: String,
     response_json_bytes: usize,
     violation: ObservationTextError,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    judged: Option<Judged>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -86,6 +88,8 @@ struct Rejection {
     response_revision: String,
     response_json_bytes: usize,
     violation: ObservationViolation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    judged: Option<Judged>,
 }
 
 impl From<TextRejection> for Rejection {
@@ -97,6 +101,7 @@ impl From<TextRejection> for Rejection {
             response_revision: value.response_revision,
             response_json_bytes: value.response_json_bytes,
             violation: ObservationViolation::Text(value.violation),
+            judged: value.judged,
         }
     }
 }
@@ -128,6 +133,7 @@ impl Serialize for ObservationRejections {
                             response_revision: entry.response_revision.clone(),
                             response_json_bytes: entry.response_json_bytes,
                             violation: violation.clone(),
+                            judged: entry.judged,
                         },
                     ))
                 })
@@ -254,7 +260,7 @@ impl ObservationRejections {
         work: &Work,
         request: &Value,
         contract: &str,
-    ) -> miette::Result<Option<String>> {
+    ) -> miette::Result<Option<(String, Option<Judged>)>> {
         let key = request_revision(request, contract)?;
         let Some(entry) = self.entries.get(&key).or_else(|| self.historical.get(&key)) else {
             return Ok(None);
@@ -266,9 +272,9 @@ impl ObservationRejections {
         {
             return Err(fail("observation rejection differs from its exact request"));
         }
-        Ok(Some(format!(
-            "{}; no observation was recorded",
-            entry.violation
+        Ok(Some((
+            format!("{}; no observation was recorded", entry.violation),
+            entry.judged,
         )))
     }
 }
@@ -338,20 +344,17 @@ impl Work {
             },
         };
         let key = request_revision(request, contract)?;
-        let hold = inspection_hold(&self.plan.id, &key);
-        // A rejection whose re-judgment came due was asked again, and its new answer replaces it.
+        let prior = self.inspection_holds(root, request, contract)?.prior(&key);
+        // A rejection whose request's re-judgment came due was asked again, and its new answer
+        // replaces it.
         if (records.entries.contains_key(&key) || records.historical.contains_key(&key))
-            && Rejudgments::load(root).held_until(&hold).is_some()
+            && crate::commands::work::rejudgment::held_until(prior.flatten()).is_some()
         {
             return Err(fail(
                 "observation rejection already retained for this exact request",
             ));
         }
-        let renewed = self
-            .inspection_holds(root, request, contract)?
-            .judgments
-            .iter()
-            .any(|(held, _)| *held == hold);
+        let judged = Judged::recorded(prior);
         if matches!(violation, ObservationViolation::Evidence(_)) && !records.version_two {
             records.version_two = true;
             if let Some(raw) = &before {
@@ -371,6 +374,7 @@ impl Work {
                 response_revision: candidate.response_revision,
                 response_json_bytes: candidate.response_json_bytes,
                 violation: violation.clone(),
+                judged: Some(judged),
             },
         );
         let after = encoded(&records)?;
@@ -400,7 +404,6 @@ impl Work {
         Ok(ObservationRecordPlan::Rejected {
             mutation,
             violation,
-            hold: HoldRecord::new(hold, renewed),
         })
     }
 }
@@ -427,7 +430,7 @@ mod tests {
             }
         }
 
-        /// Records an authored rejection as a native run does: published, then timed.
+        /// Records an authored rejection as a native run does.
         fn reject(
             &self,
             session: &MutationSession,
@@ -436,14 +439,13 @@ mod tests {
             contract: &str,
             candidate: ObservationCandidate,
         ) {
-            let ObservationRecordPlan::Rejected { mutation, hold, .. } = self
+            let ObservationRecordPlan::Rejected { mutation, .. } = self
                 .plan_native_observation(session.root(), resources, request, contract, candidate)
                 .unwrap()
             else {
                 panic!("test expected an authored rejection");
             };
             session.apply(mutation).unwrap();
-            hold.record(session.root()).unwrap();
         }
     }
 
@@ -499,8 +501,7 @@ mod tests {
                     "legacy-contract",
                     "Explicit old action.".into(),
                 )
-                .unwrap()
-                .0,
+                .unwrap(),
             )
             .unwrap();
         let action = root
@@ -723,10 +724,8 @@ mod tests {
             .1
             .unwrap();
         let contract = "a".repeat(64);
-        let key = inspection_hold(
-            &work.plan.id,
-            &request_revision(&request, &contract).unwrap(),
-        );
+        let rejections = root.path().join(path(&work).unwrap());
+        let day = jiff::SignedDuration::from_hours(24);
         work.reject(&session, &source, &request, &contract, reply(&request));
         assert!(
             work.rejection_plan(
@@ -739,7 +738,7 @@ mod tests {
             .is_err(),
             "a standing rejection refuses another answer to its request"
         );
-        Rejudgments::age(root.path(), &key, jiff::SignedDuration::from_hours(24));
+        crate::commands::work::rejudgment::age(&rejections, day);
         assert_eq!(
             work.standing_inspection_hold(root.path(), &request, &contract)
                 .unwrap(),
@@ -758,7 +757,10 @@ mod tests {
         assert_eq!(
             work.load_inspection_hold(root.path(), &request, &contract)
                 .unwrap(),
-            records.reason(&work, &request, &contract).unwrap(),
+            records
+                .reason(&work, &request, &contract)
+                .unwrap()
+                .map(|(reason, _)| reason),
         );
         assert!(matches!(
             records
@@ -769,15 +771,15 @@ mod tests {
                 ..
             })
         ));
-        Rejudgments::age(root.path(), &key, jiff::SignedDuration::from_hours(24));
+        crate::commands::work::rejudgment::age(&rejections, day);
         assert!(
             work.standing_inspection_hold(root.path(), &request, &contract)
                 .unwrap()
                 .is_some(),
             "a renewed rejection stands for two days"
         );
-        Rejudgments::age(root.path(), &key, jiff::SignedDuration::from_hours(24));
-        let (plan, hold) = work
+        crate::commands::work::rejudgment::age(&rejections, day);
+        let plan = work
             .plan_inspection_action(
                 root.path(),
                 &source,
@@ -787,7 +789,6 @@ mod tests {
             )
             .unwrap();
         session.apply(plan).unwrap();
-        hold.record(root.path()).unwrap();
         let reason = work
             .standing_inspection_hold(root.path(), &request, &contract)
             .unwrap()

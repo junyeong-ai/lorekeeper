@@ -235,11 +235,11 @@ paths:
   question, never as an `unresolved` processing blocker, so bounded Work reaches this
   finalizer and no source observation blocks screening on what no later read can supply.
   An observation that does report blockers of its own (`unresolved` items no child handed
-  it) is one judgment of its node input, timed when it is recorded: once its re-judgment is
-  due, native task preparation asks that node again before screening against or finalizing
-  the completion it holds back (`state::reobservation`). `inspection-reobservations.json`
-  names the observation the new answer replaces, which stays the node's record until that
-  answer settles it.
+  it) is one judgment of its node input, judged in its Work's `inspection-reobservations.json`
+  by the plan that records it: once its re-judgment is due, native task preparation asks that
+  node again before screening against or finalizing the completion it holds back
+  (`state::reobservation`), and the same file names the observation the new answer replaces,
+  which stays the node's record until that answer settles it.
 - Native extraction reuse replies select a task-local `owner_ref` from its complete
   admitted-owner roster, which presents references and paths, never revisions. Rust
   expands it to the unchanged canonical path/file-revision contract with the file revision

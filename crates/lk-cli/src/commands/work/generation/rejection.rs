@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::super::host::{HeldRequest, HoldIdentity, HoldScope, HostAnswers, PendingHold};
-use super::super::rejudgment::{HoldKey, HoldRecord, Rejudgments};
+use super::super::rejudgment::Judged;
 use super::super::state::InvocationFailure;
 use super::super::{Subject, Work};
 
@@ -100,6 +100,8 @@ pub(in crate::commands::work) enum Cause {
         /// The reply itself when it fits `MAX_REPLY_BYTES`, null beyond it: `reply_bytes`
         /// tells which, so a reply that was itself null reads back as that reply.
         reply: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        judged: Option<Judged>,
     },
     Invocation {
         failure: InvocationFailure,
@@ -130,6 +132,7 @@ impl Cause {
             } else {
                 Value::Null
             },
+            judged: None,
         })
     }
 
@@ -140,6 +143,7 @@ impl Cause {
                 reply_revision,
                 reply_bytes,
                 reply,
+                ..
             } => {
                 if !is_revision(reply_revision, 64)
                     || *reply_bytes == 0
@@ -298,8 +302,8 @@ pub(in crate::commands::work) fn held(
         Cause::Invocation { failure, exhausted } => HostAnswers::load(root)?
             .standing(&identity(&receipt), failure, *exhausted)
             .reason(failure, &retry),
-        Cause::Proposal { .. } => Rejudgments::load(root).standing(
-            &proposal_hold(&receipt),
+        Cause::Proposal { judged, .. } => super::super::rejudgment::standing(
+            *judged,
             format!(
                 "{}; retained native generation input {}; use {retry} after diagnosis",
                 receipt.cause, receipt.input_revision
@@ -308,19 +312,25 @@ pub(in crate::commands::work) fn held(
     })
 }
 
-/// A refused proposal's hold as the re-judgment ledger names it: the task and the input it
-/// holds, whichever contract asked it.
-fn proposal_hold(receipt: &Receipt) -> HoldKey {
-    let input = serde_json::to_string(&receipt.input).expect("input serializes");
-    HoldKey::new(
-        "generation-proposal",
-        &[
-            &receipt.task_id,
-            &receipt.cache_hash,
-            &receipt.input_revision,
-            &input,
-        ],
-    )
+/// The judgment a refused proposal of `receipt`'s request records: a renewal of the one
+/// `prior` kept for the same task input, whichever contract asked it, or a first judgment.
+fn proposal_judgment(prior: Option<&Receipt>, receipt: &Receipt) -> Judged {
+    let input =
+        |receipt: &Receipt| serde_json::to_string(&receipt.input).expect("input serializes");
+    match prior {
+        Some(prior)
+            if prior.task_id == receipt.task_id
+                && prior.cache_hash == receipt.cache_hash
+                && prior.input_revision == receipt.input_revision
+                && input(prior) == input(receipt) =>
+        {
+            match &prior.cause {
+                Cause::Proposal { judged, .. } => Judged::renew(*judged),
+                Cause::Invocation { .. } => Judged::first(),
+            }
+        }
+        _ => Judged::first(),
+    }
 }
 
 fn identity(receipt: &Receipt) -> HoldIdentity {
@@ -406,14 +416,14 @@ pub(in crate::commands::work) struct Binding<'a> {
     pub request: &'a Value,
 }
 
-/// Plans the receipt holding the task's input for `cause`, and returns its reason with the
-/// re-judgment a refused proposal records once `plan` publishes.
+/// Plans the receipt holding the task's input for `cause`, a refused proposal judged with it, and
+/// returns its reason.
 pub(in crate::commands::work) fn plan_record(
     root: &Path,
     binding: Binding<'_>,
     cause: Cause,
     plan: &mut lk_vault::MutationPlan,
-) -> miette::Result<(String, Option<HoldRecord>)> {
+) -> miette::Result<String> {
     let Binding {
         task,
         work,
@@ -454,12 +464,7 @@ pub(in crate::commands::work) fn plan_record(
         *exhausted =
             HostAnswers::load(root)?.settle(failure, Some((prior_failure, *prior_exhausted)));
     }
-    let prior_hold = prior
-        .as_ref()
-        .filter(|(_, prior)| matches!(prior.cause, Cause::Proposal { .. }))
-        .map(|(_, prior)| proposal_hold(prior));
-    let before = prior.map(|(raw, _)| raw);
-    let receipt = Receipt {
+    let mut receipt = Receipt {
         schema: Schema::V2,
         task_id: task.task_id.clone(),
         cache_hash: task.cache_hash.clone(),
@@ -468,6 +473,11 @@ pub(in crate::commands::work) fn plan_record(
         request_revision,
         cause,
     };
+    let judgment = proposal_judgment(prior.as_ref().map(|(_, prior)| prior), &receipt);
+    if let Cause::Proposal { judged, .. } = &mut receipt.cause {
+        *judged = Some(judgment);
+    }
+    let before = prior.map(|(raw, _)| raw);
     let raw = serde_json::to_string(&receipt).into_diagnostic()?;
     parse(&raw, &destination)?;
     let reason = format!(
@@ -476,23 +486,17 @@ pub(in crate::commands::work) fn plan_record(
     );
     plan.publish_expected(root, destination, before, raw)
         .into_diagnostic()?;
-    let hold = matches!(receipt.cause, Cause::Proposal { .. }).then(|| {
-        let key = proposal_hold(&receipt);
-        let renewed = prior_hold.as_ref() == Some(&key);
-        HoldRecord::new(key, renewed)
-    });
-    Ok((reason, hold))
+    Ok(reason)
 }
 
-/// Plans the removal of the task's receipt, with the re-judgment timer a refused proposal leaves
-/// to forget once the plan publishes.
+/// Plans the removal of the task's receipt.
 pub(in crate::commands::work) fn plan_retry(
     root: &Path,
     config: &lk_core::config::Config,
     config_revision: &str,
     task_id: &str,
     input_revision: &str,
-) -> miette::Result<(lk_vault::MutationPlan, Option<HoldKey>)> {
+) -> miette::Result<lk_vault::MutationPlan> {
     let task = crate::commands::queue::current_task(root, task_id)?;
     let destination = path(&task);
     let (raw, receipt) = read(root, &destination)?
@@ -517,8 +521,7 @@ pub(in crate::commands::work) fn plan_retry(
     let mut plan = lk_vault::MutationPlan::default();
     prepared.guard_pages(&mut plan);
     plan.remove(destination, raw);
-    let timer = matches!(receipt.cause, Cause::Proposal { .. }).then(|| proposal_hold(&receipt));
-    Ok((plan, timer))
+    Ok(plan)
 }
 
 pub(super) fn plan_prune(
@@ -558,12 +561,11 @@ mod tests {
             "input":{"kind":"selected"}, "input_revision":"b".repeat(64), "request_revision":"c".repeat(64),
             "cause":{"kind":"proposal", "rejection":{"reason":"unknown-owner-reference"},
                 "reply_revision":super::super::digest(&reply).unwrap(),
-                "reply_bytes":serde_json::to_vec(&reply).unwrap().len(), "reply":reply},
+                "reply_bytes":serde_json::to_vec(&reply).unwrap().len(), "reply":reply,
+                "judged":Judged::first()},
         });
         let destination = path(&task);
         std::fs::create_dir_all(directory.path().join(destination.parent().unwrap())).unwrap();
-        let held: Receipt = serde_json::from_value(receipt.clone()).unwrap();
-        Rejudgments::record(directory.path(), &proposal_hold(&held), false).unwrap();
         (directory, task, destination, receipt)
     }
 
@@ -581,10 +583,8 @@ mod tests {
             reason.contains("asked again automatically after"),
             "{reason}"
         );
-        let held_receipt: Receipt = serde_json::from_value(receipt).unwrap();
-        Rejudgments::age(
-            root,
-            &proposal_hold(&held_receipt),
+        super::super::super::rejudgment::age(
+            &root.join(&destination),
             jiff::SignedDuration::from_hours(24),
         );
         assert_eq!(held(root, &task, &"b".repeat(64), None).unwrap(), None);
@@ -676,7 +676,8 @@ mod tests {
         );
         let mut guarded = json!({"kind":"proposal","reply_revision":proposal["cause"]["reply_revision"],
             "reply_bytes":proposal["cause"]["reply_bytes"],"reply":proposal["cause"]["reply"],
-            "rejection":{"reason":"publication-guard","kind":"evidence-scope-changed","detail":"owner left the captured scope"}});
+            "rejection":{"reason":"publication-guard","kind":"evidence-scope-changed","detail":"owner left the captured scope"},
+            "judged":Judged::first()});
         receipt["cause"] = guarded.clone();
         std::fs::write(
             root.join(&destination),
@@ -878,7 +879,7 @@ mod tests {
         let root = directory.path();
         let oversized = Value::String("x".repeat(MAX_REPLY_BYTES));
         for reply in [Value::Null, oversized.clone()] {
-            let receipt = Receipt {
+            let mut receipt = Receipt {
                 schema: Schema::V2,
                 task_id: task.task_id.clone(),
                 cache_hash: task.cache_hash.clone(),
@@ -891,6 +892,9 @@ mod tests {
                 )
                 .unwrap(),
             };
+            if let Cause::Proposal { judged, .. } = &mut receipt.cause {
+                *judged = Some(Judged::first());
+            }
             let raw = serde_json::to_string(&receipt).unwrap();
             parse(&raw, &destination).unwrap();
             std::fs::write(root.join(&destination), &raw).unwrap();
