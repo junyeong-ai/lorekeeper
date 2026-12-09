@@ -213,8 +213,10 @@ if (root/'forbid-prepared-work').exists():
     assert not (root/'vault/.lorekeeper/work').exists(), 'dependent work must not be prepared before source publication'
 work=request['work']
 kind=work['context']['purpose']['task_kind']
+events=None
 if kind=='refine-events':
-    body='\n\n'.join(event['heading']+'\n\nRetained source evidence.\n'+'\n'.join(event['inline_links']) for event in request['events'])
+    body=None
+    events=['Retained source evidence.' for event in request['events']]
 elif kind=='identify-themes':
     body=('### Evidence review\nThe evidence review task was completed.' if (root/'resume-period').exists()
           else '### Evidence review\nCompleted the evidence review task.')
@@ -222,7 +224,7 @@ else:
     body='Completed the evidence review task and checked retained source evidence.'
 with (root/'whole-section-calls.jsonl').open('a') as stream:
     stream.write(json.dumps({'target':work['context']['subject']['target']})+'\n')
-response={'status':'complete','body':body,'reason':None}
+response={'status':'complete','body':body,'reason':None,'events':events}
 if '--output-last-message' in sys.argv:
     Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(response))
 if '--safe-mode' in sys.argv or '--json-schema' in sys.argv:
@@ -2945,8 +2947,8 @@ fn process_campaign_stops_after_progress_on_a_signaled_host_cancellation_or_chan
 
 #[test]
 fn process_campaign_defers_unchanged_actions_without_new_calls_and_refuses_corruption() {
-    let behavior=WHOLE_SECTION.replace("response={'status':'complete','body':body,'reason':None}",
-        "response={'status':'needs-action','body':None,'reason':'An explicit scoped action is required.'}");
+    let behavior=WHOLE_SECTION.replace("response={'status':'complete','body':body,'reason':None,'events':events}",
+        "response={'status':'needs-action','body':None,'reason':'An explicit scoped action is required.','events':None}");
     let fixture = queue_quantum_fixture(&behavior, 1, 1, None, 1, 20);
     let run = || {
         let output = fixture

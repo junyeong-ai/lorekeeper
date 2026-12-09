@@ -200,9 +200,9 @@ fn whole_request(
 }
 
 /// What the complete reply of `result`, a section result with an empty body, may take under
-/// `max_result_bytes`: its `max_response_bytes`, beyond an empty response. A refinement's body
-/// holds every one of its `events`' headings and source link destinations
-/// (`finalization::minimum_body_bytes`), so a result bound below that body and the result's
+/// `max_result_bytes`: its `max_response_bytes`. A refinement's reply returns only the text of
+/// each of its `events`, around which Rust writes their headings and source links
+/// (`finalization::minimum_body_bytes`), so a result bound below those bytes and the result's
 /// identity leaves no reply that completes it: a `ResultCapacity`, refused before any call on
 /// either route.
 pub(super) fn max_response_bytes(
@@ -210,11 +210,10 @@ pub(super) fn max_response_bytes(
     events: Option<&Value>,
     max_result_bytes: usize,
 ) -> miette::Result<usize> {
-    let envelope = serde_json::to_vec(result).into_diagnostic()?.len();
-    let minimum_bytes = envelope
-        + events.and_then(Value::as_array).map_or(0, |events| {
-            crate::commands::execution::finalization::minimum_body_bytes(events)
-        });
+    use crate::commands::execution::finalization;
+    let events = events.and_then(Value::as_array);
+    let minimum_bytes = serde_json::to_vec(result).into_diagnostic()?.len()
+        + events.map_or(0, |events| finalization::minimum_body_bytes(events));
     if minimum_bytes > max_result_bytes {
         return Err(super::generation::ResultCapacity {
             minimum_bytes,
@@ -222,8 +221,7 @@ pub(super) fn max_response_bytes(
         }
         .into());
     }
-    Ok(max_result_bytes - envelope
-        + crate::commands::execution::finalization::empty_response_bytes())
+    Ok(max_result_bytes - minimum_bytes + finalization::empty_response_bytes(events.map(Vec::len)))
 }
 
 /// The bytes of `task`'s complete whole-input request. A section whose request does not fit
@@ -796,7 +794,8 @@ mod tests {
     }
 
     #[test]
-    fn a_refinement_result_holds_its_shortest_complete_body() {
+    fn a_refinement_reply_takes_only_what_its_result_leaves_beyond_the_written_events() {
+        use crate::commands::execution::finalization::{empty_response_bytes, minimum_body_bytes};
         let result = lk_queue::SectionResult {
             task_id: "task".into(),
             cache_hash: "cache".into(),
@@ -805,24 +804,21 @@ mod tests {
             body: String::new(),
         };
         let envelope = serde_json::to_vec(&result).unwrap().len();
-        let empty = crate::commands::execution::finalization::empty_response_bytes();
         assert_eq!(
             max_response_bytes(&result, None, envelope).unwrap(),
-            empty,
+            empty_response_bytes(None),
             "a result without events may complete with an empty body"
         );
         let events = json!([
             {"index":0,"heading":"### Event","inline_links":["[🔗 Source](https://a.invalid)"]},
         ]);
-        let floor = crate::commands::execution::finalization::minimum_body_bytes(
-            events.as_array().unwrap(),
-        );
+        let written = minimum_body_bytes(events.as_array().unwrap());
         assert_eq!(
-            max_response_bytes(&result, Some(&events), envelope + floor).unwrap(),
-            empty + floor,
-            "a bound that holds the shortest complete body admits it"
+            max_response_bytes(&result, Some(&events), envelope + written + 5).unwrap(),
+            empty_response_bytes(Some(1)) + 5,
+            "the reply takes the bytes the written events leave"
         );
-        let error = max_response_bytes(&result, Some(&events), envelope + floor - 1).unwrap_err();
+        let error = max_response_bytes(&result, Some(&events), envelope + written - 1).unwrap_err();
         assert!(
             error
                 .downcast_ref::<super::super::generation::ResultCapacity>()
@@ -870,7 +866,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_refinement_whose_shortest_body_its_result_cannot_hold_is_never_asked() {
+    fn a_refinement_whose_written_events_its_result_cannot_hold_is_never_asked() {
         use super::super::TaskWork;
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();

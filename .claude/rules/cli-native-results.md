@@ -74,20 +74,19 @@ paths:
   content the retained source never held (a feed's truncated excerpt) is a limit the body
   states, not a needs-action: no later run could supply it, so such an action would hold
   the section forever.
-  A native refine-events request gives each event its `index`; the reply returns every
-  event heading in order and lists the events outside the source's focus by that index in
-  `off_focus`, copied rather than counted (`execution/finalization.rs`
-  `refine`): Rust writes each of those from its heading, the locale's off-focus sentence
-  and its `🔗` source links, and every other event must keep its source links' destinations.
-  A broken heading sequence, an invalid index, an off-focus event on a source without a
-  focus or a lost source link is an invalid body, held as a rejected reply; so is any
-  complete section body, refined or not, beyond the body bytes its result allows, since a
-  shorter envelope (`"off_focus":[]`, or none) fits the reply limit with a longer body.
-  Every complete refined body holds each event heading on a line of its own and, under it,
-  a link to each source link destination the heading does not link, so a result bound
-  below a lower bound of such a body (`finalization::minimum_body_bytes`, judged by the same
-  source links and link reading as the reply) and the result's identity admits no reply:
-  both routes refuse it before any call or inspection (`section::max_response_bytes`, a
+  A native refine-events reply returns, in `events`, one entry for each listed event in
+  order: its refined text, or null when it lies outside the source's focus. Rust writes the
+  body around those entries (`execution/finalization.rs` `assemble`): each event's heading,
+  its text or the locale's off-focus sentence, and its `🔗` source links, so the reply
+  carries no heading, link or index to preserve. Another number of entries, a null entry on
+  a source without a focus, or a text that disturbs the headings or source links around it
+  (a heading of its own, an unclosed fence) is an invalid body, held as a rejected reply; so
+  is any complete section body, refined or not, beyond the body bytes its result allows,
+  since a reply omitting a null field, or holding null where Rust writes a sentence, fits
+  the reply limit with a longer body. What Rust writes around empty texts
+  (`finalization::minimum_body_bytes`) and the result's identity take their exact bytes from
+  the result bound, and the reply limit is what remains: a bound below them admits no reply,
+  so both routes refuse it before any call or inspection (`section::max_response_bytes`, a
   typed `ResultCapacity`), until the bound or the events change.
   Synthesis has no such typed disposition: telling unsupported claims, evidence gaps and
   processing blockers apart stays with its instruction.

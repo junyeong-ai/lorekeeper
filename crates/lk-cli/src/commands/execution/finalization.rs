@@ -143,18 +143,20 @@ struct Response {
     status: String,
     body: Option<String>,
     reason: Option<String>,
-    /// The events of a refinement that are outside its source's focus, by index; absent reads
-    /// as none.
+    /// A refinement's events in order: each one's refined text, or null when it lies outside
+    /// its source's focus. A refinement returns these in place of `body`; absent reads as null.
     #[serde(default)]
-    off_focus: Option<Vec<usize>>,
+    events: Option<Vec<Option<String>>>,
 }
 
-pub(in crate::commands) fn empty_response_bytes() -> usize {
+/// The bytes of a complete reply that writes nothing: an empty body or, for a refinement of
+/// `events` events, an empty text for each.
+pub(in crate::commands) fn empty_response_bytes(events: Option<usize>) -> usize {
     serde_json::to_vec(&Response {
         status: "complete".into(),
-        body: Some(String::new()),
+        body: events.is_none().then(String::new),
         reason: None,
-        off_focus: None,
+        events: events.map(|events| vec![Some(String::new()); events]),
     })
     .expect("response serializes")
     .len()
@@ -316,7 +318,7 @@ fn section_request(
     }
     if events.is_some() {
         rules = format!(
-            "{rules}\n\nThis request lists the section's events in `events`, each with its `index`, heading and inline links. Return every event heading, in order, in `body`. List the `index` of each event outside the source's focus in `off_focus` (null when none): Rust writes that event's heading, its 🔗 source link and a one-sentence statement that it is outside the focus in place of whatever `body` holds under it. Every other event keeps its 🔗 source link."
+            "{rules}\n\nThis request lists the section's events in `events`, each with its `index`, heading and inline links. Return `body` null and, in `events`, one entry for each listed event in the same order: the event's refined Markdown text, without its heading or its 🔗 source link, or null when the event lies outside the source's focus. Rust writes each event's heading above its text and its 🔗 source link below it, and for a null entry a one-sentence statement that the event is outside the focus."
         );
     }
     Ok(json!({
@@ -341,8 +343,8 @@ pub(in crate::commands) fn schema() -> Value {
     json!({"type":"object","additionalProperties":false,
             "properties":{"status":{"type":"string","enum":["complete","needs-action"]},
                 "body":{"type":["string","null"]},"reason":{"type":["string","null"]},
-                "off_focus":{"type":["array","null"],"items":{"type":"integer","minimum":0}}},
-            "required":["status","body","reason","off_focus"]})
+                "events":{"type":["array","null"],"items":{"type":["string","null"]}}},
+            "required":["status","body","reason","events"]})
 }
 
 pub(in crate::commands) fn decode(
@@ -355,7 +357,8 @@ pub(in crate::commands) fn decode(
     decode_value(value, request)
 }
 
-/// The response to `request`, a refinement's body completed by Rust (`refine`).
+/// The response to `request`; a refinement's body is written by Rust around the texts its
+/// reply returns (`assemble`).
 pub(in crate::commands) fn decode_value(
     value: Value,
     request: &Value,
@@ -375,15 +378,25 @@ pub(in crate::commands) fn decode_value(
     }
     let response: Response = serde_json::from_value(value)
         .map_err(|_| miette::miette!("invalid section finalizer response"))?;
-    let off_focus = response.off_focus.unwrap_or_default();
-    let output = match (response.status.as_str(), response.body, response.reason) {
-        ("complete", Some(body), None) => match lk_core::markdown::validate_section_body(&body) {
-            Ok(()) => within_allowance(request, refine(request, body, &off_focus)),
-            Err(error) => SectionResponse::InvalidBody(format!("invalid section body: {error}")),
-        },
-        ("needs-action", None, Some(reason))
-            if !reason.trim().is_empty() && off_focus.is_empty() =>
-        {
+    let output = match (
+        response.status.as_str(),
+        response.body,
+        response.events,
+        response.reason,
+        request["events"].as_array(),
+    ) {
+        ("complete", Some(body), None, None, None) => {
+            match lk_core::markdown::validate_section_body(&body) {
+                Ok(()) => within_allowance(request, SectionResponse::Complete(body)),
+                Err(error) => {
+                    SectionResponse::InvalidBody(format!("invalid section body: {error}"))
+                }
+            }
+        }
+        ("complete", None, Some(texts), None, Some(events)) => {
+            within_allowance(request, assemble(request, events, texts))
+        }
+        ("needs-action", None, None, Some(reason), _) if !reason.trim().is_empty() => {
             SectionResponse::NeedsAction(reason)
         }
         _ => {
@@ -395,24 +408,37 @@ pub(in crate::commands) fn decode_value(
     Ok((output, bytes))
 }
 
-/// A refinement's body as Rust completes it. The reply keeps every event's `###` heading in
-/// order. Each event it lists in `off_focus` is written here from its heading, the locale's
-/// off-focus sentence and its 🔗 source links (the template's `🔗 {original_link}` links), in
-/// place of what the reply wrote under it; every other event must keep each of those links'
-/// destinations, as CommonMark reads them. A reply breaking either, or declaring an event
-/// off-focus on a source without a focus, is an invalid body: a target-local hold of that
-/// exact request, never a fatal publication error. A request without events takes its body as
-/// returned and declares no off-focus event.
-fn refine(request: &Value, body: String, off_focus: &[usize]) -> SectionResponse {
-    let Some(events) = request["events"].as_array() else {
-        return if off_focus.is_empty() {
-            SectionResponse::Complete(body)
-        } else {
-            SectionResponse::InvalidBody(
-                "only an event refinement declares off-focus events".into(),
-            )
-        };
-    };
+/// A refinement's body as Rust writes it from `texts`, one entry for each of `events` in order
+/// (`assembled`): a null entry takes the locale's off-focus sentence. A reply with another
+/// number of entries, a null entry on a source without a focus, or a text that disturbs the
+/// heading sequence or a source link around it (a heading of its own, an unclosed fence) is an
+/// invalid body: a target-local hold of that exact request, never a fatal publication error.
+fn assemble(request: &Value, events: &[Value], texts: Vec<Option<String>>) -> SectionResponse {
+    if texts.len() != events.len() {
+        return SectionResponse::InvalidBody(format!(
+            "a refinement returns one entry for each of its {} events, not {}",
+            events.len(),
+            texts.len()
+        ));
+    }
+    let parameters = &request["work"]["context"]["purpose"]["parameters"];
+    let focused = parameters["focus"]
+        .as_str()
+        .is_some_and(|focus| !focus.trim().is_empty());
+    if !focused && texts.iter().any(Option::is_none) {
+        return SectionResponse::InvalidBody(
+            "only a source with a focus has events outside it; every event is refined".into(),
+        );
+    }
+    let off_focus = lk_core::i18n::Locale::from_tag(parameters["locale"].as_str())
+        .strings()
+        .off_focus_event;
+    let body = assembled(
+        events,
+        texts
+            .iter()
+            .map(|text| text.as_deref().map_or(off_focus, trimmed)),
+    );
     let headings = lk_core::markdown::root_headings(&body)
         .into_iter()
         .filter(|heading| heading.level as usize == 3)
@@ -423,110 +449,77 @@ fn refine(request: &Value, body: String, off_focus: &[usize]) -> SectionResponse
         })
     {
         return SectionResponse::InvalidBody(
-            "refinement must preserve the event heading sequence".into(),
+            "a refined text must leave the event heading sequence as Rust writes it".into(),
         );
     }
-    let declared = off_focus
-        .iter()
-        .copied()
-        .collect::<std::collections::BTreeSet<_>>();
-    let focused = request["work"]["context"]["purpose"]["parameters"]["focus"]
-        .as_str()
-        .is_some_and(|focus| !focus.trim().is_empty());
-    if !declared.is_empty() && !focused {
-        return SectionResponse::InvalidBody(
-            "off_focus requires the source's focus; without one every event is refined".into(),
-        );
-    }
-    if declared.len() != off_focus.len() || declared.iter().any(|index| *index >= events.len()) {
-        return SectionResponse::InvalidBody(
-            "off_focus must name distinct events by their index".into(),
-        );
-    }
-    let locale = lk_core::i18n::Locale::from_tag(
-        request["work"]["context"]["purpose"]["parameters"]["locale"].as_str(),
-    );
-    let mut refined = body[..headings
-        .first()
-        .map_or(body.len(), |first| first.range.start)]
-        .to_owned();
     for (index, (heading, event)) in headings.iter().zip(events).enumerate() {
         let end = headings
             .get(index + 1)
             .map_or(body.len(), |next| next.range.start);
-        let sources = source_links(event);
-        if declared.contains(&index) {
-            refined.push_str(body[heading.range.clone()].trim_end());
-            refined.push_str("\n\n");
-            refined.push_str(locale.strings().off_focus_event);
-            if !sources.is_empty() {
-                refined.push_str("\n\n");
-                refined.push_str(&sources.join(" "));
-            }
-            refined.push('\n');
-            if index + 1 < events.len() {
-                refined.push('\n');
-            }
-            continue;
-        }
-        let block = &body[heading.range.start..end];
-        let kept = link_destinations(block);
-        if let Some(lost) = sources.iter().find(|link| {
-            inline_links(link)
-                .iter()
-                .any(|(_, destination)| !kept.contains(destination))
-        }) {
+        let kept = link_destinations(&body[heading.range.start..end]);
+        if source_links(event)
+            .into_iter()
+            .flat_map(link_destinations)
+            .any(|destination| !kept.contains(&destination))
+        {
             return SectionResponse::InvalidBody(format!(
-                "refined event {index} must keep its source link {lost}"
+                "refined event {index} must leave its source link intact"
             ));
         }
-        refined.push_str(block);
     }
-    match lk_core::markdown::validate_section_body(&refined) {
-        Ok(()) => SectionResponse::Complete(refined),
+    match lk_core::markdown::validate_section_body(&body) {
+        Ok(()) => SectionResponse::Complete(body),
         Err(error) => SectionResponse::InvalidBody(format!("invalid section body: {error}")),
     }
 }
 
-/// A lower bound of the compact JSON string bytes of every body `refine` accepts for `events`:
-/// each heading, exactly as given, on a line of its own and, on the line after it, an
-/// empty-text inline link, `[](…)`, to each distinct destination of its source links that the
-/// heading does not hold already, counted at one byte per destination character, the least
-/// any spelling of a character takes. A heading holds a destination it links or whose
-/// characters it contains, since a link reference definition beneath it can turn bracketed
-/// text in it into a link; only a heading spelling the destination otherwise inside such
-/// text, which Lore's escaped headings never hold, could link one unseen. The bound is exact
-/// for destinations a body can write as their own characters, as it can a URL without spaces
-/// or unbalanced parentheses; an off-focus event is written with its whole source links and
-/// a sentence.
-pub(in crate::commands) fn minimum_body_bytes(events: &[Value]) -> usize {
-    let text = |text: &str| serde_json::to_string(text).expect("text serializes").len() - 2;
-    let line_break = text("\n");
-    let events_bytes = events
+/// The body Rust writes for `events` around `texts`, one for each event in order: its heading,
+/// its text and its 🔗 source links (the template's `🔗 {original_link}` links), each a
+/// paragraph of its own.
+/// An event's refined text as the body holds it. Trailing whitespace and leading blank lines
+/// carry nothing, nor does the first line's indentation short of the four columns that open an
+/// indented code block.
+fn trimmed(text: &str) -> &str {
+    let text = text.trim_end();
+    let content = text.len() - text.trim_start().len();
+    let line = &text[text[..content].rfind(['\r', '\n']).map_or(0, |end| end + 1)..];
+    let spaces = line.len() - line.trim_start_matches(' ').len();
+    if spaces < 4 && !line[spaces..].starts_with('\t') {
+        &line[spaces..]
+    } else {
+        line
+    }
+}
+
+fn assembled<'a>(events: &[Value], texts: impl Iterator<Item = &'a str>) -> String {
+    let mut body = events
         .iter()
-        .map(|event| {
+        .zip(texts)
+        .map(|(event, text)| {
             let heading = event["heading"].as_str().expect("native event heading");
-            let linked = link_destinations(heading);
-            let links = source_links(event)
-                .into_iter()
-                .flat_map(link_destinations)
-                .filter(|destination| {
-                    !linked.contains(destination) && !heading.contains(destination.as_str())
-                })
-                .collect::<std::collections::BTreeSet<_>>();
-            text(heading)
-                + if links.is_empty() {
-                    0
-                } else {
-                    line_break
-                        + links
-                            .iter()
-                            .map(|destination| "[]()".len() + destination.chars().count())
-                            .sum::<usize>()
-                }
+            let mut block = format!("{heading}\n\n{text}");
+            let sources = source_links(event);
+            if !sources.is_empty() {
+                block.push_str("\n\n");
+                block.push_str(&sources.join(" "));
+            }
+            block
         })
-        .sum::<usize>();
-    events_bytes + line_break * events.len().saturating_sub(1)
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    if !body.is_empty() {
+        body.push('\n');
+    }
+    body
+}
+
+/// The compact JSON string bytes of the body Rust writes for `events` around empty texts, which
+/// every refined body holds: each text adds its own bytes to it.
+pub(in crate::commands) fn minimum_body_bytes(events: &[Value]) -> usize {
+    serde_json::to_string(&assembled(events, std::iter::repeat("")))
+        .expect("a body serializes")
+        .len()
+        - 2
 }
 
 /// `event`'s 🔗 source links: the inline links its template writes as `🔗 {original_link}`, in
@@ -547,8 +540,7 @@ fn source_links(event: &Value) -> Vec<&str> {
         .collect()
 }
 
-/// The inline links of `markdown` as a refinement is judged by them: text and destination, as
-/// CommonMark reads them.
+/// The inline links of `markdown`: text and destination, as CommonMark reads them.
 fn inline_links(markdown: &str) -> Vec<(String, String)> {
     let mut links = Vec::new();
     lk_core::link::rewrite_links_outside_code(markdown, |link| {
@@ -566,18 +558,20 @@ fn link_destinations(markdown: &str) -> std::collections::BTreeSet<String> {
 }
 
 /// `response`, held as an invalid body when its complete body exceeds the bytes its section
-/// result allows (`max_response_bytes` beyond an empty response, as compact JSON string
-/// bytes). The reply's own limit does not bound the body: `"off_focus":[]` or an absent
-/// `off_focus` is shorter than the `null` the allowance reserves, and Rust writes off-focus
-/// events itself.
+/// result allows: the reply limit beyond an empty reply (`empty_response_bytes`), plus for a
+/// refinement the bytes Rust writes around its texts, as compact JSON string bytes. A reply
+/// within its own limit can still exceed it: one that omits a null field is shorter than the
+/// empty reply, and Rust writes an off-focus sentence where a refinement's reply holds null.
 fn within_allowance(request: &Value, response: SectionResponse) -> SectionResponse {
     let SectionResponse::Complete(body) = response else {
         return response;
     };
+    let events = request["events"].as_array();
     let allowance = request["max_response_bytes"]
         .as_u64()
         .and_then(|limit| usize::try_from(limit).ok())
-        .and_then(|limit| limit.checked_sub(empty_response_bytes()));
+        .and_then(|limit| limit.checked_sub(empty_response_bytes(events.map(Vec::len))))
+        .map(|allowance| allowance + events.map_or(0, |events| minimum_body_bytes(events)));
     let body_bytes = serde_json::to_string(&body)
         .expect("a body serializes")
         .len()
@@ -596,41 +590,28 @@ mod tests {
 
     #[test]
     fn a_complete_body_is_bounded_by_its_result_allowance_whatever_its_envelope() {
-        // The allowance reserves `"off_focus":null`; `[]` or an absent field is shorter, so a
-        // reply can fit its own limit with a body its section result cannot hold.
+        // The allowance reserves `"events":null`; a reply without the field is shorter, so it
+        // can fit its own limit with a body its section result cannot hold.
         let allowance = 40;
-        let request = json!({"max_response_bytes": empty_response_bytes() + allowance});
-        let decode = |body: &str, envelope: Value| {
+        let request = json!({"max_response_bytes": empty_response_bytes(None) + allowance});
+        let decode = |body: &str, events: bool| {
             let mut value = json!({"status":"complete","body":body,"reason":null});
-            if let Some(off_focus) = envelope.get("off_focus") {
-                value["off_focus"] = off_focus.clone();
+            if events {
+                value["events"] = Value::Null;
             }
             decode_value(value, &request).unwrap().0
         };
         let fits = "a".repeat(allowance);
-        for envelope in [
-            json!({"off_focus": null}),
-            json!({"off_focus": []}),
-            json!({}),
-        ] {
+        for events in [true, false] {
             assert_eq!(
-                decode(&fits, envelope.clone()),
-                SectionResponse::Complete(fits.clone()),
-                "{envelope}"
+                decode(&fits, events),
+                SectionResponse::Complete(fits.clone())
             );
         }
-        for (body, envelope) in [
-            ("a".repeat(allowance + 2), json!({"off_focus": []})),
-            ("a".repeat(allowance + 1), json!({})),
-        ] {
-            assert!(
-                matches!(
-                    decode(&body, envelope.clone()),
-                    SectionResponse::InvalidBody(reason) if reason.contains("allows")
-                ),
-                "{envelope}"
-            );
-        }
+        assert!(matches!(
+            decode(&"a".repeat(allowance + 1), false),
+            SectionResponse::InvalidBody(reason) if reason.contains("allows")
+        ));
     }
 
     #[test]
@@ -788,7 +769,7 @@ mod tests {
     }
 
     #[test]
-    fn rust_writes_off_focus_events_and_a_refinement_keeps_every_source_link() {
+    fn rust_writes_each_event_heading_and_source_link_around_its_refined_text() {
         let request = json!({
             "work":{"context":{"purpose":{"parameters":{"locale":"en", "focus":"Infrastructure"}}}},
             "events":[
@@ -796,76 +777,41 @@ mod tests {
                 {"index":1,"heading":"### Elsewhere","inline_links":["[🔗 Source](https://b.invalid)"]},
             ],
         });
-        let reply = |body: &str, off_focus: Value| {
+        let reply = |request: &Value, events: Value| {
             decode_value(
-                json!({"status":"complete","body":body,"reason":null,"off_focus":off_focus}),
-                &request,
+                json!({"status":"complete","body":null,"reason":null,"events":events}),
+                request,
             )
             .unwrap()
             .0
         };
-        let refined = "### Kept\nA refined finding.\n\n[🔗 Source](https://a.invalid)\n\n### Elsewhere\nAnything.\n";
         assert_eq!(
-            reply(refined, json!([1])),
+            reply(&request, json!([" A refined finding.\n", null])),
             SectionResponse::Complete(
-                "### Kept\nA refined finding.\n\n[🔗 Source](https://a.invalid)\n\n### Elsewhere\n\nThis item is outside the source's focus.\n\n[🔗 Source](https://b.invalid)\n".into()
+                "### Kept\n\nA refined finding.\n\n[🔗 Source](https://a.invalid)\n\n### Elsewhere\n\nThis item is outside the source's focus.\n\n[🔗 Source](https://b.invalid)\n".into()
             ),
-            "the off-focus event keeps its heading and source link, noise links may go"
+            "noise links may go, and an event outside the focus takes the locale's sentence"
         );
-        assert!(
-            matches!(reply(refined, Value::Null), SectionResponse::InvalidBody(_)),
-            "an event not declared off-focus keeps its source link"
-        );
-        let both = format!("{refined}\n[🔗 Source](https://b.invalid)\n");
         assert_eq!(
-            reply(&both, Value::Null),
-            SectionResponse::Complete(both.clone())
-        );
-        let respelled = refined.replace("(https://a.invalid)", "(<https://a.invalid>)");
-        assert_eq!(
-            reply(&respelled, json!([1])),
+            reply(&request, json!(["\n    ### literal command", null])),
             SectionResponse::Complete(
-                "### Kept\nA refined finding.\n\n[🔗 Source](<https://a.invalid>)\n\n### Elsewhere\n\nThis item is outside the source's focus.\n\n[🔗 Source](https://b.invalid)\n".into()
+                "### Kept\n\n    ### literal command\n\n[🔗 Source](https://a.invalid)\n\n### Elsewhere\n\nThis item is outside the source's focus.\n\n[🔗 Source](https://b.invalid)\n".into()
             ),
-            "a destination is compared as CommonMark reads it, not by its spelling"
+            "an indented code block keeps the indentation that makes it code"
         );
-        let lost = "### Kept\nA refined finding.\n\n### Elsewhere\nAnything.\n";
-        assert!(
-            matches!(reply(lost, json!([1])), SectionResponse::InvalidBody(reason) if reason.contains("source link")),
-            "a refined event that drops its source link is rejected"
-        );
-        for (body, off_focus) in [
-            ("### Elsewhere\nX.\n\n### Kept\nY.\n", json!([0])),
-            ("### Kept\nY. [🔗 Source](https://a.invalid)\n", json!([])),
-            (refined, json!([1, 1])),
-            (refined, json!([2])),
+        for (events, refusal) in [
+            (json!(["Only one."]), "one entry for each"),
+            (json!(["A.\n\n### Injected", "B."]), "heading sequence"),
+            (json!(["A.\n\n```", "B."]), "heading sequence"),
         ] {
             assert!(
                 matches!(
-                    reply(body, off_focus.clone()),
-                    SectionResponse::InvalidBody(_)
+                    reply(&request, events.clone()),
+                    SectionResponse::InvalidBody(reason) if reason.contains(refusal)
                 ),
-                "{body:?} {off_focus}"
+                "{events}"
             );
         }
-        // A reply that fits its allowance, but not once Rust writes its off-focus events.
-        let short =
-            "### Kept\nA refined finding.\n\n[🔗 Source](https://a.invalid)\n\n### Elsewhere\n";
-        let mut tight = request.clone();
-        tight["max_response_bytes"] =
-            json!(empty_response_bytes() + serde_json::to_string(short).unwrap().len() - 2 + 8);
-        assert!(
-            matches!(
-                decode_value(
-                    json!({"status":"complete","body":short,"reason":null,"off_focus":[1]}),
-                    &tight,
-                )
-                .unwrap()
-                .0,
-                SectionResponse::InvalidBody(reason) if reason.contains("allows")
-            ),
-            "an expansion beyond the result allowance is held, not published or fatal"
-        );
         let mut unfocused = request.clone();
         unfocused["work"]["context"]["purpose"]["parameters"]
             .as_object_mut()
@@ -873,71 +819,51 @@ mod tests {
             .remove("focus");
         assert!(
             matches!(
-                decode_value(
-                    json!({"status":"complete","body":refined,"reason":null,"off_focus":[1]}),
-                    &unfocused,
-                )
-                .unwrap()
-                .0,
+                reply(&unfocused, json!(["A.", null])),
                 SectionResponse::InvalidBody(_)
             ),
-            "a source without a focus has no off-focus event"
+            "a source without a focus has no event outside it"
         );
-        assert!(matches!(
-            decode_value(
-                json!({"status":"complete","body":"Body.","reason":null,"off_focus":[0]}),
+        for (value, request) in [
+            (
+                json!({"status":"complete","body":"### Kept\n\nA.","reason":null,"events":null}),
+                &request,
+            ),
+            (
+                json!({"status":"complete","body":null,"reason":null,"events":["A."]}),
                 &json!({}),
-            )
-            .unwrap()
-            .0,
-            SectionResponse::InvalidBody(_)
-        ));
+            ),
+        ] {
+            assert!(decode_value(value, request).is_err());
+        }
     }
 
     #[test]
-    fn the_shortest_refinement_links_each_source_destination_its_heading_does_not() {
+    fn a_refinement_reply_fills_exactly_the_bytes_its_written_events_leave() {
         let events = json!([
-            {"index":0,"heading":"### \"Quoted\" event","inline_links":[
-                "[🔗 Source](https://a.invalid/x)","[🔗 Source](<https://a.invalid/x>)","[Comments](https://c.invalid)"]},
-            {"index":1,"heading":"### [Linked](https://b.invalid)","inline_links":["[🔗 Source](https://b.invalid)"]},
+            {"index":0,"heading":"### \"Quoted\"","inline_links":["[🔗 Source](https://a.invalid/&nGt;)"]},
         ]);
-        let shortest =
-            "### \"Quoted\" event\n[](https://a.invalid/x)\n### [Linked](https://b.invalid)";
+        let request =
+            json!({"events":events,"max_response_bytes":empty_response_bytes(Some(1)) + 3});
+        let reply = |text: &str| {
+            decode_value(
+                json!({"status":"complete","body":null,"reason":null,"events":[text]}),
+                &request,
+            )
+            .unwrap()
+            .0
+        };
+        let SectionResponse::Complete(body) = reply("abc") else {
+            panic!("a reply within its limit completes");
+        };
         assert_eq!(
-            refine(&json!({"events": events}), shortest.into(), &[]),
-            SectionResponse::Complete(shortest.into())
+            serde_json::to_string(&body).unwrap().len() - 2,
+            minimum_body_bytes(events.as_array().unwrap()) + 3
         );
-        assert_eq!(
-            minimum_body_bytes(events.as_array().unwrap()),
-            serde_json::to_string(shortest).unwrap().len() - 2
-        );
-        let events = json!([
-            {"index":0,"heading":"### Event","inline_links":["[🔗 Source](https://a.invalid/&nGt;)"]},
-        ]);
-        let spelled = "### Event\n[](https://a.invalid/&nGt;)";
-        assert_eq!(
-            refine(&json!({"events": events}), spelled.into(), &[]),
-            SectionResponse::Complete(spelled.into())
-        );
-        assert!(
-            minimum_body_bytes(events.as_array().unwrap())
-                <= serde_json::to_string(spelled).unwrap().len() - 2,
-            "an entity shorter than the characters it names stays above the bound"
-        );
-        let heading = "### [a][x](u \"[b](https://a.invalid)\")";
-        let events = json!([
-            {"index":0,"heading":heading,"inline_links":["[🔗 Source](https://a.invalid)"]},
-        ]);
-        let defined = format!("{heading}\n[x]: u");
-        assert_eq!(
-            refine(&json!({"events": events}), defined.clone(), &[]),
-            SectionResponse::Complete(defined.clone())
-        );
-        assert!(
-            minimum_body_bytes(events.as_array().unwrap())
-                <= serde_json::to_string(&defined).unwrap().len() - 2,
-            "a definition can make heading text the link it keeps"
-        );
+        assert!(matches!(
+            reply("abcd"),
+            SectionResponse::InvalidBody(reason) if reason.contains("allows")
+        ));
     }
 
     #[test]

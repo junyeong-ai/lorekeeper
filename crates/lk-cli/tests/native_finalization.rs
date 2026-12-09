@@ -74,10 +74,11 @@ if kind in ['finalize-section','whole-section']:
     else:
         events=request['events']
         body='원문이 설명한 결정이며 실제 배포는 확인되지 않았다.'
+        texts=None
         if events is not None:
             assert [e['index'] for e in events]==list(range(len(events)))
-            if mode=='reversed-events': events=list(reversed(events))
-            body='\n\n'.join(e['heading']+'\n\n'+body+'\n'+'\n'.join(e['inline_links']) for e in events)
+            texts=[body for e in events]
+            if mode=='missing-event': texts=texts[:-1]
         if mode=='targeted-source':
             assert kind=='finalize-section' and request['source_read']['work_id']==work_id
             assert not work['output']['findings']
@@ -86,11 +87,11 @@ if kind in ['finalize-section','whole-section']:
             assert source['status']=='page' and source['guard']['authority']=='retained-input'
             assert 'Another observation.' in source['text']
             (root/'targeted-source.json').write_text(json.dumps(source))
-            body='\n\n'.join(e['heading']+'\n\n'+('두 번째 이벤트에는 별도의 관찰이 기록되어 있다.' if i==1 else '원문은 제안을 설명하며 배포 여부는 확인되지 않았다.')+'\n'+'\n'.join(e['inline_links']) for i,e in enumerate(events))
+            texts=['두 번째 이벤트에는 별도의 관찰이 기록되어 있다.' if i==1 else '원문은 제안을 설명하며 배포 여부는 확인되지 않았다.' for i,e in enumerate(events)]
         if mode=='oversized': body='x'*request['max_response_bytes']
         if mode=='empty': body=''
         if mode=='section-boundary': body='## Unexpected section\nEscaped body.'
-        output={'status':'complete','body':body,'reason':None}
+        output={'status':'complete','body':body,'reason':None} if texts is None else {'status':'complete','body':None,'reason':None,'events':texts}
         if mode=='forged-guards': output['task_id']='forged'
 else:
     questions=[]
@@ -1387,10 +1388,10 @@ fn known_processing_blockers_remain_incomplete_without_a_finalizer_call() {
 }
 
 #[test]
-fn changed_event_order_is_rejected_before_sealing() {
+fn a_refinement_reply_without_an_entry_for_each_event_is_rejected_before_sealing() {
     let fixture = Fixture::new("codex", 32768);
     let (_, plan) = fixture.add("events", TaskKind::RefineEvents);
-    fixture.mode("reversed-events");
+    fixture.mode("missing-event");
     let (output, report) = fixture.run();
     assert!(!output.status.success(), "{report}");
     assert!(!fixture.work_path(&plan, "seal.json").exists());
