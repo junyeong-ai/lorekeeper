@@ -123,6 +123,19 @@ fn is_revision(value: &str) -> bool {
 }
 
 fn read_optional(root: &Path, path: &Path) -> miette::Result<Option<String>> {
+    read_bytes(root, path)?
+        .map(|bytes| String::from_utf8(bytes).into_diagnostic())
+        .transpose()
+}
+
+/// A screening hold record, whose bytes that are not UTF-8 hold its task (`DamagedHold`).
+fn read_hold(root: &Path, path: &Path) -> miette::Result<Option<String>> {
+    read_bytes(root, path)?
+        .map(|bytes| crate::commands::work::host::DamagedHold::text(path, bytes, None))
+        .transpose()
+}
+
+fn read_bytes(root: &Path, path: &Path) -> miette::Result<Option<Vec<u8>>> {
     let full = lk_vault::page_path(root, path).into_diagnostic()?;
     match std::fs::symlink_metadata(&full) {
         Ok(metadata) if !metadata.is_file() || metadata.file_type().is_symlink() => {
@@ -132,8 +145,8 @@ fn read_optional(root: &Path, path: &Path) -> miette::Result<Option<String>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).into_diagnostic(),
     }
-    match std::fs::read_to_string(full) {
-        Ok(raw) => Ok(Some(raw)),
+    match std::fs::read(full) {
+        Ok(bytes) => Ok(Some(bytes)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).into_diagnostic(),
     }
@@ -706,6 +719,8 @@ pub(super) struct Selection {
     max_reason_json_bytes: usize,
     ledger: CapturedLedger,
     rejections: Option<rejection::Rejections>,
+    /// Why the task's holds cannot be read, which holds its every request.
+    damaged_holds: Option<String>,
     answers: crate::commands::work::host::HostAnswers,
 }
 
@@ -1072,16 +1087,23 @@ impl Selection {
                 decision,
             });
         }
+        let (rejections, damaged_holds) = match rejection::Rejections::load(
+            root,
+            &directory,
+            identity.task_id,
+            identity.cache_hash,
+        ) {
+            Ok(retained) => (retained.map(|(_, _, rejections)| rejections), None),
+            Err(error) => (
+                None,
+                Some(crate::commands::work::host::DamagedHold::reason(&error).ok_or(error)?),
+            ),
+        };
         let selection = Self {
             task_id: identity.task_id.into(),
             cache_hash: identity.cache_hash.into(),
-            rejections: rejection::Rejections::load(
-                root,
-                &directory,
-                identity.task_id,
-                identity.cache_hash,
-            )?
-            .map(|(_, _, rejections)| rejections),
+            rejections,
+            damaged_holds,
             answers: crate::commands::work::host::HostAnswers::load(root)?,
             directory,
             contract_revision: identity.contract_revision.into(),

@@ -82,6 +82,60 @@ fn whole_actions_preserve_independent_progress_and_ignore_batch_peers_on_both_ho
 }
 
 #[test]
+fn a_damaged_hold_record_holds_only_its_subject_without_pausing_scheduled_audits() {
+    let fixture = fixture("codex");
+    let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
+        "execution:\n",
+        "execution:\n  automation: {process_schedule: '0,15,30,45 * * * *', max_calls_per_day: null, max_run_seconds: 60}\n",
+    );
+    std::fs::write(&fixture.config, config).unwrap();
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["semantic_calls"], 1, "{report}");
+    let mut record: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(action(&fixture)).unwrap()).unwrap();
+    record["judged"]["at"] = "not a time".into();
+    let damaged = serde_json::to_vec(&record).unwrap();
+    std::fs::write(action(&fixture), &damaged).unwrap();
+    write_audit_concept(&fixture, "c-later");
+    let scheduled = || {
+        let output = fixture
+            .command()
+            .args(["run", "knowledge", "--scheduled", "--json"])
+            .output()
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let report = scheduled();
+    let runs = report["runs"].as_array().unwrap();
+    assert!(runs.iter().all(|run| run["halted"] == false), "{report}");
+    assert_eq!(
+        runs[0]["audit"][0]["assessed_path"], "wiki/concepts/c-later.md",
+        "{report}"
+    );
+    assert!(
+        runs.iter()
+            .flat_map(|run| run["audit_deferred"].as_array().unwrap())
+            .any(|deferred| deferred["path"] == "wiki/concepts/a-held.md"
+                && deferred["reasons"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("hold record .lorekeeper/audit-actions/")),
+        "the damaged record holds its subject and is named: {report}"
+    );
+    assert_eq!(std::fs::read(action(&fixture)).unwrap(), damaged);
+    let usage: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            fixture
+                .root()
+                .join("vault/.lorekeeper/automation-usage.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(usage["paused"].as_object().unwrap().is_empty(), "{usage}");
+}
+
+#[test]
 fn a_reply_breaking_its_contract_holds_only_its_subject_until_an_explicit_retry() {
     let behavior = RECORD_AUDIT.replace(
             "if '--output-last-message' in sys.argv:",
@@ -395,7 +449,7 @@ exit 1
 }
 
 #[test]
-fn explicit_unfinished_plans_never_bypass_whole_holds_and_corrupt_holds_refuse() {
+fn explicit_unfinished_plans_never_bypass_whole_holds_and_damaged_holds_hold_their_subject() {
     let fixture = fixture("codex");
     let (_, report) = fixture.run("knowledge");
     assert_eq!(report["semantic_calls"], 1, "{report}");
@@ -416,7 +470,8 @@ fn explicit_unfinished_plans_never_bypass_whole_holds_and_corrupt_holds_refuse()
     std::fs::write(action(&fixture), b"{}").unwrap();
     let (_, report) = fixture.run("knowledge");
     assert_eq!(report["semantic_calls"], 0, "{report}");
-    assert_eq!(report["halted"], true, "{report}");
+    assert_eq!(report["halted"], false, "{report}");
+    assert!(report.to_string().contains("hold record"), "{report}");
     assert_eq!(std::fs::read(action(&fixture)).unwrap(), b"{}");
 }
 

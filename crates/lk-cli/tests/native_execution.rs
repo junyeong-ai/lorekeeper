@@ -2922,7 +2922,7 @@ fn process_campaign_stops_after_progress_on_a_signaled_host_cancellation_or_chan
 }
 
 #[test]
-fn process_campaign_defers_unchanged_actions_without_new_calls_and_refuses_corruption() {
+fn process_campaign_defers_unchanged_actions_without_new_calls_and_holds_a_damaged_one() {
     let behavior=WHOLE_SECTION.replace("response={'status':'complete','body':body,'reason':None,'events':events}",
         "response={'status':'needs-action','body':None,'reason':'An explicit scoped action is required.','events':None}");
     let fixture = queue_quantum_fixture(&behavior, 1, 1, None, 1, 20);
@@ -2958,11 +2958,11 @@ fn process_campaign_defers_unchanged_actions_without_new_calls_and_refuses_corru
     assert_eq!(repeated["runs"][0]["semantic_calls"], 0);
     assert_eq!(std::fs::read(&action).unwrap(), before);
     std::fs::write(&action, "{}").unwrap();
-    let corrupt = run();
-    assert_eq!(corrupt["runs"].as_array().unwrap().len(), 1);
-    assert_eq!(corrupt["runs"][0]["semantic_calls"], 0);
-    assert_eq!(corrupt["runs"][0]["halted"], true);
-    assert_eq!(corrupt["stop_reason"], "failed");
+    let damaged = run();
+    assert_eq!(damaged["runs"].as_array().unwrap().len(), 1);
+    assert_eq!(damaged["runs"][0]["semantic_calls"], 0);
+    assert_eq!(damaged["runs"][0]["halted"], false, "{damaged}");
+    assert!(damaged.to_string().contains("hold record"), "{damaged}");
     assert_eq!(std::fs::read(&action).unwrap(), b"{}");
 }
 
@@ -7334,9 +7334,10 @@ fn held_first_audit_admits_later_ready_subject_without_changing_batch_size() {
         .find(|(path, _)| path.ends_with("inspection-actions.json"))
         .unwrap();
     std::fs::write(receipt, "[]").unwrap();
-    let (_, corrupt) = fixture.run("knowledge");
-    assert_eq!(corrupt["halted"], true, "{corrupt}");
-    assert_eq!(corrupt["semantic_calls"], 0, "{corrupt}");
+    let (_, damaged) = fixture.run("knowledge");
+    assert_eq!(damaged["halted"], false, "{damaged}");
+    assert_eq!(damaged["semantic_calls"], 0, "{damaged}");
+    assert!(damaged.to_string().contains("hold record"), "{damaged}");
     assert_eq!(std::fs::read_to_string(receipt).unwrap(), "[]");
     std::fs::write(receipt, bytes).unwrap();
     let subject = fixture.root().join("vault/wiki/concepts/large.md");
@@ -8759,12 +8760,14 @@ fn rejected_native_screening_suppresses_exact_request_and_publishes_independent_
         assert_eq!(std::fs::read(&markers[0]).unwrap(), receipt);
         assert_eq!(std::fs::read(&target).unwrap(), before);
         std::fs::write(&markers[0], "{}").unwrap();
-        let (_, corrupt) = fixture.run("process");
-        assert_eq!(corrupt["semantic_calls"], 0);
+        let (_, damaged) = fixture.run("process");
+        assert_eq!(damaged["semantic_calls"], 0);
         assert_eq!(
-            corrupt["halted"], true,
-            "corrupt receipt must refuse: {corrupt}"
+            damaged["halted"], false,
+            "a damaged receipt holds only its task: {damaged}"
         );
+        assert!(damaged.to_string().contains("hold record"), "{damaged}");
+        assert_eq!(std::fs::read(&markers[0]).unwrap(), b"{}");
         assert_eq!(std::fs::read(&target).unwrap(), before);
     }
 }

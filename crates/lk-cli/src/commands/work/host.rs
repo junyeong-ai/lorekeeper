@@ -19,6 +19,79 @@ use serde::{Deserialize, Serialize};
 
 use super::state::{HostEnd, InvocationFailure};
 
+/// One target's hold record that does not read as its store writes it. It holds only that
+/// target's request, named with the record, until an operator repairs or removes the record:
+/// reading it as no hold would ask a request a model held, and failing the run would stop
+/// every other target. Local I/O stays a fault.
+#[derive(Clone, Debug)]
+pub(in crate::commands) struct DamagedHold {
+    pub path: std::path::PathBuf,
+    pub detail: String,
+}
+
+impl DamagedHold {
+    pub fn report(path: &Path, error: impl std::fmt::Display) -> miette::Report {
+        miette::Report::new(Self {
+            path: path.to_path_buf(),
+            detail: error.to_string(),
+        })
+    }
+
+    /// The text of the hold record at `path` from the bytes read for it, which a store with a
+    /// bound reads to at most one byte past `max_bytes`: bytes past that bound, or that are not
+    /// UTF-8, are a record its store never writes.
+    pub fn text(path: &Path, bytes: Vec<u8>, max_bytes: Option<usize>) -> miette::Result<String> {
+        if max_bytes.is_some_and(|max_bytes| bytes.len() > max_bytes) {
+            return Err(Self::report(path, "the record exceeds its storage bound"));
+        }
+        String::from_utf8(bytes).map_err(|_| Self::report(path, "the record is not UTF-8 text"))
+    }
+
+    /// The hold `error` reports, when it is a damaged hold record.
+    pub fn reason(error: &miette::Report) -> Option<String> {
+        error.downcast_ref::<Self>().map(ToString::to_string)
+    }
+}
+
+/// The exact text of the hold record at `path`, which the publication answering its request
+/// removes as it stands: a hold keeps back calls, never a deterministic publication, so a record
+/// that does not read as its store writes it is removed all the same. The journal guards text,
+/// so a record that is not text still refuses that publication.
+pub(in crate::commands) fn retired_record(
+    root: &Path,
+    path: &Path,
+) -> miette::Result<Option<String>> {
+    let absolute = lk_vault::page_path(root, path).into_diagnostic()?;
+    match std::fs::symlink_metadata(&absolute) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(miette::miette!(
+                "hold record {} must be a direct regular file",
+                path.display()
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).into_diagnostic(),
+    }
+    String::from_utf8(std::fs::read(absolute).into_diagnostic()?)
+        .map(Some)
+        .into_diagnostic()
+}
+
+impl std::fmt::Display for DamagedHold {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "hold record {} cannot be read ({}); its request stays held until the record is repaired or removed",
+            self.path.display(),
+            self.detail
+        )
+    }
+}
+
+impl std::error::Error for DamagedHold {}
+impl miette::Diagnostic for DamagedHold {}
+
 const PATH: &str = ".lorekeeper/queue/host-answers.json";
 const SCHEMA: &str = "host-answers-v1";
 /// The ledger keeps an answer per engine, the latest answers of at most `MAX_PROFILES`

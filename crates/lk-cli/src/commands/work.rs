@@ -1171,6 +1171,18 @@ pub(super) fn needs_discovery(
         > 1)
 }
 
+/// The hold `task`'s damaged discovery recovery history keeps (`host::DamagedHold`): the
+/// discovery recording reads that history, so the discovery waits for its repair.
+pub(in crate::commands) fn discovery_recovery_damage(
+    root: &Path,
+    task: &lk_queue::QueueTask,
+) -> miette::Result<Option<String>> {
+    match discovery::recovery::has_history(root, task) {
+        Ok(_) => Ok(None),
+        Err(error) => host::DamagedHold::reason(&error).map(Some).ok_or(error),
+    }
+}
+
 fn is_progressive(config: &lk_core::config::Config) -> miette::Result<bool> {
     Ok(config
         .execution
@@ -2306,9 +2318,15 @@ pub(super) struct TaskPreparation {
 }
 
 impl TaskPreparation {
+    /// A task's preparation, with what holds only that target (its capacity, changed citations,
+    /// a damaged hold record of its own) as its admission.
     fn from_result(result: miette::Result<Self>) -> miette::Result<Self> {
         match result {
-            Err(error) if state::is_input_capacity(&error) || is_citations_changed(&error) => {
+            Err(error)
+                if state::is_input_capacity(&error)
+                    || is_citations_changed(&error)
+                    || host::DamagedHold::reason(&error).is_some() =>
+            {
                 Ok(TaskWork::Admission {
                     reason: error.to_string(),
                 }
@@ -3287,7 +3305,19 @@ pub(super) fn audit_processing_hold_controlled(
         }
         return Err(error);
     }
+    // Discovery and screening lead to the assessment the subject's audit action holds, so a
+    // damaged action holds the subject before either. A subject past both reaches any sealed
+    // assessment first, whose publication answers the action.
+    let damaged_action = || match super::audit::action::read(root, &candidate.path) {
+        Ok(_) => Ok(None),
+        Err(error) => host::DamagedHold::reason(&error)
+            .map(|reason| Some(AuditProcessingHold::Action(reason)))
+            .ok_or(error),
+    };
     if candidate.discovery.is_none() {
+        if let Some(hold) = damaged_action()? {
+            return Ok(Some(hold));
+        }
         let binding = preparation::Binding::audit_discovery(
             &candidate.path,
             &candidate.file_revision,
@@ -3304,6 +3334,9 @@ pub(super) fn audit_processing_hold_controlled(
         .and_then(|discovery| discovery.selection.as_ref())
         && !progress.is_ready()
     {
+        if let Some(hold) = damaged_action()? {
+            return Ok(Some(hold));
+        }
         let budget = config.execution.effective_work().into_diagnostic()?;
         if progress.unknown != 0 {
             let packet = match lk_graph::audit::selection::prepare_candidate_packet(

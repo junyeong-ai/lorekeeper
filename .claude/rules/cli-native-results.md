@@ -268,8 +268,8 @@ paths:
   a reply that was itself null reads back as that reply. A writer checks a receipt's bytes as
   every reader does before storing them. `work retry-generation` requires the exact current
   task/input; dry runs never recover or write, and clearing a receipt invokes no host.
-  Pending tasks protect receipts during pruning; corrupt state and transport failures
-  remain fatal.
+  Pending tasks protect receipts during pruning; a corrupt receipt holds its task
+  (cli-native-holds.md), and transport failures remain fatal.
 - Native new questions contain only semantic text/evidence; Rust supplies IDs and
   retains inherited active questions unchanged unless an exact local question key is
   explicitly resolved. Native child question tuples separate active keys from closed
@@ -310,7 +310,7 @@ paths:
   unchanged requests defer before invocation until the receipt's re-judgment comes due
   (cli-native-holds.md), while independent work continues. Changed
   requests can be reconsidered; valid sealed results restage before checking the
-  receipt. Corrupt receipts refuse. Retention validates stored receipt identity without
+  receipt. A corrupt receipt holds its target (cli-native-holds.md). Retention validates stored receipt identity without
   requiring historical generation rules to match current ones. Interactive finalizers
   retain their explicit repair and guarded submission capabilities.
 - Whole-section action receipts bind exact task/input, captured scope and complete
@@ -335,5 +335,5 @@ paths:
   Native workers do not run
   work finish/apply. Standalone record/result contracts, inherited prepared finish pins
   and saved Work remain unchanged. Exact request-bound action receipts suppress
-  unchanged native calls; unknown/corrupt state refuses and pending identities protect
-  receipts from pruning.
+  unchanged native calls; a corrupt receipt holds its task (cli-native-holds.md) and pending
+  identities protect receipts from pruning.

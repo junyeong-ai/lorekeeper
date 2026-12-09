@@ -20,16 +20,32 @@ impl FinalizationActionHistory {
                 "invalid finalization action history identity or schema",
             ));
         }
+        let mut actions = Vec::new();
         for (digest, raw) in &history.actions {
             if *digest != lk_core::rss_original::digest(raw.as_bytes()) {
                 return Err(fail(
                     "finalization action history bytes differ from their digest",
                 ));
             }
-            FinalizationAction::decode(raw, work)?;
+            actions.push(FinalizationAction::decode(raw, work)?);
+        }
+        if conflicting(&actions) {
+            return Err(fail(
+                "conflicting finalization actions for the same request",
+            ));
         }
         Ok(history)
     }
+}
+
+/// Whether two of `actions` judge the same request differently, which no store writes.
+fn conflicting(actions: &[FinalizationAction]) -> bool {
+    let mut requests = BTreeMap::new();
+    actions.iter().any(|action| {
+        requests
+            .insert(&action.request_revision, action)
+            .is_some_and(|prior| prior != action)
+    })
 }
 
 pub(super) struct CapturedActions {
@@ -41,12 +57,19 @@ pub(super) struct CapturedActions {
 impl CapturedActions {
     fn load(root: &Path, work: &Work) -> miette::Result<Self> {
         require_settled(root)?;
-        let active = read_optional(root, &work_path(&work.plan.id, "finalization-action.json")?)?;
-        let history = read_optional(
-            root,
-            &work_path(&work.plan.id, "finalization-action-history.json")?,
-        )?;
+        let path = work_path(&work.plan.id, "finalization-action.json")?;
+        let history_path = work_path(&work.plan.id, "finalization-action-history.json")?;
+        let active = read_hold(root, &path)?;
+        let history = read_hold(root, &history_path)?;
+        // A history that does not decode names itself; any other refusal names the current
+        // receipt, whose earlier judgments the history keeps.
+        if let Some(raw) = &history {
+            FinalizationActionHistory::decode(raw, work).map_err(|error| {
+                crate::commands::work::host::DamagedHold::report(&history_path, error)
+            })?;
+        }
         Self::decode(active, history, work)
+            .map_err(|error| crate::commands::work::host::DamagedHold::report(&path, error))
     }
 
     pub(super) fn decode(
@@ -71,15 +94,10 @@ impl CapturedActions {
                 actions.push(FinalizationAction::decode(raw, work)?);
             }
         }
-        let mut requests = BTreeMap::new();
-        for action in &actions {
-            if let Some(prior) = requests.insert(&action.request_revision, action)
-                && prior != action
-            {
-                return Err(fail(
-                    "conflicting finalization actions for the same request",
-                ));
-            }
+        if conflicting(&actions) {
+            return Err(fail(
+                "conflicting finalization actions for the same request",
+            ));
         }
         Ok(Self {
             active,
@@ -118,7 +136,8 @@ impl Work {
             return Ok(None);
         };
         if completion_revision.as_str() != Some(action.completion_revision.as_str()) {
-            return Err(fail(
+            return Err(crate::commands::work::host::DamagedHold::report(
+                &work_path(&self.plan.id, "finalization-action.json")?,
                 "finalization action completion differs from its request",
             ));
         }

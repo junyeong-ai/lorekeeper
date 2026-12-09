@@ -168,6 +168,24 @@ paths:
   retry still acts at once. A hold that cannot be recorded is local I/O: the run stops once the
   other replies of the hold's step (a whole audit batch's assessments, an audit discovery
   batch's recipes) are settled as they would be without it.
+- A target's hold record that does not read as its store writes it (an attempt, action,
+  rejection or recovery receipt, or a Work's hold sidecar: bytes past its bound or not UTF-8,
+  a record that does not decode, or one inconsistent with the request it is found under,
+  damaged or in a retired layout; `work::host::DamagedHold`) holds only that target, named
+  with the record's path, until an operator repairs or removes the record: every hold query
+  answers it as held. Queue planning (`TaskPreparation`), extraction discovery and audit
+  admission defer only its target; an audit subject meets its action before discovery or
+  screening, and once past both its sealed assessment first, whose publication answers it.
+  A frontier's hold leaves its Work to reduce, and screening of a held extraction goes on:
+  both are retained progress the target resumes from once the record is repaired, while a
+  call-free step (restaging a sealed result) still publishes and retires the record. Probe
+  scans and supersession pass over it. Reading it as no hold would ask a request a model held, and
+  failing the run would stop every other target. A renewal or retry command still refuses it. A publication answering its request
+  removes it by its exact text (`host::retired_record`), since a hold keeps back calls, never
+  a deterministic publication; a record that is not text still refuses it, as the journal
+  guards text. Damage is judged where planning and admission read the record: a reply whose
+  hold meets damage that appeared after its admission stays a fault (cli-native-runs.md), as
+  does local I/O.
 - `work retry` clears only a current operational hold; `work hold` suspends an exact ready
   node without invoking a host or granting refinement. Both use fresh Work/input guards; dry
   runs publish/recover nothing and invoke no host.

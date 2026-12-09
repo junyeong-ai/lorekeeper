@@ -1,5 +1,5 @@
 use super::*;
-use crate::commands::work::host::HostAnswers;
+use crate::commands::work::host::{DamagedHold, HostAnswers};
 use crate::commands::work::rejudgment::Judged;
 
 mod rejection;
@@ -180,6 +180,14 @@ impl InspectionActions {
         })
     }
 
+    /// The Work's stored actions; a record that does not decode is a `DamagedHold`.
+    pub(super) fn load(root: &Path, work: &Work) -> miette::Result<Option<Self>> {
+        let path = work_path(&work.plan.id, "inspection-actions.json")?;
+        read_hold(root, &path)?
+            .map(|raw| Self::decode(&raw, work).map_err(|error| DamagedHold::report(&path, error)))
+            .transpose()
+    }
+
     pub(super) fn decode(raw: &str, work: &Work) -> miette::Result<Self> {
         let actions: Self = crate::commands::work::receipt::decode(raw).map_err(fail)?;
         if !matches!(
@@ -262,7 +270,10 @@ impl InspectionActions {
         if request["work_id"] != work.plan.id
             || request["input_revision"].as_str() != Some(action.input_revision.as_str())
         {
-            return Err(fail("inspection action identity differs from its request"));
+            return Err(DamagedHold::report(
+                &work_path(&work.plan.id, "inspection-actions.json")?,
+                "inspection action identity differs from its request",
+            ));
         }
         Ok(Some(Judgment {
             request_revision: action.request_revision.clone(),
@@ -409,9 +420,7 @@ impl Work {
         request: &Value,
         contract: &str,
     ) -> miette::Result<InspectionHolds> {
-        let actions = read_optional(root, &work_path(&self.plan.id, "inspection-actions.json")?)?
-            .map(|raw| InspectionActions::decode(&raw, self))
-            .transpose()?;
+        let actions = InspectionActions::load(root, self)?;
         let captured = self.capture_refinements(root)?;
         let rejected = ObservationRejections::load(root, self, &captured.nodes)?;
         let attempts = super::attempts::InspectionAttempts::load(root, self, &captured.nodes)?;
@@ -455,9 +464,7 @@ impl Work {
         resources: &[SemanticResource],
         contract: impl Fn(&Value) -> miette::Result<String>,
     ) -> miette::Result<(WorkProgress, Option<String>)> {
-        let actions = read_optional(root, &work_path(&self.plan.id, "inspection-actions.json")?)?
-            .map(|raw| InspectionActions::decode(&raw, self))
-            .transpose()?;
+        let actions = InspectionActions::load(root, self)?;
         let evaluated = self.evaluate(root, resources)?;
         let rejected = evaluated
             .raw

@@ -39,7 +39,8 @@ paths:
   Issuing a packet writes nothing. Recording its decisions journals the packet and ledger
   in one plan guarded by the ledger bytes it read and the pending task identity, never by
   candidate pages; sealing journals the roster. Stored state decodes only from canonical
-  bytes; corrupt, ambiguous or foreign state remains fatal.
+  bytes; corrupt, ambiguous or foreign state remains fatal, except a damaged `rejections.json`,
+  which holds only its task (cli-native-holds.md).
   The retired packet-selection store `.lorekeeper/queue/selection/` is never read or
   imported; maintenance removes it (see `cli-task-maintenance.md`).
 - The journal that persists a screened extraction's evidence Work seals the completely

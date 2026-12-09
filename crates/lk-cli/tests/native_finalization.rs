@@ -1464,7 +1464,7 @@ fn inspection_actions_retain_unfinished_work_skip_unchanged_calls_and_publish_in
 }
 
 #[test]
-fn inspection_actions_and_evidence_reject_forged_stale_empty_and_corrupt_states() {
+fn inspection_actions_and_evidence_reject_forged_stale_empty_and_hold_damaged_states() {
     let engine = "codex";
     for mode in [
         "inspection-action-wrong-id",
@@ -1517,8 +1517,9 @@ fn inspection_actions_and_evidence_reject_forged_stale_empty_and_corrupt_states(
     let (_, plan) = fixture.add("source", TaskKind::Summarize);
     std::fs::write(fixture.work_path(&plan, "inspection-actions.json"), "[]").unwrap();
     let (_, report) = fixture.run();
-    assert_eq!(report["halted"], true, "{report}");
+    assert_eq!(report["halted"], false, "{report}");
     assert_eq!(report["semantic_calls"], 0);
+    assert!(report.to_string().contains("hold record"), "{report}");
 }
 
 #[test]
@@ -1632,7 +1633,8 @@ fn an_oversized_observation_is_condensed_while_it_shrinks_without_blocking_indep
         corrupted["actions"][node]["capacity"]["actual_bytes"] = json!(1);
         std::fs::write(&receipt, serde_json::to_vec(&corrupted).unwrap()).unwrap();
         let (_, report) = fixture.run();
-        assert_eq!(report["halted"], true, "{report}");
+        assert_eq!(report["halted"], false, "{report}");
+        assert!(report.to_string().contains("hold record"), "{report}");
         assert_eq!(fixture.calls().len(), calls);
     }
 }

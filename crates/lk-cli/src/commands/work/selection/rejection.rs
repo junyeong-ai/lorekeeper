@@ -1,7 +1,7 @@
 use super::*;
+use crate::commands::work::host::{DamagedHold, HoldIdentity, HostAnswers};
 #[cfg(unix)]
 use crate::commands::work::host::{HeldRequest, HoldScope, PendingHold, Standing};
-use crate::commands::work::host::{HoldIdentity, HostAnswers};
 use crate::commands::work::rejudgment::Judged;
 
 const SCHEMA: &str = "screening-rejections-v1";
@@ -169,13 +169,17 @@ impl Rejections {
         cache_hash: &str,
     ) -> miette::Result<Option<(PathBuf, String, Self)>> {
         let path = Self::path(directory);
-        let Some(raw) = read_optional(root, &path)? else {
+        let Some(raw) = read_hold(root, &path)? else {
             return Ok(None);
         };
-        let rejections = Self::decode(&raw)?;
-        if rejections.identity() != (task_id, cache_hash) {
-            return Err(fail("screening rejection receipt belongs to another task"));
-        }
+        let rejections = Self::decode(&raw)
+            .and_then(|rejections| {
+                if rejections.identity() != (task_id, cache_hash) {
+                    return Err(fail("screening rejection receipt belongs to another task"));
+                }
+                Ok(rejections)
+            })
+            .map_err(|error| DamagedHold::report(&path, error))?;
         Ok(Some((path, raw, rejections)))
     }
 
@@ -220,19 +224,24 @@ pub(in crate::commands::work) fn pending_holds(root: &Path) -> miette::Result<Ve
     let mut holds = Vec::new();
     for task_directory in crate::commands::work::host::store_entries(root, Path::new(STORE))? {
         let path = Rejections::path(&task_directory);
-        let Some(raw) = read_optional(root, &path)? else {
+        // A damaged receipt holds its own task, which planning reports; it names no pending
+        // failure to probe.
+        let raw = match read_hold(root, &path) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => continue,
+            Err(error) if DamagedHold::reason(&error).is_some() => continue,
+            Err(error) => return Err(error),
+        };
+        let Ok(rejections) = Rejections::decode(&raw) else {
             continue;
         };
-        let rejections = Rejections::decode(&raw)?;
         if Some(path.as_path())
             != directory(&rejections.task_id, &rejections.cache_hash)
                 .map(|directory| Rejections::path(&directory))
                 .ok()
                 .as_deref()
         {
-            return Err(fail(
-                "screening rejection receipt is outside its task directory",
-            ));
+            continue;
         }
         if let Some(hold) = &rejections.operational
             && hold.failure.is_unanswered()
@@ -254,8 +263,12 @@ pub(in crate::commands::work) fn pending_holds(root: &Path) -> miette::Result<Ve
 }
 
 impl Selection {
-    /// Why this exact request must not be sent again, if a retained hold names it.
+    /// Why this exact request must not be sent again, if a retained hold names it or the
+    /// task's holds cannot be read (`DamagedHold`).
     pub fn hold_reason(&self, request: &Request) -> miette::Result<Option<String>> {
+        if let Some(reason) = &self.damaged_holds {
+            return Ok(Some(reason.clone()));
+        }
         match &self.rejections {
             Some(rejections) => rejections.hold_reason(request, &self.answers),
             None => Ok(None),

@@ -113,17 +113,35 @@ pub(in crate::commands) fn prepare_controlled(
             bounds.max_input_bytes
         )));
     }
-    if let Some((_, action)) = read_action(root, task_id, &task.cache_hash)?
-        && action.request_revision == digest(&request)?
+    let request_revision = digest(&request)?;
+    let context_revision = prepared.revision(config_revision)?;
+    // The request states its context, so an action of that request under another context is a
+    // record its store never writes.
+    let action =
+        match read_action(root, task_id, &task.cache_hash).and_then(|action| match action {
+            Some((_, action))
+                if action.request_revision == request_revision
+                    && action.context_revision != context_revision =>
+            {
+                Err(super::host::DamagedHold::report(
+                    &super::action::SECTION.path(task_id, &task.cache_hash),
+                    "section action context differs from its request",
+                ))
+            }
+            action => Ok(action),
+        }) {
+            Ok(action) => action,
+            Err(error) => {
+                return super::host::DamagedHold::reason(&error)
+                    .map(Preparation::NeedsAction)
+                    .ok_or(error);
+            }
+        };
+    if let Some((_, action)) = action
+        && action.request_revision == request_revision
+        && let Some(reason) = super::rejudgment::standing(action.judged, action.reason)
     {
-        if action.context_revision != prepared.revision(config_revision)? {
-            return Err(miette::miette!(
-                "section action context differs from its request"
-            ));
-        }
-        if let Some(reason) = super::rejudgment::standing(action.judged, action.reason) {
-            return Ok(Preparation::NeedsAction(reason));
-        }
+        return Ok(Preparation::NeedsAction(reason));
     }
     let binding = super::preparation::Binding::build(
         super::preparation::Key::WholeSection {

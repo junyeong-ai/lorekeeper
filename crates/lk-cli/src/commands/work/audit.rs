@@ -419,14 +419,21 @@ pub(super) fn capture_prepared(
         None => assessment_binding(&prepared, &revision, None, &json!({}))?.held(root)?,
     };
     let contract_revision = contract_revision()?;
-    let action = crate::commands::audit::action::read(root, &candidate.path)?;
-    let action_hold = match &action {
-        Some(action) => action.standing(&crate::commands::audit::action::Binding {
-            path: &candidate.path,
-            context_revision: &revision,
-            contract_revision: &contract_revision,
-        }),
-        None => None,
+    let (action, action_hold) = match crate::commands::audit::action::read(root, &candidate.path) {
+        Ok(action) => {
+            let hold = action.as_ref().and_then(|action| {
+                action.standing(&crate::commands::audit::action::Binding {
+                    path: &candidate.path,
+                    context_revision: &revision,
+                    contract_revision: &contract_revision,
+                })
+            });
+            (action, hold)
+        }
+        Err(error) => (
+            None,
+            Some(super::host::DamagedHold::reason(&error).ok_or(error)?),
+        ),
     };
     Ok(WholeSubject {
         attempt,
@@ -468,7 +475,15 @@ pub(super) fn processing_hold(
     work: &super::Work,
 ) -> miette::Result<Option<String>> {
     let revision = prepared.revision(config_revision)?;
-    if let Some(action) = crate::commands::audit::action::read(root, &candidate.path)?
+    let action = match crate::commands::audit::action::read(root, &candidate.path) {
+        Ok(action) => action,
+        Err(error) => {
+            return super::host::DamagedHold::reason(&error)
+                .map(Some)
+                .ok_or(error);
+        }
+    };
+    if let Some(action) = action
         && let Some(reason) = action.standing(&crate::commands::audit::action::Binding {
             path: &candidate.path,
             context_revision: &revision,

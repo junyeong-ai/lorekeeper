@@ -333,7 +333,10 @@ impl Refinements {
             || request["node_id"].as_str() != Some(record.node_id.as_str())
             || request["input_revision"].as_str() != Some(record.action.input_revision.as_str())
         {
-            return Err(fail("refinement action identity differs from its request"));
+            return Err(crate::commands::work::host::DamagedHold::report(
+                &path(work)?,
+                "refinement action identity differs from its request",
+            ));
         }
         Ok(Some(record.action.clone()))
     }
@@ -432,9 +435,11 @@ impl Work {
                 let state: Refinements = super::super::receipt::decode(&raw).map_err(fail)?;
                 let nodes = state.expand(self)?;
                 let legacy_path = work_path(&self.plan.id, "inspection-actions.json")?;
-                let legacy_raw = read_optional(root, &legacy_path)?
+                let legacy_raw = read_hold(root, &legacy_path)?
                     .ok_or_else(|| fail("refinement original actions are missing"))?;
-                InspectionActions::decode(&legacy_raw, self)?;
+                InspectionActions::decode(&legacy_raw, self).map_err(|error| {
+                    crate::commands::work::host::DamagedHold::report(&legacy_path, error)
+                })?;
                 if lk_core::concept::file_revision(&legacy_raw) != state.legacy_revision {
                     return Err(fail("refinement original actions changed"));
                 }

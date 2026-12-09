@@ -137,18 +137,23 @@ impl History {
 }
 
 fn read(root: &Path, task: &QueueTask) -> miette::Result<Option<(String, History)>> {
-    let Some(raw) = super::super::state::read_optional(root, &path(&task.task_id))? else {
+    let receipt_path = path(&task.task_id);
+    let Some(raw) = super::super::state::read_hold(root, &receipt_path)? else {
         return Ok(None);
     };
-    let history = History::decode(&raw)?;
-    if task.kind != TaskKind::ExtractConcepts
-        || history.task_id != task.task_id
-        || history.cache_hash != task.cache_hash
-    {
-        return Err(miette::miette!(
-            "discovery recovery belongs to another task"
-        ));
-    }
+    let history = History::decode(&raw)
+        .and_then(|history| {
+            if task.kind != TaskKind::ExtractConcepts
+                || history.task_id != task.task_id
+                || history.cache_hash != task.cache_hash
+            {
+                return Err(miette::miette!(
+                    "discovery recovery belongs to another task"
+                ));
+            }
+            Ok(history)
+        })
+        .map_err(|error| super::super::host::DamagedHold::report(&receipt_path, error))?;
     let recipe = super::super::state::read_optional(root, &super::path(&task.task_id))?
         .ok_or_else(|| miette::miette!("discovery recovery recipe is missing"))?;
     let recipe: super::DiscoveryRecord = serde_json::from_str(&recipe).into_diagnostic()?;
@@ -186,7 +191,15 @@ pub(in crate::commands::work) fn admission(
     task: &QueueTask,
     request: &Value,
 ) -> miette::Result<Admission> {
-    let Some((_, history)) = read(root, task)? else {
+    let history = match read(root, task) {
+        Ok(history) => history,
+        Err(error) => {
+            return super::super::host::DamagedHold::reason(&error)
+                .map(Admission::Blocked)
+                .ok_or(error);
+        }
+    };
+    let Some((_, history)) = history else {
         return Ok(Admission::New);
     };
     let request_revision = revision(request)?;
@@ -378,8 +391,9 @@ fn plan_record(
 }
 
 pub(super) fn retire(root: &Path, task: &QueueTask, plan: &mut MutationPlan) -> miette::Result<()> {
-    if let Some((raw, _)) = read(root, task)? {
-        plan.remove(path(&task.task_id), raw);
+    let path = path(&task.task_id);
+    if let Some(raw) = super::super::host::retired_record(root, &path)? {
+        plan.remove(path, raw);
     }
     Ok(())
 }
@@ -675,7 +689,13 @@ mod tests {
         let mut changed: Value = serde_json::from_slice(&original).unwrap();
         changed["receipts"][0]["request_revision"] = json!("b".repeat(64));
         std::fs::write(&file, serde_json::to_vec(&changed).unwrap()).unwrap();
-        assert!(blocked(root, &fixture.task, &request).is_err());
+        assert!(
+            blocked(root, &fixture.task, &request)
+                .unwrap()
+                .unwrap()
+                .contains("hold record"),
+            "a damaged history holds its task"
+        );
         std::fs::write(&file, "{corrupt").unwrap();
         assert!(super::super::prune(&session, &BTreeSet::new()).is_err());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "{corrupt");

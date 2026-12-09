@@ -87,11 +87,20 @@ impl Store {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error).into_diagnostic(),
         }
-        let raw = std::fs::read_to_string(absolute).into_diagnostic()?;
-        let action = self.decode(&path, &raw)?;
-        if action.task_id != task_id || action.cache_hash != cache_hash {
-            return Err(miette::miette!("generation action belongs to another task"));
-        }
+        let raw = super::host::DamagedHold::text(
+            &path,
+            std::fs::read(absolute).into_diagnostic()?,
+            None,
+        )?;
+        let action = self
+            .decode(&path, &raw)
+            .and_then(|action| {
+                if action.task_id != task_id || action.cache_hash != cache_hash {
+                    return Err(miette::miette!("generation action belongs to another task"));
+                }
+                Ok(action)
+            })
+            .map_err(|error| super::host::DamagedHold::report(&path, error))?;
         Ok(Some((raw, action)))
     }
 

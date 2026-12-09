@@ -269,6 +269,9 @@ impl Runner<'_> {
         if self.extraction_discovery_request(task, &subject).0 == 0 {
             return Ok(Some("complete extraction discovery request or its minimum response exceeds the configured byte allowance".into()));
         }
+        if let Some(reason) = crate::commands::work::discovery_recovery_damage(&self.root, task)? {
+            return Ok(Some(reason));
+        }
         Binding::extraction_discovery(task, &subject.revision, self.discovery_allowance())?
             .held(&self.root)
     }

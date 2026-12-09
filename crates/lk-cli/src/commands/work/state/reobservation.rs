@@ -50,16 +50,24 @@ pub(super) struct Reobservations {
 }
 
 impl Reobservations {
-    /// The Work's stored re-observations and their bytes, empty when it holds none.
+    /// The Work's stored re-observations and their bytes, empty when it holds none; a record that
+    /// does not decode is a `DamagedHold`.
     pub(super) fn load(
         root: &Path,
         work: &Work,
         nodes: &[Node],
     ) -> miette::Result<(Self, Option<String>)> {
-        let Some(raw) = read_optional(root, &path(work)?)? else {
+        let path = path(work)?;
+        let Some(raw) = read_hold(root, &path)? else {
             return Ok((Self::default(), None));
         };
-        let stored: Self = crate::commands::work::receipt::decode(&raw).map_err(fail)?;
+        let stored = Self::decode(&raw, work, nodes)
+            .map_err(|error| crate::commands::work::host::DamagedHold::report(&path, error))?;
+        Ok((stored, Some(raw)))
+    }
+
+    fn decode(raw: &str, work: &Work, nodes: &[Node]) -> miette::Result<Self> {
+        let stored: Self = crate::commands::work::receipt::decode(raw).map_err(fail)?;
         if stored.schema != SCHEMA
             || stored.work_id != work.plan.id
             || stored.nodes.is_empty() && stored.blockers.is_empty()
@@ -82,7 +90,7 @@ impl Reobservations {
             }
             require_id(&blocker.input_revision)?;
         }
-        Ok((stored, Some(raw)))
+        Ok(stored)
     }
 
     /// Whether `stored` is the observation a new answer to its node replaces.
@@ -228,14 +236,19 @@ pub(super) fn replaced_outputs(
     root: &Path,
     work_id: &str,
 ) -> miette::Result<BTreeMap<String, String>> {
-    let Some(raw) = read_optional(root, &work_path(work_id, "inspection-reobservations.json")?)?
-    else {
+    let path = work_path(work_id, "inspection-reobservations.json")?;
+    let Some(raw) = read_hold(root, &path)? else {
         return Ok(BTreeMap::new());
     };
-    let stored: Reobservations = crate::commands::work::receipt::decode(&raw).map_err(fail)?;
-    if stored.schema != SCHEMA || stored.work_id != work_id {
-        return Err(fail("invalid inspection re-observation identity or schema"));
-    }
+    let stored = crate::commands::work::receipt::decode::<Reobservations>(&raw)
+        .map_err(fail)
+        .and_then(|stored| {
+            if stored.schema != SCHEMA || stored.work_id != work_id {
+                return Err(fail("invalid inspection re-observation identity or schema"));
+            }
+            Ok(stored)
+        })
+        .map_err(|error| crate::commands::work::host::DamagedHold::report(&path, error))?;
     Ok(stored
         .nodes
         .into_iter()

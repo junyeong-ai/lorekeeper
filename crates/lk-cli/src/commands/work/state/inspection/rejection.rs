@@ -239,9 +239,11 @@ impl ObservationRejections {
         nodes: &[Node],
     ) -> miette::Result<Option<(PathBuf, String, Self)>> {
         let path = path(work)?;
-        read_optional(root, &path)?
+        read_hold(root, &path)?
             .map(|raw| {
-                let records = Self::decode(&raw, work, nodes)?;
+                let records = Self::decode(&raw, work, nodes).map_err(|error| {
+                    crate::commands::work::host::DamagedHold::report(&path, error)
+                })?;
                 Ok((path, raw, records))
             })
             .transpose()

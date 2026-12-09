@@ -842,6 +842,19 @@ fn output_path(work: &str, node: &str) -> miette::Result<PathBuf> {
 }
 
 pub(super) fn read_optional(root: &Path, path: &Path) -> miette::Result<Option<String>> {
+    read_bytes(root, path)?
+        .map(|bytes| String::from_utf8(bytes).map_err(fail))
+        .transpose()
+}
+
+/// A hold record of a Work, whose bytes that are not UTF-8 hold its target (`DamagedHold`).
+pub(super) fn read_hold(root: &Path, path: &Path) -> miette::Result<Option<String>> {
+    read_bytes(root, path)?
+        .map(|bytes| super::host::DamagedHold::text(path, bytes, None))
+        .transpose()
+}
+
+fn read_bytes(root: &Path, path: &Path) -> miette::Result<Option<Vec<u8>>> {
     let full = lk_vault::page_path(root, path).map_err(fail)?;
     match std::fs::symlink_metadata(&full) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
@@ -851,7 +864,7 @@ pub(super) fn read_optional(root: &Path, path: &Path) -> miette::Result<Option<S
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(fail(error)),
     }
-    std::fs::read_to_string(full).map(Some).map_err(fail)
+    std::fs::read(full).map(Some).map_err(fail)
 }
 
 pub(super) fn load_result(root: &Path, path: &Path) -> miette::Result<Option<(String, Value)>> {
@@ -1789,9 +1802,7 @@ impl Work {
         let (reobservations, reobservations_raw) =
             reobservation::Reobservations::load(root, self, &nodes)?;
         let mut refusals: BTreeMap<String, Vec<compaction::Compaction>> = BTreeMap::new();
-        let actions = read_optional(root, &work_path(&self.plan.id, "inspection-actions.json")?)?
-            .map(|raw| inspection::InspectionActions::decode(&raw, self))
-            .transpose()?;
+        let actions = inspection::InspectionActions::load(root, self)?;
         for (node, compaction) in actions
             .iter()
             .flat_map(inspection::InspectionActions::compactions)

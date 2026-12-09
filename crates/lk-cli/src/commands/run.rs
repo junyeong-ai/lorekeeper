@@ -8844,6 +8844,13 @@ mod native {
                             drifted.push((candidate.path.clone(), reason.clone()));
                             Some(reason)
                         }
+                        // A hold record of its own that cannot be read holds only this subject.
+                        Err(error)
+                            if crate::commands::work::host::DamagedHold::reason(&error)
+                                .is_some() =>
+                        {
+                            Some(error.to_string())
+                        }
                         Err(error) => return Err(carried.borrow_mut().carry(error)),
                     };
                     self.supervisor

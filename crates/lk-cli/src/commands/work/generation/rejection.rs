@@ -7,7 +7,9 @@ use miette::IntoDiagnostic;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::super::host::{HeldRequest, HoldIdentity, HoldScope, HostAnswers, PendingHold};
+use super::super::host::{
+    DamagedHold, HeldRequest, HoldIdentity, HoldScope, HostAnswers, PendingHold,
+};
 use super::super::rejudgment::Judged;
 use super::super::state::InvocationFailure;
 use super::super::{Subject, Work};
@@ -249,11 +251,12 @@ fn read(root: &Path, path: &Path) -> miette::Result<Option<(String, Receipt)>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).into_diagnostic(),
     };
-    let mut raw = String::new();
+    let mut bytes = Vec::new();
     file.take((MAX_BYTES + 1) as u64)
-        .read_to_string(&mut raw)
+        .read_to_end(&mut bytes)
         .into_diagnostic()?;
-    let receipt = parse(&raw, path)?;
+    let raw = DamagedHold::text(path, bytes, Some(MAX_BYTES))?;
+    let receipt = parse(&raw, path).map_err(|error| DamagedHold::report(path, error))?;
     Ok(Some((raw, receipt)))
 }
 
@@ -283,13 +286,18 @@ fn parse(raw: &str, path: &Path) -> miette::Result<Receipt> {
     Ok(receipt)
 }
 
+/// The hold on the task's input, a damaged receipt included (`DamagedHold`).
 pub(in crate::commands::work) fn held(
     root: &Path,
     task: &QueueTask,
     input_revision: &str,
     completion: Option<&str>,
 ) -> miette::Result<Option<String>> {
-    let Some((_, receipt)) = read(root, &path(task))?.filter(|(_, receipt)| {
+    let retained = match read(root, &path(task)) {
+        Ok(retained) => retained,
+        Err(error) => return DamagedHold::reason(&error).map(Some).ok_or(error),
+    };
+    let Some((_, receipt)) = retained.filter(|(_, receipt)| {
         receipt.input_revision == input_revision && receipt.input.holds(completion)
     }) else {
         return Ok(None);
@@ -350,7 +358,12 @@ pub(in crate::commands::work) fn plan_supersede(
     plan: &mut lk_vault::MutationPlan,
 ) -> miette::Result<()> {
     let destination = identity_path(task_id, cache_hash);
-    if let Some((raw, receipt)) = read(root, &destination)?
+    // A damaged receipt names no Work it could be bound to; it keeps holding its task.
+    let retained = match read(root, &destination) {
+        Err(error) if DamagedHold::reason(&error).is_some() => return Ok(()),
+        retained => retained?,
+    };
+    if let Some((raw, receipt)) = retained
         && matches!(&receipt.input, Input::Work { work_id: held, .. } if held == work_id)
     {
         plan.remove(destination, raw);
@@ -362,7 +375,10 @@ pub(in crate::commands::work) fn plan_supersede(
 pub(in crate::commands::work) fn pending_holds(root: &Path) -> miette::Result<Vec<PendingHold>> {
     let mut holds = Vec::new();
     for destination in super::super::host::store_entries(root, Path::new(DIRECTORY))? {
-        let Some((_, receipt)) = read(root, &destination)? else {
+        let Some((_, receipt)) = (match read(root, &destination) {
+            Err(error) if DamagedHold::reason(&error).is_some() => continue,
+            read => read?,
+        }) else {
             continue;
         };
         if let Cause::Invocation {
@@ -700,7 +716,10 @@ mod tests {
             )
             .unwrap();
             assert!(
-                held(root, &task, &"b".repeat(64), None).is_err(),
+                held(root, &task, &"b".repeat(64), None)
+                    .unwrap()
+                    .unwrap()
+                    .contains("hold record"),
                 "{receipt}"
             );
         }
@@ -723,8 +742,11 @@ mod tests {
         )
         .unwrap();
         assert!(
-            held(root, &task, &"b".repeat(64), None).is_err(),
-            "the retired proposal-only layout is no receipt"
+            held(root, &task, &"b".repeat(64), None)
+                .unwrap()
+                .unwrap()
+                .contains("hold record"),
+            "the retired proposal-only layout is no receipt: it holds its task until removed"
         );
     }
 
@@ -769,11 +791,19 @@ mod tests {
         );
         write(json!({"kind":"work","work_id":"d".repeat(64)}));
         assert!(
-            held(root, &task, input, Some(&"f".repeat(64))).is_err(),
+            held(root, &task, input, Some(&"f".repeat(64)))
+                .unwrap()
+                .unwrap()
+                .contains("hold record"),
             "a bounded receipt names the completion its request read"
         );
         write(json!({"kind":"work","work_id":"d".repeat(64),"completion":"unknown"}));
-        assert!(held(root, &task, input, Some(&"f".repeat(64))).is_err());
+        assert!(
+            held(root, &task, input, Some(&"f".repeat(64)))
+                .unwrap()
+                .unwrap()
+                .contains("hold record")
+        );
     }
 
     #[test]
@@ -837,7 +867,13 @@ mod tests {
                 serde_json::to_vec(&invalid).unwrap(),
             )
             .unwrap();
-            assert!(held(root, &task, &"b".repeat(64), None).is_err(), "{field}");
+            assert!(
+                held(root, &task, &"b".repeat(64), None)
+                    .unwrap()
+                    .unwrap()
+                    .contains("hold record"),
+                "a damaged receipt holds its task: {field}"
+            );
         }
         let raw = serde_json::to_string(&receipt).unwrap().replacen(
             "\"concepts\":[]",
@@ -845,9 +881,19 @@ mod tests {
             1,
         );
         std::fs::write(root.join(&destination), raw).unwrap();
-        assert!(held(root, &task, &"b".repeat(64), None).is_err());
+        assert!(
+            held(root, &task, &"b".repeat(64), None)
+                .unwrap()
+                .unwrap()
+                .contains("hold record")
+        );
         std::fs::write(root.join(&destination), " ".repeat(MAX_BYTES + 1)).unwrap();
-        assert!(held(root, &task, &"b".repeat(64), None).is_err());
+        assert!(
+            held(root, &task, &"b".repeat(64), None)
+                .unwrap()
+                .unwrap()
+                .contains("hold record")
+        );
     }
 
     #[test]
@@ -909,6 +955,11 @@ mod tests {
             serde_json::to_vec(&receipt).unwrap(),
         )
         .unwrap();
-        assert!(held(root, &task, &"b".repeat(64), None).is_err());
+        assert!(
+            held(root, &task, &"b".repeat(64), None)
+                .unwrap()
+                .unwrap()
+                .contains("hold record")
+        );
     }
 }

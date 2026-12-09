@@ -1,7 +1,7 @@
 use super::*;
+use crate::commands::work::host::{DamagedHold, HoldIdentity, HostAnswers};
 #[cfg(unix)]
 use crate::commands::work::host::{HeldRequest, HoldScope, PendingHold};
-use crate::commands::work::host::{HoldIdentity, HostAnswers};
 
 /// The most session timeouts a record written before timeouts became unanswered failures
 /// could count.
@@ -313,8 +313,11 @@ impl InspectionAttempts {
     }
 
     pub(super) fn load(root: &Path, work: &Work, nodes: &[Node]) -> miette::Result<Option<Self>> {
-        read_optional(root, &path(work)?)?
-            .map(|raw| Self::decode(&raw, work, nodes))
+        let path = path(work)?;
+        read_hold(root, &path)?
+            .map(|raw| {
+                Self::decode(&raw, work, nodes).map_err(|error| DamagedHold::report(&path, error))
+            })
             .transpose()
     }
 
@@ -449,13 +452,20 @@ pub(in crate::commands) fn pending_holds(root: &Path) -> miette::Result<Vec<Pend
         else {
             continue;
         };
-        let Some(raw) = read_optional(root, &work_path(work_id, "inspection-timeouts.json")?)?
-        else {
+        // A damaged record (bytes that are not UTF-8, one that does not decode, or one naming a
+        // node by no valid id) holds its own target, which planning reports; it names no pending
+        // failure to probe. Legacy timeout counts, in either schema, are pending holds that kept
+        // neither engine nor time.
+        let raw = match read_hold(root, &work_path(work_id, "inspection-timeouts.json")?) {
+            Ok(Some(raw)) => raw,
+            Ok(None) => continue,
+            Err(error) if DamagedHold::reason(&error).is_some() => continue,
+            Err(error) => return Err(error),
+        };
+        let Ok(stored) = super::super::receipt::decode::<StoredAttempts>(&raw) else {
             continue;
         };
-        // Legacy timeout counts, in either schema, are pending holds that kept neither engine
-        // nor time.
-        let pending = match super::super::receipt::decode(&raw).map_err(fail)? {
+        let pending = match stored {
             StoredAttempts::Timeouts { entries, .. } => entries
                 .into_keys()
                 .map(|node_id| (node_id, None, None))
@@ -469,7 +479,11 @@ pub(in crate::commands) fn pending_holds(root: &Path) -> miette::Result<Vec<Pend
                 })
                 .collect(),
         };
-        if pending.is_empty() {
+        if pending.is_empty()
+            || pending
+                .iter()
+                .any(|(node_id, ..)| require_id(node_id).is_err())
+        {
             continue;
         }
         // A published or consumed Work sends no further request, as when its frontier was
@@ -502,7 +516,11 @@ pub(in crate::commands) fn pending_holds(root: &Path) -> miette::Result<Vec<Pend
             _ => continue,
         };
         let compacted = super::compaction::replaced_outputs(root, work_id)?;
-        let reobserved = super::reobservation::replaced_outputs(root, work_id)?;
+        // A Work whose re-observations cannot be read holds its target, which planning reports.
+        let reobserved = match super::reobservation::replaced_outputs(root, work_id) {
+            Err(error) if DamagedHold::reason(&error).is_some() => continue,
+            reobserved => reobserved?,
+        };
         for (node_id, engine, host) in pending {
             // A node whose observation is recorded settled its request, whichever host
             // answered it; its retained attempt releases nothing. An observation a compaction
@@ -895,6 +913,19 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
         let duplicate = raw.replacen("\"count\":2", "\"count\":1,\"count\":2", 1);
         assert!(InspectionAttempts::decode(&duplicate, &work, &nodes).is_err());
+        let mut foreign = value.clone();
+        let entry = foreign["entries"]
+            .as_object_mut()
+            .unwrap()
+            .remove(id)
+            .unwrap();
+        foreign["entries"]["../escape"] = entry;
+        std::fs::write(&path, foreign.to_string()).unwrap();
+        assert!(
+            pending_holds(root.path()).unwrap().is_empty(),
+            "a record naming no valid node holds its own target and leaves the scan nothing to probe"
+        );
+        std::fs::write(&path, &raw).unwrap();
         let publication = root
             .path()
             .join(work_path(&work.plan.id, "publication.json").unwrap());

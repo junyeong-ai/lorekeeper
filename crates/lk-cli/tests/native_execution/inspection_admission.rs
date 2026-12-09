@@ -197,9 +197,10 @@ fn source_action_admission_keeps_manual_access_and_independent_publication() {
         .find(|path| path.file_name().unwrap() == "inspection-actions.json")
         .unwrap();
     std::fs::write(action, "{}").unwrap();
-    let (_, corrupt) = fixture.run("process");
-    assert_eq!(corrupt["halted"], true, "{corrupt}");
-    assert_eq!(corrupt["semantic_calls"], 0);
+    let (_, damaged) = fixture.run("process");
+    assert_eq!(damaged["halted"], false, "{damaged}");
+    assert_eq!(damaged["semantic_calls"], 0);
+    assert!(damaged.to_string().contains("hold record"), "{damaged}");
     assert_eq!(std::fs::read(action).unwrap(), b"{}");
 }
 

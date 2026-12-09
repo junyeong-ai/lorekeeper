@@ -2362,12 +2362,13 @@ fn an_extraction_whose_recipe_another_writer_replaced_is_not_published_before_it
 }
 
 #[test]
-fn corrupt_discovery_history_is_fatal_and_never_overwritten() {
+fn a_corrupt_discovery_history_holds_its_task_and_is_never_overwritten() {
     let fixture = Fixture::new("codex");
     let (task, _) = fixture.add("recover", lk_queue::TaskKind::ExtractConcepts, false);
     std::fs::write(fixture.recovery(&task), "{corrupt").unwrap();
     let report = fixture.run();
-    assert!(report["halted"].as_bool().unwrap(), "{report}");
+    assert!(!report["halted"].as_bool().unwrap(), "{report}");
+    assert!(report.to_string().contains("hold record"), "{report}");
     assert_eq!(fixture.calls(), 0);
     assert_eq!(
         std::fs::read_to_string(fixture.recovery(&task)).unwrap(),
@@ -2397,7 +2398,8 @@ fn discovery_recovery_does_not_hide_a_corrupt_active_generation_action() {
     std::fs::write(&path, serde_json::to_vec(&action).unwrap()).unwrap();
     let count = fixture.calls();
     let report = fixture.run();
-    assert!(report["halted"].as_bool().unwrap(), "{report}");
+    assert!(!report["halted"].as_bool().unwrap(), "{report}");
+    assert!(report.to_string().contains("hold record"), "{report}");
     assert_eq!(fixture.calls(), count);
     assert_eq!(
         serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap(),

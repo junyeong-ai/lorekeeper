@@ -177,7 +177,7 @@ else:
 }
 
 #[test]
-fn observation_rejection_keeps_queue_progress_and_fatal_corruption_distinct() {
+fn observation_rejection_keeps_queue_progress_and_a_damaged_record_holds_its_task() {
     for evidence in [false, true] {
         let behavior = if evidence {
             INVALID_EVIDENCE
@@ -238,9 +238,10 @@ fn observation_rejection_keeps_queue_progress_and_fatal_corruption_distinct() {
             .find(|path| path.file_name().unwrap() == "observation-rejections.json")
             .unwrap();
         std::fs::write(rejection, "{}").unwrap();
-        let (_, corrupt) = fixture.run("process");
-        assert_eq!(corrupt["halted"], true, "{corrupt}");
-        assert_eq!(corrupt["semantic_calls"], 0);
+        let (_, damaged) = fixture.run("process");
+        assert_eq!(damaged["halted"], false, "{damaged}");
+        assert_eq!(damaged["semantic_calls"], 0);
+        assert!(damaged.to_string().contains("hold record"), "{damaged}");
         assert_eq!(std::fs::read(rejection).unwrap(), b"{}");
     }
 }

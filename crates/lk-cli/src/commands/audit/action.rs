@@ -68,7 +68,8 @@ pub(in crate::commands) fn present(root: &Path) -> miette::Result<bool> {
     }
 }
 
-fn load(absolute: &Path) -> miette::Result<Option<String>> {
+/// The bytes of the action at `absolute`, read to one byte past its storage bound.
+fn load(absolute: &Path) -> miette::Result<Option<Vec<u8>>> {
     #[cfg(unix)]
     let file = {
         use rustix::fs::{Mode, OFlags};
@@ -113,15 +114,10 @@ fn load(absolute: &Path) -> miette::Result<Option<String>> {
     file.take((MAX_ACTION_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .into_diagnostic()?;
-    if bytes.len() > MAX_ACTION_BYTES {
-        return Err(miette::miette!("audit action exceeds its storage bound"));
-    }
-    String::from_utf8(bytes)
-        .map(Some)
-        .map_err(|_| miette::miette!("audit action must be UTF-8"))
+    Ok(Some(bytes))
 }
 
-fn decode(root: &Path, raw: String) -> miette::Result<Snapshot> {
+fn decode(raw: String) -> miette::Result<Snapshot> {
     let value = lk_core::json::decode_object(raw.as_bytes())
         .map_err(|_| miette::miette!("audit action requires unique JSON fields"))?;
     let receipt: Receipt = serde_json::from_value(value)
@@ -140,20 +136,25 @@ fn decode(root: &Path, raw: String) -> miette::Result<Snapshot> {
     {
         return Err(miette::miette!("invalid audit action identity or scope"));
     }
-    lk_vault::page_path(root, Path::new(&receipt.path)).into_diagnostic()?;
     Ok(Snapshot { raw, receipt })
 }
 
 pub(in crate::commands) fn read(root: &Path, subject: &str) -> miette::Result<Option<Snapshot>> {
-    let absolute = lk_vault::page_path(root, &path(subject)).into_diagnostic()?;
-    let Some(raw) = load(&absolute)? else {
+    let relative = path(subject);
+    let absolute = lk_vault::page_path(root, &relative).into_diagnostic()?;
+    let Some(bytes) = load(&absolute)? else {
         return Ok(None);
     };
-    let snapshot = decode(root, raw)?;
-    if snapshot.receipt.path != subject {
-        return Err(miette::miette!("audit action differs from its subject"));
-    }
-    Ok(Some(snapshot))
+    let raw =
+        crate::commands::work::host::DamagedHold::text(&relative, bytes, Some(MAX_ACTION_BYTES))?;
+    decode(raw)
+        .and_then(|snapshot| {
+            if snapshot.receipt.path != subject {
+                return Err(miette::miette!("audit action differs from its subject"));
+            }
+            Ok(Some(snapshot))
+        })
+        .map_err(|error| crate::commands::work::host::DamagedHold::report(&relative, error))
 }
 
 #[cfg(unix)]
@@ -226,8 +227,8 @@ pub(in crate::commands) fn guard_completed(
     subject: &str,
     mutation: &mut lk_vault::MutationPlan,
 ) -> miette::Result<()> {
-    if let Some(snapshot) = read(root, subject)? {
-        mutation.remove(path(subject), snapshot.raw);
+    if let Some(raw) = crate::commands::work::host::retired_record(root, &path(subject))? {
+        mutation.remove(path(subject), raw);
     } else {
         mutation.require_absent(path(subject));
     }
@@ -250,9 +251,14 @@ pub(in crate::commands) fn prune(
         if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
             continue;
         }
-        let raw =
+        let bytes =
             load(&entry.path())?.ok_or_else(|| miette::miette!("audit action disappeared"))?;
-        let snapshot = decode(root, raw)?;
+        let relative = Path::new(DIRECTORY).join(entry.file_name());
+        let snapshot = decode(crate::commands::work::host::DamagedHold::text(
+            &relative,
+            bytes,
+            Some(MAX_ACTION_BYTES),
+        )?)?;
         let subject = snapshot.receipt.path.as_str();
         if entry.file_name() != path(subject).file_name().expect("hashed receipt name") {
             return Err(miette::miette!(

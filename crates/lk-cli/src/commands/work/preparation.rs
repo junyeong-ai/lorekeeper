@@ -6,6 +6,7 @@ use lk_vault::{MutationPlan, MutationSession};
 use miette::IntoDiagnostic;
 use serde::{Deserialize, Serialize};
 
+use super::host::DamagedHold;
 use super::rejudgment::Judged;
 
 #[cfg(unix)]
@@ -169,7 +170,12 @@ pub(in crate::commands) fn pending_holds(root: &Path) -> miette::Result<Vec<Pend
     let mut holds = Vec::new();
     for directory in [QUEUE_DIRECTORY, AUDIT_DIRECTORY] {
         for path in super::host::store_entries(root, Path::new(directory))? {
-            let Some((_, receipt)) = read(root, &path)? else {
+            // A damaged record holds its own target, which planning reports; it names no
+            // pending failure to probe.
+            let Some((_, receipt)) = (match read(root, &path) {
+                Err(error) if DamagedHold::reason(&error).is_some() => continue,
+                read => read?,
+            }) else {
                 continue;
             };
             let Disposition::InvocationFailed {
@@ -246,10 +252,17 @@ fn read(root: &Path, path: &Path) -> miette::Result<Option<(String, Receipt)>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).into_diagnostic(),
     };
-    let mut raw = String::new();
+    let mut bytes = Vec::new();
     file.take((MAX_BYTES + 1) as u64)
-        .read_to_string(&mut raw)
+        .read_to_end(&mut bytes)
         .into_diagnostic()?;
+    let raw = DamagedHold::text(path, bytes, Some(MAX_BYTES))?;
+    let receipt = decode(path, &raw).map_err(|error| DamagedHold::report(path, error))?;
+    Ok(Some((raw, receipt)))
+}
+
+/// The attempt `raw` holds at `path`, checked as its store writes it.
+fn decode(path: &Path, raw: &str) -> miette::Result<Receipt> {
     if raw.len() > MAX_BYTES {
         return Err(miette::miette!(
             "preparation attempt exceeds its storage bound"
@@ -272,7 +285,17 @@ fn read(root: &Path, path: &Path) -> miette::Result<Option<(String, Receipt)>> {
             "invalid preparation attempt identity or scope"
         ));
     }
-    lk_vault::page_path(root, Path::new(&receipt.subject)).into_diagnostic()?;
+    // A probe resolves the subject on disk, so it must name a page below the vault.
+    let subject = Path::new(&receipt.subject);
+    if subject.as_os_str().is_empty()
+        || !subject
+            .components()
+            .all(|component| matches!(component, std::path::Component::Normal(_)))
+    {
+        return Err(miette::miette!(
+            "preparation attempt subject is not a vault-relative path"
+        ));
+    }
     if let Some((task, cache)) = receipt.key.task() {
         if task.trim().is_empty() || !revision(cache, 32) {
             return Err(miette::miette!("invalid preparation task identity"));
@@ -291,7 +314,7 @@ fn read(root: &Path, path: &Path) -> miette::Result<Option<(String, Receipt)>> {
         }
     }
     receipt.disposition.validate()?;
-    Ok(Some((raw, receipt)))
+    Ok(receipt)
 }
 
 /// The completion a bounded assessment reads: the Work and its `result_revision`.
@@ -425,17 +448,32 @@ impl Binding {
     /// holds the input whatever the request's contract; a needs-action judged the request it
     /// answered, so it holds only under that contract, as a screening's semantic hold does.
     fn retained(&self, root: &Path) -> miette::Result<Option<(String, Receipt)>> {
-        Ok(read(root, &self.key.path())?.filter(|(_, receipt)| {
-            receipt.subject == self.subject
-                && receipt.subject_revision == self.subject_revision
-                && receipt.input_revision == self.input_revision
-                && (receipt.contract_revision == self.contract_revision
-                    || matches!(receipt.disposition, Disposition::InvocationFailed { .. }))
-        }))
+        let path = self.key.path();
+        let Some((raw, receipt)) = read(root, &path)? else {
+            return Ok(None);
+        };
+        // The key names its subject, so a record at this key naming another is one its store
+        // never writes.
+        if receipt.subject != self.subject {
+            return Err(DamagedHold::report(
+                &path,
+                "preparation attempt names another subject than its key",
+            ));
+        }
+        Ok((receipt.subject_revision == self.subject_revision
+            && receipt.input_revision == self.input_revision
+            && (receipt.contract_revision == self.contract_revision
+                || matches!(receipt.disposition, Disposition::InvocationFailed { .. })))
+        .then_some((raw, receipt)))
     }
 
+    /// The hold on this input, a damaged record at its key included (`DamagedHold`).
     pub fn held(&self, root: &Path) -> miette::Result<Option<String>> {
-        let Some((_, receipt)) = self.retained(root)? else {
+        let retained = match self.retained(root) {
+            Ok(retained) => retained,
+            Err(error) => return DamagedHold::reason(&error).map(Some).ok_or(error),
+        };
+        let Some((_, receipt)) = retained else {
             return Ok(None);
         };
         let retry = receipt.retry_command();
@@ -535,7 +573,7 @@ pub(in crate::commands) fn plan_retire(
     plan: &mut MutationPlan,
 ) -> miette::Result<()> {
     let path = key.path();
-    if let Some((raw, _)) = read(root, &path)? {
+    if let Some(raw) = super::host::retired_record(root, &path)? {
         plan.remove(path, raw);
     }
     Ok(())
@@ -553,7 +591,12 @@ pub(in crate::commands) fn plan_supersede(
     plan: &mut MutationPlan,
 ) -> miette::Result<()> {
     let key = Key::AuditAssessment { path: path.into() };
-    if let Some((raw, receipt)) = read(root, &key.path())?
+    // A damaged attempt names no Work it could be bound to; it keeps holding its subject.
+    let retained = match read(root, &key.path()) {
+        Err(error) if DamagedHold::reason(&error).is_some() => return Ok(()),
+        retained => retained?,
+    };
+    if let Some((raw, receipt)) = retained
         && receipt.work_id.as_deref() == Some(work_id)
     {
         plan.remove(key.path(), raw);
@@ -728,6 +771,23 @@ mod tests {
                 .apply(binding.plan_record(root, failure).unwrap())
                 .unwrap();
             let raw = std::fs::read(root.join(key.path())).unwrap();
+            let elsewhere = Binding::build(
+                key.clone(),
+                "wiki/documents/other.md".into(),
+                binding.subject_revision.clone(),
+                &json!({"scope":"same"}),
+                &json!({"instructions":"old"}),
+                &json!({}),
+            )
+            .unwrap();
+            assert!(
+                elsewhere
+                    .held(root)
+                    .unwrap()
+                    .unwrap()
+                    .contains("hold record"),
+                "a record naming another subject than its key is damaged"
+            );
             let changed_contract = Binding::build(
                 key.clone(),
                 subject.into(),
@@ -900,16 +960,53 @@ mod tests {
             .unwrap();
         let path = root.join(key.path());
         let raw = std::fs::read_to_string(&path).unwrap();
+        let outside = Key::AuditDiscovery {
+            path: "../outside.md".into(),
+        };
+        std::fs::write(
+            root.join(outside.path()),
+            raw.replace("source.md", "../outside.md"),
+        )
+        .unwrap();
+        assert!(binding.held(root).unwrap().is_some());
+        assert_eq!(
+            pending_holds(root).unwrap().len(),
+            1,
+            "a record naming no vault page holds its own target and is never probed"
+        );
+        std::fs::remove_file(root.join(outside.path())).unwrap();
         for invalid in [
-            "[]".into(),
-            raw.replacen("\"code\":1", "\"code\":2,\"code\":1", 1),
-            " ".repeat(MAX_BYTES + 1),
+            b"[]".to_vec(),
+            raw.replacen("\"code\":1", "\"code\":2,\"code\":1", 1)
+                .into_bytes(),
+            " ".repeat(MAX_BYTES + 1).into_bytes(),
+            "é".repeat(MAX_BYTES / 2 + 1).into_bytes(),
+            vec![b'{', 0xff, b'}'],
         ] {
             std::fs::write(&path, &invalid).unwrap();
-            assert!(binding.held(root).is_err());
+            let held = binding.held(root).unwrap().unwrap();
+            assert!(
+                held.contains("hold record"),
+                "a damaged attempt holds its request"
+            );
+            if invalid.len() > MAX_BYTES {
+                assert!(held.contains("storage bound"), "{held}");
+            }
             assert!(plan_retry(root, &key, &binding.input_revision).is_err());
             assert!(prune_absent_audits(root, Some(&session)).is_err());
-            assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
+            assert_eq!(std::fs::read(&path).unwrap(), invalid);
+            let mut retirement = MutationPlan::default();
+            let retired = plan_retire(root, &key, &mut retirement);
+            if std::str::from_utf8(&invalid).is_ok() {
+                retired.unwrap();
+                session.apply(retirement).unwrap();
+                assert!(
+                    !path.exists(),
+                    "the publication answering its request removes a damaged attempt as it stands"
+                );
+            } else {
+                assert!(retired.is_err(), "the journal guards text");
+            }
         }
     }
 }

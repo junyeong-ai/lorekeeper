@@ -491,15 +491,30 @@ pub(super) fn admission(
     )?;
     let request = super::native::selected_request(config, std::slice::from_ref(input))?;
     let request_revision = digest(&request)?;
-    let action = GENERATION.read(root, &task.task_id, &task.cache_hash)?;
-    if action.as_ref().is_some_and(|(_, action)| {
-        action.request_revision == request_revision
-            && Some(action.context_revision.as_str()) != input["context_revision"].as_str()
-    }) {
-        return Err(miette::miette!(
-            "native action context differs from its request"
-        ));
-    }
+    // The request states its context, so an action of that request under another context is a
+    // record its store never writes.
+    let action = match GENERATION
+        .read(root, &task.task_id, &task.cache_hash)
+        .and_then(|action| match action {
+            Some((_, action))
+                if action.request_revision == request_revision
+                    && Some(action.context_revision.as_str())
+                        != input["context_revision"].as_str() =>
+            {
+                Err(super::host::DamagedHold::report(
+                    &GENERATION.path(&task.task_id, &task.cache_hash),
+                    "native action context differs from its request",
+                ))
+            }
+            action => Ok(action),
+        }) {
+        Ok(action) => action,
+        Err(error) => {
+            return super::host::DamagedHold::reason(&error)
+                .map(Admission::Deferred)
+                .ok_or(error);
+        }
+    };
     let revision = input["context_revision"]
         .as_str()
         .ok_or_else(|| miette::miette!("missing native generation input revision"))?;

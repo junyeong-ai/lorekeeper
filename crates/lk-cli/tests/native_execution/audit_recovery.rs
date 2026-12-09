@@ -245,8 +245,9 @@ fn bounded_audit_actions_are_guarded_and_unchanged_holds_spend_no_calls() {
     }
     std::fs::write(&action, "{}").unwrap();
     let (_, report) = fixture.run("knowledge");
-    assert_eq!(report["halted"], true, "{report}");
+    assert_eq!(report["halted"], false, "{report}");
     assert_eq!(report["semantic_calls"], 0, "{report}");
+    assert!(report.to_string().contains("hold record"), "{report}");
     assert_eq!(std::fs::read_to_string(&action).unwrap(), "{}");
 }
 
