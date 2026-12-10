@@ -4954,7 +4954,7 @@ pub(super) fn finish_result(
     let completed = completed.result().clone();
     let (outcome, refused_review) = match &prepared.subject {
         Subject::Audit { .. } => (
-            audit::assemble(root, config, &prepared, reply.clone())?,
+            audit::assemble(root, config, &prepared, &completed, reply.clone())?,
             None,
         ),
         Subject::Queue { task_id, .. } => generation::assemble_prepared(

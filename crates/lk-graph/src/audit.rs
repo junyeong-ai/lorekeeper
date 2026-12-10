@@ -1967,23 +1967,14 @@ pub fn check_review_evidence(
         .iter()
         .filter_map(|path| owner(path))
         .collect::<BTreeSet<_>>();
-    let concepts = owner(&lk_core::vault_path::address(
-        &lk_core::vault_path::concepts_dir(dirs),
-    ));
     for evidence in &review.evidence {
         let cited = &evidence.recorded;
         let read = if cited.rss_event.is_some() {
             citations.contains(cited)
         } else {
-            let cited_owner = owner(&cited.path);
-            let is_concept = is_address_of(Path::new(&cited.path), dirs, AuditSubjectKind::Concept)
-                || cited_owner
-                    .as_ref()
-                    .zip(concepts.as_ref())
-                    .is_some_and(|(owner, concepts)| owner.starts_with(concepts));
-            !is_concept
+            !is_concept_evidence(root, dirs, &cited.path)
                 && (read_pages.contains(cited.path.as_str())
-                    || cited_owner.is_some_and(|owner| read_owners.contains(&owner)))
+                    || owner(&cited.path).is_some_and(|owner| read_owners.contains(&owner)))
         };
         if !read {
             return Err(AuditAssessmentError::ReviewEvidenceUnread {
@@ -2378,6 +2369,18 @@ const SUBJECT_KINDS: [AuditSubjectKind; 2] =
     [AuditSubjectKind::Concept, AuditSubjectKind::Document];
 
 /// Whether a page at this address could declare the kind, before its `type` is known.
+/// Whether `path` names a concept page under any spelling of its file: by its address, or by the
+/// owner it resolves to inside the concepts collection. No review rests on one.
+pub fn is_concept_evidence(root: &Path, dirs: &VaultDirs, path: &str) -> bool {
+    let owner = |path: &str| lk_vault::resolve_page_owner(root, Path::new(path)).ok();
+    is_address_of(Path::new(path), dirs, AuditSubjectKind::Concept)
+        || owner(path)
+            .zip(owner(&lk_core::vault_path::address(
+                &lk_core::vault_path::concepts_dir(dirs),
+            )))
+            .is_some_and(|(owner, concepts)| owner.starts_with(concepts))
+}
+
 fn is_address_of(path: &Path, dirs: &VaultDirs, kind: AuditSubjectKind) -> bool {
     match kind {
         AuditSubjectKind::Concept => lk_core::vault_path::is_concept_page(path, dirs),

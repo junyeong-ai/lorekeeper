@@ -105,7 +105,8 @@ fn evidence_request(work: &Work, prepared: &Prepared, completed: &Value) -> miet
     }
     Ok(json!({
         "schema":"native-audit-results-v1",
-        "subjects":[{"subject_ref":"s0", "work":completed}],
+        "subjects":[{"subject_ref":"s0", "work":completed,
+            "review_evidence":shown_review_evidence(prepared, completed)}],
         "max_input_bytes":work.max_input_bytes,
         "max_result_bytes":work.plan.max_result_bytes,
         "max_response_bytes":audit::response_limit(&[assessment(prepared)?], work.plan.max_result_bytes)?,
@@ -114,6 +115,23 @@ fn evidence_request(work: &Work, prepared: &Prepared, completed: &Value) -> miet
         "contracts":audit::contracts()?,
         "contract_revision":contract_revision()?,
     }))
+}
+
+/// The subject's `review_evidence` a bounded assessment can cite: the resources among it that
+/// its completion's evidence table shows, since the finalizer reads only those.
+fn shown_review_evidence(prepared: &Prepared, completed: &Value) -> Vec<usize> {
+    let shown = completed["evidence"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|guard| guard["resource"].as_u64())
+        .collect::<std::collections::BTreeSet<_>>();
+    prepared
+        .audit_review_evidence
+        .iter()
+        .copied()
+        .filter(|index| shown.contains(&(*index as u64)))
+        .collect()
 }
 
 /// The smallest assessment request `work` can send for its subject: either route's request
@@ -142,11 +160,13 @@ pub(super) fn request(
     Ok(request)
 }
 
-/// The bounded finalizer's judgment of its subject, carrying the review its follow-up publishes.
+/// The bounded finalizer's judgment of its subject from `completed`, carrying the review its
+/// follow-up publishes.
 pub(super) fn assemble(
     root: &std::path::Path,
     config: &lk_core::config::Config,
     prepared: &Prepared,
+    completed: &Value,
     reply: Value,
 ) -> miette::Result<super::generation::Outcome> {
     // The one reply answers this subject, so a reply that breaks the contract is its rejection.
@@ -164,7 +184,15 @@ pub(super) fn assemble(
             disposition,
             reason,
             review,
-        } => match judge(root, config, prepared, disposition, reason, review)? {
+        } => match judge(
+            root,
+            config,
+            prepared,
+            &shown_review_evidence(prepared, completed),
+            disposition,
+            reason,
+            review,
+        )? {
             Judged::Assessed(assessment, review) => super::generation::Outcome::Complete(
                 serde_json::to_value(lk_graph::audit::AuditResults {
                     assessments: vec![assessment],
@@ -188,7 +216,8 @@ pub(in crate::commands) enum Judged {
 }
 
 /// Judge `prepared`'s subject complete, with the review a follow-up proposes once Rust admits it
-/// and the result carrying it fits `max_result_bytes`; its recording places it. A proposal
+/// on evidence among the `review_evidence` its request showed and the result carrying it fits
+/// `max_result_bytes`; its recording places it. A proposal
 /// repeating an open scoped review leaves the judgment to that review. Any other refused proposal,
 /// one left without an address or one the recording would not publish included, holds the subject
 /// as an action naming the proposed review and the refusal: its finding is recorded nowhere else,
@@ -197,6 +226,7 @@ fn judge(
     root: &std::path::Path,
     config: &lk_core::config::Config,
     prepared: &Prepared,
+    review_evidence: &[usize],
     disposition: lk_graph::audit::AuditDisposition,
     reason: String,
     review: Option<super::ProposedReview>,
@@ -208,20 +238,21 @@ fn judge(
     };
     let mut result = lk_graph::audit::AuditResults::from(vec![assessment]);
     if let Some(proposal) = &review {
-        let refusal = match super::review::admit_audit(root, config, prepared, proposal)? {
-            Ok(admitted) => {
-                result.reviews.push(admitted.into_publication());
-                let bytes = serde_json::to_vec(&result).into_diagnostic()?.len();
-                let limit = super::limits(config)?.max_result_bytes;
-                (bytes > limit).then(|| {
+        let refusal =
+            match super::review::admit_audit(root, config, prepared, review_evidence, proposal)? {
+                Ok(admitted) => {
+                    result.reviews.push(admitted.into_publication());
+                    let bytes = serde_json::to_vec(&result).into_diagnostic()?.len();
+                    let limit = super::limits(config)?.max_result_bytes;
+                    (bytes > limit).then(|| {
                     format!(
                         "the result carrying it takes {bytes} bytes, above max_result_bytes {limit}"
                     )
                 })
-            }
-            Err(super::review::Refusal::Repeats(_)) => None,
-            Err(refusal) => Some(refusal.to_string()),
-        };
+                }
+                Err(super::review::Refusal::Repeats(_)) => None,
+                Err(refusal) => Some(refusal.to_string()),
+            };
         if let Some(refusal) = refusal {
             return refused(&result, proposal, &refusal);
         }
@@ -337,6 +368,7 @@ impl WholeSubject {
             && self.revision == other.revision
             && self.stored_work == other.stored_work
             && self.contract_revision == other.contract_revision
+            && self.prepared.audit_review_evidence == other.prepared.audit_review_evidence
     }
 
     pub fn guard(&self, mutation: &mut lk_vault::MutationPlan) {
@@ -352,7 +384,15 @@ impl WholeSubject {
         reason: String,
         review: Option<super::ProposedReview>,
     ) -> miette::Result<Judged> {
-        judge(root, config, &self.prepared, disposition, reason, review)
+        judge(
+            root,
+            config,
+            &self.prepared,
+            &self.prepared.audit_review_evidence,
+            disposition,
+            reason,
+            review,
+        )
     }
 
     pub fn plan_hold(
@@ -518,6 +558,7 @@ pub(in crate::commands) fn whole_request(
         "subjects":subjects.iter().enumerate().map(|(index, subject)| json!({
             "subject_ref":format!("s{index}"), "context":subject.prepared.context,
             "resources":subject.prepared.resources,
+            "review_evidence":subject.prepared.audit_review_evidence,
         })).collect::<Vec<_>>(),
         "max_input_bytes":bounds.max_input_bytes,
         "max_result_bytes":bounds.max_result_bytes,

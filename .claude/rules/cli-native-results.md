@@ -136,15 +136,19 @@ paths:
 - A native audit's `follow-up` whose material conflict or evidence gap no open review of its
   subject records carries that review's proposal (`review`: the synthesis proposal's fields
   without a carried synthesis). Rust admits it as below (`review::admit_audit`), with the
-  subject's read resources as evidence (the subject document, citations, RSS events and
-  non-concept related pages, never a review), and carries it in the result's
-  `AuditResults.reviews`: the recording publishes it in its own journal (crates/lk-graph/AGENTS.md),
-  on the bounded route from the sealed result, so a review never lands without the judgment it
-  completes. It is an ordinary review; only a concept's records `judged_citation_digest`. A
-  proposal repeating an open scoped review leaves the judgment to that review; any other refusal,
-  a repeat of a closed review or a result it would take past `max_result_bytes` included, holds
-  the subject as an action naming the proposed review and the refusal, since no review records
-  that finding; so does a proposal its recording would refuse
+  subject's read resources as evidence (the subject document, citations, RSS events it cites
+  and related or scoped-review source pages, never a concept under any spelling
+  (`lk_graph::audit::is_concept_evidence`, which recording applies too) or a review); each
+  assessment request lists those resources' indices as the subject's `review_evidence`
+  (`review::audit_review_evidence`, the same check), a bounded one only those its
+  completion's evidence table shows, admission takes evidence only from the list its request
+  showed, and Rust carries the review in the result's `AuditResults.reviews`: the recording
+  publishes it in its own journal (crates/lk-graph/AGENTS.md), on the bounded route from the
+  sealed result, so a review never lands without the judgment it completes. It is an ordinary review; only a concept's records
+  `judged_citation_digest`. A proposal repeating an open scoped review leaves the judgment to
+  that review; any other refusal, a repeat of a closed review or a result it would take past
+  `max_result_bytes` included, holds the subject as an action naming the proposed review and
+  the refusal, since no review records that finding; so does a proposal its recording would refuse
   (`commands::audit::review_refusal`). A proposal names the address its title gives it
   (`lk_vault::review_address`), so neither the judgment nor a sealed result depends on which
   addresses the vault holds; the recording publishes every review of its journal there or, while

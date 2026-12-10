@@ -320,9 +320,9 @@ steps cannot complete an assessment.
 A `follow-up` whose material conflict or evidence gap no open review naming this subject
 records proposes that review in `review`; Rust publishes it and records the follow-up
 against it, so never write it with a tool. `body` is its Markdown judgment, linking no
-concept; `evidence` lists the resource indices it rests on, never a concept or review;
-`distinct_from` states how it differs from each open review of its kind naming this
-subject. Otherwise `review` is null.
+concept; `evidence` is a nonempty subset of the subject's `review_evidence`, or the result
+is `needs-action`; `distinct_from` states how it differs from each open review of its kind
+naming this subject. Otherwise `review` is null.
 
 Targeted evidence reads and supported repairs remain available; read the repair procedure
 in curation.md when a repair is needed. Input-changing repairs require fresh guarded reads.

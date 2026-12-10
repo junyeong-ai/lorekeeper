@@ -145,6 +145,9 @@ pub(super) struct Prepared {
     /// An audit subject's citations, which map an RSS event the audit read to the citation
     /// selecting it.
     pub(super) audit_citations: Vec<lk_core::concept::Citation>,
+    /// The indices of the resources a review an audit subject's follow-up proposes can rest on
+    /// (`review::audit_review_evidence`), which its assessment request lists.
+    pub(super) audit_review_evidence: Vec<usize>,
     /// Every page an assessment of an audit subject reads (`AuditCandidate::read_pages`), which
     /// a review it publishes may rest on.
     audit_read_pages: BTreeSet<String>,
@@ -812,6 +815,7 @@ impl<'a> Capture<'a> {
             audit_reviews: None,
             audit_context_cards: Vec::new(),
             audit_citations: Vec::new(),
+            audit_review_evidence: Vec::new(),
             audit_read_pages: BTreeSet::new(),
             dirs: config.vault.dirs.clone(),
             is_assessed: false,
@@ -1601,14 +1605,20 @@ pub(super) fn audit_candidate_controlled(
 ) -> miette::Result<Prepared> {
     let selection = lk_graph::audit::selection::state_reference(candidate)
         .map_err(|error| miette::miette!("{error}"))?;
-    capture_audit_scope_controlled(
+    let prepared = capture_audit_scope_controlled(
         root,
         config,
         candidate,
         &candidate.related_pages,
         selection,
         read,
-    )
+    )?;
+    #[cfg(unix)]
+    let prepared = Prepared {
+        audit_review_evidence: super::review::audit_review_evidence(root, config, &prepared)?,
+        ..prepared
+    };
+    Ok(prepared)
 }
 
 fn capture_audit_scope_controlled(
@@ -2238,6 +2248,7 @@ mod tests {
             graph_citations: None,
             audit_context_cards: Vec::new(),
             audit_citations: Vec::new(),
+            audit_review_evidence: Vec::new(),
             audit_read_pages: BTreeSet::new(),
             dirs: Default::default(),
             is_assessed: false,
@@ -2410,6 +2421,48 @@ mod tests {
         .unwrap()
         .candidates;
         (directory, config, tasks, candidates)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_audit_review_rests_only_on_the_source_pages_its_concept_subject_read() {
+        let (directory, config, _, _) = synthesis_batch_fixture();
+        let root = directory.path().canonicalize().unwrap();
+        write(
+            &root,
+            "daily/zeta.md",
+            "---\ntype: daily\ntitle: Zeta\n---\n## Summary\nAnother scoped statement.\n\n## Related Concepts\n[A](../wiki/concepts/a.md).\n",
+        );
+        let pages = lk_graph::scan::scan_vault(&root, false).unwrap();
+        let plan = lk_graph::audit::plan_selected(
+            &root,
+            &config.vault.dirs,
+            lk_graph::audit::AuditCorpus::from(&config.graph.audit),
+            &pages,
+            1,
+            &["wiki/concepts/a.md".into()],
+            u64::MAX,
+        )
+        .unwrap();
+        let prepared = audit_candidate(&root, &config, &plan.candidates[0]).unwrap();
+        let read = prepared
+            .resources
+            .iter()
+            .map(|resource| resource.address.as_str())
+            .collect::<BTreeSet<_>>();
+        for address in [
+            "wiki/concepts/a.md",
+            "wiki/concepts/context.md",
+            "wiki/explorations/review.md",
+        ] {
+            assert!(read.contains(address), "{address} is read: {read:?}");
+        }
+        let citable = prepared
+            .audit_review_evidence
+            .iter()
+            .map(|index| prepared.resources[*index].address.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(citable, ["daily/source.md", "daily/zeta.md"]);
     }
 
     #[test]

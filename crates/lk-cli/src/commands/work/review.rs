@@ -203,14 +203,54 @@ pub(in crate::commands) fn admit(
     )
 }
 
-/// Check an audit's proposal against the subject it assessed. `Err` is a fault reading the
-/// vault.
+/// Check an audit's proposal against the subject it assessed, on evidence among the
+/// `review_evidence` its request showed. `Err` is a fault reading the vault.
 pub(in crate::commands) fn admit_audit(
     root: &Path,
     config: &lk_core::config::Config,
     prepared: &Prepared,
+    review_evidence: &[usize],
     proposal: &ProposedReview,
 ) -> miette::Result<Result<AdmittedReview, Refusal>> {
+    if let Some(index) = proposal
+        .evidence
+        .iter()
+        .find(|index| !review_evidence.contains(index))
+    {
+        return Ok(Err(Refusal::Refused(format!(
+            "review evidence {index} is not among the subject's review_evidence"
+        ))));
+    }
+    let subject = audit_review_subject(prepared)?;
+    admit_review(
+        root,
+        config,
+        prepared,
+        &subject,
+        proposal,
+        &open_naming(root, config, subject.address)?,
+    )
+}
+
+/// The indices of the resources a review an audit of `prepared`'s subject proposes can rest on:
+/// exactly those `admit_audit` admits as its evidence. `Err` is a fault reading the vault.
+pub(in crate::commands) fn audit_review_evidence(
+    root: &Path,
+    config: &lk_core::config::Config,
+    prepared: &Prepared,
+) -> miette::Result<Vec<usize>> {
+    let subject = audit_review_subject(prepared)?;
+    let mut admitted = Vec::new();
+    for index in 0..prepared.resources.len() {
+        if evidence_citation(root, &config.vault.dirs, prepared, &subject, index)?.is_ok() {
+            admitted.push(index);
+        }
+    }
+    Ok(admitted)
+}
+
+/// An audited subject as the review its follow-up proposes is checked against.
+fn audit_review_subject(prepared: &Prepared) -> miette::Result<ReviewSubject<'_>> {
     let Subject::Audit { path, .. } = &prepared.subject else {
         return Err(miette::miette!("an audit review requires an audit subject"));
     };
@@ -220,28 +260,20 @@ pub(in crate::commands) fn admit_audit(
     let reviews =
         serde_json::from_value(prepared.context["purpose"]["review_dependencies"].clone())
             .into_diagnostic()?;
-    admit_review(
-        root,
-        config,
-        prepared,
-        &ReviewSubject {
-            address: path,
-            citations,
-            evidence: &[
-                SemanticAuthority::Subject,
-                SemanticAuthority::Page,
-                SemanticAuthority::RssEvent,
-                SemanticAuthority::Context,
-            ],
-            admits_reviews: false,
-            judged_citation_digest: is_concept
-                .then(|| lk_core::concept::citation_digest(citations)),
-            loop_guard: None,
-            reviews,
-        },
-        proposal,
-        &open_naming(root, config, path)?,
-    )
+    Ok(ReviewSubject {
+        address: path,
+        citations,
+        evidence: &[
+            SemanticAuthority::Subject,
+            SemanticAuthority::Page,
+            SemanticAuthority::RssEvent,
+            SemanticAuthority::Context,
+        ],
+        admits_reviews: false,
+        judged_citation_digest: is_concept.then(|| lk_core::concept::citation_digest(citations)),
+        loop_guard: None,
+        reviews,
+    })
 }
 
 /// Check `proposal` against the judged Work and the open reviews naming its subject, and plan its
@@ -264,7 +296,6 @@ fn admit_review(
     if proposal.body.trim().is_empty() {
         return refuse("a review needs a judgment body".into());
     }
-    let concepts = lk_core::vault_path::concepts_dir(&config.vault.dirs);
     let mut evidence = proposal.evidence.clone();
     evidence.sort_unstable();
     evidence.dedup();
@@ -273,24 +304,7 @@ fn admit_review(
     }
     let mut citations = Vec::new();
     for index in &evidence {
-        let admitted = match prepared.resources.get(*index) {
-            Some(resource) if !subject.evidence.contains(&resource.authority) => Err(format!(
-                "review evidence {index} is not a source this judgment can cite"
-            )),
-            Some(resource) if resource.authority == SemanticAuthority::RssEvent => {
-                rss_evidence(root, subject.citations, &prepared.pages, &resource.address)?
-            }
-            Some(resource) => page_evidence(
-                prepared,
-                &resource.address,
-                &concepts,
-                subject.admits_reviews,
-            ),
-            None => Err(format!(
-                "review evidence {index} is no resource this Work read"
-            )),
-        };
-        match admitted {
+        match evidence_citation(root, &config.vault.dirs, prepared, subject, *index)? {
             Ok(citation) => citations.push(citation),
             Err(refusal) => return refuse(refusal),
         }
@@ -555,6 +569,37 @@ fn judgment(body: &str) -> &str {
     body.trim_start_matches(['\n', '\r']).trim_end()
 }
 
+/// The citation resource `index` gives a review of `subject`, or why it gives none. `Err` is a
+/// fault reading the vault.
+fn evidence_citation(
+    root: &Path,
+    dirs: &lk_core::config::VaultDirs,
+    prepared: &Prepared,
+    subject: &ReviewSubject<'_>,
+    index: usize,
+) -> miette::Result<Result<Value, String>> {
+    let Some(resource) = prepared.resources.get(index) else {
+        return Ok(Err(format!(
+            "review evidence {index} is no resource this Work read"
+        )));
+    };
+    if !subject.evidence.contains(&resource.authority) {
+        return Ok(Err(format!(
+            "review evidence {index} is not a source this judgment can cite"
+        )));
+    }
+    if resource.authority == SemanticAuthority::RssEvent {
+        return rss_evidence(root, subject.citations, &prepared.pages, &resource.address);
+    }
+    Ok(page_evidence(
+        root,
+        dirs,
+        prepared,
+        &resource.address,
+        subject.admits_reviews,
+    ))
+}
+
 /// `citations` without a page citation of an origin whose RSS events are also cited. A review
 /// cites an origin either as a page or by its events (`lk_vault` review evidence); the events
 /// are the narrower evidence the judgment selected, and they guard the same origin bytes.
@@ -581,20 +626,26 @@ fn without_cited_origins(citations: Vec<Value>) -> Vec<Value> {
         .collect()
 }
 
-/// A read page as page evidence at its source revision: never a concept, which a review names as
-/// its subject, and a review only where `admits_reviews` allows one.
+/// A read page as page evidence at its source revision: never a concept under any spelling, which
+/// a review names as its subject, and a review only where `admits_reviews` allows one.
 fn page_evidence(
+    root: &Path,
+    dirs: &lk_core::config::VaultDirs,
     prepared: &Prepared,
     address: &str,
-    concepts: &Path,
     admits_reviews: bool,
 ) -> Result<Value, String> {
-    let source = PathBuf::from(address);
+    if Path::new(address)
+        .extension()
+        .is_none_or(|extension| extension != "md")
+    {
+        return Err(format!("review evidence {address} is not a Markdown page"));
+    }
     let raw = prepared
         .pages
-        .get(&source)
+        .get(Path::new(address))
         .map(|page| &page.raw)
-        .filter(|_| !source.starts_with(concepts))
+        .filter(|_| !lk_graph::audit::is_concept_evidence(root, dirs, address))
         .ok_or_else(|| format!("review evidence {address} is not a source page this Work read"))?;
     let page = lk_core::frontmatter::parse_page(raw)
         .map_err(|error| format!("review evidence {address} is unreadable: {error}"))?;
