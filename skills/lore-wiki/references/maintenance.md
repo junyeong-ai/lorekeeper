@@ -300,7 +300,8 @@ No lint or receipt count certifies that the entire corpus is semantically consis
 
 For `native-audit-results-v1`, return exactly one `results` entry per supplied
 `subject_ref`, copied verbatim. Use `complete` with `reviewed` or `follow-up` and a
-nonblank reason; unfinished work uses `needs-action`, null disposition and a concrete reason.
+nonblank reason; work a later run can finish (unreadable evidence, a failed step) uses
+`needs-action`, null disposition and a concrete reason.
 
 Whole-input subjects supply complete guarded resources; completed observations replace
 setup reads. Compare definitions, conditions, effective time, modality and attribution.
@@ -313,23 +314,22 @@ is not semantic verification.
 Use `reviewed` after checking support and completing required repairs. `follow-up`
 requires a current durable open review naming this subject, its evidence, uncertainty
 and resolution conditions; unchanged current findings may remain follow-up. Missing
-support calls for recovery, an evidence-gap review or `needs-action`, never invented
-support, falsehood claims or automatic retirement. Unreadable evidence and failed
-steps cannot complete an assessment.
+support calls for recovery or an evidence-gap review, never invented support, falsehood
+claims or automatic retirement; a defect left unrepaired (a misattributed claim, omitted
+condition or alias of another scope) is a `follow-up` whose review, as below, drives its
+correction. A current open review the subject satisfies is its owner's to close.
 
 A `follow-up` whose material conflict or evidence gap no open review naming this subject
-records proposes that review in `review`; Rust publishes it and records the follow-up
-against it, so never write it with a tool. `body` is its Markdown judgment, linking no
-concept; `evidence` is a nonempty subset of the subject's `review_evidence`, or the result
-is `needs-action`; `distinct_from` states how it differs from each open review of its kind
-naming this subject. Otherwise `review` is null.
+records proposes that review in `review`; Rust publishes it with the follow-up, so never
+write it with a tool. `body` is its Markdown judgment, linking no concept; `evidence` is
+a nonempty subset of the subject's `review_evidence`, or the result is `needs-action`;
+`distinct_from` states how it differs from each open review of its kind naming this
+subject. Otherwise `review` is null.
 
-Targeted evidence reads and supported repairs remain available; read the repair procedure
-in curation.md when a repair is needed. Input-changing repairs require fresh guarded reads.
-Source collection, restarting paid inspections, unrelated work and batch expansion are outside
-scope. Rust supplies metadata and owns result files, replanning, publication and final checks.
-Return judgments only: no repeated intake, reconstructed guards, result-file writes,
-`work finish` or `audit-record`.
+Read guarded evidence when observations may omit details a judgment needs. Supported
+repairs follow curation.md; reread guarded inputs after one. Source collection,
+restarting paid inspections, unrelated work and batch expansion are outside scope.
+Return judgments only: no repeated intake, reconstructed guards or `audit-record`.
 
 ## Native processing state
 
