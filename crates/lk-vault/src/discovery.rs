@@ -448,7 +448,7 @@ fn capture_page_matches(
     read: &crate::ReadControl,
 ) -> Result<(search::Page, CaptureMatches), VaultError> {
     read.check()?;
-    page.projection = Some(page.match_projection().into_owned());
+    page.projection.get_or_insert_with(Default::default);
     let matches = {
         let matcher = search::PageMatcher::from_page(&page);
         captures
@@ -1169,7 +1169,7 @@ fn live_page_matches(
     rank: bool,
     read: &crate::ReadControl,
 ) -> Result<Vec<(usize, MatchOrder, Citation)>, VaultError> {
-    page.projection = Some(page.match_projection().into_owned());
+    page.projection.get_or_insert_with(Default::default);
     let matcher = search::PageMatcher::from_page(&page);
     let mut revision = None;
     let mut matched = Vec::new();

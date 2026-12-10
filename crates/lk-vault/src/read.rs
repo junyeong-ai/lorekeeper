@@ -21,8 +21,21 @@ pub struct VerifiedFileRevision {
 #[derive(Clone, Debug, Default)]
 pub struct ReadControl {
     cancelled: Option<Arc<AtomicBool>>,
-    page_texts: Option<Arc<Kept<str>>>,
+    page_texts: Option<Arc<Kept<PageText>>>,
     file_bytes: Option<Arc<Kept<Vec<u8>>>>,
+}
+
+/// A kept page text with the page a traversal parsed from it, which lives exactly as long as
+/// the text stays kept.
+pub(crate) struct PageText {
+    pub(crate) text: Arc<str>,
+    pub(crate) parsed: Mutex<Option<crate::search::ParsedPage>>,
+}
+
+impl AsRef<[u8]> for PageText {
+    fn as_ref(&self) -> &[u8] {
+        self.text.as_bytes()
+    }
 }
 
 impl ReadControl {
@@ -35,8 +48,8 @@ impl ReadControl {
     }
 
     /// Let this control's discovery traversals and planning reads reuse what an earlier read
-    /// of an unchanged file returned. Clones share the reuse; guarded publication reads never
-    /// consult it.
+    /// of an unchanged file returned, and what a traversal parsed from a kept page text. Clones
+    /// share the reuse; guarded publication reads never consult it.
     pub fn with_page_reuse(mut self) -> Self {
         self.page_texts = Some(Arc::new(Kept::new(UNSETTLED, PAGE_BUDGET)));
         self.file_bytes = Some(Arc::new(Kept::new(UNSETTLED, FILE_BUDGET)));
@@ -154,8 +167,21 @@ impl ReadControl {
         &self,
         path: &Path,
     ) -> Result<Option<(Arc<str>, bool)>, VaultError> {
+        Ok(self
+            .kept_page(path)?
+            .map(|(page, reused)| (page.text.clone(), reused)))
+    }
+
+    /// The kept text of a page, as `kept_page_text`, with the slot for the page parsed from it.
+    pub(crate) fn kept_page(
+        &self,
+        path: &Path,
+    ) -> Result<Option<(Arc<PageText>, bool)>, VaultError> {
         self.kept(self.page_texts.as_deref(), path, |bytes| {
-            Ok(utf8(bytes)?.into())
+            Ok(Arc::new(PageText {
+                text: utf8(bytes)?.into(),
+                parsed: Mutex::default(),
+            }))
         })
     }
 

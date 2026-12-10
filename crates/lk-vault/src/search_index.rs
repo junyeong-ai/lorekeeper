@@ -240,8 +240,12 @@ fn prepare_search_inner(
             page.rel_path.clone(),
             lk_core::concept::source_revision(&page.page),
         );
-        page.page.body = String::new();
-        page.page.original = None;
+        page.page = std::sync::Arc::new(lk_core::frontmatter::VaultPage {
+            original: None,
+            frontmatter: page.page.frontmatter.clone(),
+            body: String::new(),
+        });
+        page.projection = None;
         page.citations_captured = captured_concepts.contains(page.rel_path.as_path());
         pages.push(page);
         Ok(())
@@ -436,17 +440,22 @@ fn prepare_search_inner(
             };
             let raw = reread_page(root, &page.rel_path, &page.file_revision)?;
             let mut page = page.clone();
-            page.page = crate::parse_page(&raw).map_err(VaultError::Frontmatter)?;
-            page.page.original = None;
+            let mut parsed = crate::parse_page(&raw).map_err(VaultError::Frontmatter)?;
+            parsed.original = None;
+            page.page = std::sync::Arc::new(parsed);
+            page.projection = None;
             let aliases = serde_json::to_string(&page.aliases)
                 .map_err(|e| VaultError::Serialization(e.to_string()))?;
             let mut metadata = page.clone();
-            metadata.page.body = String::new();
-            metadata
-                .page
-                .frontmatter
+            let mut frontmatter = page.page.frontmatter.clone();
+            frontmatter
                 .fields
                 .remove(lk_core::rss_evidence::CONCEPT_EVIDENCE_FIELD);
+            metadata.page = std::sync::Arc::new(lk_core::frontmatter::VaultPage {
+                original: None,
+                frontmatter,
+                body: String::new(),
+            });
             let metadata = serde_json::to_string(&metadata)
                 .map_err(|error| VaultError::Serialization(error.to_string()))?;
             let intro = super::search::excerpt(
@@ -861,7 +870,9 @@ pub(super) fn visit_query_candidates(
         let (metadata, summary, text) = row?;
         let mut page: Page = serde_json::from_str(&metadata)
             .map_err(|error| VaultError::Serialization(error.to_string()))?;
-        page.projection = Some(MatchProjection { summary, text });
+        page.projection = Some(std::sync::Arc::new(
+            MatchProjection { summary, text }.into(),
+        ));
         visit(page, &plan.spellings, &plan.terms, plan.identity.as_deref())?;
     }
     Ok((plan.spellings, plan.terms))
@@ -1257,7 +1268,7 @@ pub(super) fn visit_body_pages(
         let (metadata, body) = row?;
         let mut page: Page = serde_json::from_str(&metadata)
             .map_err(|error| VaultError::Serialization(error.to_string()))?;
-        page.page.body = body;
+        std::sync::Arc::make_mut(&mut page.page).body = body;
         let offset = page.body_line_offset;
         visit(page, offset)?;
     }

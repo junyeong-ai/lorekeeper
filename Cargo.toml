@@ -33,7 +33,7 @@ reqwest = { version = "0.13", features = ["json", "query", "form", "gzip"] }
 # `mime` reads the charset the response declares and `encoding_rs` applies it.
 encoding_rs = "0.8"
 mime = "0.3"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 # Stored records digest the JSON values they keep and check that digest when read back, so
 # a float must parse to the value it was written from.
 serde_json = { version = "1", features = ["float_roundtrip"] }

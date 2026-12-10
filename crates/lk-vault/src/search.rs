@@ -16,6 +16,7 @@ use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BinaryHeap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use lk_core::concept::identity_key;
 use lk_core::config::{SourceType, VaultDirs};
@@ -664,63 +665,91 @@ pub(super) fn visit_listed_pages(
         read,
         |path, full, concept_collection, mut metrics| {
             let started_at = metrics.as_ref().map(|_| std::time::Instant::now());
-            let (raw, reused) = read.page_text(full)?;
+            let (kept, raw, reused) = match read.kept_page(full)? {
+                Some((kept, reused)) => {
+                    let raw = kept.text.clone();
+                    (Some(kept), raw, reused)
+                }
+                None => (None, Arc::from(read.read_to_string(full)?), false),
+            };
             if let Some(metrics) = metrics.as_mut() {
                 metrics.record_read(raw.len(), started_at.expect("measured read").elapsed());
                 metrics.reused_files += usize::from(reused);
             }
-            let started_at = metrics.as_ref().map(|_| std::time::Instant::now());
-            let mut page = crate::parse_page(&raw).map_err(VaultError::Frontmatter)?;
-            if let Some(metrics) = metrics.as_mut() {
-                metrics.parse_duration_us +=
-                    started_at.expect("measured parse").elapsed().as_micros() as u64;
-            }
-            page.original = None;
-            let knowledge_status = page
-                .frontmatter
-                .knowledge_status()
-                .map_err(VaultError::Frontmatter)?;
-            if page.frontmatter.get("type").and_then(|v| v.as_str()) == Some("task-board") {
-                return Ok(());
-            }
-            let concept = concept_collection && page.frontmatter.is_concept_or_legacy();
+            let reused = kept
+                .as_deref()
+                .and_then(|kept| ParsedPage::reuse(kept, path, concept_collection));
+            let page = match reused {
+                Some(page) => page,
+                None => {
+                    let started_at = metrics.as_ref().map(|_| std::time::Instant::now());
+                    let parsed = crate::parse_page(&raw).map_err(VaultError::Frontmatter)?;
+                    if let Some(metrics) = metrics.as_mut() {
+                        metrics.parse_duration_us +=
+                            started_at.expect("measured parse").elapsed().as_micros() as u64;
+                    }
+                    let mut page = Page::from_parsed(path, &raw, concept_collection, parsed)?;
+                    if let Some(kept) = kept.as_deref() {
+                        if let Some(page) = page.as_mut() {
+                            page.projection = Some(Arc::default());
+                        }
+                        ParsedPage::keep(kept, path, concept_collection, page.clone());
+                    }
+                    page
+                }
+            };
             read.check()?;
-            let id = path
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let title = page
-                .frontmatter
-                .get("title")
-                .and_then(|v| v.as_str())
-                .unwrap_or(&id)
-                .to_string();
-            let body_line_offset = lk_core::markdown::lines_with_endings(&raw).count()
-                - lk_core::markdown::lines_with_endings(&page.body).count();
-            visit(
-                Page {
-                    file_revision: lk_core::concept::file_revision(&raw),
-                    body_line_offset,
-                    // Taken from where the file actually sits rather than assembled from the
-                    // directory and the name: the walk is recursive, so a page filed in a
-                    // subdirectory would otherwise be reported at an address resolving nowhere.
-                    rel_path: path.to_path_buf(),
-                    aliases: string_array(&page, "aliases"),
-                    id,
-                    title,
-                    concept,
-                    citations_captured: false,
-                    page,
-                    knowledge_status,
-                    reviews: Vec::new(),
-                    review_states: crate::ReviewCounts::default(),
-                    projection: None,
-                },
-                body_line_offset,
-            )?;
-            Ok(())
+            match page {
+                Some(page) => {
+                    let body_line_offset = page.body_line_offset;
+                    visit(page, body_line_offset)
+                }
+                None => Ok(()),
+            }
         },
     )
+}
+
+/// The page a traversal parsed from a kept text, kept in that text's entry
+/// (`read::PageText`) for the address and collection it was listed under, so a later
+/// traversal listing the text the same way takes this page, its match projection included.
+pub(crate) struct ParsedPage {
+    relative: PathBuf,
+    concept_collection: bool,
+    /// `None` for a page no traversal lists, such as a task board.
+    page: Option<Page>,
+}
+
+impl ParsedPage {
+    fn reuse(
+        kept: &crate::read::PageText,
+        relative: &Path,
+        concept_collection: bool,
+    ) -> Option<Option<Page>> {
+        let parsed = kept.parsed.lock().ok()?;
+        parsed
+            .as_ref()
+            .filter(|parsed| {
+                parsed.relative.as_os_str() == relative.as_os_str()
+                    && parsed.concept_collection == concept_collection
+            })
+            .map(|parsed| parsed.page.clone())
+    }
+
+    fn keep(
+        kept: &crate::read::PageText,
+        relative: &Path,
+        concept_collection: bool,
+        page: Option<Page>,
+    ) {
+        if let Ok(mut parsed) = kept.parsed.lock() {
+            *parsed = Some(Self {
+                relative: relative.to_path_buf(),
+                concept_collection,
+                page,
+            });
+        }
+    }
 }
 
 fn visit_collection_files(
@@ -1530,13 +1559,15 @@ pub(super) struct Page {
     pub(super) concept: bool,
     /// Exact graph projection membership, independent of whether its evidence row remains intact.
     pub(super) citations_captured: bool,
-    pub(super) page: lk_core::frontmatter::VaultPage,
+    pub(super) page: Arc<lk_core::frontmatter::VaultPage>,
     pub(super) knowledge_status: KnowledgeStatus,
     #[serde(skip)]
     pub(super) reviews: Vec<crate::review::ReviewPreview>,
     pub(super) review_states: crate::ReviewCounts,
+    /// Built on first use when present and shared by every copy of the page; otherwise built
+    /// for each use.
     #[serde(skip)]
-    pub(super) projection: Option<MatchProjection>,
+    pub(super) projection: Option<Arc<OnceLock<MatchProjection>>>,
 }
 
 pub(super) fn attach_reviews(
@@ -1569,10 +1600,60 @@ impl Page {
         self.knowledge_status
     }
 
-    pub(super) fn match_projection(&self) -> std::borrow::Cow<'_, MatchProjection> {
+    /// The page `raw` parses to, listed at `path`; `None` for a task board, which no
+    /// traversal lists.
+    fn from_parsed(
+        path: &Path,
+        raw: &str,
+        concept_collection: bool,
+        mut page: lk_core::frontmatter::VaultPage,
+    ) -> Result<Option<Self>, VaultError> {
+        page.original = None;
+        let knowledge_status = page
+            .frontmatter
+            .knowledge_status()
+            .map_err(VaultError::Frontmatter)?;
+        if page.frontmatter.get("type").and_then(|v| v.as_str()) == Some("task-board") {
+            return Ok(None);
+        }
+        let concept = concept_collection && page.frontmatter.is_concept_or_legacy();
+        let id = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let title = page
+            .frontmatter
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&id)
+            .to_string();
+        let body_line_offset = lk_core::markdown::lines_with_endings(raw).count()
+            - lk_core::markdown::lines_with_endings(&page.body).count();
+        Ok(Some(Self {
+            file_revision: lk_core::concept::file_revision(raw),
+            body_line_offset,
+            // Taken from where the file actually sits rather than assembled from the
+            // directory and the name: the walk is recursive, so a page filed in a
+            // subdirectory would otherwise be reported at an address resolving nowhere.
+            rel_path: path.to_path_buf(),
+            aliases: string_array(&page, "aliases"),
+            id,
+            title,
+            concept,
+            citations_captured: false,
+            page: Arc::new(page),
+            knowledge_status,
+            reviews: Vec::new(),
+            review_states: crate::ReviewCounts::default(),
+            projection: None,
+        }))
+    }
+
+    pub(super) fn match_projection(&self) -> Cow<'_, MatchProjection> {
+        let build = || MatchProjection::build(&self.page.body, self.concept);
         match &self.projection {
-            Some(projection) => std::borrow::Cow::Borrowed(projection),
-            None => std::borrow::Cow::Owned(MatchProjection::build(&self.page.body, self.concept)),
+            Some(projection) => Cow::Borrowed(projection.get_or_init(build)),
+            None => Cow::Owned(build()),
         }
     }
     pub(super) fn created_date(&self) -> Option<jiff::civil::Date> {
@@ -2577,6 +2658,52 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_traversal_reuses_the_page_parsed_from_an_unchanged_kept_text() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = VaultDirs::default();
+        let path = root.path().join(concepts_dir(&dirs)).join("alpha.md");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            "---\ntype: concept\ntitle: Alpha\n---\nAlpha body.\n",
+        )
+        .unwrap();
+        let visit = |read: &crate::ReadControl| {
+            let mut pages = Vec::new();
+            visit_pages_controlled(root.path(), &dirs, false, None, read, |page, _| {
+                pages.push(page);
+                Ok(())
+            })
+            .unwrap();
+            pages
+        };
+        let read = crate::ReadControl::default().with_immediate_page_reuse();
+        let traverse = || visit(&read);
+        let first = traverse();
+        first[0].match_projection();
+        let again = traverse();
+        assert!(Arc::ptr_eq(&first[0].page, &again[0].page));
+        assert!(again[0].projection.as_ref().unwrap().get().is_some());
+        assert!(
+            visit(&crate::ReadControl::default())[0]
+                .projection
+                .is_none(),
+            "a page whose text is not kept retains no projection"
+        );
+
+        std::fs::write(
+            &path,
+            "---\ntype: concept\ntitle: Beta\n---\nBeta body, rewritten.\n",
+        )
+        .unwrap();
+        let changed = traverse();
+        assert_eq!(changed[0].title, "Beta");
+        assert!(changed[0].projection.as_ref().unwrap().get().is_none());
+        assert!(changed[0].match_projection().text.contains("rewritten"));
+    }
+
     #[test]
     fn metadata_vocabulary_preserves_names_and_skips_large_bodies() {
         let root = tempfile::tempdir().unwrap();
@@ -2753,17 +2880,22 @@ mod tests {
                 rel_path: PathBuf::from(format!("wiki/documents/{count}.md")),
                 concept: false,
                 citations_captured: false,
-                page: crate::parse_page(&format!(
-                    "---\ntype: document\ncategory: {category}\nsource_count: {count}\n---\n"
-                ))
-                .unwrap(),
+                page: Arc::new(
+                    crate::parse_page(&format!(
+                        "---\ntype: document\ncategory: {category}\nsource_count: {count}\n---\n"
+                    ))
+                    .unwrap(),
+                ),
                 knowledge_status: KnowledgeStatus::Active,
                 reviews: vec![],
                 review_states: crate::ReviewCounts::default(),
-                projection: Some(MatchProjection {
-                    summary: "topic".into(),
-                    text: format!("topic {}", "detail ".repeat(1000)),
-                }),
+                projection: Some(Arc::new(
+                    MatchProjection {
+                        summary: "topic".into(),
+                        text: format!("topic {}", "detail ".repeat(1000)),
+                    }
+                    .into(),
+                )),
             };
             collector.push(Cow::Owned(page), &options, &[], &terms, None);
             assert!(collector.candidates.len() <= 3);

@@ -196,21 +196,24 @@ canonical; SQLite navigation is derived.
   that leaves all five unchanged (a filesystem without reliable timestamps, a store through a
   shared mapping whose page was already dirty) is invisible to that check until a later
   process, whose control starts empty, reads the file afresh:
-  `page_text` for discovery traversals, vault scans, the review inventory, work selection
-  and backlink planning, `kept_file_bytes` for other files selection reads, such as pending
-  queue files. A whole read is held only for a file the control keeps: its stamp, taken before the
+  `kept_page` for discovery traversals, `page_text` for vault scans, the review inventory,
+  work selection and backlink planning, `kept_file_bytes` for other files selection reads,
+  such as pending queue files. A whole read is held only for a file the control keeps: its stamp, taken before the
   read, is settled and its length fits the budget. Otherwise
   `kept_page_text`/`kept_file_bytes` read nothing, so the vocabulary reads
   only that page's header and queue files are decoded incrementally. The vocabulary reads
   each page it keeps whole, so the traversal does not open it again; a body that is not
-  UTF-8 still never fails the vocabulary, which then reads only its header. Page texts and
-  other files keep separate byte budgets that refuse admission rather than evicting, so
-  large queue files never displace pages; capture matching batches bound held pages by
-  count and bytes. Matched rereads, recorded evidence and publication guards always read current
-  bytes. Vocabulary metrics count the
-  bytes it consumed: the header/probe without buffered read-ahead, or the whole page it read
-  for reuse. Resolve aliases across scope before metadata filtering; ambiguity doesn't
-  expand. Declared names match phrases, other queries every term.
+  UTF-8 still never fails the vocabulary, which then reads only its header. A kept text also
+  keeps the page a traversal parsed from it, match projection included (`read::PageText`): a
+  later traversal listing that text at the same address and collection takes that page
+  instead of parsing it again, and the page goes when the text does; a page whose text is not
+  kept is parsed and projected for each use. Page texts and other files keep separate byte
+  budgets that refuse admission rather than evicting, so large queue files never displace
+  pages; capture matching batches bound the pages held in flight by count and bytes. Matched
+  rereads, recorded evidence and publication guards always read current bytes. Vocabulary
+  metrics count the bytes it consumed: the header/probe without buffered read-ahead, or the
+  whole page it read for reuse. Resolve aliases across scope before metadata filtering;
+  ambiguity doesn't expand. Declared names match phrases, other queries every term.
   Search and brief enumerate the shared verified Markdown owners per collection:
   contained leaf aliases remain readable, duplicate aliases share an owner, and hard links
   stay distinct. A nested directory alias is redundant only if its canonical directory was
