@@ -430,9 +430,13 @@ impl Prepared {
         )
         .map_err(crate::commands::typed_error)?
         {
+            let subject_kind =
+                serde_json::from_value(self.context["purpose"]["subject_kind"].clone())
+                    .into_diagnostic()?;
             lk_graph::audit::check_review_evidence(
                 root,
                 &read_pages,
+                subject_kind,
                 &self.audit_citations,
                 &self.dirs,
                 &dependency,

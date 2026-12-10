@@ -124,6 +124,8 @@ pub enum AuditAssessmentError {
     ReviewSubjectNotFollowedUp { review: String, subject: String },
     #[error("the review {review} cites {evidence}, which its assessment did not read as evidence")]
     ReviewEvidenceUnread { review: String, evidence: String },
+    #[error("the review {review} cites nothing, while its subject has sources a review can cite")]
+    ReviewEvidenceMissing { review: String },
     #[error("review publication refused: {reason}")]
     ReviewRefused { reason: String },
 }
@@ -1952,14 +1954,23 @@ fn scoped_reviews(
 
 /// Refuses a review an assessment publishes that rests on anything but what that assessment read
 /// (`read_pages`, as `AuditCandidate::read_pages` gives them, under any spelling of their files):
-/// a non-concept page, or an RSS event among the subject's `citations`.
+/// a non-concept page, or an RSS event among the subject's `citations`. A review citing nothing
+/// stands only for a concept citing nothing, which has no source a review could cite.
 pub fn check_review_evidence(
     root: &Path,
     read_pages: &BTreeSet<&str>,
+    subject: AuditSubjectKind,
     citations: &[Citation],
     dirs: &VaultDirs,
     review: &AuditReviewDependency,
 ) -> Result<(), GraphError> {
+    if review.evidence.is_empty() && (subject != AuditSubjectKind::Concept || !citations.is_empty())
+    {
+        return Err(AuditAssessmentError::ReviewEvidenceMissing {
+            review: review.path.clone(),
+        }
+        .into());
+    }
     // A page read under one spelling is read under every spelling of its file, and a concept
     // under none.
     let owner = |path: &str| lk_vault::resolve_page_owner(root, Path::new(path)).ok();
@@ -4567,7 +4578,14 @@ pub fn record_with_guard_controlled(
         let published_here =
             published_review_dependencies(root, dirs, &assessment, &published, read)?;
         for (_, dependency) in &published_here {
-            check_review_evidence(root, &read_pages, &candidate.evidence, dirs, dependency)?;
+            check_review_evidence(
+                root,
+                &read_pages,
+                candidate.kind,
+                &candidate.evidence,
+                dirs,
+                dependency,
+            )?;
             reviews.push(dependency.clone());
         }
         reviews.sort_by(|a, b| a.path.cmp(&b.path));
@@ -6457,6 +6475,7 @@ mod tests {
         check_review_evidence(
             root.path(),
             &read,
+            AuditSubjectKind::Concept,
             &[],
             &dirs,
             &citing("wiki/documents/source.md"),
@@ -6466,6 +6485,7 @@ mod tests {
             check_review_evidence(
                 root.path(),
                 &read,
+                AuditSubjectKind::Concept,
                 &[],
                 &dirs,
                 &citing("wiki/documents/unread.md")
@@ -6479,6 +6499,7 @@ mod tests {
                 check_review_evidence(
                     root.path(),
                     &read,
+                    AuditSubjectKind::Concept,
                     &[],
                     &dirs,
                     &citing("wiki/documents/term.md")
@@ -6489,6 +6510,38 @@ mod tests {
             ),
             "a concept is never review evidence, under any spelling"
         );
+        let uncited = AuditReviewDependency {
+            evidence: Vec::new(),
+            ..citing("wiki/documents/source.md")
+        };
+        check_review_evidence(
+            root.path(),
+            &read,
+            AuditSubjectKind::Concept,
+            &[],
+            &dirs,
+            &uncited,
+        )
+        .unwrap();
+        let cited = Citation {
+            path: "wiki/alias/source.md".into(),
+            revision: "r".into(),
+            rss_event: None,
+        };
+        for (subject, citations) in [
+            (AuditSubjectKind::Concept, std::slice::from_ref(&cited)),
+            (AuditSubjectKind::Document, &[][..]),
+        ] {
+            assert!(
+                matches!(
+                    check_review_evidence(root.path(), &read, subject, citations, &dirs, &uncited),
+                    Err(GraphError::AuditAssessment(
+                        AuditAssessmentError::ReviewEvidenceMissing { .. }
+                    ))
+                ),
+                "only a concept citing nothing has no source a review could cite: {subject:?}"
+            );
+        }
     }
 
     #[test]

@@ -142,7 +142,10 @@ paths:
   assessment request lists those resources' indices as the subject's `review_evidence`
   (`review::audit_review_evidence`, the same check), a bounded one only those its
   completion's evidence table shows, admission takes evidence only from the list its request
-  showed, and Rust carries the review in the result's `AuditResults.reviews`: the recording
+  showed, only an evidence gap of a concept citing no source may cite nothing
+  (`ReviewSubject::admits_uncited_gap`, as recording checks; a cited concept whose request
+  lists none of its citations, as a bounded completion showing none, holds such a gap), and
+  Rust carries the review in the result's `AuditResults.reviews`: the recording
   publishes it in its own journal (crates/lk-graph/AGENTS.md), on the bounded route from the
   sealed result, so a review never lands without the judgment it completes. It is an ordinary review; only a concept's records
   `judged_citation_digest`. A proposal repeating an open scoped review leaves the judgment to

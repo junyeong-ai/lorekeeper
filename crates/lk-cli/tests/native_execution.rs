@@ -805,6 +805,54 @@ fn a_follow_up_publishes_the_review_it_proposes_and_records_against_it() {
     assert_eq!(plan["follow_up_current"], 1, "{plan}");
 }
 
+/// A concept citing no source reads nothing a review could rest on, so the evidence gap its
+/// audit finds is published as a review that cites nothing and names the concept.
+#[test]
+fn an_uncited_concepts_gap_is_recorded_as_a_review_citing_nothing() {
+    let fixture = Fixture::new("codex", 30, RECORD_AUDIT);
+    let subject = "wiki/concepts/uncited.md";
+    write_audit_concept(&fixture, "uncited");
+    let config = std::fs::read_to_string(&fixture.config).unwrap()
+        .replace("  default_profile: primary\n", "  default_profile: primary\n  work: {max_input_bytes: 262144, max_result_bytes: 65536, max_calls: 1}\n")
+        + "graph:\n  audit:\n    subjects: [concept]\n";
+    std::fs::write(&fixture.config, config).unwrap();
+    std::fs::write(fixture.root().join("audit-review"), "uncited").unwrap();
+    let (output, result) = fixture.run("knowledge");
+    assert_eq!(
+        result["retained_progress"]["audit_reviews"],
+        1,
+        "{result}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let state: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            fixture
+                .root()
+                .join("vault/.lorekeeper/knowledge-audit.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let entry = &state["entries"][subject];
+    assert_eq!(entry["disposition"], "follow-up", "{state}");
+    let review = entry["reviews"][0].as_str().unwrap();
+    let raw = std::fs::read_to_string(fixture.root().join("vault").join(review)).unwrap();
+    let metadata = &lk_core::frontmatter::parse_page(&raw)
+        .unwrap()
+        .frontmatter
+        .fields["review"];
+    assert_eq!(metadata["kind"], "evidence-gap", "{raw}");
+    assert_eq!(metadata["evidence"], serde_json::json!([]), "{raw}");
+    assert_eq!(metadata["subjects"], serde_json::json!([subject]), "{raw}");
+    let plan = fixture
+        .command()
+        .args(["wiki", "audit-plan", "--path", subject])
+        .output()
+        .unwrap();
+    let plan: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+    assert_eq!(plan["follow_up_current"], 1, "{plan}");
+}
+
 #[test]
 fn a_batch_takes_one_address_per_review_past_every_address_its_title_took() {
     let fixture = Fixture::new("codex", 30, RECORD_AUDIT);

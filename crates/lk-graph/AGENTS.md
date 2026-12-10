@@ -204,8 +204,8 @@ and CLI discovery, not a second graph authority.
   a valid open review, every subject it names is a follow-up the same recording records
   (`validate_review_publications`), it rests only on non-concept pages each of those
   assessments read (`AuditCandidate::read_pages`, the set input readiness checks, under any
-  spelling of their files, never a concept under any) or RSS events their subjects cite
-  (`check_review_evidence`), and it publishes in the same journal at its address or, while that
+  spelling of their files, never a concept under any) or RSS events their subjects cite, or on
+  nothing only for a concept citing nothing (`check_review_evidence`), and it publishes in the same journal at its address or, while that
   is taken, the first vacant address its title numbers that no step of the journal reaches
   (`plan_review_publications`), where these checks judge it. One whose page, directory or links
   cannot publish refuses the recording as `ReviewRefused`; curation's own evidence checks keep

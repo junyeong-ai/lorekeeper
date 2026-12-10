@@ -320,11 +320,11 @@ condition or alias of another scope) is a `follow-up` whose review, as below, dr
 correction. A current open review the subject satisfies is its owner's to close.
 
 A `follow-up` whose material conflict or evidence gap no open review naming this subject
-records proposes that review in `review`; Rust publishes it with the follow-up, so never
-write it with a tool. `body` is its Markdown judgment, linking no concept; `evidence` is
-a nonempty subset of the subject's `review_evidence`, or the result is `needs-action`;
-`distinct_from` states how it differs from each open review of its kind naming this
-subject. Otherwise `review` is null.
+records proposes that review in `review`; Rust publishes it, so never write it with a
+tool. `body` is its Markdown judgment, linking no concept; `evidence` is a nonempty
+subset of the subject's `review_evidence`, or none for an `evidence-gap` when that list
+is empty; `distinct_from` states how it differs from each open review of its kind naming
+this subject. Otherwise `review` is null.
 
 Read guarded evidence when observations may omit details a judgment needs. Supported
 repairs follow curation.md; reread guarded inputs after one. Source collection,

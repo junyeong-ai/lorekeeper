@@ -160,6 +160,12 @@ canonical; SQLite navigation is derived.
   review cites an origin either as a page or by its events, never both, because review
   reports name evidence by path. Audit supplies the payload as the review's archived input.
 - A review may declare `kind` (`conflict`, `evidence-gap`); undeclared reviews stay valid.
+  Every review cites evidence except an evidence gap whose subjects have no source to cite:
+  it names its subjects and cites nothing, and its publication guards those subjects in
+  place of evidence (`place_reviews`). Only an audit recording, which knows the concept's
+  citations, writes one; an authored curation edits or closes it for the same subjects
+  (`check_uncited_reviews`), and every plan carrying one states its judgment and pins its
+  subjects.
   An open review naming a concept is in its synthesis scope; a synthesis that leaves its
   question open references it, and the CLI renders the callout (with the defining claims
   for an evidence gap) and records the reference and the review's revision on the concept. A typed review may record

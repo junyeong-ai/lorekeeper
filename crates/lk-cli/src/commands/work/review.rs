@@ -145,6 +145,9 @@ struct ReviewSubject<'a> {
     /// Whether a page carrying review metadata can be evidence: a synthesis cites what its concept
     /// cites, a review linking it included, while an audit's review rests on source pages.
     admits_reviews: bool,
+    /// Whether an evidence-gap review may cite nothing: an audit of a concept citing no source,
+    /// which has no source a review could cite (`lk_graph::audit::check_review_evidence`).
+    admits_uncited_gap: bool,
     judged_citation_digest: Option<String>,
     /// A synthesis's `judged_input_digest`, which its review records beside its
     /// `publication_digest` so that a later synthesis recognizes the causal loop.
@@ -194,6 +197,7 @@ pub(in crate::commands) fn admit(
             citations: &cited,
             evidence: &[SemanticAuthority::Page, SemanticAuthority::RssEvent],
             admits_reviews: true,
+            admits_uncited_gap: false,
             judged_citation_digest: Some(task.cache_hash.clone()),
             loop_guard: Some(judged_input_digest(&prepared.resources, &open)),
             reviews,
@@ -270,6 +274,7 @@ fn audit_review_subject(prepared: &Prepared) -> miette::Result<ReviewSubject<'_>
             SemanticAuthority::Context,
         ],
         admits_reviews: false,
+        admits_uncited_gap: is_concept && citations.is_empty(),
         judged_citation_digest: is_concept.then(|| lk_core::concept::citation_digest(citations)),
         loop_guard: None,
         reviews,
@@ -299,7 +304,9 @@ fn admit_review(
     let mut evidence = proposal.evidence.clone();
     evidence.sort_unstable();
     evidence.dedup();
-    if evidence.is_empty() || evidence.len() != proposal.evidence.len() {
+    let uncited_gap =
+        subject.admits_uncited_gap && proposal.kind == lk_vault::ReviewKind::EvidenceGap;
+    if (evidence.is_empty() && !uncited_gap) || evidence.len() != proposal.evidence.len() {
         return refuse("a review needs distinct evidence resource indices".into());
     }
     let mut citations = Vec::new();

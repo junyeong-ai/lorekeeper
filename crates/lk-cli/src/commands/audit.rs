@@ -24,7 +24,7 @@ pub(super) fn assessment_blocker(error: &miette::Report) -> Option<String> {
 
 /// Why a follow-up's proposed review would not publish with its assessment: it is not open, names
 /// no subject or one the recording does not follow up, rests on evidence the assessment did not
-/// read, or cannot publish as it is.
+/// read or on none while its subject has sources, or cannot publish as it is.
 #[cfg(unix)]
 pub(super) fn review_refusal(error: &miette::Report) -> Option<String> {
     use lk_graph::audit::AuditAssessmentError;
@@ -35,6 +35,7 @@ pub(super) fn review_refusal(error: &miette::Report) -> Option<String> {
             | AuditAssessmentError::ReviewNamesNoSubject { .. }
             | AuditAssessmentError::ReviewSubjectNotFollowedUp { .. }
             | AuditAssessmentError::ReviewEvidenceUnread { .. }
+            | AuditAssessmentError::ReviewEvidenceMissing { .. }
             | AuditAssessmentError::ReviewRefused { .. },
         ) => Some(error.to_string()),
         _ => None,
