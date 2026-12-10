@@ -2016,6 +2016,11 @@ fn maintenance_prunes_published_work_only_after_exclusive_access_without_changin
         .open(fixture.root().join("vault/.lorekeeper/workflow.lock"))
         .unwrap();
     lock.lock().unwrap();
+    let damaged = fixture
+        .root()
+        .join("vault/.lorekeeper/audit-actions/damaged.json");
+    std::fs::create_dir_all(damaged.parent().unwrap()).unwrap();
+    std::fs::write(&damaged, "{").unwrap();
     let waiting = fixture
         .command()
         .args(["maintenance", "--wait-for-vault"])
@@ -2028,12 +2033,20 @@ fn maintenance_prunes_published_work_only_after_exclusive_access_without_changin
     drop(lock);
     let prune = waiting.wait_with_output().unwrap();
     let stderr = String::from_utf8_lossy(&prune.stderr);
-    assert!(prune.status.success(), "{stderr}");
+    assert!(
+        !prune.status.success(),
+        "a damaged hold record keeps maintenance nonzero: {stderr}"
+    );
+    assert!(
+        stderr.contains("hold record .lorekeeper/audit-actions/damaged.json"),
+        "{stderr}"
+    );
+    assert_eq!(std::fs::read_to_string(&damaged).unwrap(), "{");
     assert!(
         stderr.contains("Waiting for the vault workflow lease"),
         "{stderr}"
     );
-    assert!(!work.exists());
+    assert!(!work.exists(), "healthy expired work is pruned beside it");
     assert!(
         !retired.exists(),
         "the unread legacy store is removed whole"
@@ -7339,6 +7352,16 @@ fn held_first_audit_admits_later_ready_subject_without_changing_batch_size() {
     assert_eq!(damaged["semantic_calls"], 0, "{damaged}");
     assert!(damaged.to_string().contains("hold record"), "{damaged}");
     assert_eq!(std::fs::read_to_string(receipt).unwrap(), "[]");
+    std::fs::remove_file(receipt).unwrap();
+    std::fs::create_dir(receipt).unwrap();
+    let (_, directory) = fixture.run("knowledge");
+    assert_eq!(directory["halted"], false, "{directory}");
+    assert_eq!(directory["semantic_calls"], 0, "{directory}");
+    assert!(
+        directory.to_string().contains("not a regular file"),
+        "an entry that is no record holds only its subject: {directory}"
+    );
+    std::fs::remove_dir(receipt).unwrap();
     std::fs::write(receipt, bytes).unwrap();
     let subject = fixture.root().join("vault/wiki/concepts/large.md");
     let changed = std::fs::read_to_string(&subject).unwrap() + "\nA newly authored observation.\n";

@@ -50,8 +50,9 @@ pub(in crate::commands) fn plan_prune(
     root: &Path,
     pending: &std::collections::BTreeSet<(String, String)>,
     plan: &mut lk_vault::MutationPlan,
+    damaged: &mut super::host::DamagedRecords,
 ) -> miette::Result<usize> {
-    SECTION.plan_prune(root, pending, plan)
+    SECTION.plan_prune(root, pending, plan, damaged)
 }
 
 #[cfg(test)]

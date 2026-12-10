@@ -942,7 +942,7 @@ fn rejected_directory_alias_link_never_publishes_a_corrupt_receipt() {
 }
 
 #[test]
-fn corrupt_rejection_receipt_stops_before_independent_work() {
+fn a_corrupt_rejection_receipt_holds_only_its_task_while_independent_work_publishes() {
     for changed_identity in [false, true] {
         let fixture = Fixture::new("codex");
         let rejected = fixture.add_summary("a-rejected");
@@ -974,12 +974,23 @@ fn corrupt_rejection_receipt_stops_before_independent_work() {
         };
         std::fs::write(receipt, &corrupt).unwrap();
         let independent = fixture.add_summary("b-independent");
-        let calls = fixture.calls();
         let (output, report) = fixture.run("process");
         assert!(!output.status.success(), "{report}");
-        assert_eq!(report["semantic_calls"], 0, "{report}");
-        assert_eq!(fixture.calls(), calls);
-        assert!(!fixture.is_completed(&independent));
+        assert_eq!(report["halted"], false, "{report}");
+        assert_eq!(report["semantic_calls"], 1, "{report}");
+        assert!(fixture.is_completed(&independent), "{report}");
+        assert!(
+            report["queue_deferred"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|deferred| deferred["target"] == rejected.target.vault_path
+                    && deferred["reasons"][0]
+                        .as_str()
+                        .unwrap()
+                        .contains("hold record .lorekeeper/queue/rejections/")),
+            "the damaged receipt holds only its task: {report}"
+        );
         assert_eq!(std::fs::read(receipt).unwrap(), corrupt.as_bytes());
         assert_eq!(std::fs::read(result).unwrap(), original);
     }

@@ -36,7 +36,10 @@ paths:
   before retirement. Root, frontier and consumed-source proofs retain their distinct
   coverage; expired valid Work does not require current source-page freshness.
   The observation index is then reconciled with the surviving Work under the same
-  claims (cli-semantic-work.md); a dry run reports without writing.
+  claims (cli-semantic-work.md); a dry run reports without writing. A damaged hold record
+  (cli-native-holds.md) keeps only itself, or its Work, and every later retention step runs;
+  maintenance then names each such record, and any queue work a repair must release, and
+  exits nonzero.
 - Maintenance removes the retired packet-selection store `.lorekeeper/queue/selection/`
   under workflow→mutation→queue claims. It inventories the whole store without opening
   a file and refuses before deleting anything when the store or any entry is a link or

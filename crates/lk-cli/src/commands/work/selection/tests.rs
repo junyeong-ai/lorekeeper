@@ -364,7 +364,15 @@ fn an_unsealed_capture_is_retained_but_never_replayed() {
     assert!(fixture.recorded(&queries, BOUND.get()).is_none());
     let none = BTreeSet::new();
     let mut plan = MutationPlan::default();
-    let prepared = plan_prune(&fixture.root, &none, &none, &BTreeSet::new(), &mut plan).unwrap();
+    let prepared = plan_prune(
+        &fixture.root,
+        &none,
+        &none,
+        &BTreeSet::new(),
+        &mut plan,
+        &mut Default::default(),
+    )
+    .unwrap();
     assert!(
         prepared.removed > 0,
         "a retired task's unsealed store is removed"
@@ -772,6 +780,29 @@ fn holds_name_exact_requests_and_clear_by_retry_or_their_rejudgment() {
         fixture.selection().hold_reason(&request).unwrap().is_none(),
         "a day later the rejected request is asked again"
     );
+    let receipt = fixture
+        .root
+        .join(semantic.directory.join("rejections.json"));
+    let original = std::fs::read_to_string(&receipt).unwrap();
+    let mut misplaced: serde_json::Value = serde_json::from_str(&original).unwrap();
+    misplaced["task_id"] = "another-task".into();
+    std::fs::write(&receipt, misplaced.to_string()).unwrap();
+    let mut damaged = crate::commands::work::host::DamagedRecords::default();
+    let prepared = plan_prune(
+        &fixture.root,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        &mut MutationPlan::default(),
+        &mut damaged,
+    )
+    .unwrap();
+    assert_eq!(
+        prepared.removed, 0,
+        "a receipt naming another task keeps its store"
+    );
+    assert_eq!(damaged.len(), 1);
+    std::fs::write(&receipt, original).unwrap();
 
     fixture.write(2, "", "has its own declared scope.");
     let grown = fixture.selection();
@@ -828,7 +859,14 @@ fn retention_removes_whole_stores_of_retired_tasks_and_keeps_pending_and_staged_
     assert!(capture_path(&store).exists());
     let prune = |pending: &BTreeSet<(String, String)>| {
         let mut plan = MutationPlan::default();
-        let prepared = plan_prune(&fixture.root, pending, pending, &BTreeSet::new(), &mut plan)?;
+        let prepared = plan_prune(
+            &fixture.root,
+            pending,
+            pending,
+            &BTreeSet::new(),
+            &mut plan,
+            &mut Default::default(),
+        )?;
         if prepared.removed != 0 {
             fixture.apply(plan);
         }

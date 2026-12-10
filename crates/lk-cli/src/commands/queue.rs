@@ -1081,7 +1081,7 @@ async fn apply_into(
         .unwrap_or(vault_root);
     let queue_dir = vault_root.join(".lorekeeper").join("queue");
     let _claim = claim_writer(&queue_dir, dry_run)?;
-    rejections::validate_store(&vault_root)?;
+    rejections::require_store(&vault_root)?;
 
     let pending = read_pending_tasks(&queue_dir)?;
     if pending.unparseable != 0 {
@@ -2161,6 +2161,9 @@ struct PruneSummary {
     /// Done tasks kept pending: the pages proving them answered changed during this prune, or
     /// processed history could not hold their row as written. A later prune retires the first.
     kept_answered: usize,
+    /// Hold records that do not read as their store writes them, kept for an operator while
+    /// every healthy record was judged (`work::host::DamagedRecords`).
+    kept_damaged: crate::commands::work::host::DamagedRecords,
     files_rewritten: usize,
     files_deleted: usize,
     files_archived: usize,
@@ -2229,22 +2232,37 @@ fn prune_queue_with_session(
     }
 }
 
-pub(super) async fn prune(
+async fn prune(
     opts: &super::GlobalOptions,
     root: Option<PathBuf>,
     json: bool,
     dry_run: bool,
 ) -> miette::Result<()> {
+    if prune_reported(opts, root, json, dry_run)? {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+/// Prunes the queue and reports it; returns whether it kept anything only a repair can release.
+pub(super) fn prune_reported(
+    opts: &super::GlobalOptions,
+    root: Option<PathBuf>,
+    json: bool,
+    dry_run: bool,
+) -> miette::Result<bool> {
     let (vault_root, pin) = resolve_vault_root(opts, root)?;
     let queue_dir = vault_root.join(".lorekeeper").join("queue");
     let summary = prune_queue(&vault_root, &pin, &queue_dir, dry_run)?;
-    report_prune(summary, json, dry_run)
+    Ok(report_prune(summary, json, dry_run))
 }
 
+/// Prunes the queue inside `session` and reports it; returns whether it kept anything only a
+/// repair can release.
 pub(super) fn prune_with_session(
     session: &lk_vault::MutationSession,
     json: bool,
-) -> miette::Result<()> {
+) -> miette::Result<bool> {
     let root = session.root();
     let summary = prune_queue_with_session(
         root,
@@ -2253,7 +2271,7 @@ pub(super) fn prune_with_session(
         retention::Reach::Sidecars,
         &lk_vault::ReadControl::default(),
     )?;
-    report_prune(summary, json, false)
+    Ok(report_prune(summary, json, false))
 }
 
 /// Retire the pending rows a run no longer owes inside its own writer session, under its read
@@ -2280,7 +2298,8 @@ pub(super) fn retire_in_session(
     ))
 }
 
-fn report_prune(summary: PruneSummary, json: bool, dry_run: bool) -> miette::Result<()> {
+/// Prints `summary`; returns whether it kept anything only a repair can release.
+fn report_prune(summary: PruneSummary, json: bool, dry_run: bool) -> bool {
     // A retained-because-unclassifiable task is a defect with a named repair — the target page's
     // frontmatter, or the queue line itself — and nothing else in a scheduled run reports it:
     // `queue count` deliberately omits it from the drain decision so a session is never spent on
@@ -2290,7 +2309,8 @@ fn report_prune(summary: PruneSummary, json: bool, dry_run: bool) -> miette::Res
     let blocked = summary.kept_unreadable > 0
         || summary.kept_invalid_target > 0
         || summary.kept_invalid_request > 0
-        || summary.kept_unparseable > 0;
+        || summary.kept_unparseable > 0
+        || !summary.kept_damaged.is_empty();
 
     if json {
         let envelope = serde_json::json!({
@@ -2310,6 +2330,14 @@ fn report_prune(summary: PruneSummary, json: bool, dry_run: bool) -> miette::Res
                 "kept_staged": summary.kept_staged,
                 "retired_done": summary.retired_done,
                 "kept_answered": summary.kept_answered,
+                "kept_damaged": summary
+                    .kept_damaged
+                    .iter()
+                    .map(|damaged| serde_json::json!({
+                        "path": damaged.path.to_string_lossy(),
+                        "detail": damaged.detail,
+                    }))
+                    .collect::<Vec<_>>(),
                 "files_rewritten": summary.files_rewritten,
                 "files_deleted": summary.files_deleted,
                 "files_archived": summary.files_archived,
@@ -2325,8 +2353,8 @@ fn report_prune(summary: PruneSummary, json: bool, dry_run: bool) -> miette::Res
         eprintln!(
             "{label}: dropped {} stale + {} missing-target, kept {} current + {} unreadable \
              + {} invalid-target + {} invalid-request + {} unparseable + {} blocked + {} answered \
-             by a staged result + {} answered awaiting proof, {} done retired; {} file(s) \
-             rewritten, {} archived, {} deleted",
+             by a staged result + {} answered awaiting proof + {} damaged hold record(s), {} done \
+             retired; {} file(s) rewritten, {} archived, {} deleted",
             summary.pruned_stale,
             summary.pruned_missing_target,
             summary.kept_current,
@@ -2337,6 +2365,7 @@ fn report_prune(summary: PruneSummary, json: bool, dry_run: bool) -> miette::Res
             summary.kept_blocked,
             summary.kept_staged,
             summary.kept_answered,
+            summary.kept_damaged.len(),
             summary.retired_done,
             summary.files_rewritten,
             summary.files_archived,
@@ -2374,9 +2403,11 @@ fn report_prune(summary: PruneSummary, json: bool, dry_run: bool) -> miette::Res
                 summary.kept_unparseable, summary.kept_blocked
             );
         }
-        std::process::exit(1);
+        for damaged in summary.kept_damaged.iter() {
+            eprintln!("{damaged}");
+        }
     }
-    Ok(())
+    blocked
 }
 
 /// The (page, `llm_inputs` key) pairs a pending task can still fill.
@@ -4305,6 +4336,7 @@ mod tests {
                 kept_staged: 0,
                 retired_done: 0,
                 kept_answered: 0,
+                kept_damaged: Default::default(),
                 files_rewritten: 1,
                 files_deleted: 0,
                 files_archived: 0,

@@ -842,19 +842,6 @@ fn output_path(work: &str, node: &str) -> miette::Result<PathBuf> {
 }
 
 pub(super) fn read_optional(root: &Path, path: &Path) -> miette::Result<Option<String>> {
-    read_bytes(root, path)?
-        .map(|bytes| String::from_utf8(bytes).map_err(fail))
-        .transpose()
-}
-
-/// A hold record of a Work, whose bytes that are not UTF-8 hold its target (`DamagedHold`).
-pub(super) fn read_hold(root: &Path, path: &Path) -> miette::Result<Option<String>> {
-    read_bytes(root, path)?
-        .map(|bytes| super::host::DamagedHold::text(path, bytes, None))
-        .transpose()
-}
-
-fn read_bytes(root: &Path, path: &Path) -> miette::Result<Option<Vec<u8>>> {
     let full = lk_vault::page_path(root, path).map_err(fail)?;
     match std::fs::symlink_metadata(&full) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
@@ -864,7 +851,12 @@ fn read_bytes(root: &Path, path: &Path) -> miette::Result<Option<Vec<u8>>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(fail(error)),
     }
-    std::fs::read(full).map(Some).map_err(fail)
+    std::fs::read_to_string(full).map(Some).map_err(fail)
+}
+
+/// A hold record of a Work (`host::read_record`).
+pub(super) fn read_hold(root: &Path, path: &Path) -> miette::Result<Option<String>> {
+    super::host::read_record(root, path, None)
 }
 
 pub(super) fn load_result(root: &Path, path: &Path) -> miette::Result<Option<(String, Value)>> {

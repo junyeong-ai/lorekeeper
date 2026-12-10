@@ -1125,8 +1125,9 @@ pub(super) fn plan_prune_discovery(
     root: &Path,
     pending: &std::collections::BTreeSet<(String, String)>,
     plan: &mut lk_vault::MutationPlan,
+    damaged: &mut host::DamagedRecords,
 ) -> miette::Result<usize> {
-    discovery::plan_prune(root, pending, plan)
+    discovery::plan_prune(root, pending, plan, damaged)
 }
 
 pub(super) fn plan_prune_context_snapshots(
@@ -1143,8 +1144,9 @@ pub(super) fn plan_prune_screening(
     retained: &std::collections::BTreeSet<(String, String)>,
     changed_queue_files: &std::collections::BTreeSet<PathBuf>,
     plan: &mut lk_vault::MutationPlan,
+    damaged: &mut host::DamagedRecords,
 ) -> miette::Result<selection::PreparedScreeningPrune> {
-    selection::plan_prune(root, pending, retained, changed_queue_files, plan)
+    selection::plan_prune(root, pending, retained, changed_queue_files, plan, damaged)
 }
 
 pub(super) fn cleanup_screening_directories(

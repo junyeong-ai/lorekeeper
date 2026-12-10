@@ -138,7 +138,8 @@ work or claim the controller's checks already passed.
 ## Finalize a standalone drain
 
 After each file, recheck status and use `lore queue prune --json`. Prune preserves
-current, unreadable and unparseable work; a blocked file is not completed.
+current, unreadable and unparseable work and damaged hold records (`kept_damaged`); a
+blocked file is not completed.
 
 If any task was processed, run these publication stages. Apply's report must have no
 `fatal` or `rejected` group (`orphaned`, `superseded` and `held` groups are handled as above); backlinks

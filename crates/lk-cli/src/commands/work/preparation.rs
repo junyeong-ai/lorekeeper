@@ -1,12 +1,11 @@
 use std::collections::BTreeSet;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use lk_vault::{MutationPlan, MutationSession};
 use miette::IntoDiagnostic;
 use serde::{Deserialize, Serialize};
 
-use super::host::DamagedHold;
+use super::host::{DamagedHold, DamagedRecords};
 use super::rejudgment::Judged;
 
 #[cfg(unix)]
@@ -236,27 +235,9 @@ fn revision(value: &str, length: usize) -> bool {
 }
 
 fn read(root: &Path, path: &Path) -> miette::Result<Option<(String, Receipt)>> {
-    let absolute = lk_vault::page_path(root, path).into_diagnostic()?;
-    match std::fs::symlink_metadata(&absolute) {
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
-        Ok(_) => {
-            return Err(miette::miette!(
-                "preparation attempt must be a direct regular file"
-            ));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).into_diagnostic(),
-    }
-    let file = match std::fs::File::open(absolute) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).into_diagnostic(),
+    let Some(raw) = super::host::read_record(root, path, Some(MAX_BYTES))? else {
+        return Ok(None);
     };
-    let mut bytes = Vec::new();
-    file.take((MAX_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .into_diagnostic()?;
-    let raw = DamagedHold::text(path, bytes, Some(MAX_BYTES))?;
     let receipt = decode(path, &raw).map_err(|error| DamagedHold::report(path, error))?;
     Ok(Some((raw, receipt)))
 }
@@ -573,7 +554,7 @@ pub(in crate::commands) fn plan_retire(
     plan: &mut MutationPlan,
 ) -> miette::Result<()> {
     let path = key.path();
-    if let Some(raw) = super::host::retired_record(root, &path)? {
+    if let super::host::Retirement::Remove(raw) = super::host::retired_record(root, &path)? {
         plan.remove(path, raw);
     }
     Ok(())
@@ -632,7 +613,12 @@ pub(in crate::commands) fn plan_retry(
     Ok(plan)
 }
 
-fn entries(root: &Path, directory: &str) -> miette::Result<Vec<(PathBuf, String, Receipt)>> {
+/// The attempts in `directory`; damaged attempts are kept in `damaged`.
+fn entries(
+    root: &Path,
+    directory: &str,
+    damaged: &mut DamagedRecords,
+) -> miette::Result<Vec<(PathBuf, String, Receipt)>> {
     let absolute = lk_vault::page_path(root, Path::new(directory)).into_diagnostic()?;
     match std::fs::symlink_metadata(&absolute) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
@@ -644,25 +630,30 @@ fn entries(root: &Path, directory: &str) -> miette::Result<Vec<(PathBuf, String,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error).into_diagnostic(),
     }
-    std::fs::read_dir(absolute)
-        .into_diagnostic()?
-        .map(|entry| {
-            let entry = entry.into_diagnostic()?;
-            let path = Path::new(directory).join(entry.file_name());
-            let (raw, receipt) = read(root, &path)?
-                .ok_or_else(|| miette::miette!("preparation attempt disappeared during capture"))?;
-            Ok((path, raw, receipt))
-        })
-        .collect()
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(absolute).into_diagnostic()? {
+        let path = Path::new(directory).join(entry.into_diagnostic()?.file_name());
+        match read(root, &path) {
+            Ok(Some((raw, receipt))) => entries.push((path, raw, receipt)),
+            Ok(None) => {
+                return Err(miette::miette!(
+                    "preparation attempt disappeared during capture"
+                ));
+            }
+            Err(error) => damaged.keep(error)?,
+        }
+    }
+    Ok(entries)
 }
 
 pub(in crate::commands) fn plan_prune_queue(
     root: &Path,
     pending: &BTreeSet<(String, String)>,
     plan: &mut MutationPlan,
+    damaged: &mut DamagedRecords,
 ) -> miette::Result<usize> {
     let mut removed = 0;
-    for (path, raw, receipt) in entries(root, QUEUE_DIRECTORY)? {
+    for (path, raw, receipt) in entries(root, QUEUE_DIRECTORY, damaged)? {
         let (task, cache) = receipt
             .key
             .task()
@@ -692,10 +683,11 @@ pub(in crate::commands) fn audit_present(root: &Path) -> miette::Result<bool> {
 pub(in crate::commands) fn prune_absent_audits(
     root: &Path,
     session: Option<&MutationSession>,
+    damaged: &mut DamagedRecords,
 ) -> miette::Result<usize> {
     let mut plan = MutationPlan::default();
     let mut removed = 0;
-    for (path, raw, receipt) in entries(root, AUDIT_DIRECTORY)? {
+    for (path, raw, receipt) in entries(root, AUDIT_DIRECTORY, damaged)? {
         let subject = lk_vault::page_path(root, Path::new(&receipt.subject)).into_diagnostic()?;
         match std::fs::symlink_metadata(subject) {
             Ok(_) => {}
@@ -850,23 +842,41 @@ mod tests {
                     plan_prune_queue(
                         root,
                         &BTreeSet::from([("task".into(), "a".repeat(32))]),
-                        &mut keep
+                        &mut keep,
+                        &mut DamagedRecords::default()
                     )
                     .unwrap(),
                     0
                 );
                 let mut prune = MutationPlan::default();
                 assert_eq!(
-                    plan_prune_queue(root, &BTreeSet::new(), &mut prune).unwrap(),
+                    plan_prune_queue(
+                        root,
+                        &BTreeSet::new(),
+                        &mut prune,
+                        &mut DamagedRecords::default()
+                    )
+                    .unwrap(),
                     1
                 );
                 session.apply(prune).unwrap();
             } else {
-                assert_eq!(prune_absent_audits(root, Some(&session)).unwrap(), 0);
+                assert_eq!(
+                    prune_absent_audits(root, Some(&session), &mut DamagedRecords::default())
+                        .unwrap(),
+                    0
+                );
                 std::fs::remove_file(root.join(subject)).unwrap();
-                assert_eq!(prune_absent_audits(root, None).unwrap(), 1);
+                assert_eq!(
+                    prune_absent_audits(root, None, &mut DamagedRecords::default()).unwrap(),
+                    1
+                );
                 assert_eq!(std::fs::read(root.join(key.path())).unwrap(), raw);
-                assert_eq!(prune_absent_audits(root, Some(&session)).unwrap(), 1);
+                assert_eq!(
+                    prune_absent_audits(root, Some(&session), &mut DamagedRecords::default())
+                        .unwrap(),
+                    1
+                );
             }
             assert!(!root.join(key.path()).exists());
         }
@@ -993,7 +1003,12 @@ mod tests {
                 assert!(held.contains("storage bound"), "{held}");
             }
             assert!(plan_retry(root, &key, &binding.input_revision).is_err());
-            assert!(prune_absent_audits(root, Some(&session)).is_err());
+            let mut damaged = DamagedRecords::default();
+            assert_eq!(
+                prune_absent_audits(root, Some(&session), &mut damaged).unwrap(),
+                0
+            );
+            assert_eq!(damaged.len(), 1, "retention keeps a damaged attempt");
             assert_eq!(std::fs::read(&path).unwrap(), invalid);
             let mut retirement = MutationPlan::default();
             let retired = plan_retire(root, &key, &mut retirement);
@@ -1005,8 +1020,30 @@ mod tests {
                     "the publication answering its request removes a damaged attempt as it stands"
                 );
             } else {
-                assert!(retired.is_err(), "the journal guards text");
+                retired.unwrap();
+                assert!(
+                    !retirement.has_changes(),
+                    "an attempt that is not text stays for an operator"
+                );
             }
         }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let held = binding.held(root).unwrap().unwrap();
+        assert!(held.contains("not a regular file"), "{held}");
+        let mut damaged = DamagedRecords::default();
+        assert_eq!(
+            prune_absent_audits(root, Some(&session), &mut damaged).unwrap(),
+            0
+        );
+        assert_eq!(
+            damaged.len(),
+            1,
+            "retention keeps an entry that is no attempt"
+        );
+        let mut retirement = MutationPlan::default();
+        plan_retire(root, &key, &mut retirement).unwrap();
+        assert!(!retirement.has_changes());
+        assert!(path.is_dir());
     }
 }

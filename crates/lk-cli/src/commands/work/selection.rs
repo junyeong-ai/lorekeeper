@@ -123,19 +123,6 @@ fn is_revision(value: &str) -> bool {
 }
 
 fn read_optional(root: &Path, path: &Path) -> miette::Result<Option<String>> {
-    read_bytes(root, path)?
-        .map(|bytes| String::from_utf8(bytes).into_diagnostic())
-        .transpose()
-}
-
-/// A screening hold record, whose bytes that are not UTF-8 hold its task (`DamagedHold`).
-fn read_hold(root: &Path, path: &Path) -> miette::Result<Option<String>> {
-    read_bytes(root, path)?
-        .map(|bytes| crate::commands::work::host::DamagedHold::text(path, bytes, None))
-        .transpose()
-}
-
-fn read_bytes(root: &Path, path: &Path) -> miette::Result<Option<Vec<u8>>> {
     let full = lk_vault::page_path(root, path).into_diagnostic()?;
     match std::fs::symlink_metadata(&full) {
         Ok(metadata) if !metadata.is_file() || metadata.file_type().is_symlink() => {
@@ -145,11 +132,16 @@ fn read_bytes(root: &Path, path: &Path) -> miette::Result<Option<Vec<u8>>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).into_diagnostic(),
     }
-    match std::fs::read(full) {
-        Ok(bytes) => Ok(Some(bytes)),
+    match std::fs::read_to_string(full) {
+        Ok(raw) => Ok(Some(raw)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error).into_diagnostic(),
     }
+}
+
+/// A screening hold record (`host::read_record`).
+fn read_hold(root: &Path, path: &Path) -> miette::Result<Option<String>> {
+    crate::commands::work::host::read_record(root, path, None)
 }
 
 fn require_settled(root: &Path) -> miette::Result<()> {

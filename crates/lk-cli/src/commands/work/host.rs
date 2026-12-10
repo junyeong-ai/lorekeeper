@@ -23,7 +23,7 @@ use super::state::{HostEnd, InvocationFailure};
 /// target's request, named with the record, until an operator repairs or removes the record:
 /// reading it as no hold would ask a request a model held, and failing the run would stop
 /// every other target. Local I/O stays a fault.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::commands) struct DamagedHold {
     pub path: std::path::PathBuf,
     pub detail: String,
@@ -53,29 +53,119 @@ impl DamagedHold {
     }
 }
 
-/// The exact text of the hold record at `path`, which the publication answering its request
-/// removes as it stands: a hold keeps back calls, never a deterministic publication, so a record
-/// that does not read as its store writes it is removed all the same. The journal guards text,
-/// so a record that is not text still refuses that publication.
-pub(in crate::commands) fn retired_record(
+/// The damaged hold records a retention pass kept rather than removed, each named with its path
+/// and why it does not read as its store writes it. Removing one would decide what it held
+/// from bytes no reader can trust, and failing the pass would keep every healthy record past
+/// its retention, so each waits for an operator while the pass goes on.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(in crate::commands) struct DamagedRecords(Vec<DamagedHold>);
+
+impl DamagedRecords {
+    /// Keeps the record `error` reports as damaged; any other error passes on.
+    pub fn keep(&mut self, error: miette::Report) -> miette::Result<()> {
+        match error.downcast::<DamagedHold>() {
+            Ok(damaged) => {
+                self.0.push(damaged);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn push(&mut self, damaged: DamagedHold) {
+        self.0.push(damaged);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &DamagedHold> {
+        self.0.iter()
+    }
+}
+
+/// The text of the target's hold record at `relative`, or `None` while it is absent. An entry
+/// there that is not a regular file (a directory, a link, a device), bytes past `max_bytes` and
+/// bytes that are not UTF-8 are a record its store never writes (`DamagedHold`); anything else
+/// fails only as I/O. The entry is judged before anything resolves through it and opened without
+/// following a link. Its store must be a real directory in the vault, since a store reached
+/// through an alias would let a retirement remove a file elsewhere under the record's name.
+pub(in crate::commands) fn read_record(
     root: &Path,
-    path: &Path,
+    relative: &Path,
+    max_bytes: Option<usize>,
 ) -> miette::Result<Option<String>> {
-    let absolute = lk_vault::page_path(root, path).into_diagnostic()?;
-    match std::fs::symlink_metadata(&absolute) {
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+    use std::io::Read;
+
+    let store = relative
+        .parent()
+        .filter(|store| !store.as_os_str().is_empty())
+        .ok_or_else(|| miette::miette!("hold record {} has no store", relative.display()))?;
+    let directory = lk_vault::page_path(root, store).into_diagnostic()?;
+    match std::fs::symlink_metadata(&directory) {
+        Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => {
             return Err(miette::miette!(
-                "hold record {} must be a direct regular file",
-                path.display()
+                "hold store {} must be a direct directory",
+                store.display()
             ));
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error).into_diagnostic(),
     }
-    String::from_utf8(std::fs::read(absolute).into_diagnostic()?)
-        .map(Some)
-        .into_diagnostic()
+    let absolute = root.join(relative);
+    match std::fs::symlink_metadata(&absolute) {
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            return Err(DamagedHold::report(
+                relative,
+                "the record is not a regular file",
+            ));
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).into_diagnostic(),
+    }
+    let mut file = match lk_core::fs::open_regular_file(&absolute) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).into_diagnostic(),
+    };
+    let mut bytes = Vec::new();
+    match max_bytes {
+        Some(max_bytes) => file.take(max_bytes as u64 + 1).read_to_end(&mut bytes),
+        None => file.read_to_end(&mut bytes),
+    }
+    .into_diagnostic()?;
+    DamagedHold::text(relative, bytes, max_bytes).map(Some)
+}
+
+/// What the publication answering a hold record's request does with the record at its path.
+pub(in crate::commands) enum Retirement {
+    /// No record stands there.
+    Absent,
+    /// The record's exact text, which the publication removes as it stands: a hold keeps back
+    /// calls, never a deterministic publication, so a record that does not decode as its store
+    /// writes it is removed all the same.
+    Remove(String),
+    /// An entry the journal, which guards text, cannot remove (a directory, a link, bytes that
+    /// are not UTF-8). It stays for an operator, holding only what its path names, and the
+    /// publication goes on.
+    Damaged,
+}
+
+/// How the publication answering its request retires the hold record at `path`.
+pub(in crate::commands) fn retired_record(root: &Path, path: &Path) -> miette::Result<Retirement> {
+    match read_record(root, path, None) {
+        Ok(Some(raw)) => Ok(Retirement::Remove(raw)),
+        Ok(None) => Ok(Retirement::Absent),
+        Err(error) if DamagedHold::reason(&error).is_some() => Ok(Retirement::Damaged),
+        Err(error) => Err(error),
+    }
 }
 
 impl std::fmt::Display for DamagedHold {

@@ -504,6 +504,57 @@ fn a_screening_probe_left_nothing_to_screen_passes_its_turn_to_the_next_hold() {
 /// A screening reply that holds its subject, or a host that gave none, leaves the batch's peers
 /// to the rest of the run, as a held discovery does.
 #[test]
+fn a_damaged_action_holds_its_subject_before_screening_while_its_peer_is_assessed() {
+    for damage in ["record", "directory"] {
+        let fixture = fixture("codex", 1, "forbid", false, RECORD_AUDIT);
+        let config = std::fs::read_to_string(&fixture.config)
+            .unwrap()
+            .replace("max_calls: 1", "max_calls: 2")
+            .replace("batch_size: 1", "batch_size: 2");
+        std::fs::write(&fixture.config, config).unwrap();
+        let peer = "wiki/documents/a-peer.md";
+        std::fs::write(
+            fixture.root().join("vault").join(peer),
+            "---\ntype: document\ntitle: Peer\n---\nA ready note.\n",
+        )
+        .unwrap();
+        discover(&fixture, peer, &["unmatched fixture phrase"]);
+        let action = fixture
+            .root()
+            .join("vault/.lorekeeper/audit-actions")
+            .join(format!("{}.json", lk_core::concept::file_revision(SUBJECT)));
+        std::fs::create_dir_all(action.parent().unwrap()).unwrap();
+        match damage {
+            "record" => std::fs::write(&action, "{").unwrap(),
+            _ => std::fs::create_dir(&action).unwrap(),
+        }
+        let (_, report) = fixture.run("knowledge");
+        assert_eq!(report["halted"], false, "{damage}: {report}");
+        assert!(calls(&fixture).is_empty(), "{damage}: no screening call");
+        let assessed = report["audit"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|audit| audit["assessed_path"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert!(assessed.contains(&peer), "{damage}: {report}");
+        assert!(!assessed.contains(&SUBJECT), "{damage}: {report}");
+        assert!(
+            report["audit_deferred"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|deferred| deferred["path"] == SUBJECT
+                    && deferred["reasons"][0]
+                        .as_str()
+                        .unwrap()
+                        .contains("hold record .lorekeeper/audit-actions/")),
+            "{damage}: {report}"
+        );
+    }
+}
+
+#[test]
 fn a_held_screening_leaves_its_peer_assessed_in_the_same_run() {
     for mode in ["action", "failed"] {
         let fixture = fixture("codex", 1, mode, false, RECORD_AUDIT);

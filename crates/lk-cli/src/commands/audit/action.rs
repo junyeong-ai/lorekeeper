@@ -1,4 +1,3 @@
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use miette::IntoDiagnostic;
@@ -68,55 +67,6 @@ pub(in crate::commands) fn present(root: &Path) -> miette::Result<bool> {
     }
 }
 
-/// The bytes of the action at `absolute`, read to one byte past its storage bound.
-fn load(absolute: &Path) -> miette::Result<Option<Vec<u8>>> {
-    #[cfg(unix)]
-    let file = {
-        use rustix::fs::{Mode, OFlags};
-        match rustix::fs::open(
-            absolute,
-            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-            Mode::empty(),
-        ) {
-            Ok(descriptor) => std::fs::File::from(descriptor),
-            Err(rustix::io::Errno::NOENT) => return Ok(None),
-            Err(error) => return Err(error).into_diagnostic(),
-        }
-    };
-    #[cfg(not(unix))]
-    let file = {
-        match std::fs::symlink_metadata(absolute) {
-            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
-            Ok(_) => {
-                return Err(miette::miette!(
-                    "audit action must be a direct regular file"
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error).into_diagnostic(),
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
-        }
-        options.open(absolute).into_diagnostic()?
-    };
-    let metadata = file.metadata().into_diagnostic()?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        return Err(miette::miette!(
-            "audit action must be a direct regular file"
-        ));
-    }
-    let mut bytes = Vec::new();
-    file.take((MAX_ACTION_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .into_diagnostic()?;
-    Ok(Some(bytes))
-}
-
 fn decode(raw: String) -> miette::Result<Snapshot> {
     let value = lk_core::json::decode_object(raw.as_bytes())
         .map_err(|_| miette::miette!("audit action requires unique JSON fields"))?;
@@ -141,12 +91,11 @@ fn decode(raw: String) -> miette::Result<Snapshot> {
 
 pub(in crate::commands) fn read(root: &Path, subject: &str) -> miette::Result<Option<Snapshot>> {
     let relative = path(subject);
-    let absolute = lk_vault::page_path(root, &relative).into_diagnostic()?;
-    let Some(bytes) = load(&absolute)? else {
+    let Some(raw) =
+        crate::commands::work::host::read_record(root, &relative, Some(MAX_ACTION_BYTES))?
+    else {
         return Ok(None);
     };
-    let raw =
-        crate::commands::work::host::DamagedHold::text(&relative, bytes, Some(MAX_ACTION_BYTES))?;
     decode(raw)
         .and_then(|snapshot| {
             if snapshot.receipt.path != subject {
@@ -227,18 +176,22 @@ pub(in crate::commands) fn guard_completed(
     subject: &str,
     mutation: &mut lk_vault::MutationPlan,
 ) -> miette::Result<()> {
-    if let Some(raw) = crate::commands::work::host::retired_record(root, &path(subject))? {
-        mutation.remove(path(subject), raw);
-    } else {
-        mutation.require_absent(path(subject));
+    use crate::commands::work::host::Retirement;
+    match crate::commands::work::host::retired_record(root, &path(subject))? {
+        Retirement::Remove(raw) => mutation.remove(path(subject), raw),
+        Retirement::Absent => mutation.require_absent(path(subject)),
+        Retirement::Damaged => {}
     }
     Ok(())
 }
 
+/// Removes the expired actions of subjects the vault no longer holds; damaged actions are kept
+/// in `damaged`.
 pub(in crate::commands) fn prune(
     root: &Path,
     session: Option<&lk_vault::MutationSession>,
     cutoff_secs: i64,
+    damaged: &mut crate::commands::work::host::DamagedRecords,
 ) -> miette::Result<usize> {
     if !present(root)? {
         return Ok(0);
@@ -251,20 +204,36 @@ pub(in crate::commands) fn prune(
         if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
             continue;
         }
-        let bytes =
-            load(&entry.path())?.ok_or_else(|| miette::miette!("audit action disappeared"))?;
         let relative = Path::new(DIRECTORY).join(entry.file_name());
-        let snapshot = decode(crate::commands::work::host::DamagedHold::text(
-            &relative,
-            bytes,
-            Some(MAX_ACTION_BYTES),
-        )?)?;
+        let snapshot =
+            match crate::commands::work::host::read_record(root, &relative, Some(MAX_ACTION_BYTES))
+                .and_then(|raw| {
+                    let raw = raw.ok_or_else(|| miette::miette!("audit action disappeared"))?;
+                    let snapshot = decode(raw)
+                        .and_then(|snapshot| {
+                            if entry.file_name()
+                                != path(&snapshot.receipt.path)
+                                    .file_name()
+                                    .expect("hashed receipt name")
+                            {
+                                return Err(miette::miette!(
+                                    "audit action filename differs from its identity"
+                                ));
+                            }
+                            Ok(snapshot)
+                        })
+                        .map_err(|error| {
+                            crate::commands::work::host::DamagedHold::report(&relative, error)
+                        })?;
+                    Ok(snapshot)
+                }) {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    damaged.keep(error)?;
+                    continue;
+                }
+            };
         let subject = snapshot.receipt.path.as_str();
-        if entry.file_name() != path(subject).file_name().expect("hashed receipt name") {
-            return Err(miette::miette!(
-                "audit action filename differs from its identity"
-            ));
-        }
         if snapshot.receipt.recorded_at >= cutoff_secs {
             continue;
         }
@@ -313,15 +282,42 @@ mod tests {
         let snapshot = read(&root, subject).unwrap().unwrap();
         assert_eq!(snapshot.reason(&binding), Some(reason.as_str()));
         let session = lk_vault::MutationSession::acquire(&root).unwrap();
-        assert_eq!(prune(&root, Some(&session), 2).unwrap(), 0);
+        assert_eq!(
+            prune(
+                &root,
+                Some(&session),
+                2,
+                &mut crate::commands::work::host::DamagedRecords::default()
+            )
+            .unwrap(),
+            0
+        );
         assert_eq!(
             std::fs::read_to_string(root.join(path(subject))).unwrap(),
             raw
         );
         std::fs::remove_file(root.join(subject)).unwrap();
-        assert_eq!(prune(&root, None, 2).unwrap(), 1);
+        assert_eq!(
+            prune(
+                &root,
+                None,
+                2,
+                &mut crate::commands::work::host::DamagedRecords::default()
+            )
+            .unwrap(),
+            1
+        );
         assert!(root.join(path(subject)).exists());
-        assert_eq!(prune(&root, Some(&session), 2).unwrap(), 1);
+        assert_eq!(
+            prune(
+                &root,
+                Some(&session),
+                2,
+                &mut crate::commands::work::host::DamagedRecords::default()
+            )
+            .unwrap(),
+            1
+        );
         assert!(!root.join(path(subject)).exists());
     }
 

@@ -66,7 +66,7 @@ impl Reobservations {
         Ok((stored, Some(raw)))
     }
 
-    fn decode(raw: &str, work: &Work, nodes: &[Node]) -> miette::Result<Self> {
+    pub(super) fn decode(raw: &str, work: &Work, nodes: &[Node]) -> miette::Result<Self> {
         let stored: Self = crate::commands::work::receipt::decode(raw).map_err(fail)?;
         if stored.schema != SCHEMA
             || stored.work_id != work.plan.id

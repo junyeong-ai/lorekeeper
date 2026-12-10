@@ -392,36 +392,49 @@ fn plan_record(
 
 pub(super) fn retire(root: &Path, task: &QueueTask, plan: &mut MutationPlan) -> miette::Result<()> {
     let path = path(&task.task_id);
-    if let Some(raw) = super::super::host::retired_record(root, &path)? {
+    if let super::super::host::Retirement::Remove(raw) =
+        super::super::host::retired_record(root, &path)?
+    {
         plan.remove(path, raw);
     }
     Ok(())
 }
 
+/// Plans the removal of the recovery history at `entry` unless a pending task names it; a
+/// damaged history is kept in `damaged`.
 pub(super) fn prune_entry(
     root: &Path,
     entry: &std::fs::DirEntry,
     pending: &BTreeSet<(String, String)>,
     plan: &mut MutationPlan,
+    damaged: &mut super::super::host::DamagedRecords,
 ) -> miette::Result<bool> {
-    if !entry.file_type().into_diagnostic()?.is_file() {
-        return Err(miette::miette!(
-            "discovery recovery history is not a regular file"
-        ));
-    }
     let relative = entry
         .path()
         .strip_prefix(root)
         .into_diagnostic()?
         .to_path_buf();
-    let raw = std::fs::read_to_string(lk_vault::page_path(root, &relative).into_diagnostic()?)
-        .into_diagnostic()?;
-    let history = History::decode(&raw)?;
-    if entry.path() != root.join(path(&history.task_id)) {
-        return Err(miette::miette!(
-            "discovery recovery path differs from task identity"
-        ));
-    }
+    let read = super::super::state::read_hold(root, &relative).and_then(|raw| {
+        let raw = raw.ok_or_else(|| miette::miette!("discovery recovery history disappeared"))?;
+        let history = History::decode(&raw)
+            .and_then(|history| {
+                if relative != path(&history.task_id) {
+                    return Err(miette::miette!(
+                        "discovery recovery path differs from task identity"
+                    ));
+                }
+                Ok(history)
+            })
+            .map_err(|error| super::super::host::DamagedHold::report(&relative, error))?;
+        Ok((raw, history))
+    });
+    let (raw, history) = match read {
+        Ok(read) => read,
+        Err(error) => {
+            damaged.keep(error)?;
+            return Ok(false);
+        }
+    };
     if pending.contains(&(history.task_id.clone(), history.cache_hash.clone())) {
         return Ok(false);
     }
@@ -697,7 +710,23 @@ mod tests {
             "a damaged history holds its task"
         );
         std::fs::write(&file, "{corrupt").unwrap();
-        assert!(super::super::prune(&session, &BTreeSet::new()).is_err());
+        let mut damaged = crate::commands::work::host::DamagedRecords::default();
+        assert_eq!(
+            super::super::plan_prune(
+                root,
+                &BTreeSet::new(),
+                &mut lk_vault::MutationPlan::default(),
+                &mut damaged
+            )
+            .unwrap(),
+            1,
+            "the recipe beside a damaged history is still pruned"
+        );
+        assert_eq!(
+            damaged.len(),
+            1,
+            "a damaged history is kept for an operator"
+        );
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "{corrupt");
         std::fs::write(&file, original).unwrap();
         assert_eq!(super::super::prune(&session, &BTreeSet::new()).unwrap(), 2);

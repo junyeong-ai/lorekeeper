@@ -115,6 +115,8 @@ paths:
   of supersession. Absent/null markers retain their existing absence meaning.
 - Queue counts describe current work, not raw lines. Prune only eligible dead work,
   remove empty files, archive all-done files, preserve unreadable/unparseable data.
+  Damaged hold records are kept and listed in `kept_damaged` (path and detail) while the
+  rest is pruned; like unreadable tasks, they make the prune exit nonzero.
   A task a staged result still answers stays pending whatever its classification:
   apply publishes or retires that result first, so pruning never orphans it.
   A file with unparseable lines is not rewritable. Use the shared queue reader and
@@ -141,7 +143,11 @@ paths:
   verified rejection scope. Native orchestration separates safe independent progress
   from aggregate success; retained rejections keep the final job nonzero. Queue-owned
   exact rejection receipts suppress host retries, never deterministic apply or input
-  readiness. Changed scope/proposals require revalidation before host admission.
+  readiness. A receipt that does not read as its store writes it holds only the task its
+  path names (cli-native-holds.md): planning defers that task, apply holds a group whose
+  rejection would replace it, and the publication or retirement answering the task retires
+  it as that contract states. Changed scope/proposals require revalidation before host
+  admission.
   Unknown/fatal state and abnormal child termination stop; never classify error text.
   Classify retained rejected tasks before capturing current semantic scope. Done,
   stale, missing-target, unreadable and invalid-request tasks receive no new host admission;

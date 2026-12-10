@@ -6805,10 +6805,15 @@ mod native {
                 if let Some(rejection) =
                     rejected.get(&(task.task_id.clone(), task.cache_hash.clone()))
                 {
-                    let owner = lk_vault::resolve_page_owner(session.root(), Path::new(&target))
-                        .map_err(|error| miette::miette!("rejected queue target: {error}"))?;
-                    if owner != Path::new(&rejection.owner) {
-                        return Err(miette::miette!("rejected result target owner changed"));
+                    if let Some(recorded) = &rejection.owner {
+                        let owner =
+                            lk_vault::resolve_page_owner(session.root(), Path::new(&target))
+                                .map_err(|error| {
+                                    miette::miette!("rejected queue target: {error}")
+                                })?;
+                        if owner != Path::new(recorded) {
+                            return Err(miette::miette!("rejected result target owner changed"));
+                        }
                     }
                     needs_application |= rejection.needs_revalidation;
                     deferred.insert(target, vec![rejection.reason.clone()]);

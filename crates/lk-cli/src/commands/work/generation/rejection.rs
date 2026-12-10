@@ -1,5 +1,4 @@
 use std::collections::BTreeSet;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use lk_queue::QueueTask;
@@ -245,17 +244,9 @@ fn is_revision(value: &str, length: usize) -> bool {
 }
 
 fn read(root: &Path, path: &Path) -> miette::Result<Option<(String, Receipt)>> {
-    let absolute = lk_vault::page_path(root, path).into_diagnostic()?;
-    let file = match lk_core::fs::open_regular_file(&absolute) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).into_diagnostic(),
+    let Some(raw) = super::super::host::read_record(root, path, Some(MAX_BYTES))? else {
+        return Ok(None);
     };
-    let mut bytes = Vec::new();
-    file.take((MAX_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)
-        .into_diagnostic()?;
-    let raw = DamagedHold::text(path, bytes, Some(MAX_BYTES))?;
     let receipt = parse(&raw, path).map_err(|error| DamagedHold::report(path, error))?;
     Ok(Some((raw, receipt)))
 }
@@ -544,12 +535,22 @@ pub(super) fn plan_prune(
     root: &Path,
     pending: &BTreeSet<(String, String)>,
     plan: &mut lk_vault::MutationPlan,
+    damaged: &mut super::super::host::DamagedRecords,
 ) -> miette::Result<usize> {
     let mut removed = 0;
     for destination in entries(root)? {
-        let (raw, receipt) = read(root, &destination)?.ok_or_else(|| {
-            miette::miette!("native generation rejection disappeared during retention")
-        })?;
+        let (raw, receipt) = match read(root, &destination) {
+            Ok(Some(read)) => read,
+            Ok(None) => {
+                return Err(miette::miette!(
+                    "native generation rejection disappeared during retention"
+                ));
+            }
+            Err(error) => {
+                damaged.keep(error)?;
+                continue;
+            }
+        };
         if pending.contains(&(receipt.task_id, receipt.cache_hash)) {
             plan.require(destination, raw, lk_vault::Pin::Editable);
         } else {
@@ -624,7 +625,8 @@ mod tests {
             plan_prune(
                 root,
                 &BTreeSet::from([(task.task_id, task.cache_hash)]),
-                &mut keep
+                &mut keep,
+                &mut Default::default()
             )
             .unwrap(),
             0
@@ -632,7 +634,10 @@ mod tests {
         session.apply(keep).unwrap();
         assert!(root.join(&destination).exists());
         let mut prune = lk_vault::MutationPlan::default();
-        assert_eq!(plan_prune(root, &BTreeSet::new(), &mut prune).unwrap(), 1);
+        assert_eq!(
+            plan_prune(root, &BTreeSet::new(), &mut prune, &mut Default::default()).unwrap(),
+            1
+        );
         session.apply(prune).unwrap();
         assert!(!root.join(destination).exists());
     }

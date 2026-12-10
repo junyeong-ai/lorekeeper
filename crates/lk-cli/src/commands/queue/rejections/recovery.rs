@@ -92,11 +92,14 @@ fn decode(path: &Path, raw: &str) -> miette::Result<Recovery> {
     Ok(recovery)
 }
 
+/// Plans the removal of recovery receipts no retained or staged task references; damaged ones
+/// are kept in `damaged`.
 pub(super) fn plan_prune(
     root: &Path,
     retained: &BTreeSet<(String, String)>,
     active: &BTreeMap<(String, String), Vec<ProposalSnapshot>>,
     mutation: &mut lk_vault::MutationPlan,
+    damaged: &mut DamagedRecords,
 ) -> miette::Result<usize> {
     if !has_store(root)? {
         return Ok(0);
@@ -110,9 +113,18 @@ pub(super) fn plan_prune(
     let mut removed = 0;
     for entry in entries {
         let path = Path::new(DIRECTORY).join(entry.into_diagnostic()?.file_name());
-        let raw = read_optional(root, &path)?
-            .ok_or_else(|| miette::miette!("recovery receipt disappeared"))?;
-        let receipt = decode(&path, &raw)?;
+        let read = read_text(root, &path, &lk_vault::ReadControl::default()).and_then(|raw| {
+            let raw = raw.ok_or_else(|| miette::miette!("recovery receipt disappeared"))?;
+            let receipt = decode(&path, &raw).map_err(|error| DamagedHold::report(&path, error))?;
+            Ok((raw, receipt))
+        });
+        let (raw, receipt) = match read {
+            Ok(read) => read,
+            Err(error) => {
+                damaged.keep(error)?;
+                continue;
+            }
+        };
         let key = (receipt.identity.task_id, receipt.identity.cache_hash);
         if !retained.contains(&key) && !active.contains_key(&key) {
             mutation.remove(path, raw);
@@ -170,7 +182,7 @@ fn plan_recovery_controlled(
     let mut guards = BTreeMap::new();
     let mut recovered = 0;
     let mut recovered_tasks = BTreeSet::new();
-    for (receipt_path, receipt_raw, receipt) in inventory_controlled(root, read)? {
+    for (receipt_path, receipt_raw, receipt) in inventory_controlled(root, read)?.receipts {
         read.check().into_diagnostic()?;
         if receipt.kind != RejectionKind::SemanticContextChanged
             || receipt.validation_policy != policy
@@ -247,7 +259,9 @@ fn plan_recovery_controlled(
             continue;
         }
         let mut transition = lk_vault::MutationPlan::default();
-        let Some((context_revision, completions)) = crate::commands::work::plan_section_recovery(
+        // A damaged hold record of the section's Work holds the task where planning reads it;
+        // recovery passes over it.
+        let recovery = match crate::commands::work::plan_section_recovery(
             root,
             config,
             config_revision,
@@ -255,14 +269,24 @@ fn plan_recovery_controlled(
             &result,
             &mut transition,
             read,
-        )?
-        else {
+        ) {
+            Ok(recovery) => recovery,
+            Err(error) => {
+                error.downcast::<DamagedHold>()?;
+                continue;
+            }
+        };
+        let Some((context_revision, completions)) = recovery else {
             continue;
         };
         let path = self::path(&receipt.identity, &context_revision)?;
-        if let Some(raw) = read_optional_controlled(root, &path, read)? {
-            decode(&path, &raw)?;
-            continue;
+        // A standing receipt, damaged or not, already took this context's one withdrawal: the
+        // task stays held under its rejection, and retention reports a damaged one.
+        match read_text(root, &path, read) {
+            Ok(None) => {}
+            Ok(Some(_)) => continue,
+            Err(error) if DamagedHold::reason(&error).is_some() => continue,
+            Err(error) => return Err(error),
         }
         let mut recovery = Recovery {
             schema: SCHEMA.into(),
@@ -558,14 +582,22 @@ mod tests {
                         &root,
                         &BTreeSet::from([(task.task_id.clone(), task.cache_hash.clone())]),
                         &BTreeMap::new(),
-                        &mut plan
+                        &mut plan,
+                        &mut DamagedRecords::default()
                     )
                     .unwrap(),
                     0
                 );
                 let mut plan = lk_vault::MutationPlan::default();
                 assert_eq!(
-                    plan_prune(&root, &BTreeSet::new(), &BTreeMap::new(), &mut plan).unwrap(),
+                    plan_prune(
+                        &root,
+                        &BTreeSet::new(),
+                        &BTreeMap::new(),
+                        &mut plan,
+                        &mut DamagedRecords::default()
+                    )
+                    .unwrap(),
                     1
                 );
                 session.apply(plan).unwrap();

@@ -15,7 +15,9 @@
 Only `lore queue prune` (also run by `lore maintenance --prune-queue`) retires queue
 files after classification. It removes stale
 and missing-target tasks, archives a run whose remaining tasks are done, and
-preserves unfinished or blocked work.
+preserves unfinished or blocked work. A hold record that does not read as its store
+writes it is kept and named in `kept_damaged`, holding only its task; repair or remove
+that file, never the healthy records pruned beside it.
 
 Preview with `lore queue prune --dry-run --json`. Queue retirement and related
 receipt cleanup are validated before one recoverable publication; a failed preview

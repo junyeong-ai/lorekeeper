@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use super::application::{
     Proposal, ProposalSnapshot, PublicationRejection, RejectionKind, RejectionScope, TaskIdentity,
 };
+use crate::commands::work::host::{DamagedHold, DamagedRecords, Retirement};
 
 mod history;
 
@@ -59,7 +60,9 @@ struct Receipt {
 
 #[cfg(any(unix, test))]
 pub(in crate::commands) struct BlockedTask {
-    pub owner: String,
+    /// The target owner its receipt recorded; none for a damaged receipt, which recorded
+    /// nothing a current owner could be compared with.
+    pub owner: Option<String>,
     pub reason: String,
     pub needs_revalidation: bool,
 }
@@ -117,47 +120,55 @@ fn decode(path: &Path, raw: &str) -> miette::Result<Receipt> {
     Ok(receipt)
 }
 
-fn read_optional(root: &Path, path: &Path) -> miette::Result<Option<String>> {
-    read_optional_controlled(root, path, &lk_vault::ReadControl::default())
-}
-
-fn read_optional_controlled(
+/// The text of the record at `path` under `read` (`host::read_record`).
+fn read_text(
     root: &Path,
     path: &Path,
     read: &lk_vault::ReadControl,
 ) -> miette::Result<Option<String>> {
     read.check().into_diagnostic()?;
-    let full = lk_vault::page_path(root, path).into_diagnostic()?;
-    let metadata = std::fs::symlink_metadata(&full);
+    let raw = crate::commands::work::host::read_record(root, path, None);
     read.check().into_diagnostic()?;
-    match metadata {
-        Ok(metadata) if !metadata.is_file() || metadata.file_type().is_symlink() => {
-            return Err(miette::miette!(
-                "rejection receipts must be direct regular files"
-            ));
-        }
-        Ok(_) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).into_diagnostic(),
-    }
-    read.read_to_string(&full).map(Some).into_diagnostic()
+    raw
 }
 
-fn inventory(root: &Path) -> miette::Result<Vec<(PathBuf, String, Receipt)>> {
+/// The receipt at `path` with its exact text, or `None` while none stands there. One that does
+/// not read as this store writes it is a `DamagedHold`: it holds only the task its path names.
+fn read_receipt(
+    root: &Path,
+    path: &Path,
+    read: &lk_vault::ReadControl,
+) -> miette::Result<Option<(String, Receipt)>> {
+    let Some(raw) = read_text(root, path, read)? else {
+        return Ok(None);
+    };
+    let receipt = decode(path, &raw).map_err(|error| DamagedHold::report(path, error))?;
+    Ok(Some((raw, receipt)))
+}
+
+/// The store's receipts, and the entries in it that are no receipt this store writes. A damaged
+/// entry decides nothing about any other receipt.
+struct Inventory {
+    receipts: Vec<(PathBuf, String, Receipt)>,
+    damaged: Vec<DamagedHold>,
+}
+
+fn inventory(root: &Path) -> miette::Result<Inventory> {
     inventory_controlled(root, &lk_vault::ReadControl::default())
 }
 
-fn inventory_controlled(
-    root: &Path,
-    read: &lk_vault::ReadControl,
-) -> miette::Result<Vec<(PathBuf, String, Receipt)>> {
+fn inventory_controlled(root: &Path, read: &lk_vault::ReadControl) -> miette::Result<Inventory> {
+    let mut inventory = Inventory {
+        receipts: Vec::new(),
+        damaged: Vec::new(),
+    };
     read.check().into_diagnostic()?;
     let directory = lk_vault::page_path(root, Path::new(DIRECTORY)).into_diagnostic()?;
     let metadata = std::fs::symlink_metadata(&directory);
     read.check().into_diagnostic()?;
     let metadata = match metadata {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(inventory),
         Err(error) => return Err(error).into_diagnostic(),
     };
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
@@ -173,25 +184,37 @@ fn inventory_controlled(
         entries.push(entry.into_diagnostic()?);
     }
     entries.sort_by_key(std::fs::DirEntry::file_name);
-    entries
-        .into_iter()
-        .map(|entry| {
-            read.check().into_diagnostic()?;
-            let path = Path::new(DIRECTORY).join(entry.file_name());
-            if path.extension().is_none_or(|extension| extension != "json") {
-                return Err(miette::miette!("unknown rejection receipt artifact"));
-            }
-            let raw = read_optional_controlled(root, &path, read)?
-                .ok_or_else(|| miette::miette!("rejection receipt disappeared"))?;
-            let receipt = decode(&path, &raw)?;
-            read.check().into_diagnostic()?;
-            Ok((path, raw, receipt))
-        })
-        .collect()
+    for entry in entries {
+        let path = Path::new(DIRECTORY).join(entry.file_name());
+        if path.extension().is_none_or(|extension| extension != "json") {
+            inventory.damaged.push(DamagedHold {
+                path,
+                detail: "the store writes only JSON receipts".into(),
+            });
+            continue;
+        }
+        match read_receipt(root, &path, read) {
+            Ok(Some((raw, receipt))) => inventory.receipts.push((path, raw, receipt)),
+            Ok(None) => return Err(miette::miette!("rejection receipt disappeared")),
+            Err(error) => inventory.damaged.push(error.downcast::<DamagedHold>()?),
+        }
+    }
+    read.check().into_diagnostic()?;
+    Ok(inventory)
 }
 
-pub(super) fn validate_store(root: &Path) -> miette::Result<()> {
-    inventory(root).map(|_| ())
+/// Refuses a rejection store that is not a direct directory, before apply or its preview
+/// plans anything a receipt's retirement would join.
+pub(super) fn require_store(root: &Path) -> miette::Result<()> {
+    let directory = lk_vault::page_path(root, Path::new(DIRECTORY)).into_diagnostic()?;
+    match std::fs::symlink_metadata(directory) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(miette::miette!(
+            "rejection store must be a direct directory"
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).into_diagnostic(),
+    }
 }
 
 pub(super) fn observe_scope(
@@ -345,6 +368,7 @@ pub(super) fn record(
     rejection: &PublicationRejection,
 ) -> miette::Result<(String, RejectionScope)> {
     let root = session.root();
+    let before = prior(root, task)?;
     let (scope, pages) = observe_scope(root, config, config_revision, task, snapshots)?;
     let identity = TaskIdentity::capture(root, task)?;
     let mut proposals = snapshots
@@ -364,10 +388,6 @@ pub(super) fn record(
         reason: rejection.detail.clone(),
     };
     let path = self::path(&task.task_id, &task.cache_hash)?;
-    let before = read_optional(root, &path)?;
-    if let Some(raw) = &before {
-        decode(&path, raw)?;
-    }
     let after = serde_json::to_string(&receipt).into_diagnostic()?;
     decode(&path, &after)?;
     let mut plan = lk_vault::MutationPlan::default();
@@ -387,26 +407,44 @@ pub(super) fn record(
     Ok((path.to_string_lossy().into_owned(), scope))
 }
 
+/// The exact text of `task`'s standing receipt, which a new rejection replaces. A damaged one
+/// is a `DamagedHold`: replacing it would discard what no reader can tell, so the group that
+/// meets it stays staged until an operator repairs or removes it.
+pub(super) fn prior(root: &Path, task: &lk_queue::QueueTask) -> miette::Result<Option<String>> {
+    let path = self::path(&task.task_id, &task.cache_hash)?;
+    Ok(read_receipt(root, &path, &lk_vault::ReadControl::default())?.map(|(raw, _)| raw))
+}
+
+/// Plans the retirement of `task`'s receipt with the publication or retirement answering it,
+/// damaged or not (`host::retired_record`).
 pub(super) fn remove_matching(
     root: &Path,
     task: &lk_queue::QueueTask,
     plan: &mut lk_vault::MutationPlan,
 ) -> miette::Result<()> {
     let path = self::path(&task.task_id, &task.cache_hash)?;
-    if let Some(raw) = read_optional(root, &path)? {
-        decode(&path, &raw)?;
+    if let Retirement::Remove(raw) = crate::commands::work::host::retired_record(root, &path)? {
         plan.remove(path, raw);
     }
     Ok(())
 }
 
+/// Plans the removal of receipts no pending, staged or processed task references; damaged
+/// entries are kept in `damaged`.
 pub(super) fn plan_prune(
     root: &Path,
     retained: Option<&BTreeSet<(String, String)>>,
     mutation: &mut lk_vault::MutationPlan,
+    damaged: &mut DamagedRecords,
 ) -> miette::Result<usize> {
     let root = root.canonicalize().into_diagnostic()?;
-    let receipts = inventory(&root)?;
+    let Inventory {
+        receipts,
+        damaged: kept,
+    } = inventory(&root)?;
+    for entry in kept {
+        damaged.push(entry);
+    }
     if receipts.is_empty() && !recovery::has_store(&root)? {
         return Ok(0);
     }
@@ -449,7 +487,7 @@ pub(super) fn plan_prune(
             );
         }
     }
-    let mut removed = recovery::plan_prune(&root, &identities, &active, &mut plan)?;
+    let mut removed = recovery::plan_prune(&root, &identities, &active, &mut plan, damaged)?;
     for (path, raw, receipt) in receipts {
         let key = (receipt.identity.task_id, receipt.identity.cache_hash);
         if !identities.contains(&key) && !active.contains_key(&key) {
@@ -489,7 +527,12 @@ fn prune(root: &Path, session: Option<&lk_vault::MutationSession>) -> miette::Re
             lk_vault::Pin::Editable,
         );
     }
-    let removed = plan_prune(root, Some(&retained), &mut plan)?;
+    let removed = plan_prune(
+        root,
+        Some(&retained),
+        &mut plan,
+        &mut DamagedRecords::default(),
+    )?;
     if removed != 0
         && let Some(session) = session
     {
@@ -541,18 +584,30 @@ pub(in crate::commands) fn blocked_tasks_controlled(
     let validation_policy = validation_policy();
     let mut blocked = BTreeMap::new();
     let mut revisions = BTreeMap::new();
-    for (_, _, receipt) in inventory_controlled(&root, read)? {
+    // Each staged task's own receipt is read at its address, as apply reads it, so it holds
+    // that task under whatever spelling the filesystem keeps it, damaged or not.
+    for (key, snapshots) in &active {
         read.check().into_diagnostic()?;
-        let key = (
-            receipt.identity.task_id.clone(),
-            receipt.identity.cache_hash.clone(),
-        );
-        let Some(snapshots) = active.get(&key) else {
-            continue;
+        let receipt = match read_receipt(&root, &path(&key.0, &key.1)?, read) {
+            Ok(Some((_, receipt))) => Ok(receipt),
+            Ok(None) => continue,
+            Err(error) => Err(error.downcast::<DamagedHold>()?),
         };
-        let task = pending.tasks.get(&key).ok_or_else(|| {
+        let task = pending.tasks.get(key).ok_or_else(|| {
             miette::miette!("active rejected proposal has no trusted pending task")
         })?;
+        let held = |receipt: Result<Receipt, DamagedHold>| match receipt {
+            Ok(receipt) => BlockedTask {
+                owner: Some(receipt.identity.owner),
+                reason: receipt.reason,
+                needs_revalidation: false,
+            },
+            Err(damaged) => BlockedTask {
+                owner: None,
+                reason: damaged.to_string(),
+                needs_revalidation: false,
+            },
+        };
         match super::classify_task_controlled(&root, task, &mut revisions, read)? {
             super::TaskStatus::Current => {}
             super::TaskStatus::Done
@@ -561,17 +616,17 @@ pub(in crate::commands) fn blocked_tasks_controlled(
             | super::TaskStatus::InvalidTarget => continue,
             // Its scope cannot be compared, so the rejection stands.
             super::TaskStatus::Unreadable | super::TaskStatus::InvalidRequest => {
-                blocked.insert(
-                    key,
-                    BlockedTask {
-                        owner: receipt.identity.owner,
-                        reason: receipt.reason,
-                        needs_revalidation: false,
-                    },
-                );
+                blocked.insert(key.clone(), held(receipt));
                 continue;
             }
         }
+        let receipt = match receipt {
+            Ok(receipt) => receipt,
+            Err(damaged) => {
+                blocked.insert(key.clone(), held(Err(damaged)));
+                continue;
+            }
+        };
         let current = TaskIdentity::capture(&root, task);
         read.check().into_diagnostic()?;
         let current = current?;
@@ -581,9 +636,9 @@ pub(in crate::commands) fn blocked_tasks_controlled(
                 Err(error) => match error.downcast_ref::<super::SynthesisHeld>() {
                     Some(held) => {
                         blocked.insert(
-                            key,
+                            key.clone(),
                             BlockedTask {
-                                owner: current.owner,
+                                owner: Some(current.owner),
                                 reason: held.to_string(),
                                 needs_revalidation: false,
                             },
@@ -604,9 +659,9 @@ pub(in crate::commands) fn blocked_tasks_controlled(
             || proposals != receipt.proposals
             || scope != receipt.scope;
         blocked.insert(
-            key,
+            key.clone(),
             BlockedTask {
-                owner: current.owner,
+                owner: Some(current.owner),
                 reason: receipt.reason,
                 needs_revalidation,
             },
@@ -777,7 +832,7 @@ mod tests {
     }
 
     #[test]
-    fn rejection_receipts_reject_duplicate_fields_without_retiring_original_bytes() {
+    fn a_receipt_with_duplicate_fields_holds_only_its_task_until_its_publication() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let task = retained_summary(root);
@@ -800,18 +855,63 @@ mod tests {
             assert_ne!(ambiguous, encoded);
             write(root, &path, &ambiguous);
             assert!(decode(&path, &ambiguous).is_err(), "{field}");
-            assert!(validate_store(root).is_err(), "{field}");
+            let damaged = inventory(root).unwrap().damaged;
+            assert_eq!(damaged.len(), 1, "{field}");
+            assert_eq!(damaged[0].path, path, "{field}");
+            let error = prior(root, &task).unwrap_err();
+            assert!(DamagedHold::reason(&error).is_some(), "{field}");
+            let mut kept = DamagedRecords::default();
             let mut plan = lk_vault::MutationPlan::default();
-            assert!(remove_matching(root, &task, &mut plan).is_err(), "{field}");
-            assert!(
-                plan_prune(root, Some(&BTreeSet::new()), &mut plan).is_err(),
+            assert_eq!(
+                plan_prune(root, Some(&BTreeSet::new()), &mut plan, &mut kept).unwrap(),
+                0,
                 "{field}"
+            );
+            assert_eq!(kept.len(), 1, "{field}");
+            assert!(!plan.has_changes(), "{field}");
+            remove_matching(root, &task, &mut plan).unwrap();
+            assert!(
+                plan.has_changes(),
+                "the publication answering its task retires the receipt as it stands"
             );
             assert_eq!(
                 std::fs::read_to_string(root.join(&path)).unwrap(),
                 ambiguous
             );
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_linked_receipt_holds_its_task_and_a_linked_store_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let task = retained_summary(&root);
+        let path = path(&task.task_id, &task.cache_hash).unwrap();
+        std::fs::create_dir_all(root.join(DIRECTORY)).unwrap();
+        std::os::unix::fs::symlink(root.join("missing.json"), root.join(&path)).unwrap();
+        let error = prior(&root, &task).unwrap_err();
+        assert!(DamagedHold::reason(&error).is_some(), "{error}");
+        let mut plan = lk_vault::MutationPlan::default();
+        remove_matching(&root, &task, &mut plan).unwrap();
+        assert!(!plan.has_changes(), "a link stays for an operator");
+        let mut kept = DamagedRecords::default();
+        assert_eq!(
+            plan_prune(&root, Some(&BTreeSet::new()), &mut plan, &mut kept).unwrap(),
+            0
+        );
+        assert_eq!(kept.len(), 1);
+        std::fs::remove_file(root.join(&path)).unwrap();
+
+        let backup = root.join("backup");
+        std::fs::create_dir(&backup).unwrap();
+        std::fs::write(backup.join(path.file_name().unwrap()), "{}").unwrap();
+        std::fs::remove_dir(root.join(DIRECTORY)).unwrap();
+        std::os::unix::fs::symlink(&backup, root.join(DIRECTORY)).unwrap();
+        assert!(require_store(&root).is_err());
+        assert!(remove_matching(&root, &task, &mut lk_vault::MutationPlan::default()).is_err());
+        assert!(prior(&root, &task).is_err());
+        assert!(backup.join(path.file_name().unwrap()).exists());
     }
 
     #[test]
@@ -1005,6 +1105,7 @@ mod tests {
             "orphan",
             "ambiguous",
             "corrupt-receipt",
+            "directory-receipt",
             "corrupt-proposal",
             "unparseable",
         ] {
@@ -1074,13 +1175,14 @@ mod tests {
                     task.input["max_sentences"] = "invalid".into();
                 }
                 "corrupt-receipt" => write(&root, &receipt_path, "{"),
+                "directory-receipt" => {
+                    std::fs::remove_file(root.join(&receipt_path)).unwrap();
+                    std::fs::create_dir(root.join(&receipt_path)).unwrap();
+                }
                 "corrupt-proposal" => write(&root, proposal_path, "{"),
                 _ => {}
             }
-            if matches!(
-                state,
-                "invalid-input" | "corrupt-receipt" | "corrupt-proposal" | "unparseable"
-            ) {
+            if matches!(state, "invalid-input" | "corrupt-proposal" | "unparseable") {
                 write(
                     &root,
                     &target,
@@ -1114,6 +1216,13 @@ mod tests {
                         .contains_key(&(task.task_id.clone(), task.cache_hash.clone(),)),
                     "{state}"
                 ),
+                "corrupt-receipt" | "directory-receipt" => {
+                    let blocked = blocked.unwrap();
+                    let held = &blocked[&(task.task_id.clone(), task.cache_hash.clone())];
+                    assert!(held.reason.contains("hold record"), "{state}");
+                    assert!(!held.needs_revalidation, "{state}");
+                    assert_eq!(held.owner, None, "{state}");
+                }
                 _ => assert!(blocked.is_err(), "{state}"),
             }
             assert_eq!(
@@ -1212,7 +1321,12 @@ mod tests {
             std::fs::write(destination.join("old.jsonl"), &history).unwrap();
             std::os::unix::fs::symlink(&destination, root.join(".lorekeeper/queue/processed"))
                 .unwrap();
-            let result = plan_prune(&root, Some(&BTreeSet::new()), &mut Default::default());
+            let result = plan_prune(
+                &root,
+                Some(&BTreeSet::new()),
+                &mut Default::default(),
+                &mut Default::default(),
+            );
             if external {
                 assert!(result.is_err());
             } else {
@@ -1478,7 +1592,19 @@ mod tests {
         );
         std::fs::remove_file(root.join(unknown_result)).unwrap();
         write(&root, &receipt_path, "{}");
-        assert!(prune(&root, None).is_err());
+        let mut damaged = DamagedRecords::default();
+        assert_eq!(
+            plan_prune(
+                &root,
+                Some(&BTreeSet::new()),
+                &mut Default::default(),
+                &mut damaged
+            )
+            .unwrap(),
+            0,
+            "a damaged receipt is kept, not removed"
+        );
+        assert_eq!(damaged.len(), 1);
         assert_eq!(
             std::fs::read_to_string(root.join(receipt_path)).unwrap(),
             "{}"

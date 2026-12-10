@@ -292,31 +292,47 @@ fn prepare_with_classifier(
     let mut plan = guarded;
     let mut removed = Vec::new();
     let mut screening_directories = Vec::new();
+    let damaged = &mut summary.kept_damaged;
     if reach == Reach::Sidecars {
         removed.push((
             "queue rejection receipt(s)",
-            super::rejections::plan_prune(root, complete.then_some(&retained), &mut plan)?,
+            super::rejections::plan_prune(root, complete.then_some(&retained), &mut plan, damaged)?,
         ));
     }
     if reach == Reach::Sidecars && complete {
         removed.push((
             "native preparation attempt(s)",
-            super::super::work::preparation::plan_prune_queue(root, &retained_pending, &mut plan)?,
+            super::super::work::preparation::plan_prune_queue(
+                root,
+                &retained_pending,
+                &mut plan,
+                damaged,
+            )?,
         ));
         #[cfg(unix)]
         {
             removed.push((
                 "whole-section action receipt(s)",
-                super::super::work::section::plan_prune(root, &retained_pending, &mut plan)?,
+                super::super::work::section::plan_prune(
+                    root,
+                    &retained_pending,
+                    &mut plan,
+                    damaged,
+                )?,
             ));
             removed.push((
                 "native generation receipt(s)",
-                super::super::work::generation::plan_prune(root, &retained_pending, &mut plan)?,
+                super::super::work::generation::plan_prune(
+                    root,
+                    &retained_pending,
+                    &mut plan,
+                    damaged,
+                )?,
             ));
         }
         removed.push((
             "extraction discovery recipe(s)",
-            super::super::work::plan_prune_discovery(root, &retained_pending, &mut plan)?,
+            super::super::work::plan_prune_discovery(root, &retained_pending, &mut plan, damaged)?,
         ));
         removed.push((
             "synthesis context snapshot(s)",
@@ -328,6 +344,7 @@ fn prepare_with_classifier(
             &retained_pending,
             &changed,
             &mut plan,
+            damaged,
         )?;
         removed.push(("extraction screening ledger(s)", screening.removed));
         screening_directories = screening.directories;
@@ -1095,6 +1112,7 @@ mod tests {
                 &fixture.root,
                 &BTreeSet::new(),
                 &mut plan,
+                &mut Default::default(),
             );
             if external {
                 assert!(result.is_err());
@@ -1223,16 +1241,42 @@ mod tests {
     }
 
     #[test]
-    fn late_store_corruption_and_changed_inputs_leave_every_queued_file_unchanged() {
+    fn damaged_hold_records_are_kept_while_the_rest_is_retired() {
         for store in [
             "section-actions/unknown.json",
             "result-actions/unknown.json",
             "discovery/unknown.recovery.json",
-            "screening/unknown",
+            "rejections/unknown.json",
         ] {
             let fixture = Fixture::new();
             let path = Path::new(".lorekeeper/queue").join(store);
             fixture.write(&path, "{}");
+            for dry_run in [true, false] {
+                let summary = super::super::prune_queue(
+                    &fixture.root,
+                    &crate::commands::ConfigurationPin::Absent,
+                    &fixture.root.join(".lorekeeper/queue"),
+                    dry_run,
+                )
+                .unwrap();
+                let kept = summary.kept_damaged.iter().collect::<Vec<_>>();
+                assert_eq!(kept.len(), 1, "{store}");
+                assert_eq!(kept[0].path, path, "{store}");
+                assert_eq!(
+                    std::fs::read_to_string(fixture.root.join(&path)).unwrap(),
+                    "{}"
+                );
+            }
+            fixture.verify();
+        }
+    }
+
+    #[test]
+    fn foreign_store_state_and_changed_inputs_leave_every_queued_file_unchanged() {
+        {
+            let fixture = Fixture::new();
+            let path = Path::new(".lorekeeper/queue/screening/unknown");
+            fixture.write(path, "{}");
             let before = std::fs::read(fixture.root.join(&fixture.action)).unwrap();
             for dry_run in [true, false] {
                 assert!(
@@ -1242,8 +1286,7 @@ mod tests {
                         &fixture.root.join(".lorekeeper/queue"),
                         dry_run
                     )
-                    .is_err(),
-                    "{store}"
+                    .is_err()
                 );
                 assert_eq!(
                     std::fs::read_to_string(fixture.root.join(".lorekeeper/queue/run.jsonl"))

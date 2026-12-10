@@ -551,12 +551,13 @@ pub(in crate::commands) fn plan_prune(
     root: &Path,
     pending: &std::collections::BTreeSet<(String, String)>,
     plan: &mut lk_vault::MutationPlan,
+    damaged: &mut super::host::DamagedRecords,
 ) -> miette::Result<usize> {
     // Review refusal records of the superseded reconsideration hold nothing now; pruning
     // retires those written before it was replaced.
-    Ok(GENERATION.plan_prune(root, pending, plan)?
-        + REVIEW_REFUSAL.plan_prune(root, pending, plan)?
-        + rejection::plan_prune(root, pending, plan)?)
+    Ok(GENERATION.plan_prune(root, pending, plan, damaged)?
+        + REVIEW_REFUSAL.plan_prune(root, pending, plan, damaged)?
+        + rejection::plan_prune(root, pending, plan, damaged)?)
 }
 
 /// The recipes a selected extraction input was prepared under: its disclosed roster

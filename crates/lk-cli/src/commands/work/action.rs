@@ -76,22 +76,9 @@ impl Store {
         cache_hash: &str,
     ) -> miette::Result<Option<(String, Action)>> {
         let path = self.path(task_id, cache_hash);
-        let absolute = lk_vault::page_path(root, &path).into_diagnostic()?;
-        match std::fs::symlink_metadata(&absolute) {
-            Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
-            Ok(_) => {
-                return Err(miette::miette!(
-                    "generation action must be a direct regular file"
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error).into_diagnostic(),
-        }
-        let raw = super::host::DamagedHold::text(
-            &path,
-            std::fs::read(absolute).into_diagnostic()?,
-            None,
-        )?;
+        let Some(raw) = super::host::read_record(root, &path, None)? else {
+            return Ok(None);
+        };
         let action = self
             .decode(&path, &raw)
             .and_then(|action| {
@@ -127,11 +114,14 @@ impl Store {
         Ok(action)
     }
 
+    /// Plans the removal of actions no pending task names; damaged actions are kept in
+    /// `damaged`.
     pub fn plan_prune(
         &self,
         root: &Path,
         pending: &std::collections::BTreeSet<(String, String)>,
         mutation: &mut lk_vault::MutationPlan,
+        damaged: &mut super::host::DamagedRecords,
     ) -> miette::Result<usize> {
         let directory = Path::new(self.directory);
         let absolute = lk_vault::page_path(root, directory).into_diagnostic()?;
@@ -148,13 +138,23 @@ impl Store {
         let mut plan = lk_vault::MutationPlan::default();
         let mut removed = 0;
         for entry in std::fs::read_dir(absolute).into_diagnostic()? {
-            let entry = entry.into_diagnostic()?;
-            if !entry.file_type().into_diagnostic()?.is_file() {
-                return Err(miette::miette!("unknown generation action artifact"));
-            }
-            let path = directory.join(entry.file_name());
-            let raw = std::fs::read_to_string(entry.path()).into_diagnostic()?;
-            let action = self.decode(&path, &raw)?;
+            let path = directory.join(entry.into_diagnostic()?.file_name());
+            let read = super::host::read_record(root, &path, None).and_then(|raw| {
+                let raw = raw.ok_or_else(|| {
+                    miette::miette!("generation action disappeared during retention")
+                })?;
+                let action = self
+                    .decode(&path, &raw)
+                    .map_err(|error| super::host::DamagedHold::report(&path, error))?;
+                Ok((raw, action))
+            });
+            let (raw, action) = match read {
+                Ok(read) => read,
+                Err(error) => {
+                    damaged.keep(error)?;
+                    continue;
+                }
+            };
             if !pending.contains(&(action.task_id, action.cache_hash)) {
                 plan.remove(path, raw);
                 removed += 1;

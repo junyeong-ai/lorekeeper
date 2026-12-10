@@ -160,10 +160,21 @@ fn owned_artifacts(root: &Path, owner: &Path) -> miette::Result<OwnedArtifacts> 
             let capture = Capture::decode(&raw)?;
             claim((&capture.task_id, &capture.cache_hash))?;
             files.insert(path, raw);
-        } else if kind.is_file() && name == "rejections.json" {
-            let raw = read_optional(root, &path)?
+        } else if name == "rejections.json" {
+            // A damaged receipt holds its task (`rejection::Rejections::load`), so its store is
+            // kept whole for repair.
+            let raw = read_hold(root, &path)?
                 .ok_or_else(|| fail("screening rejection receipt disappeared"))?;
-            claim(rejection::Rejections::decode(&raw)?.identity())?;
+            let rejections = rejection::Rejections::decode(&raw)
+                .and_then(|rejections| {
+                    let (task_id, cache_hash) = rejections.identity();
+                    if directory(task_id, cache_hash)? != owner {
+                        return Err(fail("the receipt names another task than its store"));
+                    }
+                    Ok(rejections)
+                })
+                .map_err(|error| crate::commands::work::host::DamagedHold::report(&path, error))?;
+            claim(rejections.identity())?;
             files.insert(path, raw);
         } else {
             return Err(fail("unknown screening artifact prevents retention"));
@@ -179,13 +190,15 @@ pub(in crate::commands) struct PreparedScreeningPrune {
 }
 
 /// Remove the complete screening store of every task that is neither pending nor staged.
-/// The caller holds the queue claim inside its mutation session. Unknown state refuses cleanup.
+/// The caller holds the queue claim inside its mutation session. Unknown state refuses cleanup;
+/// a store whose rejection receipt is damaged is kept whole in `damaged`.
 pub(in crate::commands::work) fn plan_prune(
     root: &Path,
     pending: &BTreeSet<(String, String)>,
     retained_pending: &BTreeSet<(String, String)>,
     changed_queue_files: &BTreeSet<PathBuf>,
     plan: &mut MutationPlan,
+    damaged: &mut crate::commands::work::host::DamagedRecords,
 ) -> miette::Result<PreparedScreeningPrune> {
     let store = Path::new(STORE);
     let full = lk_vault::page_path(root, store).into_diagnostic()?;
@@ -227,7 +240,13 @@ pub(in crate::commands::work) fn plan_prune(
             return Err(fail("unknown screening store entry prevents retention"));
         }
         let owner = store.join(&name);
-        let artifacts = owned_artifacts(root, &owner)?;
+        let artifacts = match owned_artifacts(root, &owner) {
+            Ok(artifacts) => artifacts,
+            Err(error) => {
+                damaged.keep(error)?;
+                continue;
+            }
+        };
         let Some((task_id, cache_hash)) = artifacts.identity else {
             directories.push(owner);
             continue;

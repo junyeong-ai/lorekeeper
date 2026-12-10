@@ -630,6 +630,12 @@ pub(super) fn reject_group(
         let identity = held.identity(root, task)?;
         return hold_group(report, identity, snapshots, held.to_string());
     }
+    // A hold record its publication reads (a Work's sidecar its seal is verified against) that
+    // does not read as its store writes it keeps that group staged until it is repaired.
+    if let Some(damaged) = crate::commands::work::host::DamagedHold::reason(&error) {
+        let identity = TaskIdentity::capture(root, task)?;
+        return hold_group(report, Some(identity), snapshots, damaged);
+    }
     // Anything but a rejection is the failure itself, kept typed for the run's classification.
     let Some(rejection) = error.downcast_ref::<PublicationRejection>() else {
         return Err(error);
@@ -661,18 +667,23 @@ pub(super) fn reject_group(
             super::rejections::record(session, config, config_revision, task, snapshots, rejection)
                 .map(|(receipt, scope)| (Some(receipt), scope))
         }
-        None => super::rejections::observe_scope(root, config, config_revision, task, snapshots)
-            .map(|(scope, _)| (None, scope)),
+        None => super::rejections::prior(root, task).and_then(|_| {
+            super::rejections::observe_scope(root, config, config_revision, task, snapshots)
+                .map(|(scope, _)| (None, scope))
+        }),
     };
     let (receipt, scope) = match recorded {
         Ok(recorded) => recorded,
-        Err(error) => match error.downcast_ref::<super::SynthesisHeld>() {
-            Some(held) => {
-                let identity = TaskIdentity::capture(root, task)?;
-                return hold_group(report, Some(identity), snapshots, held.to_string());
-            }
-            None => return Err(error),
-        },
+        Err(error) => {
+            let held = match error.downcast_ref::<super::SynthesisHeld>() {
+                Some(held) => held.to_string(),
+                None => match crate::commands::work::host::DamagedHold::reason(&error) {
+                    Some(damaged) => damaged,
+                    None => return Err(error),
+                },
+            };
+            return hold_group(report, Some(identity), snapshots, held);
+        }
     };
     report.outcome(
         Some(identity),
@@ -1137,7 +1148,7 @@ mod tests {
     }
 
     #[test]
-    fn result_retirement_refuses_unknown_receipts_before_deletion() {
+    fn result_retirement_removes_a_damaged_receipt_as_it_stands() {
         for raw in ["{broken", "{\"schema\":\"future\"}"] {
             let mut fixture = RetirementFixture::new(false);
             std::fs::remove_file(fixture.root.join(&fixture.target)).unwrap();
@@ -1149,17 +1160,17 @@ mod tests {
                 &mut Default::default(),
             )
             .unwrap();
-            assert!(
-                plan_retirement(&fixture.root, &fixture.task, &fixture.snapshots, captured)
-                    .is_err()
-            );
+            let plan = plan_retirement(&fixture.root, &fixture.task, &fixture.snapshots, captured)
+                .unwrap();
             fixture.preserve();
-            assert!(
-                !fixture
-                    .root
-                    .join(".lorekeeper/mutation/pending.json")
-                    .exists()
-            );
+            lk_vault::MutationSession::acquire(&fixture.root)
+                .unwrap()
+                .apply(plan)
+                .unwrap();
+            assert!(!fixture.root.join(&fixture.receipt).exists());
+            for snapshot in &fixture.snapshots {
+                assert!(!fixture.root.join(&snapshot.proposal.path).exists());
+            }
         }
     }
 

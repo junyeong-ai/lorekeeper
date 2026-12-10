@@ -169,11 +169,12 @@ paths:
   other replies of the hold's step (a whole audit batch's assessments, an audit discovery
   batch's recipes) are settled as they would be without it.
 - A target's hold record that does not read as its store writes it (an attempt, action,
-  rejection or recovery receipt, or a Work's hold sidecar: bytes past its bound or not UTF-8,
-  a record that does not decode, or one inconsistent with the request it is found under,
-  damaged or in a retired layout; `work::host::DamagedHold`) holds only that target, named
-  with the record's path, until an operator repairs or removes the record: every hold query
-  answers it as held. Queue planning (`TaskPreparation`), extraction discovery and audit
+  rejection or recovery receipt, or a Work's hold sidecar: an entry at its path that is not a
+  regular file, bytes past its bound or not UTF-8, a record that does not decode, or one
+  inconsistent with the request it is found under, damaged or in a retired layout;
+  `work::host::DamagedHold`, judged by `host::read_record` wherever a record is read) holds
+  only that target, named with the record's path, until an operator repairs or removes the
+  record: every hold query answers it as held. Queue planning (`TaskPreparation`), extraction discovery and audit
   admission defer only its target; an audit subject meets its action before discovery or
   screening, and once past both its sealed assessment first, whose publication answers it.
   A frontier's hold leaves its Work to reduce, and screening of a held extraction goes on:
@@ -182,10 +183,19 @@ paths:
   scans and supersession pass over it. Reading it as no hold would ask a request a model held, and
   failing the run would stop every other target. A renewal or retry command still refuses it. A publication answering its request
   removes it by its exact text (`host::retired_record`), since a hold keeps back calls, never
-  a deterministic publication; a record that is not text still refuses it, as the journal
-  guards text. Damage is judged where planning and admission read the record: a reply whose
-  hold meets damage that appeared after its admission stays a fault (cli-native-runs.md), as
-  does local I/O.
+  a deterministic publication; an entry the journal, which guards text, cannot remove (a
+  directory, a link, bytes that are not UTF-8) stays, holding what its path names, and the
+  publication goes on. A publication whose own verification reads the record (a Work's
+  sidecar its seal is checked against) cannot go on: apply holds that group staged and
+  continues with the others. A store directory reached through a link is no record but the
+  store's own damage, which stays a fault. Retention keeps every damaged record and reports it with its path
+  (`host::DamagedRecords`), while it judges and prunes the healthy records and Works beside
+  it: a Work with a damaged hold sidecar is kept whole, and while one Work's refinements
+  cannot be read for such a record no Work is pruned, since what it references cannot be
+  known; the observation index keeps the entries naming it. `queue prune` and maintenance finish
+  every step, then name each kept record and exit nonzero. Damage is judged where planning
+  and admission read the record: a reply whose hold meets damage that appeared after its
+  admission stays a fault (cli-native-runs.md), as does local I/O.
 - `work retry` clears only a current operational hold; `work hold` suspends an exact ready
   node without invoking a host or granting refinement. Both use fresh Work/input guards; dry
   runs publish/recover nothing and invoke no host.

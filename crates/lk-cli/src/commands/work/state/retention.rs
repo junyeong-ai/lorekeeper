@@ -3,11 +3,23 @@ use std::path::{Path, PathBuf};
 
 use lk_vault::{MutationPlan, MutationSession};
 
+use super::super::host::{DamagedHold, DamagedRecords};
 use super::super::resources::Subject;
 use super::{
     CompletionSeal, Consumption, FinalizationAction, Publication, StoredOutput, Work, fail,
-    output_path, read_optional, require_id, require_settled, revision, work_path,
+    output_path, read_hold, read_optional, require_id, require_settled, revision, work_path,
 };
+
+/// The sidecars that hold a Work's requests (cli-native-holds.md). One that does not read as
+/// its store writes it keeps its Work for an operator, while the other Works are judged.
+const HOLDS: [&str; 6] = [
+    "finalization-action.json",
+    "finalization-action-history.json",
+    "inspection-actions.json",
+    "inspection-reobservations.json",
+    "inspection-timeouts.json",
+    "observation-rejections.json",
+];
 
 #[derive(Default)]
 pub(crate) struct WorkRetention {
@@ -17,6 +29,8 @@ pub(crate) struct WorkRetention {
     pub empty_directories: usize,
     pub selection_references: BTreeSet<lk_graph::audit::selection::StateReference>,
     pub selection_guards: MutationPlan,
+    /// Damaged hold sidecars, each keeping its Work.
+    pub(in crate::commands) damaged: DamagedRecords,
 }
 
 /// Whether a Work directory holds nothing but an empty `nodes/`: what removing a Work's
@@ -43,6 +57,7 @@ struct RetentionCapture {
     queue_subject: Option<(String, String)>,
     expired: bool,
     selection: Option<lk_graph::audit::selection::StateReference>,
+    damaged: Vec<DamagedHold>,
 }
 
 #[derive(Default)]
@@ -185,15 +200,28 @@ fn capture_retention(root: &Path, id: &str, cutoff: i64) -> miette::Result<Reten
     let mut bytes = 0;
     let mut references = BTreeSet::new();
     let mut unknown = false;
+    let mut damaged = Vec::new();
     for entry in walkdir::WalkDir::new(root.join(&directory))
         .max_depth(2)
         .follow_links(false)
     {
         let entry = entry.map_err(fail)?;
-        if entry.file_type().is_symlink() {
-            return Err(fail("work retention refuses symlink artifacts"));
-        }
         let path = entry.path().strip_prefix(root).map_err(fail)?.to_path_buf();
+        let hold = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| HOLDS.contains(&name))
+            && path.parent() == Some(directory.as_path());
+        if entry.file_type().is_symlink() {
+            if !hold {
+                return Err(fail("work retention refuses symlink artifacts"));
+            }
+            damaged.push(DamagedHold {
+                path,
+                detail: "the record is not a regular file".into(),
+            });
+            continue;
+        }
         if path == directory || (path == directory.join("nodes") && entry.file_type().is_dir()) {
             continue;
         }
@@ -201,8 +229,26 @@ fn capture_retention(root: &Path, id: &str, cutoff: i64) -> miette::Result<Reten
             unknown = true;
             continue;
         }
-        let raw = read_optional(root, &path)?
-            .ok_or_else(|| fail("work artifact disappeared during retention capture"))?;
+        let raw = if hold {
+            match read_hold(root, &path) {
+                Ok(raw) => raw,
+                Err(error) => {
+                    damaged.push(error.downcast::<DamagedHold>()?);
+                    continue;
+                }
+            }
+        } else {
+            read_optional(root, &path)?
+        }
+        .ok_or_else(|| fail("work artifact disappeared during retention capture"))?;
+        let mut judge = |decoded: miette::Result<()>| {
+            if let Err(error) = decoded {
+                damaged.push(DamagedHold {
+                    path: path.clone(),
+                    detail: error.to_string(),
+                });
+            }
+        };
         let captured_raw = captured.files.get(&path).map(|pinned| &pinned.raw);
         if (path == super::refinement::path(&work)? && captured_raw != Some(&raw))
             || captured_raw.is_some_and(|expected| expected != &raw)
@@ -219,31 +265,37 @@ fn capture_retention(root: &Path, id: &str, cutoff: i64) -> miette::Result<Reten
             .file_name()
             .is_some_and(|name| name == "finalization-action.json")
         {
-            FinalizationAction::decode(&raw, &work)?;
+            judge(FinalizationAction::decode(&raw, &work).map(drop));
         }
         if path
             .file_name()
             .is_some_and(|name| name == "finalization-action-history.json")
         {
-            super::finalization::FinalizationActionHistory::decode(&raw, &work)?;
+            judge(super::finalization::FinalizationActionHistory::decode(&raw, &work).map(drop));
         }
         if path
             .file_name()
             .is_some_and(|name| name == "inspection-actions.json")
         {
-            super::inspection::InspectionActions::decode(&raw, &work)?;
+            judge(super::inspection::InspectionActions::decode(&raw, &work).map(drop));
         }
         if path
             .file_name()
             .is_some_and(|name| name == "inspection-timeouts.json")
         {
-            super::attempts::InspectionAttempts::decode(&raw, &work, &nodes)?;
+            judge(super::attempts::InspectionAttempts::decode(&raw, &work, &nodes).map(drop));
         }
         if path
             .file_name()
             .is_some_and(|name| name == "observation-rejections.json")
         {
-            super::inspection::ObservationRejections::decode(&raw, &work, &nodes)?;
+            judge(super::inspection::ObservationRejections::decode(&raw, &work, &nodes).map(drop));
+        }
+        if path
+            .file_name()
+            .is_some_and(|name| name == "inspection-reobservations.json")
+        {
+            judge(super::reobservation::Reobservations::decode(&raw, &work, &nodes).map(drop));
         }
         if path.parent() == Some(directory.join("nodes").as_path()) {
             let stored: StoredOutput = serde_json::from_str(&raw).map_err(fail)?;
@@ -283,11 +335,18 @@ fn capture_retention(root: &Path, id: &str, cutoff: i64) -> miette::Result<Reten
     };
     let publication = read("publication.json")?;
     let consumption = read("consumption.json")?;
-    super::finalization::CapturedActions::decode(
-        read("finalization-action.json")?,
-        read("finalization-action-history.json")?,
-        &work,
-    )?;
+    if damaged.is_empty()
+        && let Err(error) = super::finalization::CapturedActions::decode(
+            read("finalization-action.json")?,
+            read("finalization-action-history.json")?,
+            &work,
+        )
+    {
+        damaged.push(DamagedHold {
+            path: work_path(id, "finalization-action-history.json")?,
+            detail: error.to_string(),
+        });
+    }
     if publication.is_some() && consumption.is_some() {
         return Err(fail(
             "work cannot be both published and consumed source observations",
@@ -312,14 +371,14 @@ fn capture_retention(root: &Path, id: &str, cutoff: i64) -> miette::Result<Reten
         {
             return Err(fail("published work receipt, seal or result differs"));
         }
-        !unknown && receipt.published_at.as_second() < cutoff
+        !unknown && damaged.is_empty() && receipt.published_at.as_second() < cutoff
     } else if let Some(raw) = consumption {
         if read("frontier-seal.json")?.is_some() {
             return Err(fail("source consumption cannot use a frontier seal"));
         }
         let receipt: Consumption = serde_json::from_str(&raw).map_err(fail)?;
         receipt.verify_captured(&work, &outputs, &nodes)?;
-        !unknown && receipt.consumed_at.as_second() < cutoff
+        !unknown && damaged.is_empty() && receipt.consumed_at.as_second() < cutoff
     } else {
         false
     };
@@ -331,6 +390,7 @@ fn capture_retention(root: &Path, id: &str, cutoff: i64) -> miette::Result<Reten
         queue_subject,
         expired,
         selection,
+        damaged,
     })
 }
 
@@ -372,6 +432,9 @@ pub(crate) fn prune_published(
     let queue = QueueReferences::capture(root)?;
     let mut captures = BTreeMap::new();
     let mut empty = Vec::new();
+    // A Work whose refinements cannot be read names references no one can know, so while one
+    // stands no Work is pruned.
+    let mut unread = Vec::new();
     for entry in std::fs::read_dir(directory).map_err(fail)? {
         let entry = entry.map_err(fail)?;
         let id = entry
@@ -386,7 +449,12 @@ pub(crate) fn prune_published(
             empty.push(id);
             continue;
         }
-        captures.insert(id.clone(), capture_retention(root, &id, cutoff)?);
+        match capture_retention(root, &id, cutoff) {
+            Ok(capture) => {
+                captures.insert(id.clone(), capture);
+            }
+            Err(error) => unread.push(error.downcast::<DamagedHold>()?),
+        }
     }
     for work in captures.values() {
         for reference in &work.references {
@@ -408,6 +476,9 @@ pub(crate) fn prune_published(
         })
         .map(|work| work.id.clone())
         .collect::<BTreeSet<_>>();
+    if !unread.is_empty() {
+        retained.extend(captures.keys().cloned());
+    }
     let mut pending = retained.iter().cloned().collect::<Vec<_>>();
     while let Some(id) = pending.pop() {
         if let Some(work) = captures.get(&id) {
@@ -419,6 +490,10 @@ pub(crate) fn prune_published(
         }
     }
     let mut report = WorkRetention::default();
+    report.retained += unread.len();
+    for damaged in unread {
+        report.damaged.push(damaged);
+    }
     for id in empty.into_iter().filter(|id| !retained.contains(id)) {
         report.empty_directories += 1;
         if session.is_some() {
@@ -438,6 +513,9 @@ pub(crate) fn prune_published(
     for work in captures.values() {
         if retained.contains(&work.id) {
             report.retained += 1;
+            for damaged in &work.damaged {
+                report.damaged.push(damaged.clone());
+            }
             report
                 .selection_references
                 .extend(work.selection.iter().cloned());
@@ -543,7 +621,9 @@ mod tests {
             .join(super::super::attempts::path(&work).unwrap());
         let original = std::fs::read(&path).unwrap();
         std::fs::write(&path, b"{}").unwrap();
-        assert!(prune_published(root.path(), Some(&session), i64::MAX).is_err());
+        let report = prune_published(root.path(), Some(&session), i64::MAX).unwrap();
+        assert_eq!(report.removed, 0, "a damaged timeout record keeps its Work");
+        assert_eq!(report.damaged.len(), 1);
         assert_eq!(std::fs::read(&path).unwrap(), b"{}");
         std::fs::write(&path, original).unwrap();
         assert_eq!(
@@ -734,7 +814,21 @@ mod tests {
             let cutoff = jiff::Timestamp::now().as_second() + 1;
             if corrupt {
                 std::fs::write(directory.join("inspection-actions.json"), "[]").unwrap();
-                assert!(prune_published(root.path(), Some(&session), cutoff).is_err());
+                let report = prune_published(root.path(), Some(&session), cutoff).unwrap();
+                assert_eq!(report.removed, 0, "a damaged hold sidecar keeps its Work");
+                assert_eq!(report.damaged.len(), 1);
+                assert!(directory.exists());
+                std::fs::remove_file(directory.join("inspection-actions.json")).unwrap();
+                std::fs::create_dir(directory.join("inspection-actions.json")).unwrap();
+                let report = prune_published(root.path(), Some(&session), cutoff).unwrap();
+                assert_eq!(report.removed, 0, "so does an entry that is no sidecar");
+                assert_eq!(report.damaged.len(), 1);
+                assert!(directory.exists());
+                std::fs::remove_dir(directory.join("inspection-actions.json")).unwrap();
+                std::fs::write(directory.join("inspection-reobservations.json"), "{").unwrap();
+                let report = prune_published(root.path(), Some(&session), cutoff).unwrap();
+                assert_eq!(report.removed, 0, "and a damaged re-observation record");
+                assert_eq!(report.damaged.len(), 1);
                 assert!(directory.exists());
             } else {
                 assert_eq!(
@@ -886,7 +980,7 @@ mod tests {
     }
 
     #[test]
-    fn malformed_action_receipts_refuse_retention_without_deleting_completed_work() {
+    fn malformed_action_receipts_keep_their_completed_work() {
         let root = tempfile::tempdir().unwrap();
         let session = MutationSession::acquire(root.path()).unwrap();
         let source = resources();
@@ -900,7 +994,9 @@ mod tests {
         std::fs::write(&path, "{}").unwrap();
         let cutoff = jiff::Timestamp::now().as_second() + 1;
         for mode in [None, Some(&session)] {
-            assert!(prune_published(root.path(), mode, cutoff).is_err());
+            let report = prune_published(root.path(), mode, cutoff).unwrap();
+            assert_eq!(report.removed, 0);
+            assert_eq!(report.damaged.len(), 1);
             assert_eq!(std::fs::read(&path).unwrap(), b"{}");
             assert!(Work::load(root.path(), &work.plan.id).is_ok());
         }
@@ -1188,7 +1284,9 @@ mod tests {
             .join(work_path(&published.plan.id, "finalization-action-history.json").unwrap());
         let original = std::fs::read_to_string(&history).unwrap();
         std::fs::write(&history, "{}").unwrap();
-        assert!(prune_published(root.path(), Some(&session), cutoff).is_err());
+        let report = prune_published(root.path(), Some(&session), cutoff).unwrap();
+        assert_eq!(report.removed, 0, "a damaged action history keeps its Work");
+        assert_eq!(report.damaged.len(), 1);
         assert!(history.exists());
         std::fs::write(&history, original).unwrap();
         let actual = prune_published(root.path(), Some(&session), cutoff).unwrap();
@@ -1349,11 +1447,11 @@ mod tests {
                 1
             );
             std::fs::write(&path, "{}").unwrap();
-            for selected in [None, Some(&session)] {
-                assert!(prune_published(root.path(), selected, cutoff).is_err());
-                assert!(Work::load(root.path(), &independent.plan.id).is_ok());
-                assert_eq!(std::fs::read(&path).unwrap(), b"{}");
-            }
+            let report = prune_published(root.path(), None, cutoff).unwrap();
+            assert_eq!(report.removed, 1, "a damaged hold keeps only its own Work");
+            assert_eq!(report.damaged.len(), 1);
+            assert!(Work::load(root.path(), &independent.plan.id).is_ok());
+            assert_eq!(std::fs::read(&path).unwrap(), b"{}");
             std::fs::write(&path, &original).unwrap();
             let removed = prune_published(root.path(), Some(&session), cutoff).unwrap();
             assert_eq!(removed.removed, 1);

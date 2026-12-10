@@ -1409,6 +1409,19 @@ mod tests {
         std::fs::write(root.path().join(&required_child), "[]").unwrap();
         assert!(prune_published(root.path(), Some(&session), i64::MAX).is_err());
         std::fs::write(root.path().join(&required_child), child_raw).unwrap();
+        let actions = root
+            .path()
+            .join(work_path(&work.plan.id, "inspection-actions.json").unwrap());
+        let actions_raw = std::fs::read(&actions).unwrap();
+        std::fs::write(&actions, "{").unwrap();
+        let report = prune_published(root.path(), None, i64::MAX).unwrap();
+        assert_eq!(
+            report.removed, 0,
+            "an unreadable refinement keeps every Work"
+        );
+        assert_eq!(report.damaged.len(), 1);
+        super::super::observations::reconcile_observation_index(root.path(), None).unwrap();
+        std::fs::write(&actions, actions_raw).unwrap();
         assert_eq!(
             prune_published(root.path(), None, i64::MAX)
                 .unwrap()

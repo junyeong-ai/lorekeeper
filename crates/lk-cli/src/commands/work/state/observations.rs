@@ -197,12 +197,23 @@ pub(crate) fn reconcile_observation_index(
 ) -> miette::Result<ObservationIndexReport> {
     require_settled(root)?;
     let mut recorded = BTreeMap::<String, BTreeSet<(String, String)>>::new();
+    // Works whose refinements cannot be read (a damaged hold record, which Work retention
+    // reports) keep the entries naming them: what they hold cannot be told.
+    let mut unread = BTreeSet::new();
     for id in identifiers(root, ".lorekeeper/work", "")? {
         if !is_file(root, &work_path(&id, "plan.json")?)? {
             continue;
         }
         let work = Work::load(root, &id)?;
-        for node in work.capture_refinements(root)?.nodes {
+        let captured = match work.capture_refinements(root) {
+            Ok(captured) => captured,
+            Err(error) => {
+                error.downcast::<crate::commands::work::host::DamagedHold>()?;
+                unread.insert(id);
+                continue;
+            }
+        };
+        for node in captured.nodes {
             let NodeKind::Inspect { part_id } = &node.kind else {
                 continue;
             };
@@ -227,6 +238,10 @@ pub(crate) fn reconcile_observation_index(
         let path = path(&content)?;
         let (raw, origin) = Origin::load(root, &path)?
             .ok_or_else(|| fail("observation index entry disappeared"))?;
+        if unread.contains(&origin.work_id) {
+            recorded.remove(&content);
+            continue;
+        }
         match recorded.remove(&content) {
             Some(origins) if origins.contains(&(origin.work_id, origin.node_id)) => {}
             Some(origins) => {

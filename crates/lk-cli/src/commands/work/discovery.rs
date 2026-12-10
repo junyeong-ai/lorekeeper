@@ -66,6 +66,7 @@ pub(super) fn plan_prune(
     root: &Path,
     pending: &std::collections::BTreeSet<(String, String)>,
     plan: &mut lk_vault::MutationPlan,
+    damaged: &mut super::host::DamagedRecords,
 ) -> miette::Result<usize> {
     let directory =
         lk_vault::page_path(root, Path::new(".lorekeeper/queue/discovery")).into_diagnostic()?;
@@ -86,7 +87,7 @@ pub(super) fn plan_prune(
             .to_str()
             .is_some_and(|name| name.ends_with(".recovery.json"))
         {
-            removed += usize::from(recovery::prune_entry(root, &entry, pending, plan)?);
+            removed += usize::from(recovery::prune_entry(root, &entry, pending, plan, damaged)?);
             continue;
         }
         if !entry.file_type().into_diagnostic()?.is_file()
@@ -125,7 +126,12 @@ fn prune(
     pending: &std::collections::BTreeSet<(String, String)>,
 ) -> miette::Result<usize> {
     let mut plan = lk_vault::MutationPlan::default();
-    let removed = plan_prune(session.root(), pending, &mut plan)?;
+    let removed = plan_prune(
+        session.root(),
+        pending,
+        &mut plan,
+        &mut super::host::DamagedRecords::default(),
+    )?;
     if removed != 0 {
         session.apply(plan).map_err(crate::commands::typed_error)?;
     }

@@ -123,6 +123,27 @@ fn a_damaged_hold_record_holds_only_its_subject_without_pausing_scheduled_audits
         "the damaged record holds its subject and is named: {report}"
     );
     assert_eq!(std::fs::read(action(&fixture)).unwrap(), damaged);
+    std::fs::remove_file(action(&fixture)).unwrap();
+    std::fs::create_dir(action(&fixture)).unwrap();
+    write_audit_concept(&fixture, "d-later");
+    let report = scheduled();
+    let runs = report["runs"].as_array().unwrap();
+    assert!(runs.iter().all(|run| run["halted"] == false), "{report}");
+    assert_eq!(
+        runs[0]["audit"][0]["assessed_path"], "wiki/concepts/d-later.md",
+        "{report}"
+    );
+    assert!(
+        runs.iter()
+            .flat_map(|run| run["audit_deferred"].as_array().unwrap())
+            .any(|deferred| deferred["path"] == "wiki/concepts/a-held.md"
+                && deferred["reasons"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("not a regular file")),
+        "an entry that is no record holds its subject and is named: {report}"
+    );
+    assert!(action(&fixture).is_dir());
     let usage: serde_json::Value = serde_json::from_slice(
         &std::fs::read(
             fixture

@@ -156,6 +156,7 @@ pub async fn run(
     let cutoff_secs = prune_cutoff_secs(jiff::Timestamp::now().as_second(), retention_days);
     let prefix = if dry_run { "[dry-run] " } else { "" };
 
+    let mut damaged = super::work::host::DamagedRecords::default();
     let mut selection_references = std::collections::BTreeSet::new();
     let mut selection_guards = lk_vault::MutationPlan::default();
     if work_present {
@@ -168,6 +169,7 @@ pub async fn run(
             );
             selection_references = report.selection_references;
             selection_guards = report.selection_guards;
+            damaged = report.damaged;
             let index =
                 super::work::state::reconcile_observation_index(&vault_root, _mutation.as_ref())?;
             eprintln!(
@@ -200,8 +202,12 @@ pub async fn run(
     }
     if audit_actions_present {
         if work_available {
-            let removed =
-                super::audit::action::prune(&vault_root, _mutation.as_ref(), cutoff_secs)?;
+            let removed = super::audit::action::prune(
+                &vault_root,
+                _mutation.as_ref(),
+                cutoff_secs,
+                &mut damaged,
+            )?;
             eprintln!(
                 "{prefix}audit actions: pruned {removed} expired receipts for absent subjects; existing subjects remain held."
             );
@@ -212,8 +218,11 @@ pub async fn run(
         }
     }
     if audit_preparation_present && work_available {
-        let removed =
-            super::work::preparation::prune_absent_audits(&vault_root, _mutation.as_ref())?;
+        let removed = super::work::preparation::prune_absent_audits(
+            &vault_root,
+            _mutation.as_ref(),
+            &mut damaged,
+        )?;
         eprintln!("{prefix}audit preparation: pruned {removed} attempts for absent subjects.");
     }
     if retired_selection_present {
@@ -427,13 +436,11 @@ pub async fn run(
         }
     }
 
-    if prune_queue {
-        if let Some(session) = &_mutation {
-            super::queue::prune_with_session(session, false)?;
-        } else {
-            super::queue::prune(opts, None, false, true).await?;
-        }
-    }
+    let queue_blocked = match (prune_queue, &_mutation) {
+        (false, _) => false,
+        (true, Some(session)) => super::queue::prune_with_session(session, false)?,
+        (true, None) => super::queue::prune_reported(opts, None, false, true)?,
+    };
     let cutoff = std::time::UNIX_EPOCH
         .checked_add(std::time::Duration::from_secs(cutoff_secs as u64))
         .ok_or_else(|| miette::miette!("invalid projection cache retention cutoff"))?;
@@ -442,6 +449,14 @@ pub async fn run(
         .map_err(|error| miette::miette!("{error}"))?;
     if removed != 0 {
         eprintln!("{prefix}projection cache: pruned {removed} expired derived entries.");
+    }
+    for record in damaged.iter() {
+        eprintln!("{prefix}{record}");
+    }
+    if queue_blocked || !damaged.is_empty() {
+        return Err(miette::miette!(
+            "maintenance kept records and queue work only a repair releases; the lines above name them"
+        ));
     }
     Ok(())
 }
