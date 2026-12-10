@@ -279,8 +279,8 @@ Receipts in `.lorekeeper/knowledge-audit.json` track the latest completed inputs
 pending order, not truth or confidence. What the audit owns reopens work: a changed
 subject, evidence, scoped reviews and their evidence, the pages the subject links (and
 the page each link resolves to), or its discovery queries. An edit to a linked or matched
-page is context and does not. A receipt recorded before this rule stays current until any
-page it read changes. Changed and first-time work rotate,
+page is context and does not. A receipt recorded before this rule holds no such key and is
+due. Changed and first-time work rotate,
 each ordered by typed risk; unchanged inputs are skipped without an age-based reread. Unchanged open findings
 remain discoverable through their reviews without being rewritten every week.
 
