@@ -2175,6 +2175,7 @@ mod tests {
             "<math><mi><mglyph src=\"x.svg\" alt=\"x\"/></mi></math>",
             "A <a href=\"https://a.invalid\">link</a> and an <!-- aside -->.",
             "`<div>` and\n\n```html\n<div hidden>\n```",
+            "<lore-fragment-end>Body.</lore-fragment-end>",
         ] {
             assert!(has_balanced_html(balanced), "{balanced}");
         }
@@ -2191,6 +2192,8 @@ mod tests {
             "<div></div><textarea",
             "<div title=\"unfinished",
             "<div></div><!-- unfinished",
+            "<lore-fragment-end>Body.",
+            "<div></div><lore-fragment-end ",
         ] {
             assert!(!has_balanced_html(unbalanced), "{unbalanced}");
         }

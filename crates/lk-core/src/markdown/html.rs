@@ -14,8 +14,9 @@ const VOID: &[&str] = &[
     "keygen", "link", "meta", "param", "source", "track", "wbr",
 ];
 
-/// A start tag read after the fragment. On a page, the text after a fragment completes a tag the
-/// fragment left unfinished, so this tag is seen as itself only when the fragment ended in text.
+/// A start tag fed after the fragment. On a page, the text after a fragment completes a tag the
+/// fragment left unfinished, so this tag is seen as itself, without attributes, only when the
+/// fragment ended in text. A tag of this name the fragment writes is an element like any other.
 const END: &str = "lore-fragment-end";
 
 /// MathML text integration points, inside which `mglyph` and `malignmark` stay MathML.
@@ -91,6 +92,8 @@ const BREAKOUT: &[&str] = &[
 struct Balance {
     open: RefCell<Vec<(String, bool)>>,
     broken: Cell<bool>,
+    /// Whether the fragment has been fed, so a tag completed now ends at the [`END`] marker.
+    marking: Cell<bool>,
     ended: Cell<bool>,
 }
 
@@ -110,6 +113,7 @@ impl TokenSink for Balance {
             kind,
             name,
             self_closing,
+            attrs,
             ..
         }) = token
         else {
@@ -117,8 +121,10 @@ impl TokenSink for Balance {
         };
         let name: &str = &name;
         let mut open = self.open.borrow_mut();
-        if name == END {
-            self.ended.set(kind == TagKind::StartTag && open.is_empty());
+        if self.marking.get() && name == END {
+            self.ended.set(
+                kind == TagKind::StartTag && attrs.is_empty() && !self_closing && open.is_empty(),
+            );
             return TokenSinkResult::Continue;
         }
         let in_foreign = Self::is_foreign_content(&open);
@@ -184,6 +190,8 @@ pub(super) fn is_balanced(html: &str) -> bool {
     let tokenizer = Tokenizer::new(Balance::default(), TokenizerOpts::default());
     let input = BufferQueue::default();
     input.push_back(StrTendril::from(html));
+    let _ = tokenizer.feed(&input);
+    tokenizer.sink.marking.set(true);
     input.push_back(StrTendril::from(format!("<{END}>").as_str()));
     let _ = tokenizer.feed(&input);
     tokenizer.end();
