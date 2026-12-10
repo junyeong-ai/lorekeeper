@@ -19,7 +19,10 @@ canonical; SQLite navigation is derived.
   Read with `resolve_section` across locales, preferring nonblank when both exist;
   legitimate blank remains present. Write current locale headings only.
   Semantic bodies use `replace_section_checked`, including cached and grounding prose;
-  checked replacement preserves all page boundaries or refuses the write.
+  checked replacement preserves all page boundaries or refuses the write. Newly
+  generated bodies publish through `replace_generated_sections`, which also refuses one
+  when a link or footnote in it resolves through a definition elsewhere on the page all of
+  them are placed in.
 - Frontmatter setters stay within the real block: `set_frontmatter_field` changes
   a top-level key; `set_llm_input` changes a child of block-style `llm_inputs`;
   `record_llm_input` may establish that mapping. Missing placement returns `None`,

@@ -101,6 +101,32 @@ pub fn replace_section_checked(
     Ok(output)
 }
 
+/// [`replace_section_checked`] for each body just generated for its section
+/// (`lk_core::markdown::validate_generated_body`), refused as well when, on the page every body
+/// is placed in, a link or footnote of one resolves through a definition elsewhere on it.
+pub fn replace_generated_sections(
+    content: &str,
+    sections: &[(&str, &str)],
+) -> Result<String, crate::VaultError> {
+    let mut output = content.to_owned();
+    for (heading, body) in sections {
+        lk_core::markdown::validate_generated_body(body)?;
+        output = replace_section_checked(&output, heading, body)?;
+    }
+    for (heading, _) in sections {
+        let missing = || crate::VaultError::MissingSection((*heading).to_owned());
+        let offset = markdown_offset(&output).ok_or_else(missing)?;
+        let placed = find_section(&output, heading).ok_or_else(missing)?;
+        if lk_core::markdown::resolves_labels(
+            &output[offset..],
+            placed.start - offset..placed.end - offset,
+        ) {
+            return Err(lk_core::markdown::SectionBodyError::Reference.into());
+        }
+    }
+    Ok(output)
+}
+
 /// Replace the body of the H2 section whose heading line is exactly `## {heading}`
 /// with `new_body`. The heading line itself, and the rest of the document around
 /// the section, are preserved verbatim.
@@ -884,6 +910,46 @@ mod tests {
             replace_section_checked("## Summary\n\n## Summary\n", "Summary", "Answer").is_err()
         );
         assert!(replace_section_checked("## Summary", "Summary", "Answer").is_ok());
+    }
+
+    #[test]
+    fn a_generated_body_resolves_no_label_through_the_rest_of_its_page() {
+        use lk_core::markdown::SectionBodyError;
+
+        let original = "---\ntype: daily\n---\n## Events\n\nOld.\n\n## Notes\n\n[release]: https://elsewhere.invalid\n";
+        let refused = |body| match replace_generated_sections(original, &[("Events", body)]) {
+            Err(crate::VaultError::SectionBody(error)) => error,
+            other => panic!("{body}: {other:?}"),
+        };
+        assert_eq!(
+            refused("See the [release record][release]."),
+            SectionBodyError::Reference
+        );
+        assert_eq!(refused("See [release]."), SectionBodyError::Reference);
+        assert_eq!(
+            refused("See [it][own].\n\n[own]: https://own.invalid"),
+            SectionBodyError::Definition
+        );
+        assert_eq!(refused("<div hidden>\n\nFound."), SectionBodyError::Html);
+        let updated = replace_generated_sections(
+            original,
+            &[("Events", "[Breaking] news, [inline](https://a.invalid).")],
+        )
+        .unwrap();
+        assert_eq!(
+            section_body(&updated, "Events").unwrap().trim(),
+            "[Breaking] news, [inline](https://a.invalid)."
+        );
+        let updated = replace_generated_sections(
+            original,
+            &[("Events", "See [release]."), ("Notes", "Rewritten.")],
+        )
+        .unwrap();
+        assert_eq!(
+            section_body(&updated, "Events").unwrap().trim(),
+            "See [release].",
+            "a definition the same publication removes resolves nothing"
+        );
     }
 
     #[test]

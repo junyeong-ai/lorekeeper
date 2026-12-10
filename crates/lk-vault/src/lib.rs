@@ -127,9 +127,9 @@ pub use self::search_index::{
 };
 pub use self::section::{
     PageSection, SectionKey, clear_llm_input, generated_body_digest, generated_sections,
-    record_generated_sections, record_llm_input, replace_section, replace_section_checked,
-    replace_section_in_body, resolve_section, resolve_section_in_body, section_body,
-    section_headings, section_in_body, set_frontmatter_field, set_llm_input,
+    record_generated_sections, record_llm_input, replace_generated_sections, replace_section,
+    replace_section_checked, replace_section_in_body, resolve_section, resolve_section_in_body,
+    section_body, section_headings, section_in_body, set_frontmatter_field, set_llm_input,
 };
 pub use self::store::{
     FsVault, InMemoryVault, MarkdownInventory, VaultStore, load_concept_registry,

@@ -437,7 +437,6 @@ pub(super) fn prepare_content(
             ));
         }
     }
-    let mut content = original.to_owned();
     let anchors = task.anchors();
     if (anchors.len() == 2) != result.related.is_some() {
         return Err(super::application::rejection(
@@ -445,24 +444,29 @@ pub(super) fn prepare_content(
             "related section must match the task's anchors",
         ));
     }
+    let invalid = |error: lk_core::markdown::SectionBodyError| {
+        super::application::rejection(
+            super::application::RejectionKind::InvalidSection,
+            error.to_string(),
+        )
+    };
+    let mut sections = Vec::new();
     for (anchor, body) in anchors
         .iter()
         .zip(std::iter::once(&result.synthesis).chain(result.related.iter()))
     {
-        lk_core::markdown::validate_section_body(body).map_err(|error| {
-            super::application::rejection(
-                super::application::RejectionKind::InvalidSection,
-                error.to_string(),
-            )
-        })?;
+        lk_core::markdown::validate_generated_body(body).map_err(invalid)?;
         validate_links(root, target, body)?;
         let heading = anchor
             .strip_prefix("## ")
             .ok_or_else(|| miette::miette!("invalid section anchor"))?;
-        content = lk_vault::replace_section_checked(&content, heading, body)
-            .map_err(|error| miette::miette!("{error}"))?;
+        sections.push((heading, body.as_str()));
     }
-    Ok(content)
+    match lk_vault::replace_generated_sections(original, &sections) {
+        Ok(content) => Ok(content),
+        Err(lk_vault::VaultError::SectionBody(error)) => Err(invalid(error)),
+        Err(error) => Err(miette::miette!("{error}")),
+    }
 }
 
 fn guard_citations(

@@ -120,6 +120,8 @@ source publication instead of dropping evidence. New disabled pages omit that se
   single-grounding page records its completed origin revision and shared citation
   digest as input/done, so backlinks cannot adopt one sentence as a synthesis of
   many sources. Multiple evidence does not pretend a single grounding answered all.
+  A grounding is a generated body: one seeded into an established page's empty synthesis
+  resolves no label through that page (`StagedConcept::check_grounding`).
 
 ## Rollups (`synthesis.rs`, `work_log.rs`)
 

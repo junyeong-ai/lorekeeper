@@ -82,9 +82,10 @@ paths:
   heading or link to preserve and a reply's order never moves a text to another event's
   sources. Indices that do not name each listed event exactly once, a null text on a source
   without a focus, or a text that does not stand alone between the heading and links around
-  it (a `#` to `###` heading, a link reference or footnote definition, a block it leaves
-  open, a source link it disturbs), judged text by text since two texts can hide a heading
-  between them or point one's links at the other's definitions, is an invalid body,
+  it (a `#` to `###` heading, a block or HTML element it leaves open or closes from
+  elsewhere, a source link it disturbs), judged text by text since two texts can hide a
+  heading between them, or an assembled body that is not a generated body (a link
+  reference or footnote definition included), is an invalid body,
   held as a rejected reply; so
   is any complete section body, refined or not, beyond the body bytes its result allows,
   since a reply omitting a null field, or holding null where Rust writes a sentence, fits
@@ -329,8 +330,12 @@ paths:
   authorizes changed scope or certifies a read. Tool-enabled native results are decoded
   only from Claude terminal structured_output or Codex explicit final-message output;
   complete semantic and assembled-result bounds stay separate. Fresh request/root
-  comparison precedes sealing/staging. Native results use the shared Markdown body
-  validator before staging. Structurally invalid decoded bodies retain exact
+  comparison precedes sealing/staging. Native results use the shared generated-body
+  validator (`lk_core::markdown::validate_generated_body`) before staging, and queue
+  publication places its bodies through `lk_vault::replace_generated_sections`, which also
+  refuses a link or footnote resolving through a definition elsewhere on the page they are
+  all placed in; an extraction's grounding is judged on the established concept page it
+  would seed (crates/lk-pipeline/AGENTS.md). Structurally invalid decoded bodies retain exact
   request-bound actions, which earn no action progress. A bounded section finalizer's result
   object that breaks its contract (a missing or unknown field, conflicting states) is that
   task's `invalid-reply` generation rejection, since its one reply answers the task; output

@@ -5382,7 +5382,7 @@ fn record_section_hold(
 
 #[cfg(unix)]
 fn validate_section_response(request: &Value, body: &str) -> miette::Result<()> {
-    lk_core::markdown::validate_section_body(body).into_diagnostic()?;
+    lk_core::markdown::validate_generated_body(body).into_diagnostic()?;
     if let Some(events) = request["events"].as_array() {
         let expected = events
             .iter()

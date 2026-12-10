@@ -54,6 +54,12 @@ does not authorize inventing a destination, following an unverified successor or
 dropping the source's historical scope. Keep its stated reference as text when no
 verified link is available.
 
+Write every link inline as `[label](destination)`. A generated body defines no link
+reference or footnote and uses none: a label resolves across the whole page, so it would
+reach, or be supplied by, another section. Close every raw HTML element the body opens,
+since a renderer carries an open one over the rest of the page. Publication refuses a body
+that does either.
+
 ## `kind: summarize`
 
 Synthesize a knowledge-rich summary in `input.locale`. Aim for

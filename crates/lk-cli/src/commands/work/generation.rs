@@ -238,7 +238,7 @@ pub(super) fn assemble(
             let body_error = concepts
                 .iter()
                 .filter_map(|concept| concept.synthesis.as_deref())
-                .find_map(|body| lk_core::markdown::validate_section_body(body).err())
+                .find_map(|body| lk_core::markdown::validate_generated_body(body).err())
                 .map(|error| error.to_string());
             let result = serde_json::to_value(lk_queue::TaskResult {
                 concept_policy: serde_json::from_value(task.input["concept_policy"].clone())
@@ -286,7 +286,7 @@ pub(super) fn assemble(
             .or_else(|| {
                 std::iter::once(value.synthesis.as_str())
                     .chain(value.related.as_deref())
-                    .find_map(|body| lk_core::markdown::validate_section_body(body).err())
+                    .find_map(|body| lk_core::markdown::validate_generated_body(body).err())
                     .map(|error| error.to_string())
             });
             let result = serde_json::to_value(lk_queue::SynthesisResult {

@@ -893,7 +893,7 @@ impl Pipeline {
             .iter()
             .filter_map(|concept| concept.synthesis.as_deref())
         {
-            lk_core::markdown::validate_section_body(body)
+            lk_core::markdown::validate_generated_body(body)
                 .map_err(|error| PipelineError::RejectedResult(error.to_string()))?;
         }
         if let Some(manifest) = manifest {
@@ -960,6 +960,9 @@ impl Pipeline {
                         .await?
                 }
             };
+            if let Some(body) = reported.synthesis.as_deref() {
+                selected.check_grounding(body)?;
+            }
             staged.push((
                 selected,
                 reported.synthesis.as_deref(),

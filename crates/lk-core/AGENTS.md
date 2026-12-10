@@ -89,6 +89,11 @@ config loading and the shared filesystem primitives intentionally perform I/O.
 - `markdown::root_headings` owns CommonMark root structure. Semantic section bodies
   use `validate_section_body`: reject parent/sibling headings and syntax consuming
   the next section; preserve valid HTML and literal code without rewriting prose.
+  A body a model or worker just generated also passes `validate_generated_body`: it
+  defines no link reference or footnote (labels resolve across the whole page) and
+  closes every raw HTML element it opens, and none it did not (`has_balanced_html`),
+  since a renderer carries both past Markdown boundaries. Bodies already on a page keep
+  containment only, so a page published before that rule still re-renders.
 - Markdown byte ranges and physical line positions recognize LF, CRLF and CR.
   Parse through `markdown::MarkdownInput`: events represent CommonMark content,
   while offsets address the original bytes. Preserve originals separately from

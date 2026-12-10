@@ -189,7 +189,7 @@ impl Synthesizer {
         }
         match self.ctx.llm.summarize(req).await {
             Ok(narrative) => {
-                lk_core::markdown::validate_section_body(&narrative)
+                lk_core::markdown::validate_generated_body(&narrative)
                     .map_err(|error| PipelineError::Render(error.to_string()))?;
                 Ok(SynthesisSection::fresh(decision, narrative))
             }
@@ -318,7 +318,7 @@ impl Synthesizer {
             Vec::new()
         };
         for theme in &themes {
-            lk_core::markdown::validate_section_body(&theme.description)
+            lk_core::markdown::validate_generated_body(&theme.description)
                 .map_err(|error| PipelineError::Render(error.to_string()))?;
         }
 

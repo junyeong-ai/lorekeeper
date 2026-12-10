@@ -113,6 +113,32 @@ impl StagedConcept {
         self.identity.clone()
     }
 
+    /// Refuses a grounding `body` that, seeded into the established page's empty synthesis,
+    /// would resolve a link or footnote through a definition elsewhere on that page, whose
+    /// other sections a re-render carries. A page this run creates holds only its template's
+    /// text; any other failure to place the body is the page's, which rendering meets.
+    pub fn check_grounding(&self, body: &str) -> Result<(), PipelineError> {
+        let Some(original) = self
+            .existing
+            .as_ref()
+            .and_then(|page| page.original.as_deref())
+        else {
+            return Ok(());
+        };
+        let Some(section) = lk_vault::resolve_section(original, |s| s.concept_synthesis) else {
+            return Ok(());
+        };
+        if !section.body.trim().is_empty() {
+            return Ok(());
+        }
+        match lk_vault::replace_generated_sections(original, &[(section.heading, body)]) {
+            Err(lk_vault::VaultError::SectionBody(error)) => {
+                Err(PipelineError::RejectedResult(error.to_string()))
+            }
+            _ => Ok(()),
+        }
+    }
+
     pub fn ground(&mut self, grounding: Grounding<'_>) {
         self.grounding = GroundedSynthesis::build(grounding);
     }
@@ -1014,6 +1040,32 @@ pub fn has_valid_slug(concept: &ExtractedConcept) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_grounding_resolves_no_label_through_the_established_page_it_seeds() {
+        let dirs = VaultDirs::default();
+        let path = "wiki/concepts/topic.md";
+        let reader = lk_vault::InMemoryVault::new().with_page(
+            path,
+            "---\ntype: concept\ntitle: Topic\n---\n## Synthesis\n\n## Sources\n\n## Related\n\n[topic]: https://example.org\n",
+        );
+        let concept = ExtractedConcept {
+            name: "Topic".into(),
+            aliases: vec![],
+            category: None,
+        };
+        let staged = ConceptDrafts::new()
+            .stage(&concept, &reader, &dirs, ConceptPolicy::SupportedNew)
+            .await
+            .unwrap();
+        assert!(matches!(
+            staged.check_grounding("See [topic]."),
+            Err(PipelineError::RejectedResult(_))
+        ));
+        staged
+            .check_grounding("See [topic](https://example.org) and [plain] text.")
+            .unwrap();
+    }
 
     #[tokio::test]
     async fn nested_alias_extraction_preserves_the_existing_retired_owner() {

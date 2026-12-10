@@ -1487,6 +1487,7 @@ version = "0.182.1"
 dependencies = [
  "aho-corasick",
  "blake3",
+ "html5ever",
  "jiff",
  "pulldown-cmark",
  "pulldown-cmark-to-cmark",

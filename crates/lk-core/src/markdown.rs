@@ -7,6 +7,7 @@ use std::sync::LazyLock;
 use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag};
 
 mod fragment;
+mod html;
 pub use fragment::{FragmentError, render_fragment};
 
 /// The Markdown dialect used to determine page and embedded-section boundaries.
@@ -435,12 +436,69 @@ pub fn has_document_definitions(fragment: &str) -> bool {
             .any(|event| matches!(event, Event::Start(Tag::FootnoteDefinition(_))))
 }
 
+/// Whether a link, image or footnote reference inside `range` of `markdown` resolves through a
+/// label, which a definition anywhere in `markdown` supplies. A fragment defining no label
+/// (`has_document_definitions`) resolves one only through a definition outside it, so placed
+/// in a page its link points wherever another section of the page says; bracketed text that
+/// resolves nowhere stays text.
+pub fn resolves_labels(markdown: &str, range: Range<usize>) -> bool {
+    use pulldown_cmark::LinkType::{Collapsed, Reference, Shortcut};
+
+    MarkdownInput::from_text(markdown)
+        .offset_events(OPTIONS)
+        .any(|(event, at)| {
+            range.start <= at.start
+                && at.end <= range.end
+                && matches!(
+                    event,
+                    Event::Start(
+                        Tag::Link {
+                            link_type: Reference | Collapsed | Shortcut,
+                            ..
+                        } | Tag::Image {
+                            link_type: Reference | Collapsed | Shortcut,
+                            ..
+                        }
+                    ) | Event::FootnoteReference(_)
+                )
+        })
+}
+
+/// Whether every raw HTML element `fragment` opens is closed within it, innermost first, and no
+/// end tag in it closes an element it did not open. Placed in a page, an element left open holds
+/// everything after the fragment (a hidden `<div>` hides the rest of the page) and a stray end
+/// tag closes one opened before it, whatever Markdown boundaries lie between them.
+pub fn has_balanced_html(fragment: &str) -> bool {
+    let input = MarkdownInput::from_text(fragment);
+    let markup = input
+        .events(OPTIONS)
+        .filter_map(|event| match event {
+            Event::Html(text) | Event::InlineHtml(text) => Some(text),
+            _ => None,
+        })
+        .fold(String::new(), |mut markup, text| {
+            markup.push_str(&text);
+            markup
+        });
+    markup.is_empty() || html::is_balanced(&markup)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SectionBodyError {
     #[error("section content must not introduce a sibling or parent heading")]
     Heading,
     #[error("section content does not preserve the surrounding Markdown boundary")]
     Boundary,
+    #[error(
+        "section content must write its links inline: a link reference or footnote definition resolves across the whole page"
+    )]
+    Definition,
+    #[error(
+        "section content must write its links inline: a reference it uses resolves through a definition elsewhere on its page"
+    )]
+    Reference,
+    #[error("section content must close every HTML element it opens and close none it did not")]
+    Html,
 }
 
 /// Validate semantic prose for insertion beneath an H2 without altering its meaning.
@@ -454,6 +512,21 @@ pub fn validate_section_body(body: &str) -> Result<(), SectionBodyError> {
     }
     if !has_sibling_boundary(body) {
         return Err(SectionBodyError::Boundary);
+    }
+    Ok(())
+}
+
+/// Validate a body just generated for its section: its containment (`validate_section_body`),
+/// and that nothing in it reaches the rest of the page, through a link reference or footnote
+/// definition or an HTML element it leaves open or closes. Bodies already on a page are checked
+/// for containment alone, so a page published before this rule still renders as it was.
+pub fn validate_generated_body(body: &str) -> Result<(), SectionBodyError> {
+    validate_section_body(body)?;
+    if has_document_definitions(body) {
+        return Err(SectionBodyError::Definition);
+    }
+    if !has_balanced_html(body) {
+        return Err(SectionBodyError::Html);
     }
     Ok(())
 }
@@ -2086,6 +2159,70 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn balanced_html_closes_what_it_opens_and_nothing_else() {
+        for balanced in [
+            "Plain text.",
+            "A <sup>1</sup> note and a <br> break.",
+            "<details>\n<summary>More</summary>\n\nBody.\n\n</details>",
+            "<img src=\"a.png\" alt=\"<b>\"> and <!-- <div> -->",
+            "<script>if (a < b) { x = '</div>' }</script>",
+            "<svg><path d=\"M0\"/></svg>",
+            "<svg><![CDATA[a > <g>]]></svg>",
+            "<svg><foreignObject><p>Text.</p></foreignObject></svg>",
+            "<math><mi>x</mi></math>",
+            "<math><mi><mglyph src=\"x.svg\" alt=\"x\"/></mi></math>",
+            "A <a href=\"https://a.invalid\">link</a> and an <!-- aside -->.",
+            "`<div>` and\n\n```html\n<div hidden>\n```",
+        ] {
+            assert!(has_balanced_html(balanced), "{balanced}");
+        }
+        for unbalanced in [
+            "<div hidden>\n\nFinding.",
+            "Closing </div> an element opened before.",
+            "<span/> opens a span.",
+            "<b><i>crossed</b></i>",
+            "</br>",
+            "Note <plaintext>sample</plaintext>",
+            "Note <svg><foreignObject><textarea/></foreignObject></svg>",
+            "<svg><p><textarea/></p></svg>",
+            "Diagram <svg><br><textarea/></svg>",
+            "<div></div><textarea",
+            "<div title=\"unfinished",
+            "<div></div><!-- unfinished",
+        ] {
+            assert!(!has_balanced_html(unbalanced), "{unbalanced}");
+        }
+    }
+
+    #[test]
+    fn labels_resolve_only_through_definitions() {
+        let page = "## Events\n\nSee the [release record][release], [plain] text and a note[^n].\n\n## Notes\n\n[release]: https://elsewhere.invalid\n\n[^n]: Elsewhere.\n";
+        let events = page.find("See").unwrap()..page.find("## Notes").unwrap();
+        assert!(resolves_labels(page, events.clone()));
+        assert!(!resolves_labels(page, events.end..page.len()));
+        let alone = "See the [release record][release], [plain] text and a note[^missing].\n";
+        assert!(
+            !resolves_labels(alone, 0..alone.len()),
+            "bracketed text that resolves nowhere stays text"
+        );
+        assert_eq!(
+            validate_generated_body("[r]: https://a.invalid"),
+            Err(SectionBodyError::Definition)
+        );
+        assert_eq!(
+            validate_generated_body("<div hidden>\n\nFinding."),
+            Err(SectionBodyError::Html)
+        );
+        assert!(
+            validate_generated_body("A [link](https://a.invalid) and [bracketed] text.").is_ok()
+        );
+        assert!(
+            validate_section_body("<div hidden>\n\nFinding.").is_ok(),
+            "a body already on a page keeps only its containment"
+        );
+    }
 
     #[test]
     fn document_definitions_are_link_reference_and_footnote_labels() {
