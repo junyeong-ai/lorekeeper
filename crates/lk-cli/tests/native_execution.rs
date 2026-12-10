@@ -1837,7 +1837,7 @@ fn reducing_audit_fixture(engine: &str, max_calls: usize, behavior: &str) -> Fix
         + &"\nEvidence clause with Unicode 한🙂 remains source scoped.\n".repeat(360);
     std::fs::write(path, body).unwrap();
     record_discovery(&fixture, "wiki/concepts/large.md");
-    pad_observations(&fixture, 120);
+    pad_observations(&fixture, 40);
     fixture
 }
 
@@ -2222,12 +2222,18 @@ fn native_audit_retains_over_cap_inherited_questions() {
     let engine = "codex";
     let fixture = bounded_audit_fixture(engine, 64, &behavior);
     // The finalizer request carries every retained question beside the assessment contract,
-    // whose text may change, so the bound leaves it room.
+    // whose text may change, so the bound leaves it room; the subject is large enough that its
+    // parts still reduce under that bound.
     let config = std::fs::read_to_string(&fixture.config)
         .unwrap()
-        .replace("max_input_bytes: 8192", "max_input_bytes: 10496")
+        .replace("max_input_bytes: 8192", "max_input_bytes: 12288")
         .replace("max_result_bytes: 1024", "max_result_bytes: 2048");
     std::fs::write(&fixture.config, config).unwrap();
+    let path = fixture.root().join("vault/wiki/concepts/large.md");
+    let body = std::fs::read_to_string(&path).unwrap()
+        + &"\nEvidence clause with Unicode 한🙂 remains source scoped.\n".repeat(120);
+    std::fs::write(path, body).unwrap();
+    record_discovery(&fixture, "wiki/concepts/large.md");
     let (output, result) = fixture.run("knowledge");
     assert!(
         output.status.success(),

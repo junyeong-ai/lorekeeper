@@ -317,7 +317,8 @@ and resolution conditions; unchanged current findings may remain follow-up. Miss
 support calls for recovery or an evidence-gap review, never invented support, falsehood
 claims or automatic retirement; a defect left unrepaired (a misattributed claim, omitted
 condition or alias of another scope) is a `follow-up` whose review, as below, drives its
-correction. A current open review the subject satisfies is its owner's to close.
+correction. A current open review the subject satisfies stays open for its owner to
+close and does not hold the assessment.
 
 A `follow-up` whose material conflict or evidence gap no open review naming this subject
 records proposes that review in `review`; Rust publishes it, so never write it with a
