@@ -82,10 +82,7 @@ adding citations; `evidence` pins authored source revisions from `wiki evidence`
 RSS event exactly as `wiki citations` reports it; cite an RSS origin page either as a
 page or by its events, not both. Declare `kind: evidence-gap` when the
 review records defining claims its subject's citations no longer support, so the
-subject's synthesis keeps them marked, or `kind: conflict` for a disagreement. An
-evidence gap citing nothing, which an audit publishes for a concept with no source, can be
-edited or closed for the same subjects with those subjects in the plan's `evidence`;
-curation never writes a new one.
+subject's synthesis keeps them marked, or `kind: conflict` for a disagreement.
 Evidence must match the proposed final state when the same plan changes that page.
 For such evidence, write the complete proposed Markdown to a temporary file and use
 `lore wiki fingerprint --file DRAFT.md` to obtain its `source_revision`. This hashes

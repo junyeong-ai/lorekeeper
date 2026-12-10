@@ -270,8 +270,8 @@ A follow-up whose finding no open review records can publish that review with it
 add `"reviews": [{"path": "wiki/explorations/NAME.md", "content": "COMPLETE PAGE"}]`,
 a new open review whose `review.subjects` are all subjects this file records as
 `follow-up`, citing only non-concept pages each of those assessments read (a subject
-document, its citations, related pages or its scoped reviews' evidence) and linking no
-concept. It publishes in the recording's journal, at `path` or the next vacant address
+document, its citations, related pages or its scoped reviews' evidence) or, for a concept
+citing nothing, that concept's own page, and linking no concept. It publishes in the recording's journal, at `path` or the next vacant address
 for its title, so the subject's inputs do not change before the assessment records; the
 output lists its address under `reviews`.
 
@@ -323,9 +323,9 @@ close and does not hold the assessment.
 A `follow-up` whose material conflict or evidence gap no open review naming this subject
 records proposes that review in `review`; Rust publishes it, so never write it with a
 tool. `body` is its Markdown judgment, linking no concept; `evidence` is a nonempty
-subset of the subject's `review_evidence`, or none for an `evidence-gap` when that list
-is empty; `distinct_from` states how it differs from each open review of its kind naming
-this subject. Otherwise `review` is null.
+subset of the subject's `review_evidence`, or the result is `needs-action`;
+`distinct_from` states how it differs from each open review of its kind naming this
+subject. Otherwise `review` is null.
 
 Read guarded evidence when observations may omit details a judgment needs. Supported
 repairs follow curation.md; reread guarded inputs after one. Source collection,

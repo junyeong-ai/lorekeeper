@@ -23,7 +23,6 @@ pub enum ReviewKind {
     /// Cited sources disagree on a claim under the same subject, scope and time.
     Conflict,
     /// Cited sources no longer support claims the subject depends on, such as its definition.
-    /// A subject with no source to cite has one that cites nothing.
     EvidenceGap,
 }
 
@@ -219,11 +218,7 @@ impl KnowledgeReview {
             }
         }
         if self.evidence.is_empty() {
-            if self.kind != Some(ReviewKind::EvidenceGap) {
-                errors.push("review requires evidence".into());
-            } else if self.subjects.is_empty() {
-                errors.push("an evidence-gap review citing nothing requires subjects".into());
-            }
+            errors.push("review requires evidence".into());
         }
         if self.status == ReviewStatus::Resolved
             && self
@@ -1770,7 +1765,7 @@ mod tests {
             removed.errors
         );
         let raw = review("wiki/concepts/topic.md");
-        crate::knowledge::plan_curation(
+        crate::plan_curation(
             root.path(),
             &dirs,
             &[],
@@ -1791,7 +1786,7 @@ mod tests {
             },
         )
         .expect("curation accepts a removed origin whose payload the store retains");
-        let refused = crate::knowledge::plan_curation(
+        let refused = crate::plan_curation(
             root.path(),
             &dirs,
             &[],
@@ -1820,7 +1815,7 @@ mod tests {
             "---\ntype: concept\n---\nAnother claim.\n",
         );
         let moved = review("wiki/concepts/other.md");
-        let transferred = crate::knowledge::plan_curation(
+        let transferred = crate::plan_curation(
             root.path(),
             &dirs,
             &[],
@@ -2704,59 +2699,6 @@ mod tests {
                 ReviewEffectiveState::Open,
                 "{:?}",
                 report(name).errors
-            );
-        }
-    }
-
-    #[test]
-    fn only_an_evidence_gap_naming_its_subjects_may_cite_nothing() {
-        let root = tempfile::tempdir().unwrap();
-        let dirs = VaultDirs::default();
-        let writer = crate::VaultWriter::new(root.path());
-        writer
-            .write_page_sync(
-                Path::new("wiki/concepts/a.md"),
-                "---\ntype: concept\ntitle: A\n---\n## Synthesis\nA claims something.\n",
-            )
-            .unwrap();
-        for (name, review) in [
-            (
-                "gap.md",
-                "{status: open, kind: evidence-gap, subjects: [wiki/concepts/a.md], evidence: []}",
-            ),
-            (
-                "unscoped-gap.md",
-                "{status: open, kind: evidence-gap, evidence: []}",
-            ),
-            (
-                "conflict.md",
-                "{status: open, kind: conflict, subjects: [wiki/concepts/a.md], evidence: []}",
-            ),
-            (
-                "untyped.md",
-                "{status: open, subjects: [wiki/concepts/a.md], evidence: []}",
-            ),
-        ] {
-            writer
-                .write_page_sync(
-                    &Path::new("wiki/explorations").join(name),
-                    &format!(
-                        "---\ntype: exploration\nreview: {review}\n---\nNo source supports A.\n"
-                    ),
-                )
-                .unwrap();
-        }
-        let reports = list_reviews(root.path(), &dirs).unwrap();
-        for report in &reports {
-            let expected = if report.path.ends_with("/gap.md") {
-                ReviewEffectiveState::Open
-            } else {
-                ReviewEffectiveState::Invalid
-            };
-            assert_eq!(
-                report.effective_state, expected,
-                "{}: {:?}",
-                report.path, report.errors
             );
         }
     }

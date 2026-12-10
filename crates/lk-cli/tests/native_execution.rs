@@ -805,10 +805,11 @@ fn a_follow_up_publishes_the_review_it_proposes_and_records_against_it() {
     assert_eq!(plan["follow_up_current"], 1, "{plan}");
 }
 
-/// A concept citing no source reads nothing a review could rest on, so the evidence gap its
-/// audit finds is published as a review that cites nothing and names the concept.
+/// A concept citing no source has nothing else a review could rest on, so the evidence gap its
+/// audit finds rests on the concept itself: the review pins the concept's revision, and an edit of
+/// the concept makes the review need reassessment.
 #[test]
-fn an_uncited_concepts_gap_is_recorded_as_a_review_citing_nothing() {
+fn an_uncited_concepts_gap_rests_on_the_concept_until_an_edit_changes_it() {
     let fixture = Fixture::new("codex", 30, RECORD_AUDIT);
     let subject = "wiki/concepts/uncited.md";
     write_audit_concept(&fixture, "uncited");
@@ -841,8 +842,7 @@ fn an_uncited_concepts_gap_is_recorded_as_a_review_citing_nothing() {
         .unwrap()
         .frontmatter
         .fields["review"];
-    assert_eq!(metadata["kind"], "evidence-gap", "{raw}");
-    assert_eq!(metadata["evidence"], serde_json::json!([]), "{raw}");
+    assert_eq!(metadata["evidence"][0]["path"], subject, "{raw}");
     assert_eq!(metadata["subjects"], serde_json::json!([subject]), "{raw}");
     let plan = fixture
         .command()
@@ -851,6 +851,19 @@ fn an_uncited_concepts_gap_is_recorded_as_a_review_citing_nothing() {
         .unwrap();
     let plan: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
     assert_eq!(plan["follow_up_current"], 1, "{plan}");
+    let page = fixture.root().join("vault").join(subject);
+    let edited = std::fs::read_to_string(&page)
+        .unwrap()
+        .replace("Nothing cites this", "Nobody cites this");
+    std::fs::write(&page, edited).unwrap();
+    let reports = execution_json(&fixture, &["wiki", "reviews"]);
+    let report = reports
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|report| report["path"] == review)
+        .unwrap();
+    assert_eq!(report["effective_state"], "needs-reassessment", "{report}");
 }
 
 #[test]

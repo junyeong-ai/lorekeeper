@@ -75,7 +75,8 @@ pub use self::indexed_links::{
 };
 pub use self::knowledge::{
     CategoryUpdate, ConceptCuration, CurationPlan, CurationResult, PageRevision, ReviewCuration,
-    ReviewPublication, curate, plan_review_publications, preview_curation, review_address,
+    ReviewPublication, curate, plan_curation, plan_review_publications, preview_curation,
+    review_address,
 };
 pub use self::links::{LinkDetail, LinkDetails, LinkOptions, inspect_links};
 pub use self::log::{IngestLog, LogEntry, LogStatus, SourceIngestState};

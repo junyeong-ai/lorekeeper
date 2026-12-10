@@ -124,8 +124,6 @@ pub enum AuditAssessmentError {
     ReviewSubjectNotFollowedUp { review: String, subject: String },
     #[error("the review {review} cites {evidence}, which its assessment did not read as evidence")]
     ReviewEvidenceUnread { review: String, evidence: String },
-    #[error("the review {review} cites nothing, while its subject has sources a review can cite")]
-    ReviewEvidenceMissing { review: String },
     #[error("review publication refused: {reason}")]
     ReviewRefused { reason: String },
 }
@@ -1952,40 +1950,42 @@ fn scoped_reviews(
     Ok(result)
 }
 
-/// Refuses a review an assessment publishes that rests on anything but what that assessment read
-/// (`read_pages`, as `AuditCandidate::read_pages` gives them, under any spelling of their files):
-/// a non-concept page, or an RSS event among the subject's `citations`. A review citing nothing
-/// stands only for a concept citing nothing, which has no source a review could cite.
+/// Refuses a review an assessment of `subject` publishes that rests on anything but what that
+/// assessment read (`read_pages`, as `AuditCandidate::read_pages` gives them, under any spelling of
+/// their files): a non-concept page, an RSS event among the subject's `citations`, or the page of
+/// a concept subject citing nothing. Such a concept has no source to cite, so its review may also
+/// rest on the concept itself, pinning its revision: an edit makes the review need reassessment,
+/// and a source it gains makes its audit due again.
 pub fn check_review_evidence(
     root: &Path,
     read_pages: &BTreeSet<&str>,
-    subject: AuditSubjectKind,
+    subject: (&str, AuditSubjectKind),
     citations: &[Citation],
     dirs: &VaultDirs,
     review: &AuditReviewDependency,
 ) -> Result<(), GraphError> {
-    if review.evidence.is_empty() && (subject != AuditSubjectKind::Concept || !citations.is_empty())
-    {
-        return Err(AuditAssessmentError::ReviewEvidenceMissing {
-            review: review.path.clone(),
-        }
-        .into());
-    }
     // A page read under one spelling is read under every spelling of its file, and a concept
-    // under none.
+    // under none. The concept judged is known by its owner, so no spelling of its file passes
+    // as another page.
     let owner = |path: &str| lk_vault::resolve_page_owner(root, Path::new(path)).ok();
     let read_owners = read_pages
         .iter()
         .filter_map(|path| owner(path))
         .collect::<BTreeSet<_>>();
+    let concept_page = (subject.1 == AuditSubjectKind::Concept)
+        .then(|| owner(subject.0))
+        .flatten();
     for evidence in &review.evidence {
         let cited = &evidence.recorded;
         let read = if cited.rss_event.is_some() {
             citations.contains(cited)
+        } else if concept_page.is_some() && owner(&cited.path) == concept_page {
+            citations.is_empty()
+        } else if is_concept_evidence(root, dirs, &cited.path) {
+            false
         } else {
-            !is_concept_evidence(root, dirs, &cited.path)
-                && (read_pages.contains(cited.path.as_str())
-                    || owner(&cited.path).is_some_and(|owner| read_owners.contains(&owner)))
+            read_pages.contains(cited.path.as_str())
+                || owner(&cited.path).is_some_and(|owner| read_owners.contains(&owner))
         };
         if !read {
             return Err(AuditAssessmentError::ReviewEvidenceUnread {
@@ -2379,9 +2379,9 @@ fn review_dependency_from(
 const SUBJECT_KINDS: [AuditSubjectKind; 2] =
     [AuditSubjectKind::Concept, AuditSubjectKind::Document];
 
-/// Whether a page at this address could declare the kind, before its `type` is known.
 /// Whether `path` names a concept page under any spelling of its file: by its address, or by the
-/// owner it resolves to inside the concepts collection. No review rests on one.
+/// owner it resolves to inside the concepts collection. An audit's review rests on one only when it
+/// is the page of a concept subject citing nothing (`check_review_evidence`).
 pub fn is_concept_evidence(root: &Path, dirs: &VaultDirs, path: &str) -> bool {
     let owner = |path: &str| lk_vault::resolve_page_owner(root, Path::new(path)).ok();
     is_address_of(Path::new(path), dirs, AuditSubjectKind::Concept)
@@ -2392,6 +2392,7 @@ pub fn is_concept_evidence(root: &Path, dirs: &VaultDirs, path: &str) -> bool {
             .is_some_and(|(owner, concepts)| owner.starts_with(concepts))
 }
 
+/// Whether a page at this address could declare the kind, before its `type` is known.
 fn is_address_of(path: &Path, dirs: &VaultDirs, kind: AuditSubjectKind) -> bool {
     match kind {
         AuditSubjectKind::Concept => lk_core::vault_path::is_concept_page(path, dirs),
@@ -4581,7 +4582,7 @@ pub fn record_with_guard_controlled(
             check_review_evidence(
                 root,
                 &read_pages,
-                candidate.kind,
+                (&candidate.path, candidate.kind),
                 &candidate.evidence,
                 dirs,
                 dependency,
@@ -6475,7 +6476,7 @@ mod tests {
         check_review_evidence(
             root.path(),
             &read,
-            AuditSubjectKind::Concept,
+            ("wiki/concepts/subject.md", AuditSubjectKind::Concept),
             &[],
             &dirs,
             &citing("wiki/documents/source.md"),
@@ -6485,7 +6486,7 @@ mod tests {
             check_review_evidence(
                 root.path(),
                 &read,
-                AuditSubjectKind::Concept,
+                ("wiki/concepts/subject.md", AuditSubjectKind::Concept),
                 &[],
                 &dirs,
                 &citing("wiki/documents/unread.md")
@@ -6499,7 +6500,7 @@ mod tests {
                 check_review_evidence(
                     root.path(),
                     &read,
-                    AuditSubjectKind::Concept,
+                    ("wiki/concepts/subject.md", AuditSubjectKind::Concept),
                     &[],
                     &dirs,
                     &citing("wiki/documents/term.md")
@@ -6508,40 +6509,79 @@ mod tests {
                     AuditAssessmentError::ReviewEvidenceUnread { .. }
                 ))
             ),
-            "a concept is never review evidence, under any spelling"
+            "another concept is never review evidence, under any spelling"
         );
-        let uncited = AuditReviewDependency {
-            evidence: Vec::new(),
-            ..citing("wiki/documents/source.md")
-        };
-        check_review_evidence(
-            root.path(),
-            &read,
-            AuditSubjectKind::Concept,
-            &[],
-            &dirs,
-            &uncited,
-        )
-        .unwrap();
+        // An uncited concept's review rests on the concept itself, and on no other concept.
+        let own = citing("wiki/concepts/term.md");
         let cited = Citation {
             path: "wiki/alias/source.md".into(),
             revision: "r".into(),
             rss_event: None,
         };
+        check_review_evidence(
+            root.path(),
+            &read,
+            ("wiki/concepts/term.md", AuditSubjectKind::Concept),
+            &[],
+            &dirs,
+            &own,
+        )
+        .unwrap();
         for (subject, citations) in [
-            (AuditSubjectKind::Concept, std::slice::from_ref(&cited)),
-            (AuditSubjectKind::Document, &[][..]),
+            (
+                ("wiki/concepts/term.md", AuditSubjectKind::Concept),
+                std::slice::from_ref(&cited),
+            ),
+            (
+                ("wiki/concepts/term.md", AuditSubjectKind::Document),
+                &[][..],
+            ),
+            (
+                ("wiki/concepts/other.md", AuditSubjectKind::Concept),
+                &[][..],
+            ),
         ] {
             assert!(
                 matches!(
-                    check_review_evidence(root.path(), &read, subject, citations, &dirs, &uncited),
+                    check_review_evidence(root.path(), &read, subject, citations, &dirs, &own),
                     Err(GraphError::AuditAssessment(
-                        AuditAssessmentError::ReviewEvidenceMissing { .. }
+                        AuditAssessmentError::ReviewEvidenceUnread { .. }
                     ))
                 ),
-                "only a concept citing nothing has no source a review could cite: {subject:?}"
+                "only an uncited concept rests a review on its own page: {subject:?}"
             );
         }
+        // A concept whose file lies outside the collection is its own page under that spelling too.
+        write(
+            root.path(),
+            "notes/outside.md",
+            "---\ntype: concept\n---\nOutside.\n",
+        );
+        std::os::unix::fs::symlink(
+            "../../notes/outside.md",
+            root.path().join("wiki/concepts/outside.md"),
+        )
+        .unwrap();
+        let read = BTreeSet::from(["wiki/concepts/outside.md", "wiki/alias/source.md"]);
+        let subject = ("wiki/concepts/outside.md", AuditSubjectKind::Concept);
+        let canonical = citing("notes/outside.md");
+        check_review_evidence(root.path(), &read, subject, &[], &dirs, &canonical).unwrap();
+        assert!(
+            matches!(
+                check_review_evidence(
+                    root.path(),
+                    &read,
+                    subject,
+                    std::slice::from_ref(&cited),
+                    &dirs,
+                    &canonical
+                ),
+                Err(GraphError::AuditAssessment(
+                    AuditAssessmentError::ReviewEvidenceUnread { .. }
+                ))
+            ),
+            "a cited concept rests no review on its own page under any spelling"
+        );
     }
 
     #[test]

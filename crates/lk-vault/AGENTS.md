@@ -125,7 +125,7 @@ canonical; SQLite navigation is derived.
   the numbering needs no bound; a title's stem leaves room for the widest number inside the
   filename bound. Its cited evidence is pinned as it reads at planning, and it links no concept,
   which would make it that concept's citation. A review whose page, directory or links cannot
-  publish is `ReviewRefused`; curation's own evidence checks keep their errors. A curation that
+  publish, or that cites nothing, is `ReviewRefused`; curation's own evidence checks keep their errors. A curation that
   only adds pages outside the concepts collection reads no concept vocabulary. `evaluate_review_publication` reports such a
   page before it exists, so a caller judges it exactly as a capture reads it once published.
 - Reviews are authored explorations: effective state is invalid on errors, held when RSS
@@ -160,12 +160,6 @@ canonical; SQLite navigation is derived.
   review cites an origin either as a page or by its events, never both, because review
   reports name evidence by path. Audit supplies the payload as the review's archived input.
 - A review may declare `kind` (`conflict`, `evidence-gap`); undeclared reviews stay valid.
-  Every review cites evidence except an evidence gap whose subjects have no source to cite:
-  it names its subjects and cites nothing, and its publication guards those subjects in
-  place of evidence (`place_reviews`). Only an audit recording, which knows the concept's
-  citations, writes one; an authored curation edits or closes it for the same subjects
-  (`check_uncited_reviews`), and every plan carrying one states its judgment and pins its
-  subjects.
   An open review naming a concept is in its synthesis scope; a synthesis that leaves its
   question open references it, and the CLI renders the callout (with the defining claims
   for an evidence gap) and records the reference and the review's revision on the concept. A typed review may record

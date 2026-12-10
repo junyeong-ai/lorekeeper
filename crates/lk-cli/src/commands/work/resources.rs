@@ -436,7 +436,7 @@ impl Prepared {
             lk_graph::audit::check_review_evidence(
                 root,
                 &read_pages,
-                subject_kind,
+                (path, subject_kind),
                 &self.audit_citations,
                 &self.dirs,
                 &dependency,

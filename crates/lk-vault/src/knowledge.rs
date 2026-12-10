@@ -216,7 +216,6 @@ pub fn curate(
     categories: &[ConceptCategory],
     request: CurationPlan,
 ) -> Result<CurationResult, VaultError> {
-    check_uncited_reviews(session.root(), &request)?;
     let (plan, result) = plan_curation(session.root(), dirs, categories, request)?;
     session.apply(plan)?;
     Ok(result)
@@ -228,63 +227,14 @@ pub fn preview_curation(
     categories: &[ConceptCategory],
     request: CurationPlan,
 ) -> Result<CurationResult, VaultError> {
-    check_uncited_reviews(root, &request)?;
     let (plan, result) = plan_curation(root, dirs, categories, request)?;
     plan.validate_addresses(root)?;
     Ok(result)
 }
 
-/// The pages a review's subjects name, by verified owner, so spelling and order do not matter.
-fn subject_owners(root: &Path, review: &KnowledgeReview) -> Result<BTreeSet<PathBuf>, VaultError> {
-    review
-        .subjects
-        .iter()
-        .map(|subject| resolve_page_owner(root, &address(subject, None)?))
-        .collect()
-}
-
-/// A review citing nothing is the evidence gap of a concept with no source to cite, which only an
-/// audit recording publishes, since it alone knows the concept's citations. An authored curation
-/// edits or closes one for the same subjects, and writes no other.
-fn check_uncited_reviews(root: &Path, request: &CurationPlan) -> Result<(), VaultError> {
-    let metadata = |raw: &str| {
-        crate::parse_page(raw)
-            .ok()
-            .and_then(|page| page.frontmatter.get("review").cloned())
-            .and_then(|value| serde_json::from_value::<KnowledgeReview>(value).ok())
-    };
-    for review in &request.reviews {
-        let Some(proposed) = metadata(&review.content).filter(|review| review.evidence.is_empty())
-        else {
-            continue;
-        };
-        let prior = match &review.revision {
-            Some(revision) => read(root, &address(&review.path, None)?, Some(revision))?,
-            None => None,
-        };
-        let edits_uncited = match prior.as_deref().and_then(metadata) {
-            Some(prior)
-                if prior.kind == Some(crate::ReviewKind::EvidenceGap)
-                    && prior.evidence.is_empty()
-                    && !prior.subjects.is_empty() =>
-            {
-                subject_owners(root, &prior)? == subject_owners(root, &proposed)?
-            }
-            _ => false,
-        };
-        if !edits_uncited {
-            return Err(invalid(format!(
-                "an evidence gap citing nothing is published by an audit; curation only edits or closes one for the same subjects: {}",
-                review.path
-            )));
-        }
-    }
-    Ok(())
-}
-
-/// The guarded plan a curation publishes, for `curate`, its preview and review publication, which
-/// journals it beside the recording that carries it.
-pub(crate) fn plan_curation(
+/// The guarded plan a curation publishes, for a caller that journals it together with its own
+/// guards in one session.
+pub fn plan_curation(
     root: &Path,
     dirs: &VaultDirs,
     categories: &[ConceptCategory],
@@ -586,29 +536,6 @@ pub(crate) fn plan_curation(
         for subject in &assessment.subjects {
             crate::find_page_owner(root, Path::new(subject))?;
         }
-        // A review citing nothing is judged on its subjects alone, each read by this plan.
-        if assessment.evidence.is_empty() {
-            if page.body.trim().is_empty() {
-                return Err(invalid(
-                    "an evidence gap citing nothing requires its judgment",
-                ));
-            }
-            for subject in &assessment.subjects {
-                let owner = resolve_page_owner(root, &address(subject, None)?)?;
-                let mut pinned = false;
-                for read in guarded.keys() {
-                    if resolve_page_owner(root, read)? == owner {
-                        pinned = true;
-                        break;
-                    }
-                }
-                if !pinned {
-                    return Err(invalid(format!(
-                        "an evidence gap citing nothing requires its subject in the plan's evidence: {subject}"
-                    )));
-                }
-            }
-        }
         let linked = KnowledgeReview::linked_pages(&path, &page);
         for change in request
             .concepts
@@ -898,8 +825,8 @@ fn vacancy(
 /// and audit read the moment it publishes. Each evidence page a review cites is pinned at the
 /// bytes it holds now, and `plan_curation` checks every citation against them as it checks a
 /// curator's. Returns the plan and each review's address; a review that cannot publish as it is
-/// (its page, its address's collection or directory, a link to a concept) is
-/// `VaultError::ReviewRefused`.
+/// (its page, evidence it does not cite, its address's collection or directory, a link to a
+/// concept) is `VaultError::ReviewRefused`.
 pub fn plan_review_publications(
     root: &Path,
     dirs: &VaultDirs,
@@ -935,11 +862,10 @@ pub fn plan_review_publications(
     Ok((plan, addresses))
 }
 
-/// Each review's address and the current revision of every evidence page they cite, or of the
-/// subjects an evidence gap citing nothing names. Every review is checked before any takes an
-/// address: what refuses it does not depend on the address it takes (each candidate is in the
-/// directory its author chose), and every evidence page that is gone is an absence the curation
-/// guards, which no review can take.
+/// Each review's address and the current revision of every evidence page they cite. Every review
+/// is checked before any takes an address: what refuses it does not depend on the address it takes
+/// (each candidate is in the directory its author chose), and every evidence page that is gone is
+/// an absence the curation guards, which no review can take.
 fn place_reviews(
     entries: &mut crate::mutation::PlannedEntries,
     root: &Path,
@@ -977,6 +903,9 @@ fn place_reviews(
                 refused(review, &"a review publication requires review metadata")
             })?)
             .map_err(|error| refused(review, &error))?;
+        if metadata.evidence.is_empty() {
+            return Err(refused(review, &"a review cites the evidence it rests on"));
+        }
         let preferred = address(&review.path, Some(&explorations))
             .map_err(|error| as_refusal(review, error))?;
         let directory = preferred.parent().unwrap_or(&explorations).to_path_buf();
@@ -996,23 +925,12 @@ fn place_reviews(
                 ));
             }
         }
-        // An evidence gap citing nothing assessed its subjects, which it guards in place of
-        // evidence.
-        let assessed = if metadata.evidence.is_empty() {
-            metadata.subjects.clone()
-        } else {
-            metadata
-                .evidence
-                .iter()
-                .map(|citation| citation.path.clone())
-                .collect()
-        };
-        for assessed in assessed {
-            let path = address(&assessed, None).map_err(|error| as_refusal(review, error))?;
+        for citation in &metadata.evidence {
+            let path = address(&citation.path, None).map_err(|error| as_refusal(review, error))?;
             match std::fs::read_to_string(crate::page_path(root, &path)?) {
                 Ok(raw) => {
                     evidence
-                        .entry(assessed)
+                        .entry(citation.path.clone())
                         .or_insert_with(|| file_revision(&raw));
                 }
                 // What a missing evidence page needs is `plan_curation`'s to judge.
@@ -1154,6 +1072,22 @@ mod tests {
             )
             .is_err_and(|error| matches!(error, VaultError::ReviewRefused(_))),
             "the link would make the review the concept's citation"
+        );
+        let uncited = ReviewPublication {
+            content: format!(
+                "---\ntype: exploration\ntitle: Gap\nreview: {}\n---\nNo source states it.\n",
+                json!({"status":"open","kind":"evidence-gap","subjects":["wiki/documents/subject.md"],
+                    "evidence":[],"resolution":null})
+            ),
+            ..review("")
+        };
+        let refused =
+            plan_review_publications(root.path(), &dirs, &[uncited], &MutationPlan::default())
+                .err()
+                .unwrap();
+        assert!(
+            matches!(&refused, VaultError::ReviewRefused(reason) if reason.contains("cites the evidence")),
+            "{refused}"
         );
         let outside = ReviewPublication {
             path: "wiki/documents/gap.md".into(),
@@ -1987,111 +1921,6 @@ mod tests {
             "{refused}"
         );
         preview_curation(root.path(), &dirs, &[], plan(pin(source, source_raw))).unwrap();
-    }
-
-    #[test]
-    fn curation_edits_or_closes_an_evidence_gap_citing_nothing_but_never_writes_one() {
-        let root = tempfile::tempdir().unwrap();
-        let dirs = VaultDirs::default();
-        let concept = "wiki/concepts/uncited.md";
-        let other = "wiki/concepts/other.md";
-        let review = "wiki/explorations/gap.md";
-        let concept_raw = "---\ntype: concept\ntitle: Uncited\nsource_count: 0\n---\n## Synthesis\nRetries finish within ten seconds.\n";
-        let other_raw = "---\ntype: concept\ntitle: Other\n---\n## Synthesis\nOther.\n";
-        let gap = |subject: &str, status: &str, body: &str| {
-            format!(
-                "---\ntype: exploration\ntitle: Gap\nreview: {}\n---\n{body}",
-                json!({"status":status,"kind":"evidence-gap","subjects":[subject],"evidence":[],"resolution":(status == "resolved").then_some("Sourced.")})
-            )
-        };
-        let open = gap(concept, "open", "No source supports the retry bound.\n");
-        let writer = crate::VaultWriter::new(root.path());
-        for (path, raw) in [
-            (concept, concept_raw),
-            (other, other_raw),
-            (review, open.as_str()),
-        ] {
-            writer.write_page_sync(Path::new(path), raw).unwrap();
-        }
-        let plan = |revision: Option<String>, content: String, pinned: &[(&str, &str)]| {
-            let evidence = pinned
-                .iter()
-                .map(|(path, raw)| json!({"path":path,"revision":file_revision(raw)}))
-                .collect::<Vec<_>>();
-            serde_json::from_value::<CurationPlan>(json!({"evidence":evidence,"concepts":[],"reviews":[{"path":review,"revision":revision,"content":content}]})).unwrap()
-        };
-        let current = Some(file_revision(&open));
-        let closed = gap(
-            concept,
-            "resolved",
-            "A source now supports the retry bound.\n",
-        );
-        preview_curation(
-            root.path(),
-            &dirs,
-            &[],
-            plan(current.clone(), closed.clone(), &[(concept, concept_raw)]),
-        )
-        .unwrap();
-        for (refused, expected) in [
-            (
-                plan(
-                    None,
-                    open.replace("Gap", "New gap"),
-                    &[(concept, concept_raw)],
-                ),
-                "published by an audit",
-            ),
-            (
-                plan(
-                    current.clone(),
-                    gap(other, "open", "Moved.\n"),
-                    &[(other, other_raw)],
-                ),
-                "published by an audit",
-            ),
-            (
-                plan(current.clone(), closed.clone(), &[(other, other_raw)]),
-                "requires its subject in the plan's evidence",
-            ),
-            (
-                plan(
-                    current,
-                    gap(concept, "open", "\n"),
-                    &[(concept, concept_raw)],
-                ),
-                "requires its judgment",
-            ),
-        ] {
-            let error = preview_curation(root.path(), &dirs, &[], refused)
-                .err()
-                .unwrap()
-                .to_string();
-            assert!(error.contains(expected), "{error}");
-        }
-        // The subjects compare as pages, whatever their order; an invalid review citing nothing is
-        // no gap to edit.
-        let pair = |status: &str, subjects: [&str; 2], kind: &str| {
-            format!(
-                "---\ntype: exploration\ntitle: Pair\nreview: {}\n---\nNo source supports either.\n",
-                json!({"status":status,"kind":kind,"subjects":subjects,"evidence":[],"resolution":(status == "resolved").then_some("Sourced.")})
-            )
-        };
-        let pinned = [(concept, concept_raw), (other, other_raw)];
-        for (kind, accepted) in [("evidence-gap", true), ("conflict", false)] {
-            let stored = pair("open", [concept, other], kind);
-            writer.write_page_sync(Path::new(review), &stored).unwrap();
-            let closing = plan(
-                Some(file_revision(&stored)),
-                pair("resolved", [other, concept], "evidence-gap"),
-                &pinned,
-            );
-            assert_eq!(
-                preview_curation(root.path(), &dirs, &[], closing).is_ok(),
-                accepted,
-                "{kind}"
-            );
-        }
     }
 
     #[test]
