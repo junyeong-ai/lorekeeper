@@ -26,8 +26,12 @@ one source to infer that distinction.
 ## Verify changes
 
 - Run focused tests for the affected behavior; `scripts/check.sh` runs every CI gate
-  this machine can answer and names the jobs only CI runs. `cargo check` checks types; `cargo fmt` formats Rust. Tests serve HTTP
-  on loopback: clear inherited proxy variables for them, as the gate does.
+  this machine can answer and names the jobs only CI runs. Run Rust tests with
+  `cargo nextest run`, as the gate does: a test that releases a vault lock and takes it
+  again can find it held by another in-process test's child between fork and exec, so
+  plain `cargo test` fails at random beyond doc tests. `cargo check` checks types;
+  `cargo fmt` formats Rust. Tests serve HTTP on loopback: clear inherited proxy
+  variables for them, as the gate does.
 - For paths, aliases and Unicode, verify case-sensitive behavior: macOS may fold
   case and NFC/NFD where Linux does not. Probe legitimate platform differences.
 - CLI/config/generated page-format surface changes are at least MINOR; corrections
