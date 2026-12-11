@@ -300,8 +300,9 @@ No lint or receipt count certifies that the entire corpus is semantically consis
 
 For `native-audit-results-v1`, return exactly one `results` entry per supplied
 `subject_ref`, copied verbatim. Use `complete` with `reviewed` or `follow-up` and a
-nonblank reason; work a later run can finish (unreadable evidence, a failed step) uses
-`needs-action`, null disposition and a concrete reason.
+nonblank reason; a judgment this request cannot make (evidence it could not read) or a
+finding its review cannot cite (below) uses `needs-action`, null disposition and a
+concrete reason.
 
 Whole-input subjects supply complete guarded resources; completed observations replace
 setup reads. Compare definitions, conditions, effective time, modality and attribution.
@@ -311,14 +312,15 @@ relationships by actual scope, never wording, co-citation, source count or degre
 Preserve questions, processing blockers, prior evidence and judgments; read coverage
 is not semantic verification.
 
-Use `reviewed` after checking support and completing required repairs. `follow-up`
+Use `reviewed` once support holds, after any repair you completed. `follow-up`
 requires a current durable open review naming this subject, its evidence, uncertainty
 and resolution conditions; unchanged current findings may remain follow-up. Missing
 support calls for recovery or an evidence-gap review, never invented support, falsehood
 claims or automatic retirement; a defect left unrepaired (a misattributed claim, omitted
-condition or alias of another scope) is a `follow-up` whose review, as below, drives its
-correction. A current open review the subject satisfies stays open for its owner to
-close and does not hold the assessment.
+condition or alias of another scope) is a `follow-up` whose `conflict` review, as below,
+records it for correction: a generated section changes only by the resynthesis that
+review requests, never by this request. A current open review the subject satisfies stays open for its
+owner to close and does not hold the assessment.
 
 A `follow-up` whose material conflict or evidence gap no open review naming this subject
 records proposes that review in `review`; Rust publishes it, so never write it with a

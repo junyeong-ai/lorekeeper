@@ -1850,7 +1850,7 @@ fn reducing_audit_fixture(engine: &str, max_calls: usize, behavior: &str) -> Fix
         + &"\nEvidence clause with Unicode 한🙂 remains source scoped.\n".repeat(360);
     std::fs::write(path, body).unwrap();
     record_discovery(&fixture, "wiki/concepts/large.md");
-    pad_observations(&fixture, 40);
+    pad_observations(&fixture, 10);
     fixture
 }
 
