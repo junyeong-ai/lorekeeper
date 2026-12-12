@@ -1,6 +1,7 @@
 //! Incremental semantic-review receipts. They track work, never establish factual truth.
+use std::borrow::Cow;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 
 use lk_core::concept::{Citation, file_revision, source_revision};
@@ -2820,92 +2821,184 @@ impl RankedRoster {
     }
 }
 
-/// The `RankedRoster` of `queries` over their complete `ranked` matches, without the subject's
-/// owner or a review of it in `published`. A synthesis passes the unedited synthesis
-/// publications naming its subject: those are read as the subject's reviews, and ranking them
-/// here would let a synthesis's own publication push an unchanged page out of the next
-/// synthesis's inputs. `owners` caches owner resolution across the subjects of one load.
-#[allow(clippy::too_many_arguments)]
-fn ranked_roster(
-    root: &Path,
-    subject: &Path,
-    published: &BTreeSet<String>,
-    queries: &[lk_vault::DiscoveryQuery],
-    ranked: &BTreeMap<lk_vault::DiscoveryQuery, Vec<lk_vault::RankedMatch>>,
-    per_query: usize,
-    owners: &mut BTreeMap<String, PathBuf>,
-    read: &lk_vault::ReadControl,
-) -> Result<RankedRoster, GraphError> {
-    let mut matched = BTreeMap::<PathBuf, RosteredOwner>::new();
-    let mut orders = Vec::with_capacity(queries.len());
-    for query in queries {
-        let mut seen = BTreeSet::new();
-        let mut order = Vec::new();
-        for candidate in &ranked[query] {
-            read.check().map_err(GraphError::from)?;
-            let owner = match owners.get(&candidate.citation.path) {
-                Some(owner) => owner.clone(),
-                None => {
-                    let owner =
-                        lk_vault::resolve_page_owner(root, Path::new(&candidate.citation.path))
-                            .map_err(error)?;
-                    owners.insert(candidate.citation.path.clone(), owner.clone());
-                    owner
+/// Verified owners shared by the subjects that read discovery or linked context in this
+/// traversal. A held recipe leaves its matches unresolved unless another input needs them.
+struct DiscoveryOwners<'a> {
+    discovered: &'a lk_vault::DiscoveryQueryMatches,
+    resolved_queries: BTreeSet<&'a lk_vault::DiscoveryQuery>,
+    by_path: HashMap<Cow<'a, str>, PathBuf>,
+    aliases: BTreeMap<PathBuf, Vec<Cow<'a, str>>>,
+}
+
+impl<'a> DiscoveryOwners<'a> {
+    fn new(discovered: &'a lk_vault::DiscoveryQueryMatches) -> Self {
+        Self {
+            discovered,
+            resolved_queries: BTreeSet::new(),
+            by_path: HashMap::new(),
+            aliases: BTreeMap::new(),
+        }
+    }
+
+    fn resolve_queries(
+        &mut self,
+        root: &Path,
+        queries: &[lk_vault::DiscoveryQuery],
+        read: &lk_vault::ReadControl,
+    ) -> Result<(), GraphError> {
+        for query in queries {
+            let (query, matches) = self
+                .discovered
+                .matches
+                .get_key_value(query)
+                .expect("discovery matched the recipe's queries");
+            if self.resolved_queries.insert(query) {
+                for citation in matches {
+                    read.check().map_err(GraphError::from)?;
+                    self.resolve_owner(root, Cow::Borrowed(&citation.path))?;
                 }
-            };
-            if owner == subject || published.contains(&page_address(&owner)) {
-                continue;
-            }
-            let entry = matched
-                .entry(owner.clone())
-                .or_insert_with(|| RosteredOwner {
-                    citation: candidate.citation.clone(),
-                    queries: BTreeSet::new(),
-                });
-            if entry.citation.revision != candidate.citation.revision {
-                return Err(error("audit discovery owner has conflicting revisions"));
-            }
-            if lk_vault::DiscoveryCandidate::preferred_path(
-                &page_address(&owner),
-                &candidate.citation.path,
-                &entry.citation.path,
-            ) == candidate.citation.path
-            {
-                entry.citation = candidate.citation.clone();
-            }
-            entry.queries.insert(query.clone());
-            // The first spelling in search order is the owner's best rank in this query.
-            if seen.insert(owner.clone()) {
-                order.push((owner, candidate.identity));
             }
         }
-        orders.push((query.clone(), order));
+        Ok(())
     }
-    let mut rostered = BTreeSet::new();
-    let queries = orders
-        .into_iter()
-        .map(|(query, order)| {
-            let mut places = per_query;
-            let roster = order
-                .into_iter()
-                .filter(|(_, identity)| {
-                    if *identity {
-                        return true;
+
+    fn resolve_owner(&mut self, root: &Path, path: Cow<'a, str>) -> Result<&PathBuf, GraphError> {
+        use std::collections::hash_map::Entry;
+
+        match self.by_path.entry(path) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                let path = entry.key();
+                let owner =
+                    lk_vault::resolve_page_owner(root, Path::new(path.as_ref())).map_err(error)?;
+                if page_address(&owner) != path.as_ref() {
+                    self.aliases
+                        .entry(owner.clone())
+                        .or_default()
+                        .push(path.clone());
+                }
+                Ok(entry.insert(owner))
+            }
+        }
+    }
+
+    /// Every recipe query that matched this owner, and its preferred matching spelling.
+    fn matching_owner(
+        &self,
+        owner: &Path,
+        queries: &[lk_vault::DiscoveryQuery],
+    ) -> Result<Option<RosteredOwner>, GraphError> {
+        let address = page_address(owner);
+        let aliases = self
+            .aliases
+            .get(owner)
+            .into_iter()
+            .flatten()
+            .map(Cow::as_ref);
+        let mut preferred: Option<&Citation> = None;
+        let mut matched_queries = BTreeSet::new();
+        for query in queries {
+            let matches = &self.discovered.matches[query];
+            let mut matched = false;
+            for path in std::iter::once(address.as_str()).chain(aliases.clone()) {
+                // Use each spelling only for the owner it reached during verification.
+                if self.by_path.get(path).is_none_or(|actual| actual != owner) {
+                    continue;
+                }
+                let start = matches.partition_point(|citation| citation.path.as_str() < path);
+                for citation in matches[start..]
+                    .iter()
+                    .take_while(|citation| citation.path == path)
+                {
+                    matched = true;
+                    if let Some(previous) = preferred {
+                        if previous.revision != citation.revision {
+                            return Err(error("audit discovery owner has conflicting revisions"));
+                        }
+                        if lk_vault::DiscoveryCandidate::preferred_path(
+                            &address,
+                            &previous.path,
+                            &citation.path,
+                        ) == previous.path
+                        {
+                            continue;
+                        }
                     }
-                    let place = places > 0;
-                    places = places.saturating_sub(1);
-                    place
-                })
-                .collect::<Vec<_>>();
-            rostered.extend(roster.iter().map(|(owner, _)| owner.clone()));
-            (query, roster)
+                    preferred = Some(citation);
+                }
+            }
+            if matched {
+                matched_queries.insert(query.clone());
+            }
+        }
+        Ok(preferred.map(|citation| RosteredOwner {
+            citation: citation.clone(),
+            queries: matched_queries,
+        }))
+    }
+
+    /// The subject and its own unedited synthesis publications take no roster place.
+    fn ranked_roster(
+        &self,
+        subject: &Path,
+        published: &BTreeSet<String>,
+        queries: &[lk_vault::DiscoveryQuery],
+        per_query: usize,
+        read: &lk_vault::ReadControl,
+    ) -> Result<RankedRoster, GraphError> {
+        let ranked = self
+            .discovered
+            .ranked
+            .as_ref()
+            .expect("ranked discovery was requested");
+        let excluded = |owner: &Path| {
+            owner == subject || (!published.is_empty() && published.contains(&page_address(owner)))
+        };
+        let mut rostered = BTreeSet::new();
+        let mut orders = Vec::with_capacity(queries.len());
+        for query in queries {
+            let mut places = per_query;
+            let mut seen = BTreeSet::new();
+            let mut order = Vec::new();
+            for candidate in &ranked[query] {
+                read.check().map_err(GraphError::from)?;
+                // Identity precedes every other field in search order. Only those
+                // matches may take a place after the non-identity bound is reached.
+                if !candidate.identity && places == 0 {
+                    break;
+                }
+                let owner = &self.by_path[candidate.citation.path.as_str()];
+                if excluded(owner) || !seen.insert(owner) {
+                    continue;
+                }
+                places -= usize::from(!candidate.identity);
+                rostered.insert(owner);
+                order.push((owner.clone(), candidate.identity));
+            }
+            orders.push((query.clone(), order));
+        }
+        let mut owners = BTreeMap::new();
+        for owner in rostered {
+            read.check().map_err(GraphError::from)?;
+            let matched = self
+                .matching_owner(owner, queries)?
+                .expect("rostered owner matched");
+            owners.insert(owner.clone(), matched);
+        }
+        // Even an unrostered owner must agree across the spellings its queries matched.
+        for owner in self
+            .aliases
+            .keys()
+            .filter(|owner| !owners.contains_key(*owner) && !excluded(owner))
+        {
+            read.check().map_err(GraphError::from)?;
+            self.matching_owner(owner, queries)?;
+        }
+        Ok(RankedRoster {
+            queries: orders,
+            owners,
         })
-        .collect();
-    matched.retain(|owner, _| rostered.contains(owner));
-    Ok(RankedRoster {
-        queries,
-        owners: matched,
-    })
+    }
 }
 
 /// Who reads the inputs. Screening state belongs to the audit; a synthesis shares the
@@ -2990,7 +3083,16 @@ fn inputs_controlled(
         read,
     )?;
     let mut inputs = inputs_from_evidence(
-        root, dirs, pages, receipts, input_use, scope, &existence, &evidence, read,
+        root,
+        dirs,
+        pages,
+        receipts,
+        input_use,
+        scope,
+        &existence,
+        &evidence,
+        read,
+        lk_vault::discover_ranked_query_matches_controlled,
     )?;
     for (path, holds) in evidence.held {
         inputs
@@ -3033,6 +3135,12 @@ fn inputs_from_evidence(
     existence: &crate::scan::VaultExistence,
     evidence: &crate::backlinks::DerivedEvidence,
     read: &lk_vault::ReadControl,
+    discover: impl FnOnce(
+        &Path,
+        &VaultDirs,
+        &[lk_vault::DiscoveryQuery],
+        &lk_vault::ReadControl,
+    ) -> Result<lk_vault::DiscoveryQueryMatches, lk_vault::VaultError>,
 ) -> Result<ScopedInputs, GraphError> {
     let mut inventory =
         lk_vault::ReviewInventory::load_controlled(root, dirs, read).map_err(GraphError::from)?;
@@ -3063,9 +3171,8 @@ fn inputs_from_evidence(
         queries.extend(plan.queries.clone());
     }
     // Both readers bound discovery by a ranked roster, so both need the search order.
-    let discovered = lk_vault::discover_ranked_query_matches_controlled(root, dirs, &queries, read)
-        .map_err(GraphError::from)?;
-    let mut owners = BTreeMap::new();
+    let discovered = discover(root, dirs, &queries, read).map_err(GraphError::from)?;
+    let mut discovery_owners = DiscoveryOwners::new(&discovered);
     let mut result = Vec::new();
     let mut held = BTreeMap::<String, BTreeSet<EvidenceHold>>::new();
     for page in pages.iter().filter(|page| selected(&page.path)) {
@@ -3140,45 +3247,41 @@ fn inputs_from_evidence(
             receipts.current_discovery(&page_address(&page.path), &revision)
         {
             let subject_owner = lk_vault::resolve_page_owner(root, &page.path).map_err(error)?;
-            let ranked = discovered
-                .ranked
-                .as_ref()
-                .expect("ranked discovery was requested");
+            discovery_owners.resolve_queries(root, &plan.queries, read)?;
             let (matches, ranked, selection) = match input_use {
                 // A synthesis reads the complete matches through its ranked roster.
                 InputUse::Synthesis => {
-                    let roster = ranked_roster(
-                        root,
+                    let roster = discovery_owners.ranked_roster(
                         &subject_owner,
                         &review_index
                             .unedited_synthesis_publications(&page_address(&subject_owner)),
                         &plan.queries,
-                        ranked,
                         SYNTHESIS_CANDIDATES_PER_QUERY,
-                        &mut owners,
                         read,
                     )?;
+                    let address = page_address(&page.path);
                     let mut matches = plan
                         .queries
                         .iter()
-                        .flat_map(|query| discovered.matches[query].clone())
-                        .filter(|citation| citation.path != page_address(&page.path))
+                        .flat_map(|query| &discovered.matches[query])
+                        .filter(|citation| citation.path != address)
                         .collect::<Vec<_>>();
-                    matches.sort();
+                    matches.sort_unstable();
                     matches.dedup();
-                    (matches, Some(roster.ranked()), None)
+                    (
+                        matches.into_iter().cloned().collect(),
+                        Some(roster.ranked()),
+                        None,
+                    )
                 }
                 // An audit screens only its bounded roster, which already excludes the
                 // subject's owner, in roster order.
                 InputUse::Audit => {
-                    let roster = ranked_roster(
-                        root,
+                    let roster = discovery_owners.ranked_roster(
                         &subject_owner,
                         &BTreeSet::new(),
                         &plan.queries,
-                        ranked,
                         AUDIT_CANDIDATES_PER_QUERY,
-                        &mut owners,
                         read,
                     )?;
                     let mut matches = roster.ordered();
@@ -3200,14 +3303,10 @@ fn inputs_from_evidence(
                     // a citation or direct link: the first `AUDIT_CONTEXT_PAGES` are read in
                     // full, the rest are cards.
                     let selected = progress.selected_owners()?;
-                    let mut owner_of = |path: &str| -> Result<PathBuf, GraphError> {
-                        if let Some(owner) = owners.get(path) {
-                            return Ok(owner.clone());
-                        }
-                        let owner =
-                            lk_vault::resolve_page_owner(root, Path::new(path)).map_err(error)?;
-                        owners.insert(path.to_owned(), owner.clone());
-                        Ok(owner)
+                    let mut owner_of = |path: &str| {
+                        discovery_owners
+                            .resolve_owner(root, Cow::Owned(path.to_owned()))
+                            .cloned()
                     };
                     let read_in_full = citations
                         .iter()
@@ -3283,16 +3382,8 @@ fn inputs_from_evidence(
         let linked_owners = linked_pages
             .iter()
             .map(|page| {
-                let owner = match owners.get(&page.path) {
-                    Some(owner) => owner.clone(),
-                    None => {
-                        let owner = lk_vault::resolve_page_owner(root, Path::new(&page.path))
-                            .map_err(error)?;
-                        owners.insert(page.path.clone(), owner.clone());
-                        owner
-                    }
-                };
-                Ok((page.path.clone(), page_address(&owner)))
+                let owner = discovery_owners.resolve_owner(root, Cow::Owned(page.path.clone()))?;
+                Ok((page.path.clone(), page_address(owner)))
             })
             .collect::<Result<Vec<_>, GraphError>>()?;
         let currency = CurrencyBasis {
@@ -3727,6 +3818,7 @@ pub fn coverage(
             existence,
             &evidence,
             read,
+            lk_vault::discover_ranked_query_matches_controlled,
         )?,
         _ => ScopedInputs {
             candidates: Vec::new(),
@@ -4957,6 +5049,136 @@ mod tests {
     }
     fn scan(root: &Path) -> Vec<ScannedPage> {
         crate::scan::scan_vault(root, false).unwrap()
+    }
+
+    #[test]
+    fn short_query_rosters_bound_context_and_preserve_complete_synthesis_matches() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let dirs = VaultDirs::default();
+        let read = lk_vault::ReadControl::default();
+        let subject = "wiki/concepts/대상.md";
+        let identity = "wiki/concepts/규정.md";
+        let tied = (0..SYNTHESIS_CANDIDATES_PER_QUERY + 2)
+            .map(|i| format!("wiki/documents/{i:03}/문서.md"))
+            .collect::<Vec<_>>();
+        for path in [subject, identity] {
+            write(
+                root,
+                path,
+                "---\ntype: concept\ntitle: 정책\n---\n## 요약\n규정의 이름이다.\n",
+            );
+        }
+        for path in &tied {
+            write(
+                root,
+                path,
+                "---\ntype: document\n---\n## 요약\n정책을 검토한다.\n",
+            );
+        }
+        let pages = scan(root);
+        let query = lk_vault::DiscoveryQuery {
+            query: "정책".into(),
+            phrase: false,
+            spacing: false,
+        };
+        let queries = vec![query.clone()];
+        let session = MutationSession::acquire(root).unwrap();
+        record_discovery(
+            &session,
+            &dirs,
+            &pages,
+            AuditDiscoveryRequest {
+                path: subject.into(),
+                file_revision: file_revision(&std::fs::read_to_string(root.join(subject)).unwrap()),
+                queries,
+            },
+        )
+        .unwrap();
+        let selected = [subject.to_string()];
+        let synthesis = |pages: &[ScannedPage]| {
+            load_synthesis_inputs_controlled(root, &dirs, pages, &selected, &read)
+                .unwrap()
+                .candidates
+                .remove(0)
+        };
+        let live = synthesis(&pages);
+        lk_vault::prepare_search(&session, &dirs).unwrap();
+        let indexed = synthesis(&pages);
+        assert_eq!(indexed.input_revision, live.input_revision);
+        assert_eq!(indexed.currency_revision, live.currency_revision);
+        let discovery = indexed.discovery.unwrap();
+        let live_discovery = live.discovery.unwrap();
+        assert_eq!(discovery.matches, live_discovery.matches);
+        assert_eq!(discovery.ranked, live_discovery.ranked);
+        assert_eq!(
+            discovery
+                .matches
+                .iter()
+                .map(|c| c.path.as_str())
+                .collect::<Vec<_>>(),
+            std::iter::once(identity)
+                .chain(tied.iter().map(String::as_str))
+                .collect::<Vec<_>>()
+        );
+        let ranked = discovery.ranked.unwrap();
+        assert_eq!(ranked[0].0, query);
+        assert_eq!(
+            ranked[0]
+                .1
+                .iter()
+                .map(|m| (m.citation.path.as_str(), m.identity))
+                .collect::<Vec<_>>(),
+            std::iter::once((identity, true))
+                .chain(
+                    tied[..SYNTHESIS_CANDIDATES_PER_QUERY]
+                        .iter()
+                        .map(|path| (path.as_str(), false))
+                )
+                .collect::<Vec<_>>()
+        );
+
+        let audit = load_selected_inputs_controlled(root, &dirs, &pages, &selected, &read)
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            audit
+                .discovery
+                .unwrap()
+                .matches
+                .iter()
+                .map(|c| c.path.as_str())
+                .collect::<Vec<_>>(),
+            std::iter::once(identity)
+                .chain(
+                    tied[..AUDIT_CANDIDATES_PER_QUERY]
+                        .iter()
+                        .map(String::as_str)
+                )
+                .collect::<Vec<_>>()
+        );
+        let outside_roster = &tied[SYNTHESIS_CANDIDATES_PER_QUERY];
+        write(
+            root,
+            outside_roster,
+            "---\ntype: document\n---\n## 요약\n정책을 검토한다. 추가 설명.\n",
+        );
+        let changed = synthesis(&scan(root));
+        assert_ne!(changed.input_revision, indexed.input_revision);
+        let changed_discovery = changed.discovery.unwrap();
+        assert_eq!(changed_discovery.ranked.unwrap(), ranked);
+        assert_eq!(
+            changed_discovery
+                .matches
+                .iter()
+                .map(|citation| &citation.path)
+                .collect::<Vec<_>>(),
+            discovery
+                .matches
+                .iter()
+                .map(|citation| &citation.path)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -8797,6 +9019,104 @@ mod tests {
             std::os::unix::fs::symlink(root.path().join("wiki/concepts/a.md"), &capture).unwrap();
             assert_eq!(held(), lk_vault::ReviewEffectiveState::Held);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_held_subjects_dangling_discovery_match_leaves_its_peers_loadable() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let dirs = VaultDirs::default();
+        let read = lk_vault::ReadControl::default();
+        let (_, payload, concept) = rss_review_fixture(root);
+        std::fs::write(root.join(&payload), "corrupt").unwrap();
+        let held = "wiki/concepts/a.md";
+        let peer = "wiki/concepts/c.md";
+        let alias = "wiki/documents/report.md";
+        let backing = "backing/report.md";
+        let peer_document = "wiki/documents/peer.md";
+        write(root, peer, concept);
+        write(
+            root,
+            backing,
+            "---\ntype: document\n---\n독점 자료를 검토한다.\n",
+        );
+        write(
+            root,
+            peer_document,
+            "---\ntype: document\n---\n공유 자료를 검토한다.\n",
+        );
+        std::os::unix::fs::symlink("../../backing/report.md", root.join(alias)).unwrap();
+
+        let pages = scan(root);
+        let existence = crate::scan::VaultExistence::build_at(root, &pages, &dirs).unwrap();
+        let evidence = crate::backlinks::concept_evidence_at(
+            &pages,
+            root,
+            &dirs,
+            &existence,
+            crate::backlinks::ConceptScope::Only(&BTreeSet::from([
+                Path::new(held),
+                Path::new(peer),
+            ])),
+            &read,
+        )
+        .unwrap();
+        let receipts = Receipts {
+            discovery: [(held, "독점"), (peer, "공유")]
+                .map(|(path, query)| {
+                    (
+                        path.into(),
+                        DiscoveryPlan {
+                            subject_revision: source_revision(
+                                &lk_vault::parse_page(concept).unwrap(),
+                            ),
+                            queries: vec![lk_vault::DiscoveryQuery {
+                                query: query.into(),
+                                phrase: false,
+                                spacing: false,
+                            }],
+                            selection: selection::SelectionPlan::default(),
+                        },
+                    )
+                })
+                .into(),
+            ..Receipts::default()
+        };
+        let inputs = inputs_from_evidence(
+            root,
+            &dirs,
+            &pages,
+            &receipts,
+            InputUse::Synthesis,
+            &Scope::Selection(BTreeSet::from([held, peer])),
+            &existence,
+            &evidence,
+            &read,
+            |root, dirs, queries, read| {
+                let discovered =
+                    lk_vault::discover_ranked_query_matches_controlled(root, dirs, queries, read)?;
+                assert_eq!(
+                    discovered.matches[&receipts.discovery[held].queries[0]][0].path,
+                    alias
+                );
+                std::fs::remove_file(root.join(backing))?;
+                assert!(lk_vault::resolve_page_owner(root, Path::new(alias)).is_err());
+                Ok(discovered)
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            inputs.held.keys().map(String::as_str).collect::<Vec<_>>(),
+            [held]
+        );
+        assert_eq!(inputs.candidates.len(), 1);
+        let candidate = &inputs.candidates[0];
+        assert_eq!(candidate.path, peer);
+        let discovered = candidate.discovery.as_ref().unwrap();
+        assert_eq!(discovered.matches.len(), 1);
+        assert_eq!(discovered.matches[0].path, peer_document);
     }
 
     #[test]
