@@ -237,12 +237,12 @@ paths:
   reassessed against the synthesis it pins cannot cycle with it. One citation graph serves
   every concept owing a request; a concept whose own audit records cannot be read is not
   judged, and a review read that fails other than by absence fails the sweep. A record Rust cannot read is
-  reported for repair, keeps the synthesis and keeps completion nonzero. A page without a
-  record (published before records existed) is never rewritten on the strength of a
-  callout-shaped quote, which nothing establishes as Lore's, nor swept for reviews:
-  reconciliation reports a gap callout on it, and an explicit `graph resynthesize` brings it
-  under the record. An unreadable review is left to review health, and a removed one is not read
-  by any capture, which guards its absence instead, so its resynthesis can be prepared;
+  reported for repair, keeps the synthesis and keeps completion nonzero. A concept without
+  a publication record is resynthesized when a review naming it whose effective state is open
+  is in the scope of the follow-up its audit recorded against the page exactly as it is.
+  Reconciliation reports a gap callout on an unrecorded page without such a finding.
+  An unreadable review is left to review health, and a removed one is not read by any
+  capture, which guards its absence instead, so its resynthesis can be prepared;
   alias addresses are skipped for their owner; a concept that cannot take a request
   (`Unresynthesizable`: no current citations or synthesis heading) is reported and keeps
   its callout. Observers record a disagreement, and text the retained source never held as content (a

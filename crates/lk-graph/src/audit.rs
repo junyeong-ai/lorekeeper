@@ -1556,21 +1556,6 @@ pub fn measure_selection_controlled(
     resources.bound(max_input_bytes)
 }
 
-/// The file revision each subject's latest recorded assessment judged, for the subjects whose
-/// latest assessment is a follow-up: the page exactly as that finding found it.
-pub fn follow_up_revisions_controlled(
-    root: &Path,
-    read: &lk_vault::ReadControl,
-) -> Result<BTreeMap<String, String>, GraphError> {
-    let (_, receipts) = load_controlled(root, read)?;
-    Ok(receipts
-        .entries
-        .into_values()
-        .filter(|assessment| assessment.disposition == AuditDisposition::FollowUp)
-        .map(|assessment| (assessment.path, assessment.file_revision))
-        .collect())
-}
-
 fn load(root: &Path) -> Result<(Option<String>, Receipts), GraphError> {
     load_controlled(root, &lk_vault::ReadControl::default())
 }
@@ -1970,42 +1955,82 @@ pub fn review_dependencies_with_inventory(
     scoped_review_dependencies(root, pages, &mut index, &receipts)
 }
 
+/// A concept as read by the synthesis review sweep.
+pub struct SynthesisReviewSubject<'a> {
+    pub raw: &'a str,
+    pub has_publication_record: bool,
+}
+
 /// Concepts' review dependencies as their synthesis captures read them.
 #[derive(Default)]
 pub struct SynthesisReviewScope {
     pub dependencies: BTreeMap<String, Vec<AuditReviewDependency>>,
+    /// Open review owners recorded by a follow-up against the concept's current file revision.
+    pub follow_up_reviews: BTreeMap<String, BTreeSet<String>>,
     /// Concepts whose own audit records cannot be read, with the reason; their synthesis is
     /// held until the records are repaired.
     pub held: BTreeMap<String, String>,
 }
 
-/// The review dependencies of concept `pages` as their synthesis captures read them: each
-/// concept's own audit records only (`load_synthesis_receipts`), so another record's defect
-/// never fails them.
+/// The review dependencies of the concepts eligible for a review sweep, using the same
+/// per-concept audit records as a synthesis capture.
 pub fn synthesis_review_dependencies_controlled(
     root: &Path,
     dirs: &VaultDirs,
     scanned: &[ScannedPage],
-    pages: &BTreeMap<String, lk_vault::VaultPage>,
+    subjects: &BTreeMap<String, SynthesisReviewSubject<'_>>,
     read: &lk_vault::ReadControl,
 ) -> Result<SynthesisReviewScope, GraphError> {
-    if pages.is_empty() {
-        return Ok(Default::default());
+    if subjects.is_empty() {
+        return Ok(SynthesisReviewScope::default());
     }
-    let concepts = pages.keys().cloned().collect::<Vec<_>>();
+    let concepts = subjects.keys().cloned().collect::<Vec<_>>();
     let (receipts, held) = load_synthesis_receipts(root, scanned, &concepts, read)?;
-    let available = pages
+    let mut scope = SynthesisReviewScope {
+        held,
+        ..SynthesisReviewScope::default()
+    };
+    let eligible = subjects
         .iter()
-        .filter(|(path, _)| !held.contains_key(*path))
-        .map(|(path, page)| (path.clone(), page.clone()))
-        .collect();
+        .filter_map(|(path, subject)| {
+            if scope.held.contains_key(path) {
+                return None;
+            }
+            let follow_up = receipts.entries.get(path).filter(|receipt| {
+                receipt.disposition == AuditDisposition::FollowUp
+                    && receipt.path == *path
+                    && receipt.file_revision == file_revision(subject.raw)
+            });
+            (subject.has_publication_record || follow_up.is_some())
+                .then_some((path, subject, follow_up))
+        })
+        .collect::<Vec<_>>();
+    if eligible.is_empty() {
+        return Ok(scope);
+    }
     let mut inventory =
         lk_vault::ReviewInventory::load_controlled(root, dirs, read).map_err(GraphError::from)?;
     let mut index = ReviewDependencyIndex::from_inventory(root, &mut inventory, read)?;
-    Ok(SynthesisReviewScope {
-        dependencies: scoped_review_dependencies(root, &available, &mut index, &receipts)?,
-        held,
-    })
+    for (path, subject, follow_up) in eligible {
+        read.check().map_err(GraphError::from)?;
+        let Ok(page) = lk_vault::parse_page(subject.raw) else {
+            continue;
+        };
+        let reviews = scoped_reviews(root, Path::new(path), &page, &mut index, &receipts)?;
+        if let Some(receipt) = follow_up {
+            let recorded = receipt.reviews.iter().collect::<BTreeSet<_>>();
+            let open_owners = reviews
+                .iter()
+                .filter(|review| {
+                    review.state == AuditReviewState::Open && recorded.contains(&review.path)
+                })
+                .filter_map(|review| review.owner.clone())
+                .collect();
+            scope.follow_up_reviews.insert(path.clone(), open_owners);
+        }
+        scope.dependencies.insert(path.clone(), reviews);
+    }
+    Ok(scope)
 }
 
 /// Reuse freshly read reports within one capture, retaining current review/evidence guards.

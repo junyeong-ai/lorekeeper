@@ -372,10 +372,9 @@ pub(crate) struct ReviewCallouts {
 
 /// Requests a resynthesis of every concept whose published synthesis owes the open reviews
 /// naming it an update (`work::published_state`): a review opened, revised or retyped since, or
-/// a referenced one closed. A concept without a publication record owes one to the open reviews
-/// naming it only while its audit's latest assessment is a follow-up recorded against the page
-/// exactly as it is: that finding judged the synthesis it holds. Open reviews are read as a
-/// synthesis capture reads them: the concept's review dependencies, then `work::open_reviews`,
+/// a referenced one closed. A concept without a publication record owes one while an open review
+/// naming it is in the scope of a follow-up recorded against the page exactly as it is. Open
+/// reviews are read as a synthesis capture reads them: review dependencies, then `work::open_reviews`,
 /// so a synthesis published from a capture is current against it. One review inventory serves
 /// every concept and one citation graph every concept owing a request. A request already
 /// pending for the same citations is reused. Alias addresses are skipped: their owner is
@@ -406,15 +405,7 @@ fn review_callouts(
         lk_vault::VaultError::Io(error) => miette::miette!("{}: {error}", path.display()),
         error => super::typed_error(error),
     };
-    let follow_ups = lk_graph::audit::follow_up_revisions_controlled(&rc.root, read)
-        .map_err(super::typed_error)?;
-    let is_followed_up = |path: &Path, raw: &str| {
-        follow_ups
-            .get(&lk_core::vault_path::address(path))
-            .is_some_and(|revision| *revision == lk_core::concept::file_revision(raw))
-    };
-    let mut judged = Vec::new();
-    let mut pages = std::collections::BTreeMap::new();
+    let mut concepts = Vec::new();
     for page in &views.scanned {
         if page.format.as_deref() != Some("concept")
             || !lk_core::vault_path::is_concept_page(&page.path, &rc.vault_dirs)
@@ -424,74 +415,76 @@ fn review_callouts(
         let (raw, _) = read
             .page_text(&rc.root.join(&page.path))
             .map_err(|error| read_failure(&page.path, error))?;
-        let has_record = raw.contains(lk_core::frontmatter::field::SYNTHESIS_REVIEWS);
-        let followed_up = is_followed_up(&page.path, &raw);
-        if !has_record && !followed_up && !raw.contains(super::work::GAP_CALLOUT) {
-            continue;
-        }
         let owner = lk_vault::resolve_page_owner(&rc.root, &page.path)
             .map_err(|error| read_failure(&page.path, error))?;
         if owner != page.path {
             continue;
         }
-        let Ok(parsed) = lk_vault::parse_page(&raw) else {
-            continue;
-        };
-        if !has_record && !followed_up {
-            callouts.unrecorded.push(page.path.clone());
-            continue;
-        }
         let address = lk_core::vault_path::address(&page.path);
-        pages.insert(address.clone(), parsed);
-        judged.push((page.path.clone(), address, raw));
+        concepts.push((page.path.clone(), address, raw));
     }
+    let subjects = concepts
+        .iter()
+        .map(|(_, address, raw)| {
+            (
+                address.clone(),
+                lk_graph::audit::SynthesisReviewSubject {
+                    raw,
+                    has_publication_record: raw
+                        .contains(lk_core::frontmatter::field::SYNTHESIS_REVIEWS),
+                },
+            )
+        })
+        .collect();
     let scope = lk_graph::audit::synthesis_review_dependencies_controlled(
         &rc.root,
         &rc.vault_dirs,
         &views.scanned,
-        &pages,
+        &subjects,
         read,
     )
     .map_err(super::typed_error)?;
-    let dependencies = scope.dependencies;
-    callouts.held = scope.held.into_keys().map(PathBuf::from).collect();
     let mut reviews = std::collections::BTreeMap::new();
     let mut owed = Vec::new();
-    for (path, address, raw) in judged {
-        let Some(scoped) = dependencies.get(&address) else {
+    for (path, address, raw) in concepts {
+        if scope.held.contains_key(&address) {
+            continue;
+        }
+        let Some(scoped) = scope.dependencies.get(&address) else {
+            if raw.contains(super::work::GAP_CALLOUT) && lk_vault::parse_page(&raw).is_ok() {
+                callouts.unrecorded.push(path);
+            }
             continue;
         };
+        for owner in scoped.iter().filter_map(|review| review.owner.as_deref()) {
+            read.check().map_err(super::typed_error)?;
+            let owner = Path::new(owner);
+            if reviews.contains_key(owner) {
+                continue;
+            }
+            match read.page_text(&rc.root.join(owner)) {
+                Ok((text, _)) => {
+                    reviews.insert(owner.to_path_buf(), text.to_string());
+                }
+                Err(lk_vault::VaultError::Io(error))
+                    if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(read_failure(owner, error)),
+            }
+        }
         let scoped = scoped
             .iter()
             .map(|review| review.path.clone())
             .collect::<Vec<_>>();
-        for review in &scoped {
-            read.check().map_err(super::typed_error)?;
-            let Ok(owner) = lk_vault::resolve_page_owner(&rc.root, Path::new(review)) else {
-                continue;
-            };
-            if reviews.contains_key(&owner) {
-                continue;
-            }
-            match read.page_text(&rc.root.join(&owner)) {
-                Ok((text, _)) => {
-                    reviews.insert(owner, text.to_string());
-                }
-                Err(lk_vault::VaultError::Io(error))
-                    if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(read_failure(Path::new(review), error)),
-            }
-        }
         let open = super::work::open_reviews(&rc.root, &address, "", &scoped, |path| {
             reviews.get(path).map(String::as_str)
         })?;
+        let followed_up = scope
+            .follow_up_reviews
+            .get(&address)
+            .is_some_and(|owners| open.iter().any(|review| owners.contains(&review.path)));
         match super::work::published_state(&raw, &open) {
             super::work::PublishedState::Current => {}
-            super::work::PublishedState::Unrecorded
-                if !open.is_empty() && is_followed_up(&path, &raw) =>
-            {
-                owed.push(path)
-            }
+            super::work::PublishedState::Unrecorded if followed_up => owed.push(path),
             super::work::PublishedState::Unrecorded if raw.contains(super::work::GAP_CALLOUT) => {
                 callouts.unrecorded.push(path)
             }
@@ -500,6 +493,7 @@ fn review_callouts(
             super::work::PublishedState::Owed => owed.push(path),
         }
     }
+    callouts.held = scope.held.into_keys().map(PathBuf::from).collect();
     let evidence =
         lk_graph::backlinks::concept_resyntheses(&views.scanned, &rc.root, &rc.vault_dirs, &owed)
             .map_err(super::typed_error)?;
@@ -1140,6 +1134,47 @@ mod tests {
         scan::scan_vault(&config.root, false).unwrap()
     }
 
+    #[cfg(unix)]
+    const FINDING: &str = "wiki/explorations/scope.md";
+
+    #[cfg(unix)]
+    fn write_review(root: &Path, path: &str, status: &str) {
+        let source = "wiki/documents/source.md";
+        let raw = std::fs::read_to_string(root.join(source)).unwrap();
+        let revision = lk_core::concept::source_revision(&lk_vault::parse_page(&raw).unwrap());
+        let resolution = (status == "resolved").then_some("The finding was addressed.");
+        let review = serde_json::json!({"status":status,"kind":"conflict","subjects":[TARGET],
+            "evidence":[{"path":source,"revision":revision}],"resolution":resolution});
+        std::fs::create_dir_all(root.join("wiki/explorations")).unwrap();
+        std::fs::write(
+            root.join(path),
+            format!("---\ntype: exploration\ntitle: Scope\nreview: {review}\n---\nThe synthesis misstates its source.\n"),
+        ).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn write_audit_receipts(root: &Path, entries: serde_json::Value) {
+        std::fs::create_dir_all(root.join(".lorekeeper")).unwrap();
+        std::fs::write(
+            root.join(".lorekeeper/knowledge-audit.json"),
+            serde_json::json!({"entries":entries,"pending":[],"next_class":"changed"}).to_string(),
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn follow_up(file_revision: &str, review: &str) -> serde_json::Value {
+        serde_json::json!({"path":TARGET,"file_revision":file_revision,
+            "input_revision":"0".repeat(64),"disposition":"follow-up",
+            "reason":"The synthesis misstates its source.","reviews":[review]})
+    }
+
+    #[cfg(unix)]
+    fn sweep(config: &ResolvedConfig) -> ReviewCallouts {
+        let session = lk_vault::MutationSession::acquire(&config.root).unwrap();
+        review_callouts(config, &session, &lk_vault::ReadControl::default()).unwrap()
+    }
+
     /// A synthesis without a publication record is redone for a finding its audit recorded
     /// against the page exactly as it is, and for nothing else.
     #[cfg(unix)]
@@ -1148,46 +1183,66 @@ mod tests {
         let (root, mut config) = fixture();
         config.llm.provider = lk_core::config::LlmProvider::Queue;
         let root = root.path();
-        std::fs::create_dir_all(root.join("wiki/explorations")).unwrap();
-        std::fs::write(
-            root.join("wiki/explorations/scope.md"),
-            format!("---\ntype: exploration\ntitle: Scope\nreview:\n  status: open\n  kind: conflict\n  subjects: [{TARGET}]\n  evidence: []\n  resolution: null\n---\nThe synthesis misstates its source.\n"),
-        )
-        .unwrap();
-        let sweep = || {
-            let session = lk_vault::MutationSession::acquire(&config.root).unwrap();
-            review_callouts(&config, &session, &lk_vault::ReadControl::default()).unwrap()
-        };
-        let follow_up = |file_revision: &str| {
-            let mut entries = serde_json::Map::new();
-            entries.insert(
-                TARGET.into(),
-                serde_json::json!({"path":TARGET,"file_revision":file_revision,
-                    "input_revision":"0".repeat(64),"disposition":"follow-up",
-                    "reason":"The synthesis misstates its source.",
-                    "reviews":["wiki/explorations/scope.md"]}),
+        write_review(root, FINDING, "open");
+        let alias = "wiki/explorations/scope-alias.md";
+        std::os::unix::fs::symlink("scope.md", root.join(alias)).unwrap();
+        let record = |revision: &str| {
+            write_audit_receipts(
+                root,
+                serde_json::json!({(TARGET):follow_up(revision, alias)}),
             );
-            std::fs::create_dir_all(root.join(".lorekeeper")).unwrap();
-            std::fs::write(
-                root.join(".lorekeeper/knowledge-audit.json"),
-                serde_json::json!({"entries":entries,"pending":[],"next_class":"changed"})
-                    .to_string(),
-            )
-            .unwrap();
         };
 
         assert!(
-            sweep().requested.is_empty(),
+            sweep(&config).requested.is_empty(),
             "an open review alone never rewrites a synthesis without a record"
         );
-        follow_up(&"0".repeat(64));
+        record(&"0".repeat(64));
         assert!(
-            sweep().requested.is_empty(),
+            sweep(&config).requested.is_empty(),
             "a finding against another revision judged another synthesis"
         );
         let raw = std::fs::read_to_string(root.join(TARGET)).unwrap();
-        follow_up(&lk_core::concept::file_revision(&raw));
-        assert_eq!(sweep().requested, [PathBuf::from(TARGET)]);
+        record(&lk_core::concept::file_revision(&raw));
+        write_review(root, FINDING, "resolved");
+        write_review(root, "wiki/explorations/other.md", "open");
+        assert!(
+            sweep(&config).requested.is_empty(),
+            "the only open review is outside the follow-up's recorded scope"
+        );
+        write_review(root, FINDING, "open");
+        let source = root.join("wiki/documents/source.md");
+        let before = std::fs::read_to_string(&source).unwrap();
+        std::fs::write(&source, format!("{before}The retry limit changed.\n")).unwrap();
+        assert!(
+            sweep(&config).requested.is_empty(),
+            "an open review with stale evidence cannot trigger a resynthesis"
+        );
+        write_review(root, FINDING, "open");
+        assert_eq!(sweep(&config).requested, [PathBuf::from(TARGET)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn damaged_audit_receipts_hold_only_the_concepts_that_cannot_read_their_records() {
+        let (root, mut config) = fixture();
+        config.llm.provider = lk_core::config::LlmProvider::Queue;
+        let root = root.path();
+        let damaged = "wiki/concepts/damaged.md";
+        let raw = std::fs::read_to_string(root.join(TARGET)).unwrap();
+        std::fs::write(root.join(damaged), &raw).unwrap();
+        write_review(root, FINDING, "open");
+        write_audit_receipts(
+            root,
+            serde_json::json!({
+                (TARGET):follow_up(&lk_core::concept::file_revision(&raw), FINDING),
+                (damaged):{"path":damaged,"disposition":null}
+            }),
+        );
+
+        let callouts = sweep(&config);
+        assert_eq!(callouts.held, [PathBuf::from(damaged)]);
+        assert_eq!(callouts.requested, [PathBuf::from(TARGET)]);
     }
 
     #[cfg(unix)]
