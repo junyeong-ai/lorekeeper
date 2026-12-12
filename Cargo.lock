@@ -1634,6 +1634,7 @@ dependencies = [
 name = "lk-vault"
 version = "0.186.0"
 dependencies = [
+ "aho-corasick",
  "async-trait",
  "blake3",
  "html5ever",

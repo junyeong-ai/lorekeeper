@@ -654,9 +654,7 @@ fn capture_discovery_batch_inner(
         // parallel. A batch bounds the pages and source bytes held at once; matches merge in
         // walk order, so the preferred path and best rank of each owner are chosen exactly
         // as one pass would.
-        const BATCH_PAGES: usize = 256;
-        const BATCH_BYTES: usize = 16 << 20;
-        let mut batch = Vec::with_capacity(BATCH_PAGES);
+        let mut batch = Vec::with_capacity(DISCOVERY_BATCH_PAGES);
         let mut batch_bytes = 0;
         let mut record = |batch: &mut Vec<search::Page>,
                           captures: &mut Vec<CapturePlan>|
@@ -691,7 +689,7 @@ fn capture_discovery_batch_inner(
                     .as_ref()
                     .map_or(page.page.body.len(), String::len);
                 batch.push(page);
-                if batch.len() == BATCH_PAGES || batch_bytes >= BATCH_BYTES {
+                if batch.len() == DISCOVERY_BATCH_PAGES || batch_bytes >= DISCOVERY_BATCH_BYTES {
                     record(&mut batch, &mut captures)?;
                     batch_bytes = 0;
                 }
@@ -998,21 +996,6 @@ pub struct RankedMatch {
     pub identity: bool,
 }
 
-type Ranked = BTreeMap<DiscoveryQuery, Vec<(search::SearchRank, RankedMatch)>>;
-
-fn in_search_order(ranked: Ranked) -> BTreeMap<DiscoveryQuery, Vec<RankedMatch>> {
-    ranked
-        .into_iter()
-        .map(|(query, mut matches)| {
-            matches.sort_by(|left, right| left.0.cmp(&right.0));
-            (
-                query,
-                matches.into_iter().map(|(_, matched)| matched).collect(),
-            )
-        })
-        .collect()
-}
-
 fn query_revision(
     query: &DiscoveryQuery,
     identity: Option<&str>,
@@ -1079,126 +1062,205 @@ fn discover_matches(
     }
     let files = search::CollectionFiles::knowledge_controlled(root, dirs, None, read)?;
     let vocabulary = search::ConceptVocabulary::from_files(&files, None, read)?;
-    let plans = queries
+    let queries = queries
         .iter()
         .collect::<BTreeSet<_>>()
         .into_iter()
+        .collect::<Vec<_>>();
+    let options = discovery_options(&queries);
+    let plans = queries
+        .iter()
         .map(|query| {
             let identity = identity_key(&query.query);
-            let spellings = vocabulary.spellings(identity.as_deref());
-            let terms = search::query_terms(&query.query, query.phrase);
-            (query, identity, spellings, terms)
+            QueryPlan {
+                spellings: vocabulary.spellings(identity.as_deref()),
+                terms: search::query_terms(&query.query, query.phrase),
+                identity,
+            }
         })
         .collect::<Vec<_>>();
-    let mut result = BTreeMap::from_iter(
-        plans
-            .iter()
-            .map(|(query, ..)| ((*query).clone(), Vec::new())),
-    );
-    let mut ranked = rank.then(|| {
-        Ranked::from_iter(
-            plans
-                .iter()
-                .map(|(query, ..)| ((*query).clone(), Vec::new())),
-        )
-    });
-    // Every page is matched against every query, so pages are matched in parallel. A batch
-    // bounds the pages held at once; matches are sorted below, so evaluation order is free.
-    const BATCH_PAGES: usize = 256;
-    let mut batch = Vec::with_capacity(BATCH_PAGES);
-    let mut record = |batch: &mut Vec<search::Page>| -> Result<(), VaultError> {
-        let matched = std::mem::take(batch)
-            .into_par_iter()
-            .map(|page| live_page_matches(page, &plans, rank, read))
-            .collect::<Result<Vec<_>, VaultError>>()?;
-        for (index, order, citation) in matched.into_iter().flatten() {
-            if let (Some(ranked), Some((order, identity))) = (ranked.as_mut(), order) {
-                ranked.entry(plans[index].0.clone()).or_default().push((
-                    order,
-                    RankedMatch {
-                        citation: citation.clone(),
-                        identity,
-                    },
-                ));
-            }
-            result
-                .get_mut(plans[index].0)
-                .expect("selected query")
-                .push(citation);
-        }
-        Ok(())
-    };
-    search::visit_listed_pages(&files, None, read, |page, _| {
-        batch.push(page);
-        if batch.len() == BATCH_PAGES {
-            record(&mut batch)?;
-        }
-        Ok(())
-    })?;
-    record(&mut batch)?;
-    for matches in result.values_mut() {
-        matches.sort();
-        matches.dedup();
-    }
-    let query_revisions = plans
-        .iter()
-        .map(|(query, identity, spellings, _)| {
-            Ok((
-                (*query).clone(),
-                query_revision(query, identity.as_deref(), spellings)?,
-            ))
-        })
-        .collect::<Result<_, VaultError>>()?;
-    Ok(DiscoveryQueryMatches {
-        matches: result,
-        ranked: ranked.map(in_search_order),
-        query_revisions,
-    })
+    drop(vocabulary);
+    let patterns = match_queries(&options, &plans);
+    match_query_pages(&patterns, rank, read, |record| {
+        search::visit_listed_pages(&files, None, read, |page, _| record(page, 0..plans.len()))
+    })?
+    .finish(&queries, &plans, read)
 }
 
-type LivePlan<'a> = (&'a DiscoveryQuery, Option<String>, Vec<String>, Vec<String>);
-
-/// A match's search rank and whether its query names the page by identity.
-type MatchOrder = Option<(search::SearchRank, bool)>;
-
-/// The queries one page matches, by plan index, with the page's citation at its revision and,
-/// when `rank` is set, its order.
-fn live_page_matches(
-    mut page: search::Page,
-    plans: &[LivePlan<'_>],
-    rank: bool,
-    read: &crate::ReadControl,
-) -> Result<Vec<(usize, MatchOrder, Citation)>, VaultError> {
-    page.projection.get_or_insert_with(Default::default);
-    let matcher = search::PageMatcher::from_page(&page);
-    let mut revision = None;
-    let mut matched = Vec::new();
-    for (index, (query, identity, spellings, terms)) in plans.iter().enumerate() {
-        read.check()?;
-        let options = SearchOptions {
+fn discovery_options<'a>(queries: &[&'a DiscoveryQuery]) -> Vec<SearchOptions<'a>> {
+    queries
+        .iter()
+        .map(|query| SearchOptions {
             query: Some(&query.query),
             phrase: query.phrase,
             spacing: query.spacing,
             knowledge_status: None,
             ..Default::default()
-        };
-        if let Some((field, phrase, spacing)) =
-            matcher.match_query(&options, spellings, terms, identity.as_deref())
-        {
-            let revision = revision.get_or_insert_with(|| source_revision(&page.page));
-            matched.push((
-                index,
-                rank.then(|| {
-                    (
-                        search::SearchRank::build(&page, &options, field, phrase, spacing),
-                        field == search::MatchField::Identity,
-                    )
-                }),
-                Citation::at_revision(&page.rel_path, revision.clone()),
-            ));
+        })
+        .collect()
+}
+
+fn match_queries<'a>(
+    options: &[SearchOptions<'_>],
+    plans: &'a [QueryPlan],
+) -> Vec<search::MatchQuery<'a>> {
+    options
+        .iter()
+        .zip(plans)
+        .map(|(options, plan)| {
+            search::MatchQuery::new(
+                options,
+                &plan.spellings,
+                &plan.terms,
+                plan.identity.as_deref(),
+            )
+        })
+        .collect()
+}
+
+const DISCOVERY_BATCH_PAGES: usize = 256;
+const DISCOVERY_BATCH_BYTES: usize = 16 << 20;
+
+fn match_query_pages<I: IntoIterator<Item = usize> + Send>(
+    patterns: &[search::MatchQuery<'_>],
+    rank: bool,
+    read: &crate::ReadControl,
+    visit: impl FnOnce(
+        &mut dyn FnMut(search::Page, I) -> Result<(), VaultError>,
+    ) -> Result<(), VaultError>,
+) -> Result<QueryMatches, VaultError> {
+    let mut matches = QueryMatches::new(patterns.len(), rank);
+    let mut batch = Vec::with_capacity(DISCOVERY_BATCH_PAGES);
+    let mut bytes = 0usize;
+    let record = |batch: &mut Vec<_>, matches: &mut QueryMatches| -> Result<(), VaultError> {
+        let matched = std::mem::take(batch)
+            .into_par_iter()
+            .map(|(page, indexes)| match_page_queries(page, patterns, indexes, rank, read))
+            .collect::<Result<Vec<_>, VaultError>>()?;
+        matches.record(matched);
+        Ok(())
+    };
+    visit(&mut |page, indexes| {
+        let size = page.page.body.len();
+        if !batch.is_empty() && bytes.saturating_add(size) > DISCOVERY_BATCH_BYTES {
+            record(&mut batch, &mut matches)?;
+            bytes = 0;
+        }
+        batch.push((page, indexes));
+        bytes += size;
+        if batch.len() == DISCOVERY_BATCH_PAGES {
+            record(&mut batch, &mut matches)?;
+            bytes = 0;
+        }
+        Ok(())
+    })?;
+    record(&mut batch, &mut matches)?;
+    Ok(matches)
+}
+
+struct PageMatches {
+    citation: Citation,
+    tie: Option<search::SearchTie>,
+    matches: Vec<(usize, search::MatchRank)>,
+}
+
+fn match_page_queries(
+    mut page: search::Page,
+    patterns: &[search::MatchQuery<'_>],
+    indexes: impl IntoIterator<Item = usize>,
+    rank: bool,
+    read: &crate::ReadControl,
+) -> Result<Option<PageMatches>, VaultError> {
+    page.projection.get_or_insert_with(Default::default);
+    let matcher = search::PageMatcher::for_queries(&page);
+    let mut matches = Vec::new();
+    for index in indexes {
+        read.check()?;
+        if let Some((field, phrase, spacing)) = matcher.match_prepared(&patterns[index]) {
+            matches.push((index, search::MatchRank::new(field, phrase, spacing)));
         }
     }
-    Ok(matched)
+    Ok((!matches.is_empty()).then(|| PageMatches {
+        citation: Citation::at_revision(&page.rel_path, source_revision(&page.page)),
+        tie: rank.then(|| search::SearchTie::from_page(&page)),
+        matches,
+    }))
+}
+
+struct QueryMatches {
+    pages: Vec<PageMatches>,
+    queries: usize,
+    rank: bool,
+}
+
+impl QueryMatches {
+    fn new(queries: usize, rank: bool) -> Self {
+        Self {
+            pages: Vec::new(),
+            queries,
+            rank,
+        }
+    }
+
+    fn record(&mut self, batch: Vec<Option<PageMatches>>) {
+        self.pages.extend(batch.into_iter().flatten());
+    }
+
+    fn finish(
+        mut self,
+        queries: &[&DiscoveryQuery],
+        plans: &[QueryPlan],
+        read: &crate::ReadControl,
+    ) -> Result<DiscoveryQueryMatches, VaultError> {
+        // Citation order is shared by all queries. Sort the pages once, then append
+        // their hits to each query in that order.
+        self.pages
+            .sort_by(|left, right| left.citation.cmp(&right.citation));
+        let mut by_query = vec![Vec::new(); self.queries];
+        for (index, page) in self.pages.iter().enumerate() {
+            read.check()?;
+            for &(query, rank) in &page.matches {
+                by_query[query].push((rank, index));
+            }
+        }
+
+        let mut matches = BTreeMap::new();
+        let mut ranked = self.rank.then(BTreeMap::new);
+        let mut query_revisions = BTreeMap::new();
+        for ((query, plan), mut hits) in queries.iter().zip(plans).zip(by_query) {
+            read.check()?;
+            let mut citations = hits
+                .iter()
+                .map(|&(_, page)| &self.pages[page].citation)
+                .collect::<Vec<_>>();
+            citations.dedup();
+            matches.insert((*query).clone(), citations.into_iter().cloned().collect());
+            if let Some(ranked) = &mut ranked {
+                hits.sort_by(|&(left, a), &(right, b)| {
+                    left.cmp(&right)
+                        .then_with(|| self.pages[a].tie.cmp(&self.pages[b].tie))
+                });
+                ranked.insert(
+                    (*query).clone(),
+                    hits.into_iter()
+                        .map(|(rank, page)| RankedMatch {
+                            citation: self.pages[page].citation.clone(),
+                            identity: rank.is_identity(),
+                        })
+                        .collect(),
+                );
+            }
+            query_revisions.insert(
+                (*query).clone(),
+                query_revision(query, plan.identity.as_deref(), &plan.spellings)?,
+            );
+        }
+        Ok(DiscoveryQueryMatches {
+            matches,
+            ranked,
+            query_revisions,
+        })
+    }
 }
 
 fn indexed_queries(
@@ -1207,6 +1269,21 @@ fn indexed_queries(
     queries: &[DiscoveryQuery],
     rank: bool,
     read: &crate::ReadControl,
+) -> Result<Option<DiscoveryQueryMatches>, VaultError> {
+    indexed_queries_with(root, dirs, queries, rank, read, |visit| {
+        search::visit_pages_controlled(root, dirs, false, None, read, visit)
+    })
+}
+
+type VisitDiscoveryPage<'a> = dyn FnMut(search::Page, usize) -> Result<(), VaultError> + 'a;
+
+fn indexed_queries_with(
+    root: &Path,
+    dirs: &VaultDirs,
+    queries: &[DiscoveryQuery],
+    rank: bool,
+    read: &crate::ReadControl,
+    visit: impl FnOnce(&mut VisitDiscoveryPage<'_>) -> Result<(), VaultError>,
 ) -> Result<Option<DiscoveryQueryMatches>, VaultError> {
     read.check()?;
     let snapshot = crate::search_index::inspect_search_snapshot(root, dirs);
@@ -1220,133 +1297,63 @@ fn indexed_queries(
     let mut connection = crate::search_index::open_read_only(&path)?;
     let transaction = connection.transaction()?;
     crate::search_index::verify_snapshot(&transaction, root, dirs, &snapshot.snapshot)?;
-    read.check()?;
-    let mut statement = transaction.prepare(
-        "SELECT path, json_extract(metadata, '$.file_revision') FROM pages WHERE knowledge = 1",
-    )?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            PathBuf::from(row.get::<_, String>(0)?),
-            row.get::<_, String>(1)?,
-        ))
-    })?;
-    let mut captured = BTreeMap::new();
-    for row in rows {
-        read.check()?;
-        let (path, revision) = row?;
-        captured.insert(path, revision);
-    }
     let queries = queries
         .iter()
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let mut candidates = (|| -> Result<_, VaultError> {
-        let mut plans = Vec::new();
-        let mut paths = BTreeMap::<PathBuf, Vec<usize>>::new();
-        for (index, query) in queries.iter().enumerate() {
-            read.check()?;
-            let options = SearchOptions {
-                query: Some(&query.query),
-                phrase: query.phrase,
-                spacing: query.spacing,
-                knowledge_status: None,
-                ..Default::default()
-            };
-            let (plan, candidates) =
-                crate::search_index::query_candidate_paths(&transaction, &options)?;
-            plans.push(plan);
-            for path in candidates {
-                read.check()?;
-                paths.entry(path).or_default().push(index);
-            }
-        }
-        Ok((plans, paths))
+    let options = discovery_options(&queries);
+    let mut captured = BTreeMap::new();
+    let plans = (|| -> Result<_, VaultError> {
+        let (plans, filters) =
+            crate::search_index::DiscoveryFilters::build(&transaction, &options, read)?;
+        filters.visit(&transaction, read, |path, revision, candidates| {
+            captured.insert(path, (revision, candidates));
+        })?;
+        Ok(plans)
     })();
     read.check()?;
-    if matches!(candidates, Err(VaultError::Cancelled)) {
+    if matches!(plans, Err(VaultError::Cancelled)) {
         return Err(VaultError::Cancelled);
     }
-    let mut result =
-        BTreeMap::from_iter(queries.iter().map(|query| ((*query).clone(), Vec::new())));
-    let mut ranked =
-        rank.then(|| Ranked::from_iter(queries.iter().map(|query| ((*query).clone(), Vec::new()))));
+    if plans.is_err() {
+        // Only a current snapshot makes failure of its candidate lookup authoritative.
+        captured.clear();
+        crate::search_index::DiscoveryFilters::default().visit(
+            &transaction,
+            read,
+            |path, revision, candidates| {
+                captured.insert(path, (revision, candidates));
+            },
+        )?;
+    }
+    let patterns = plans
+        .as_ref()
+        .ok()
+        .map(|plans| match_queries(&options, plans));
     let mut unchanged = true;
-    search::visit_pages_controlled(root, dirs, false, None, read, |page, _| {
-        unchanged &= captured.remove(&page.rel_path).as_deref() == Some(&page.file_revision);
-        if let Ok((plans, paths)) = &mut candidates
-            && let Some(indexes) = paths.remove(&page.rel_path)
-            && unchanged
-        {
-            let matcher = search::PageMatcher::from_page(&page);
-            let mut revision = None;
-            for index in indexes {
-                read.check()?;
-                let query = queries[index];
-                let plan = &plans[index];
-                let options = SearchOptions {
-                    query: Some(&query.query),
-                    phrase: query.phrase,
-                    spacing: query.spacing,
-                    knowledge_status: None,
-                    ..Default::default()
-                };
-                if let Some((field, phrase, spacing)) = matcher.match_query(
-                    &options,
-                    &plan.spellings,
-                    &plan.terms,
-                    plan.identity.as_deref(),
-                ) {
-                    let revision = revision.get_or_insert_with(|| source_revision(&page.page));
-                    let citation = Citation::at_revision(&page.rel_path, revision.clone());
-                    if let Some(ranked) = ranked.as_mut() {
-                        ranked.entry((*query).clone()).or_default().push((
-                            search::SearchRank::build(&page, &options, field, phrase, spacing),
-                            RankedMatch {
-                                citation: citation.clone(),
-                                identity: field == search::MatchField::Identity,
-                            },
-                        ));
+    let matches = match_query_pages(
+        patterns.as_deref().unwrap_or_default(),
+        rank,
+        read,
+        |record| {
+            visit(&mut |page, _| {
+                if let Some((revision, indexes)) = captured.remove(&page.rel_path) {
+                    unchanged &= revision == page.file_revision;
+                    if unchanged && !indexes.is_empty() {
+                        record(page, indexes)?;
                     }
-                    result
-                        .get_mut(query)
-                        .expect("selected query")
-                        .push(citation);
+                } else {
+                    unchanged = false;
                 }
-            }
-        }
-        Ok(())
-    })?;
+                Ok(())
+            })
+        },
+    )?;
     if !unchanged || !captured.is_empty() {
         return Ok(None);
     }
-    let (plans, paths) = candidates?;
-    if !paths.is_empty() {
-        return Err(std::io::Error::other(
-            "indexed discovery candidate is outside the verified scope",
-        )
-        .into());
-    }
-    for matches in result.values_mut() {
-        read.check()?;
-        matches.sort();
-        matches.dedup();
-    }
-    let query_revisions = queries
-        .iter()
-        .zip(plans)
-        .map(|(query, plan)| {
-            Ok((
-                (*query).clone(),
-                query_revision(query, plan.identity.as_deref(), &plan.spellings)?,
-            ))
-        })
-        .collect::<Result<_, VaultError>>()?;
-    Ok(Some(DiscoveryQueryMatches {
-        matches: result,
-        ranked: ranked.map(in_search_order),
-        query_revisions,
-    }))
+    Ok(Some(matches.finish(&queries, &plans?, read)?))
 }
 
 #[cfg(test)]
@@ -2123,6 +2130,142 @@ mod tests {
             direct.guarded_pages()[Path::new("wiki/documents/owner.md")].as_str(),
             raw
         );
+    }
+
+    #[test]
+    fn indexed_short_terms_preserve_search_order_and_discard_matches_on_traversal_drift() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let dirs = VaultDirs::default();
+        let read = crate::ReadControl::default();
+        let identity = "wiki/concepts/규정.md";
+        let first = "wiki/documents/a/문서.md";
+        let second = "wiki/documents/b/문서.md";
+        let query = DiscoveryQuery {
+            query: "정책".into(),
+            phrase: false,
+            spacing: false,
+        };
+        let spacing_only = DiscoveryQuery {
+            query: "규격".into(),
+            phrase: true,
+            spacing: true,
+        };
+        let without_spacing = DiscoveryQuery {
+            spacing: false,
+            ..spacing_only.clone()
+        };
+        let queries = [
+            query.clone(),
+            DiscoveryQuery {
+                query: "정 책".into(),
+                phrase: true,
+                spacing: true,
+            },
+            spacing_only.clone(),
+            without_spacing.clone(),
+        ];
+        let spaced = "wiki/documents/spacing.md";
+        write(
+            root,
+            spaced,
+            "---\ntype: document\n---\n## 요약\n규 격을 검토한다.\n",
+        );
+        write(
+            root,
+            identity,
+            "---\ntype: concept\ntitle: 정책\n---\n## 요약\n규정의 이름이다.\n",
+        );
+        for path in [first, second] {
+            write(
+                root,
+                path,
+                "---\ntype: document\n---\n## 요약\n정책을 검토한다.\n",
+            );
+        }
+        let live = discover_ranked_query_matches_controlled(root, &dirs, &queries, &read).unwrap();
+        assert_eq!(live.matches[&spacing_only].len(), 1);
+        assert_eq!(live.matches[&spacing_only][0].path, spaced);
+        assert!(live.matches[&without_spacing].is_empty());
+        let in_order = |matches: &DiscoveryQueryMatches| {
+            matches.ranked.as_ref().unwrap()[&query]
+                .iter()
+                .map(|m| (m.citation.path.clone(), m.identity))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            in_order(&live),
+            [
+                (identity.to_owned(), true),
+                (first.to_owned(), false),
+                (second.to_owned(), false)
+            ]
+        );
+        let session = crate::MutationSession::acquire(root).unwrap();
+        crate::prepare_search(&session, &dirs).unwrap();
+        assert_eq!(
+            indexed_queries(root, &dirs, &queries, true, &read)
+                .unwrap()
+                .as_ref(),
+            Some(&live)
+        );
+        let capture = || {
+            capture_discovery_batch(
+                root,
+                &dirs,
+                &[DiscoveryRecipe {
+                    queries: vec![query.clone()],
+                    roster: DiscoveryRoster::Ranked(NonZeroUsize::MIN),
+                    subject: None,
+                }],
+                None,
+            )
+            .unwrap()
+            .remove(0)
+        };
+        let before = capture();
+        assert_eq!(
+            before.coverage,
+            [DiscoveryQueryCoverage {
+                matched: 3,
+                rostered: 2
+            }]
+        );
+        assert!(before.guarded_pages().contains_key(Path::new(first)));
+        assert_eq!(
+            before.guarded_pages()[Path::new(first)].as_str(),
+            "---\ntype: document\n---\n## 요약\n정책을 검토한다.\n"
+        );
+
+        // The index transaction is already captured, and the traversal has observed
+        // the concept. Change the tied winner before the traversal reads its page.
+        let stale = indexed_queries_with(root, &dirs, &queries, true, &read, |visit| {
+            search::visit_pages_controlled(root, &dirs, false, None, &read, |page, offset| {
+                let passed_identity = page.rel_path == Path::new(identity);
+                visit(page, offset)?;
+                if passed_identity {
+                    write(
+                        root,
+                        first,
+                        "---\ntype: document\n---\n## 요약\n별개 업무를 검토한다.\n",
+                    );
+                }
+                Ok(())
+            })
+        })
+        .unwrap();
+        assert!(stale.is_none());
+        let current =
+            discover_ranked_query_matches_controlled(root, &dirs, &queries, &read).unwrap();
+        assert_eq!(
+            in_order(&current),
+            [(identity.to_owned(), true), (second.to_owned(), false)]
+        );
+        assert_eq!(current.query_revisions, live.query_revisions);
+        let after = capture();
+        assert!(after.guarded_pages().contains_key(Path::new(second)));
+        assert!(!after.guarded_pages().contains_key(Path::new(first)));
+        assert_ne!(after.revision, before.revision);
     }
 
     #[test]

@@ -1,6 +1,8 @@
-use std::collections::BTreeMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
 
+use aho_corasick::{Anchored, automaton::Automaton, nfa::noncontiguous::NFA};
 use lk_core::config::VaultDirs;
 use rusqlite::{Connection, OpenFlags, params};
 use serde::Serialize;
@@ -878,21 +880,6 @@ pub(super) fn visit_query_candidates(
     Ok((plan.spellings, plan.terms))
 }
 
-pub(super) fn query_candidate_paths(
-    connection: &Connection,
-    options: &SearchOptions<'_>,
-) -> Result<(super::search::QueryPlan, Vec<PathBuf>), VaultError> {
-    let plan = query_plan(connection, options)?;
-    let (filter, arguments) = build_candidate_filter(options, &plan.spellings, &plan.terms);
-    let mut statement = connection.prepare(&format!(
-        "SELECT path FROM pages WHERE {filter} ORDER BY traversal_rank"
-    ))?;
-    let rows = statement.query_map(rusqlite::params_from_iter(&arguments), |row| {
-        row.get::<_, String>(0).map(PathBuf::from)
-    })?;
-    Ok((plan, rows.collect::<Result<_, _>>()?))
-}
-
 fn query_plan(
     connection: &Connection,
     options: &SearchOptions<'_>,
@@ -938,72 +925,461 @@ fn build_candidate_query(
     )
 }
 
-fn build_candidate_filter(
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum CandidateText {
+    Exact,
+    Spacing,
+}
+
+impl CandidateText {
+    fn columns(self) -> [&'static str; 2] {
+        match self {
+            Self::Exact => ["name_text", "text"],
+            Self::Spacing => ["spacing_name_text", "spacing_text"],
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum CandidatePredicate {
+    Trigram(CandidateText, String),
+    Substring(CandidateText, String),
+    Stem(String),
+    NameSpacing(String),
+}
+
+impl CandidatePredicate {
+    fn text(field: CandidateText, value: String) -> Self {
+        if value.chars().count() >= 3 && !value.contains('\0') {
+            Self::Trigram(field, value)
+        } else {
+            Self::Substring(field, value)
+        }
+    }
+
+    /// A posting list from the prepared index. Literal substrings have no posting list.
+    fn indexed(&self) -> Option<(&'static str, String)> {
+        match self {
+            Self::Trigram(field, value) => {
+                let [name, text] = field.columns();
+                Some((
+                    "SELECT rowid FROM terms WHERE terms MATCH",
+                    format!("{{{name} {text}}} : \"{}\"", value.replace('"', "\"\"")),
+                ))
+            }
+            Self::Stem(stem) => Some((
+                "SELECT rowid FROM stems WHERE stems MATCH",
+                format!("\"{stem}\""),
+            )),
+            Self::NameSpacing(key) => {
+                Some(("SELECT page_id FROM names WHERE spacing_key =", key.clone()))
+            }
+            Self::Substring(..) => None,
+        }
+    }
+}
+
+struct CandidateFilter<T> {
+    needles: Vec<Vec<T>>,
+    require_all: bool,
+    name: T,
+}
+
+fn candidate_filter<T>(
     options: &SearchOptions<'_>,
     spellings: &[String],
     terms: &[String],
-) -> (String, Vec<String>) {
-    let query = options.query.unwrap_or_default();
+    mut predicate: impl FnMut(CandidatePredicate) -> T,
+) -> CandidateFilter<T> {
     let needles = if spellings.is_empty() {
         terms
     } else {
         spellings
     };
-    let mut predicates = Vec::new();
-    let mut arguments = Vec::new();
-    for needle in needles {
-        let mut variants = Vec::new();
-        for (value, columns) in std::iter::once((needle.clone(), ["name_text", "text"])).chain(
-            options
-                .spacing
-                .then(|| (spacing_key(needle), ["spacing_name_text", "spacing_text"])),
-        ) {
-            if value.chars().count() >= 3 && !value.contains('\0') {
-                arguments.push(format!(
-                    "{{{} {}}} : \"{}\"",
-                    columns[0],
-                    columns[1],
-                    value.replace('"', "\"\"")
-                ));
-                variants.push(format!(
-                    "id IN (SELECT rowid FROM terms WHERE terms MATCH ?{})",
-                    arguments.len()
-                ));
-            } else {
-                arguments.push(value);
-                variants.push(format!(
-                    "(instr({}, ?{2}) > 0 OR instr({}, ?{2}) > 0)",
-                    columns[0],
-                    columns[1],
-                    arguments.len()
-                ));
+    let needles = needles
+        .iter()
+        .map(|needle| {
+            let mut variants = vec![predicate(CandidatePredicate::text(
+                CandidateText::Exact,
+                needle.clone(),
+            ))];
+            if options.spacing {
+                variants.push(predicate(CandidatePredicate::text(
+                    CandidateText::Spacing,
+                    spacing_key(needle),
+                )));
             }
-        }
-        if let Some(stem) = super::search::stem(needle) {
-            arguments.push(format!("\"{stem}\""));
-            variants.push(format!(
-                "id IN (SELECT rowid FROM stems WHERE stems MATCH ?{})",
-                arguments.len()
-            ));
-        }
-        predicates.push(format!("({})", variants.join(" OR ")));
+            if let Some(stem) = super::search::stem(needle) {
+                variants.push(predicate(CandidatePredicate::Stem(stem)));
+            }
+            variants
+        })
+        .collect();
+    CandidateFilter {
+        needles,
+        require_all: spellings.is_empty(),
+        name: predicate(CandidatePredicate::NameSpacing(spacing_key(
+            options.query.unwrap_or_default(),
+        ))),
     }
-    arguments.push(spacing_key(query));
-    let filter = format!(
-        "(({}) OR id IN (SELECT page_id FROM names WHERE spacing_key = ?{}))",
-        predicates.join(if spellings.is_empty() {
-            " AND "
-        } else {
-            " OR "
-        }),
-        arguments.len()
-    );
+}
+
+fn build_candidate_filter(
+    options: &SearchOptions<'_>,
+    spellings: &[String],
+    terms: &[String],
+) -> (String, Vec<String>) {
+    let mut arguments = Vec::new();
+    let filter = candidate_filter(options, spellings, terms, |predicate| {
+        let parameter = arguments.len() + 1;
+        if let Some((sql, argument)) = predicate.indexed() {
+            arguments.push(argument);
+            return format!("id IN ({sql} ?{parameter})");
+        }
+        let CandidatePredicate::Substring(field, argument) = predicate else {
+            unreachable!("only substrings lack a posting list");
+        };
+        let [name, text] = field.columns();
+        arguments.push(argument);
+        format!("(instr({name}, ?{parameter}) > 0 OR instr({text}, ?{parameter}) > 0)")
+    });
+    let expressions = filter
+        .needles
+        .iter()
+        .map(|variants| format!("({})", variants.join(" OR ")))
+        .collect::<Vec<_>>();
+    let joined = expressions.join(if filter.require_all { " AND " } else { " OR " });
     let scope = if options.include_sources {
         "1"
     } else {
         "knowledge = 1"
     };
-    (format!("{scope} AND {filter}"), arguments)
+    (
+        format!("{scope} AND (({joined}) OR {})", filter.name),
+        arguments,
+    )
+}
+
+/// SQLite filters the same candidates as single-query search. Share each indexed lookup
+/// across the batch and answer every unindexed substring in a single scan of the rows.
+#[derive(Default)]
+pub(super) struct DiscoveryFilters {
+    filters: Vec<(bool, CandidateFilter<usize>)>,
+    predicates: Vec<(CandidatePredicate, bool)>,
+}
+
+impl DiscoveryFilters {
+    pub(super) fn build(
+        connection: &Connection,
+        options: &[SearchOptions<'_>],
+        read: &crate::ReadControl,
+    ) -> Result<(Vec<super::search::QueryPlan>, Self), VaultError> {
+        let mut indexes = std::collections::HashMap::new();
+        let mut filters = Vec::new();
+        let mut plans = Vec::new();
+        for options in options {
+            read.check()?;
+            let plan = query_plan(connection, options)?;
+            let filter = candidate_filter(options, &plan.spellings, &plan.terms, |predicate| {
+                let next = indexes.len();
+                let (index, include_sources) = indexes.entry(predicate).or_insert((next, false));
+                *include_sources |= options.include_sources;
+                *index
+            });
+            filters.push((options.include_sources, filter));
+            plans.push(plan);
+        }
+        let mut predicates = indexes.into_iter().collect::<Vec<_>>();
+        predicates.sort_unstable_by_key(|&(_, (index, _))| index);
+        Ok((
+            plans,
+            Self {
+                filters,
+                predicates: predicates
+                    .into_iter()
+                    .map(|(predicate, (_, include_sources))| (predicate, include_sources))
+                    .collect(),
+            },
+        ))
+    }
+
+    pub(super) fn visit(
+        &self,
+        connection: &Connection,
+        read: &crate::ReadControl,
+        mut visit: impl FnMut(PathBuf, String, Vec<usize>),
+    ) -> Result<(), VaultError> {
+        let mut lookups = Vec::new();
+        let mut exact = Vec::new();
+        let mut spacing = Vec::new();
+        for (index, (predicate, include_sources)) in self.predicates.iter().enumerate() {
+            read.check()?;
+            match predicate {
+                CandidatePredicate::Substring(CandidateText::Exact, value) => {
+                    exact.push((index, value.as_str()))
+                }
+                CandidatePredicate::Substring(CandidateText::Spacing, value) => {
+                    spacing.push((index, value.as_str()))
+                }
+                _ => {
+                    let (sql, argument) = predicate.indexed().expect("indexed predicate");
+                    let statement = connection.prepare(&format!("{sql} ?1 ORDER BY 1"))?;
+                    lookups.push((index, *include_sources, statement, argument));
+                }
+            }
+        }
+        let include_sources = self.filters.iter().any(|(include, _)| *include);
+        let mut postings = if lookups.is_empty() {
+            ScopedPostings::default()
+        } else {
+            ScopedPostings::new(connection, include_sources, read)?
+        };
+        for (index, include_sources, statement, argument) in &mut lookups {
+            postings.push(
+                *index,
+                *include_sources,
+                statement.query([argument.as_str()])?,
+                read,
+            )?;
+        }
+        let exact = SubstringPredicates::build(exact)?;
+        let spacing = SubstringPredicates::build(spacing)?;
+        // These are wide rows. Scan in rowid order instead of walking a browse index
+        // and seeking into the table for each row's revision and visible text.
+        let mut statement = connection.prepare(
+            "SELECT id, path, json_extract(metadata, '$.file_revision'),
+                    CASE WHEN ?1 THEN name_text END, CASE WHEN ?1 THEN text END,
+                    CASE WHEN ?2 THEN spacing_name_text END, CASE WHEN ?2 THEN spacing_text END,
+                    knowledge
+             FROM pages NOT INDEXED WHERE ?3 OR knowledge = 1 ORDER BY id",
+        )?;
+        let mut rows =
+            statement.query(params![exact.is_some(), spacing.is_some(), include_sources])?;
+        let mut present = vec![false; self.predicates.len()];
+        while let Some(row) = rows.next()? {
+            read.check()?;
+            present.fill(false);
+            postings.mark(row.get(0)?, &mut present, read)?;
+            if let Some(exact) = &exact {
+                exact.mark(
+                    [
+                        row.get_ref(3)?
+                            .as_str()
+                            .map_err(rusqlite::Error::from)?
+                            .as_bytes(),
+                        row.get_ref(4)?
+                            .as_str()
+                            .map_err(rusqlite::Error::from)?
+                            .as_bytes(),
+                    ],
+                    &mut present,
+                    || read.check(),
+                )?;
+            }
+            if let Some(spacing) = &spacing {
+                spacing.mark(
+                    [
+                        row.get_ref(5)?
+                            .as_str()
+                            .map_err(rusqlite::Error::from)?
+                            .as_bytes(),
+                        row.get_ref(6)?
+                            .as_str()
+                            .map_err(rusqlite::Error::from)?
+                            .as_bytes(),
+                    ],
+                    &mut present,
+                    || read.check(),
+                )?;
+            }
+            let knowledge = row.get::<_, bool>(7)?;
+            let candidates = self
+                .filters
+                .iter()
+                .enumerate()
+                .filter_map(|(index, (include_sources, filter))| {
+                    if !knowledge && !include_sources {
+                        return None;
+                    }
+                    let mut needles = filter
+                        .needles
+                        .iter()
+                        .map(|variants| variants.iter().any(|index| present[*index]));
+                    (present[filter.name]
+                        || if filter.require_all {
+                            needles.all(|found| found)
+                        } else {
+                            needles.any(|found| found)
+                        })
+                    .then_some(index)
+                })
+                .collect();
+            visit(
+                PathBuf::from(row.get::<_, String>(1)?),
+                row.get(2)?,
+                candidates,
+            );
+        }
+        Ok(())
+    }
+}
+
+/// Merge the ordered posting lists against the page scan. Each cursor retains one
+/// in-scope row ID, even if the predicate matches every page.
+#[derive(Default)]
+struct ScopedPostings<'a> {
+    scope: HashMap<i64, bool>,
+    cursors: Vec<PostingCursor<'a>>,
+    pending: BinaryHeap<Reverse<(i64, usize)>>,
+}
+
+struct PostingCursor<'a> {
+    predicate: usize,
+    include_sources: bool,
+    rows: rusqlite::Rows<'a>,
+}
+
+impl<'a> ScopedPostings<'a> {
+    fn new(
+        connection: &Connection,
+        include_sources: bool,
+        read: &crate::ReadControl,
+    ) -> Result<Self, VaultError> {
+        let sql = if include_sources {
+            "SELECT id, knowledge FROM pages"
+        } else {
+            "SELECT id, knowledge FROM pages WHERE knowledge = 1"
+        };
+        let mut statement = connection.prepare(sql)?;
+        let mut scope = HashMap::new();
+        for row in statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))? {
+            read.check()?;
+            let (id, knowledge) = row?;
+            scope.insert(id, knowledge);
+        }
+        Ok(Self {
+            scope,
+            cursors: Vec::new(),
+            pending: BinaryHeap::new(),
+        })
+    }
+
+    fn push(
+        &mut self,
+        predicate: usize,
+        include_sources: bool,
+        rows: rusqlite::Rows<'a>,
+        read: &crate::ReadControl,
+    ) -> Result<(), VaultError> {
+        let cursor = self.cursors.len();
+        self.cursors.push(PostingCursor {
+            predicate,
+            include_sources,
+            rows,
+        });
+        self.advance(cursor, read)
+    }
+
+    fn advance(&mut self, cursor: usize, read: &crate::ReadControl) -> Result<(), VaultError> {
+        let current = &mut self.cursors[cursor];
+        while let Some(row) = current.rows.next()? {
+            read.check()?;
+            let id = row.get(0)?;
+            if self
+                .scope
+                .get(&id)
+                .is_some_and(|&knowledge| knowledge || current.include_sources)
+            {
+                self.pending.push(Reverse((id, cursor)));
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn mark(
+        &mut self,
+        row: i64,
+        present: &mut [bool],
+        read: &crate::ReadControl,
+    ) -> Result<(), VaultError> {
+        while let Some(&Reverse((id, cursor))) = self.pending.peek() {
+            if id != row {
+                break;
+            }
+            self.pending.pop();
+            present[self.cursors[cursor].predicate] = true;
+            self.advance(cursor, read)?;
+        }
+        Ok(())
+    }
+}
+
+const SUBSTRING_SCAN_CHUNK_BYTES: usize = 4096;
+
+struct SubstringPredicates {
+    matcher: NFA,
+    indexes: Vec<usize>,
+}
+
+impl SubstringPredicates {
+    fn build(patterns: Vec<(usize, &str)>) -> Result<Option<Self>, VaultError> {
+        if patterns.is_empty() {
+            return Ok(None);
+        }
+        let (indexes, patterns): (Vec<_>, Vec<_>) = patterns.into_iter().unzip();
+        let matcher = NFA::new(patterns).map_err(std::io::Error::other)?;
+        Ok(Some(Self { matcher, indexes }))
+    }
+
+    fn mark<F: FnMut() -> Result<(), VaultError>>(
+        &self,
+        texts: [&[u8]; 2],
+        present: &mut [bool],
+        mut check: F,
+    ) -> Result<(), VaultError> {
+        let start = self
+            .matcher
+            .start_state(Anchored::No)
+            .map_err(std::io::Error::other)?;
+        let mut remaining = self
+            .indexes
+            .iter()
+            .filter(|&&index| !present[index])
+            .count();
+        let mut mark_state = |state, check: &mut F| -> Result<bool, VaultError> {
+            for i in 0..self.matcher.match_len(state) {
+                if i > 0 && i % 1024 == 0 {
+                    check()?;
+                }
+                let index = self.indexes[self.matcher.match_pattern(state, i).as_usize()];
+                if !present[index] {
+                    present[index] = true;
+                    remaining -= 1;
+                }
+            }
+            Ok(remaining == 0)
+        };
+        check()?;
+        if self.matcher.is_match(start) && mark_state(start, &mut check)? {
+            return Ok(());
+        }
+        for text in texts {
+            // Keep state between chunks so matches spanning a cancellation check are exact.
+            // Reset at each field boundary, which is also a boundary for SQLite instr().
+            let mut state = start;
+            for chunk in text.chunks(SUBSTRING_SCAN_CHUNK_BYTES) {
+                check()?;
+                for &byte in chunk {
+                    state = self.matcher.next_state(Anchored::No, state, byte);
+                    if self.matcher.is_match(state) && mark_state(state, &mut check)? {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn attach_synthesis(connection: &Connection, result: &mut SearchResult) -> Result<(), VaultError> {
@@ -1278,6 +1654,96 @@ pub(super) fn visit_body_pages(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn posting_merge_retains_only_scoped_heads_even_for_dense_matches() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE pages(id INTEGER PRIMARY KEY, knowledge INTEGER NOT NULL);
+             CREATE VIRTUAL TABLE terms USING fts5(text, tokenize='trigram case_sensitive 1');
+             WITH RECURSIVE ids(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM ids WHERE id<42)
+             INSERT INTO pages SELECT id, id % 7 = 0 FROM ids;
+             INSERT INTO terms(rowid, text) SELECT id,
+                CASE WHEN knowledge THEN 'common' ELSE 'common onlysource' END FROM pages;",
+            )
+            .unwrap();
+        let read = crate::ReadControl::default();
+        for include_sources in [false, true] {
+            let sql = "SELECT rowid FROM terms WHERE terms MATCH ?1 ORDER BY 1";
+            let mut knowledge = connection.prepare(sql).unwrap();
+            let mut mixed = connection.prepare(sql).unwrap();
+            let mut sources = connection.prepare(sql).unwrap();
+            let mut postings = ScopedPostings::new(&connection, include_sources, &read).unwrap();
+            postings
+                .push(0, false, knowledge.query(["common"]).unwrap(), &read)
+                .unwrap();
+            postings
+                .push(1, include_sources, mixed.query(["common"]).unwrap(), &read)
+                .unwrap();
+            postings
+                .push(2, false, sources.query(["onlysource"]).unwrap(), &read)
+                .unwrap();
+            for id in 1..=42 {
+                assert!(postings.pending.len() <= 2);
+                for &Reverse((pending, cursor)) in &postings.pending {
+                    assert!(postings.cursors[cursor].include_sources || pending % 7 == 0);
+                }
+                let knowledge_row = id % 7 == 0;
+                if include_sources || knowledge_row {
+                    let mut present = [false; 3];
+                    postings.mark(id, &mut present, &read).unwrap();
+                    assert_eq!(present, [knowledge_row, true, false]);
+                }
+            }
+            assert!(postings.pending.is_empty());
+        }
+    }
+
+    #[test]
+    fn substring_scan_checks_cancellation_preserves_chunk_matches_and_stops_when_complete() {
+        let matcher = SubstringPredicates::build(vec![(0, "정책"), (1, "책")])
+            .unwrap()
+            .unwrap();
+        let mut text = vec![b'x'; SUBSTRING_SCAN_CHUNK_BYTES - 1];
+        text.extend("정책".as_bytes());
+        text.resize(SUBSTRING_SCAN_CHUNK_BYTES * 8, b'x');
+        let mut present = [false; 2];
+        let mut checks = 0;
+        matcher
+            .mark([b"", &text], &mut present, || {
+                checks += 1;
+                assert!(
+                    checks <= 3,
+                    "an already complete page takes no further checks"
+                );
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(present, [true, true]);
+        assert_eq!(checks, 3);
+
+        let mut present = [false; 2];
+        matcher
+            .mark(["정".as_bytes(), "책".as_bytes()], &mut present, || Ok(()))
+            .unwrap();
+        assert_eq!(present, [false, true], "a match cannot span fields");
+
+        let text = "책".repeat(SUBSTRING_SCAN_CHUNK_BYTES * 4);
+        let mut present = [false; 2];
+        let mut checks = 0;
+        assert!(matches!(
+            matcher.mark([b"", text.as_bytes()], &mut present, || {
+                checks += 1;
+                if checks == 3 {
+                    return Err(VaultError::Cancelled);
+                }
+                Ok(())
+            }),
+            Err(VaultError::Cancelled)
+        ));
+        assert_eq!(present, [false, true]);
+    }
 
     #[test]
     fn semantic_search_and_discovery_exclude_only_owned_sources_instructions() {

@@ -876,10 +876,57 @@ impl CollectionFiles {
 
 #[derive(Default)]
 pub(super) struct ConceptVocabulary {
-    names: Vec<(String, Vec<String>)>,
+    names: Vec<Vec<String>>,
+    identity: VocabularyKeys,
+    folded: VocabularyKeys,
+    spacing: VocabularyKeys,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VocabularyOwner {
+    Unique(usize),
+    Ambiguous,
+}
+
+#[derive(Default)]
+struct VocabularyKeys(std::collections::HashMap<String, VocabularyOwner>);
+
+impl VocabularyKeys {
+    fn record(&mut self, key: String, concept: usize) {
+        let owner = VocabularyOwner::Unique(concept);
+        let entry = self.0.entry(key).or_insert(owner);
+        if *entry != owner {
+            *entry = VocabularyOwner::Ambiguous;
+        }
+    }
+
+    fn owner(&self, key: &str) -> Option<VocabularyOwner> {
+        self.0.get(key).copied()
+    }
 }
 
 impl ConceptVocabulary {
+    fn insert<'a>(&mut self, names: impl Iterator<Item = &'a str>) {
+        let concept = self.names.len();
+        let mut spellings = Vec::new();
+        for name in names {
+            let NameKeys {
+                folded,
+                identity,
+                spacing,
+            } = NameKeys::new(name);
+            if let Some(key) = identity {
+                self.identity.record(key, concept);
+            }
+            self.spacing.record(spacing, concept);
+            self.folded.record(folded.clone(), concept);
+            if !folded.is_empty() {
+                spellings.push(folded);
+            }
+        }
+        self.names.push(spellings);
+    }
+
     #[cfg(test)]
     pub(super) fn load(
         root: &Path,
@@ -981,20 +1028,14 @@ impl ConceptVocabulary {
                 let title = metadata
                     .get("title")
                     .and_then(|value| value.as_str())
-                    .unwrap_or(&id)
-                    .to_owned();
+                    .unwrap_or(&id);
                 let aliases = metadata
                     .get("aliases")
                     .and_then(|value| value.as_array())
-                    .map(|values| {
-                        values
-                            .iter()
-                            .filter_map(|value| value.as_str())
-                            .map(String::from)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                vocabulary.names.push((title, aliases));
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|value| value.as_str());
+                vocabulary.insert(std::iter::once(title).chain(aliases));
                 Ok(())
             },
         )?;
@@ -1002,12 +1043,18 @@ impl ConceptVocabulary {
     }
 
     pub(super) fn spellings(&self, query_identity: Option<&str>) -> Vec<String> {
-        resolve_spellings(
-            query_identity,
-            self.names
-                .iter()
-                .map(|(title, aliases)| (title.as_str(), aliases.as_slice())),
-        )
+        let Some(key) = query_identity else {
+            return Vec::new();
+        };
+        let owner = self
+            .identity
+            .owner(key)
+            .or_else(|| self.folded.owner(&fold_name(key)))
+            .or_else(|| self.spacing.owner(&spacing_key(key)));
+        match owner {
+            Some(VocabularyOwner::Unique(concept)) => self.names[concept].clone(),
+            Some(VocabularyOwner::Ambiguous) | None => Vec::new(),
+        }
     }
 }
 
@@ -1015,7 +1062,7 @@ impl ConceptVocabulary {
 pub(super) enum SearchRank {
     Title(String, PathBuf),
     Created(Reverse<Option<jiff::civil::Date>>, PathBuf),
-    Relevance(u8, MatchField, Reverse<u64>, String, PathBuf),
+    Relevance(MatchRank, SearchTie),
 }
 
 impl SearchRank {
@@ -1034,6 +1081,19 @@ impl SearchRank {
                 }
             };
         }
+        Self::Relevance(
+            MatchRank::new(matched, phrase, spacing),
+            SearchTie::from_page(page),
+        )
+    }
+}
+
+/// Query-dependent part of relevance order, followed by a page's shared tie breaker.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct MatchRank(u8, MatchField);
+
+impl MatchRank {
+    pub(super) fn new(matched: MatchField, phrase: bool, spacing: bool) -> Self {
         let priority = match matched {
             MatchField::Identity => 0,
             MatchField::NameVariant => 1,
@@ -1041,9 +1101,20 @@ impl SearchRank {
             _ if !spacing => 3,
             _ => 4,
         };
-        Self::Relevance(
-            priority,
-            matched,
+        Self(priority, matched)
+    }
+
+    pub(super) fn is_identity(self) -> bool {
+        self.1 == MatchField::Identity
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct SearchTie(Reverse<u64>, String, PathBuf);
+
+impl SearchTie {
+    pub(super) fn from_page(page: &Page) -> Self {
+        Self(
             Reverse(page.page.frontmatter.source_count().unwrap_or(0)),
             page.id.clone(),
             page.rel_path.clone(),
@@ -1326,6 +1397,34 @@ pub(super) struct QueryPlan {
     pub(super) identity: Option<String>,
 }
 
+/// Normalized query keys shared by every page that evaluates the same plan.
+pub(super) struct MatchQuery<'a> {
+    phrase: Option<String>,
+    spacing: bool,
+    spellings: &'a [String],
+    terms: &'a [String],
+    identity: Option<&'a str>,
+    name_variant: Option<(String, String)>,
+}
+
+impl<'a> MatchQuery<'a> {
+    pub(super) fn new(
+        options: &SearchOptions<'_>,
+        spellings: &'a [String],
+        terms: &'a [String],
+        identity: Option<&'a str>,
+    ) -> Self {
+        Self {
+            phrase: options.query.map(fold_name),
+            spacing: options.spacing,
+            spellings,
+            terms,
+            identity,
+            name_variant: identity.map(|key| (fold_name(key), spacing_key(key))),
+        }
+    }
+}
+
 pub(super) struct PageMatcher<'a> {
     names: Vec<NameKeys>,
     fields: [MatchText<'a>; 3],
@@ -1352,6 +1451,14 @@ impl NameKeys {
 impl<'a> PageMatcher<'a> {
     pub(super) fn from_page(page: &'a Page) -> Self {
         Self::build(page.names().collect(), page.match_projection())
+    }
+
+    pub(super) fn for_queries(page: &'a Page) -> Self {
+        let mut matcher = Self::from_page(page);
+        for field in &mut matcher.fields {
+            field.matches = Some(RefCell::default());
+        }
+        matcher
     }
 
     fn build(names: Vec<&'a str>, projection: Cow<'a, MatchProjection>) -> Self {
@@ -1393,27 +1500,35 @@ impl<'a> PageMatcher<'a> {
         terms: &[String],
         identity: Option<&str>,
     ) -> Option<(MatchField, bool, bool)> {
-        if options.query.is_none() {
+        self.match_prepared(&MatchQuery::new(options, spellings, terms, identity))
+    }
+
+    pub(super) fn match_prepared(
+        &self,
+        query: &MatchQuery<'_>,
+    ) -> Option<(MatchField, bool, bool)> {
+        let Some(phrase) = &query.phrase else {
             return Some((MatchField::Catalog, false, false));
-        }
-        let exact = self.match_page(terms, identity, spellings);
+        };
+        let exact = self.match_page(query);
         let matched = exact.or_else(|| {
-            options
+            query
                 .spacing
                 .then(|| {
-                    match_fields_by(terms, spellings, &self.fields(), |field, term| {
-                        field.contains_spacing(term)
-                    })
+                    match_fields_by(
+                        query.terms,
+                        query.spellings,
+                        &self.fields(),
+                        |field, term| field.contains_spacing(term),
+                    )
                 })
                 .flatten()
         })?;
-        let phrase = options.query.is_some_and(|query| {
-            let phrase = fold_name(query);
-            self.names
-                .iter()
-                .any(|name| contains_term(&name.folded, &phrase))
-                || self.fields[2].contains(&phrase)
-        });
+        let phrase = self
+            .names
+            .iter()
+            .any(|name| contains_term(&name.folded, phrase))
+            || self.fields[2].contains(phrase);
         Some((
             matched,
             phrase,
@@ -1423,13 +1538,8 @@ impl<'a> PageMatcher<'a> {
 
     /// Rank by the weakest field needed to match every term. Summary covers only
     /// the opening statement, so a long synthesis cannot claim every query as its subject.
-    fn match_page(
-        &self,
-        terms: &[String],
-        query_identity: Option<&str>,
-        spellings: &[String],
-    ) -> Option<MatchField> {
-        if let Some(key) = query_identity
+    fn match_page(&self, query: &MatchQuery<'_>) -> Option<MatchField> {
+        if let Some(key) = query.identity
             && self
                 .names
                 .iter()
@@ -1437,25 +1547,27 @@ impl<'a> PageMatcher<'a> {
         {
             return Some(MatchField::Identity);
         }
-        if let Some(key) = query_identity {
-            let (folded, compact) = (fold_name(key), spacing_key(key));
-            if self
+        if let Some((folded, compact)) = &query.name_variant
+            && self
                 .names
                 .iter()
-                .any(|name| name.folded != folded && name.spacing == compact)
-            {
-                return Some(MatchField::NameVariant);
-            }
+                .any(|name| name.folded != *folded && name.spacing == *compact)
+        {
+            return Some(MatchField::NameVariant);
         }
-        match_fields_by(terms, spellings, &self.fields(), |field, term| {
-            field.contains(term)
-        })
+        match_fields_by(
+            query.terms,
+            query.spellings,
+            &self.fields(),
+            |field, term| field.contains(term),
+        )
     }
 }
 
 struct MatchText<'a> {
     text: Cow<'a, str>,
     stems: RefCell<StemIndex>,
+    matches: Option<RefCell<std::collections::HashMap<String, bool>>>,
     spacing: std::cell::OnceCell<Vec<SpacingLine>>,
 }
 
@@ -1464,6 +1576,7 @@ impl<'a> MatchText<'a> {
         Self {
             text,
             stems: RefCell::new(StemIndex::default()),
+            matches: None,
             spacing: std::cell::OnceCell::new(),
         }
     }
@@ -1485,6 +1598,19 @@ impl<'a> MatchText<'a> {
     }
 
     fn contains(&self, term: &str) -> bool {
+        if let Some(matches) = &self.matches {
+            let mut matches = matches.borrow_mut();
+            if let Some(found) = matches.get(term) {
+                return *found;
+            }
+            let found = self.contains_term(term);
+            matches.insert(term.to_owned(), found);
+            return found;
+        }
+        self.contains_term(term)
+    }
+
+    fn contains_term(&self, term: &str) -> bool {
         self.text
             .match_indices(term)
             .any(|(at, _)| has_term_boundaries(&self.text, term, at, at + term.len()))
@@ -1755,47 +1881,14 @@ impl Page {
 /// compound; such matches are retrieval candidates, not semantic identity decisions.
 /// Excerpts expose the matched prose for the caller to assess.
 pub(super) fn spellings_of(query_identity: Option<&str>, pages: &[Page]) -> Vec<String> {
-    resolve_spellings(
-        query_identity,
-        pages
-            .iter()
-            .filter(|page| page.concept)
-            .map(|page| (page.title.as_str(), page.aliases.as_slice())),
-    )
-}
-
-fn resolve_spellings<'a>(
-    query_identity: Option<&str>,
-    concepts: impl Iterator<Item = (&'a str, &'a [String])> + Clone,
-) -> Vec<String> {
-    let Some(key) = query_identity else {
+    let Some(identity) = query_identity else {
         return Vec::new();
     };
-    let mut owners: Vec<_> = concepts
-        .clone()
-        .filter(|p| declared_names(p.0, p.1).any(|name| identity_key(name).as_deref() == Some(key)))
-        .collect();
-    if owners.is_empty() {
-        let folded = fold_name(key);
-        owners = concepts
-            .clone()
-            .filter(|p| declared_names(p.0, p.1).any(|name| fold_name(name) == folded))
-            .collect();
+    let mut vocabulary = ConceptVocabulary::default();
+    for page in pages.iter().filter(|page| page.concept) {
+        vocabulary.insert(page.names());
     }
-    if owners.is_empty() {
-        let key = spacing_key(key);
-        owners = concepts
-            .clone()
-            .filter(|p| declared_names(p.0, p.1).any(|name| spacing_key(name) == key))
-            .collect();
-    }
-    if owners.len() != 1 {
-        return Vec::new();
-    }
-    declared_names(owners[0].0, owners[0].1)
-        .map(fold_name)
-        .filter(|name| !name.is_empty())
-        .collect()
+    vocabulary.spellings(Some(identity))
 }
 
 fn declared_names<'a>(title: &'a str, aliases: &'a [String]) -> impl Iterator<Item = &'a str> {
@@ -3621,6 +3714,11 @@ mod tests {
     fn phrase_summary_and_aliases_preserve_field_boundaries() {
         let terms = vec!["knowledge".into(), "graph".into()];
         let spellings = vec!["knowledge graph".into()];
+        let options = SearchOptions {
+            query: Some("knowledge graph"),
+            ..Default::default()
+        };
+        let query = MatchQuery::new(&options, &spellings, &terms, None);
         for (body, expected) in [
             ("Knowledge\nGraph applications.", Some(MatchField::Summary)),
             (
@@ -3643,7 +3741,7 @@ mod tests {
                         false
                     )),
                 )
-                .match_page(&terms, None, &spellings),
+                .match_page(&query),
                 expected,
                 "{body}"
             );
@@ -3653,7 +3751,7 @@ mod tests {
                 vec!["Knowledge", "Graph"],
                 Cow::Owned(MatchProjection::build("", false))
             )
-            .match_page(&terms, None, &spellings),
+            .match_page(&query),
             None
         );
         assert_eq!(
@@ -3661,7 +3759,7 @@ mod tests {
                 vec!["Knowledge\t  Graph"],
                 Cow::Owned(MatchProjection::build("", false))
             )
-            .match_page(&terms, None, &spellings),
+            .match_page(&query),
             Some(MatchField::Name)
         );
     }

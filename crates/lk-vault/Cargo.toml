@@ -25,6 +25,7 @@ rust-stemmers = { workspace = true }
 rusqlite = { workspace = true }
 pulldown-cmark = { workspace = true, features = ["html"] }
 rayon = { workspace = true }
+aho-corasick = { workspace = true }
 html5ever = { workspace = true }
 markup5ever_rcdom = { workspace = true }
 walkdir = { workspace = true }
