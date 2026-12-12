@@ -193,10 +193,11 @@ The final audit reads every admitted body; screening creates no citation or comp
    originals, preserved attachments or external destinations were read.
    Read the candidate's `reviews` too: each dependency exposes the current review,
    recorded citations, current evidence and available verified archives. Use those
-   exact paths and file revisions. A missing, invalid or stale scoped review must be
-   repaired through a dated reassessment before recording completion; omitting it
-   from the submitted `reviews` cannot bypass it. Scope includes declared subjects,
-   the subject's `knowledge_review` and reviews retained in its prior receipt.
+   exact paths and file revisions. Resolve a stale open review still exactly as an
+   audit published it in the assessment's `resolutions`. A missing or invalid scoped
+   review, or another stale scoped review, needs a dated reassessment before recording
+   completion. Omitting it from the submitted `reviews` cannot bypass it. Scope includes
+   declared subjects, the subject's `knowledge_review` and reviews retained in its prior receipt.
 3. Examine subject, definitions, conditions, effective time and observation vs claim.
    For concepts, verify declared aliases denote the same subject using AGENTS.md's
    Concept convergence rules for existing mappings. Absence from the current citations
@@ -207,9 +208,11 @@ The final audit reads every admitted body; screening creates no citation or comp
 4. Apply supported repairs through `wiki curate` for concept metadata and authored
    reviews, and the typed synthesis queue for concept synthesis/related prose. Use the curation and lore-process
    references; never overwrite owned sections or completion markers. Preserve prior
-   judgments and evidence. Reuse an existing scoped review instead of adding a new
-   report for each run. A useful subject with missing support deserves recovery or
-   an open evidence-gap review, rather than automatic retirement.
+   judgments and evidence. A continuing finding needs a current open review in scope.
+   Reuse one that still records it. The assessment may resolve a stale audit-owned
+   review and publish its replacement together. A useful subject with missing
+   support deserves recovery or an open evidence-gap review, rather than automatic
+   retirement.
    Do not rewrite an imported source to make competing claims agree or manufacture
    a concept to hold a document-only finding. A scoped review may assess document
    paths directly and explicitly pin the actual sources supporting its judgment.
@@ -269,13 +272,15 @@ failed step must be reported, never recorded as a successful read.
 
 `review_refs` names, once each, the open scoped reviews whose question the subject as
 read still leaves open: a follow-up rests on them or on a review it publishes, and
-`reviewed` names none. A scoped open review whose `unedited_publisher` is `audit` is an
-audit's own, exactly as published: each one an assessment does not name, including one
-that needs reassessment because its evidence changed, takes an entry in `resolutions`,
+`reviewed` names none. An audit owns a review it published naming only the assessed
+subject, while its content still matches that publication (`unedited_publisher` is
+`audit`). A shared or edited review stays its author's to close. Each audit-owned open
+review the assessment does not name, including one that needs reassessment because its
+evidence changed, takes an entry in `resolutions`,
 `{"review": "PATH", "resolution": "WHY ITS QUESTION NO LONGER APPLIES"}`, and the
 recording resolves it in its journal; the output lists it under `resolved`. An audit's
-own resolved review stays settled when its evidence later changes. Any other open
-review stays for its author to close.
+own resolved review stays settled when its evidence later changes. Held evidence
+still holds the review.
 
 A follow-up whose finding no open review records can publish that review with it:
 add `"reviews": [{"path": "wiki/explorations/NAME.md", "content": "COMPLETE PAGE"}]`,
@@ -299,11 +304,13 @@ Finish by reconciling backlinks and completing any queued repairs through the
 lore-process publication protocol; read that skill only when repairs need queue
 processing. Then run `lore wiki refresh`, `lore graph lint`, `lore wiki reviews` and
 `lore queue check`. Unrelated `needs-reassessment` records remain backlog without
-expanding this batch. A selected review that still needs reassessment, or a follow-up
-without a current open review, needs the step 2 reassessment before its subject can
-be recorded; otherwise leave that subject unrecorded and report it. An unchanged open
-finding with a current scoped review remains a valid follow-up assessment. Invalid
-records or a blocked repair are failures; preserve their tasks and report them.
+expanding this batch. Resolve an audit's own unedited stale review in the assessment
+as in step 2. Other selected reviews needing reassessment still require dated repair.
+A follow-up must rest on a current open review or publish one with the assessment.
+Leave a subject whose review requirements cannot be met unrecorded and report it.
+An unchanged open finding with a current scoped review remains a valid follow-up
+assessment. Invalid records or a blocked repair are failures; preserve their tasks
+and report them.
 Report batch coverage, repairs, unresolved findings and remaining backlog separately.
 No lint or receipt count certifies that the entire corpus is semantically consistent.
 
