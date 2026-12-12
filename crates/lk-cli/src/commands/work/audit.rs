@@ -49,27 +49,18 @@ fn assessment(prepared: &Prepared) -> miette::Result<lk_graph::audit::AuditAsses
     })
 }
 
-/// The open reviews naming `prepared`'s subject as its assessment request shows them
-/// (`lk_graph::audit::check_review_settlement`): an assessment rests on each current one it
-/// names, and resolves each one an audit published, still exactly as published, that it does
-/// not, including one whose evidence changed since.
+/// The reviews naming the subject that its assessment can reference or resolve.
 fn open_reviews(prepared: &Prepared) -> miette::Result<Vec<Value>> {
     use lk_graph::audit::AuditReviewState;
-    Ok(prepared
-        .scoped_audit_reviews()?
-        .iter()
-        .filter_map(|review| {
-            let audit_published =
-                review.unedited_publisher == Some(lk_vault::ReviewPublisher::Audit);
-            let evidence_changed = review.state == AuditReviewState::NeedsReassessment;
-            (review.state == AuditReviewState::Open || audit_published && evidence_changed).then(
-                || {
-                    json!({"review":review.path, "audit_published":audit_published,
-                        "evidence_changed":evidence_changed})
-                },
-            )
-        })
-        .collect())
+    Ok(
+        super::review::audit_settlement_reviews(prepared.scoped_audit_reviews()?)?
+            .map(|review| {
+                json!({"review":review.path,
+            "audit_published":review.unedited_publisher == Some(lk_vault::ReviewPublisher::Audit),
+            "evidence_changed":review.state == AuditReviewState::NeedsReassessment})
+            })
+            .collect(),
+    )
 }
 
 /// Shows subject `index` of `request` the open reviews naming it, when there are any.
@@ -309,18 +300,32 @@ fn judge(
                     )
                 })
                 }
-                Err(super::review::Refusal::Repeats(repeated)) => {
+                Err(super::review::Refusal::Repeats {
+                    review: repeated,
+                    owner,
+                }) => {
+                    let scoped = prepared.scoped_audit_reviews()?;
+                    let same_owner = |path: &str| {
+                        scoped
+                            .iter()
+                            .find(|review| review.path == path)
+                            .is_some_and(|review| review.owner.as_deref() == Some(owner.as_str()))
+                    };
                     let assessment = &mut result.assessments[0];
                     if assessment
                         .resolutions
                         .iter()
-                        .any(|resolution| resolution.review == repeated)
+                        .any(|resolution| same_owner(&resolution.review))
                     {
                         Some(format!(
                             "it repeats {repeated}, which this judgment resolves"
                         ))
                     } else {
-                        if !assessment.review_refs.contains(&repeated) {
+                        if !assessment
+                            .review_refs
+                            .iter()
+                            .any(|review| same_owner(review))
+                        {
                             assessment.review_refs.push(repeated);
                         }
                         None
@@ -660,6 +665,195 @@ pub(in crate::commands) fn whole_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const AUDIT_SUBJECT: &str = "wiki/documents/subject.md";
+    const REVIEW_OWNER: &str = "wiki/explorations/finding.md";
+    const REVIEW_ALIAS: &str = "wiki/explorations/finding-alias.md";
+    const REVIEW_BODY: &str = "The subject omits the conditions of the finding.";
+
+    fn audit_with_aliased_review(
+        review_path: &str,
+        pointer: &str,
+        reviewed_subject: &str,
+    ) -> (tempfile::TempDir, lk_core::config::Config, Prepared) {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("config.yaml");
+        std::fs::write(&config_path,
+            "vault: {root: vault, locale: en}\nidentity: {name: Tester, email: tester@example.com}\nsources:\n  notes: {type: manual, params: {inbox_dir: inbox}}\n",
+        ).unwrap();
+        let mut config = lk_core::config::Config::load(&config_path).unwrap();
+        std::fs::create_dir_all(config.vault.root.join("wiki/documents")).unwrap();
+        std::fs::create_dir_all(config.vault.root.join("wiki/explorations")).unwrap();
+        config.vault.root = config.vault.root.canonicalize().unwrap();
+        let root = &config.vault.root;
+        let subject =
+            format!("---\ntype: document\nknowledge_review: {pointer}\n---\nA finding.\n");
+        std::fs::write(root.join(AUDIT_SUBJECT), &subject).unwrap();
+        let revision = lk_core::concept::source_revision(&lk_vault::parse_page(&subject).unwrap());
+        let mut review = json!({"status":"open","kind":"conflict","subjects":[reviewed_subject],
+            "evidence":[{"path":AUDIT_SUBJECT,"revision":revision}],"resolution":null});
+        let render = |review: &Value| {
+            format!(
+                "---\ntype: exploration\ntitle: Finding\nreview: {review}\n---\n{REVIEW_BODY}\n"
+            )
+        };
+        review["publication_digest"] = json!(lk_vault::publication_digest(
+            &lk_vault::parse_page(&render(&review)).unwrap()
+        ));
+        std::fs::write(root.join(review_path), render(&review)).unwrap();
+        std::os::unix::fs::symlink(root.join(review_path), root.join(REVIEW_ALIAS)).unwrap();
+        let scanned = lk_graph::scan::scan_vault(root, false).unwrap();
+        let plan = lk_graph::audit::plan_selected(
+            root,
+            &config.vault.dirs,
+            (&config.graph.audit).into(),
+            &scanned,
+            1,
+            &[AUDIT_SUBJECT.into()],
+            u64::MAX,
+        )
+        .unwrap();
+        let prepared =
+            super::super::resources::audit_candidate(root, &config, &plan.candidates[0]).unwrap();
+        (directory, config, prepared)
+    }
+
+    #[test]
+    fn audit_request_lists_one_settlement_row_per_review_owner() {
+        let owner = "wiki/explorations/longer-finding-address.md";
+        let (_directory, _config, prepared) =
+            audit_with_aliased_review(owner, REVIEW_ALIAS, AUDIT_SUBJECT);
+        assert_eq!(
+            assessment(&prepared).unwrap().reviews,
+            [REVIEW_ALIAS, owner]
+        );
+        let open = open_reviews(&prepared).unwrap();
+        assert_eq!(
+            open,
+            [json!({"review":REVIEW_ALIAS,"audit_published":true,"evidence_changed":false})]
+        );
+        let resolution = json!({"subject_ref":"s0","status":"complete","disposition":"reviewed",
+            "reason":"The finding was settled.","review_refs":[],"review":null,
+            "resolutions":[{"review":open[0]["review"],"resolution":"The conditions are explicit."}]});
+        assert!(audit::decode(resolution, "s0", prepared.scoped_audit_reviews().unwrap()).is_ok());
+
+        let review = &prepared.scoped_audit_reviews().unwrap()[0];
+        let aliases =
+            ["z.md", "\".md", "a.md"].map(|path| lk_graph::audit::AuditReviewDependency {
+                path: path.into(),
+                ..review.clone()
+            });
+        let mut selected = super::super::review::audit_settlement_reviews(&aliases).unwrap();
+        assert_eq!(selected.next().unwrap().path, "a.md");
+        assert!(selected.next().is_none());
+    }
+
+    #[test]
+    fn audit_repeat_matches_the_owner_of_a_referenced_or_resolved_review() {
+        use lk_graph::audit::{AuditDisposition, AuditResolution};
+        let (_directory, config, prepared) =
+            audit_with_aliased_review(REVIEW_OWNER, REVIEW_ALIAS, AUDIT_SUBJECT);
+        let evidence = prepared
+            .resources
+            .iter()
+            .position(|resource| resource.address == AUDIT_SUBJECT)
+            .unwrap();
+        let judge_repeat = |review_refs, resolutions| {
+            judge(
+                &config.vault.root,
+                &config,
+                &prepared,
+                &prepared.audit_review_evidence,
+                Settlement {
+                    disposition: AuditDisposition::FollowUp,
+                    reason: "The finding still applies.".into(),
+                    review_refs,
+                    resolutions,
+                },
+                Some(super::super::ProposedReview {
+                    kind: lk_vault::ReviewKind::Conflict,
+                    title: "Finding".into(),
+                    body: REVIEW_BODY.into(),
+                    evidence: vec![evidence],
+                    distinct_from: vec![],
+                }),
+            )
+        };
+        let referenced = judge_repeat(vec![REVIEW_ALIAS.into()], vec![]).unwrap();
+        assert!(
+            matches!(referenced, Judged::Assessed(assessment, None) if assessment.review_refs == [REVIEW_ALIAS])
+        );
+
+        let resolved = judge_repeat(
+            vec![],
+            vec![AuditResolution {
+                review: REVIEW_ALIAS.into(),
+                resolution: "The conditions are explicit.".into(),
+            }],
+        )
+        .unwrap();
+        assert!(matches!(resolved, Judged::NeedsAction(reason)
+            if reason.contains(&format!("it repeats {REVIEW_OWNER}, which this judgment resolves"))));
+    }
+
+    #[test]
+    fn audit_proposal_accepts_the_shown_review_address_under_an_inventory_alias() {
+        let owner = "wiki/finding.md";
+        let (_directory, config, prepared) = audit_with_aliased_review(owner, owner, AUDIT_SUBJECT);
+        let inventory =
+            lk_vault::ReviewInventory::load(&config.vault.root, &config.vault.dirs).unwrap();
+        assert_eq!(inventory.paths().collect::<Vec<_>>(), [REVIEW_ALIAS]);
+        let open = open_reviews(&prepared).unwrap();
+        let shown = open[0]["review"].as_str().unwrap();
+        assert_eq!(shown, owner);
+        let proposal = serde_json::from_value(json!({
+            "kind":"conflict","title":"A distinct finding","body":"The finding also overstates the certainty.",
+            "evidence":prepared.audit_review_evidence,
+            "distinct_from":[{"review":shown,"difference":"This finding concerns certainty rather than conditions."}]
+        })).unwrap();
+        let admitted = super::super::review::admit_audit(
+            &config.vault.root,
+            &config,
+            &prepared,
+            &prepared.audit_review_evidence,
+            &proposal,
+        )
+        .unwrap();
+        assert!(admitted.is_ok(), "{:?}", admitted.err());
+    }
+
+    #[test]
+    fn audit_repeat_without_an_effectively_open_scoped_review_is_refused() {
+        let (_directory, config, prepared) =
+            audit_with_aliased_review(REVIEW_OWNER, REVIEW_ALIAS, "wiki/documents//subject.md");
+        let scoped = prepared.scoped_audit_reviews().unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].path, REVIEW_ALIAS);
+        assert_eq!(scoped[0].state, lk_graph::audit::AuditReviewState::Invalid);
+
+        let judged = judge(
+            &config.vault.root,
+            &config,
+            &prepared,
+            &prepared.audit_review_evidence,
+            Settlement {
+                disposition: lk_graph::audit::AuditDisposition::FollowUp,
+                reason: "The finding still applies.".into(),
+                review_refs: vec![],
+                resolutions: vec![],
+            },
+            Some(super::super::ProposedReview {
+                kind: lk_vault::ReviewKind::Conflict,
+                title: "Finding".into(),
+                body: REVIEW_BODY.into(),
+                evidence: prepared.audit_review_evidence.clone(),
+                distinct_from: vec![],
+            }),
+        )
+        .unwrap();
+        assert!(matches!(judged, Judged::NeedsAction(reason)
+            if reason.contains(REVIEW_OWNER) && reason.contains("not an effectively open review in the audit scope")));
+    }
 
     fn context_cards(count: usize) -> Vec<lk_graph::audit::AuditContextCard> {
         (0..count)

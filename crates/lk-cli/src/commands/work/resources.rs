@@ -2265,6 +2265,7 @@ mod tests {
             is_assessed: false,
             audit_reviews: Some(vec![lk_graph::audit::AuditReviewDependency {
                 path: review.into(),
+                owner: Some(review.into()),
                 file_revision: None,
                 source_revision: None,
                 state: lk_graph::audit::AuditReviewState::NeedsReassessment,
@@ -2606,6 +2607,7 @@ mod tests {
         let mut captured = Capture::new(directory.path(), &read);
         let dependency = |state| lk_graph::audit::AuditReviewDependency {
             path: "wiki/explorations/gone.md".into(),
+            owner: None,
             file_revision: None,
             source_revision: None,
             state,
@@ -2998,6 +3000,7 @@ mod tests {
         write(&root, review, raw);
         let dependency = lk_graph::audit::AuditReviewDependency {
             path: review.into(),
+            owner: Some(review.into()),
             file_revision: Some(file_revision(raw)),
             source_revision: None,
             state: lk_graph::audit::AuditReviewState::Open,

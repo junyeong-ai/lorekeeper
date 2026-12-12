@@ -28,9 +28,12 @@
 //! assessment of its subject either rests on or resolves
 //! (`lk_graph::audit::check_review_settlement`).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use lk_core::semantic::{SemanticAuthority, SemanticResource};
+use lk_core::vault_path::address as page_address;
+use lk_graph::audit::{AuditReviewDependency, AuditReviewState};
 use lk_queue::{QueueTask, TaskKind};
 use lk_vault::{MutationPlan, MutationSession};
 use miette::IntoDiagnostic;
@@ -120,7 +123,7 @@ impl AdmittedReview {
 #[derive(Debug)]
 pub(in crate::commands) enum Refusal {
     /// It repeats this scoped review exactly, which already records its question.
-    Repeats(String),
+    Repeats { review: String, owner: String },
     /// It breaks the review rule, or the vault refuses it.
     Refused(String),
 }
@@ -128,7 +131,7 @@ pub(in crate::commands) enum Refusal {
 impl std::fmt::Display for Refusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Repeats(review) => write!(
+            Self::Repeats { review, .. } => write!(
                 f,
                 "the proposal repeats the scoped review {review}; complete the judgment with that review in scope"
             ),
@@ -225,14 +228,54 @@ pub(in crate::commands) fn admit_audit(
         ))));
     }
     let subject = audit_review_subject(prepared)?;
-    admit_review(
+    let admission = admit_review(
         root,
         config,
         prepared,
         &subject,
         proposal,
         &open_naming(root, config, subject.address)?,
-    )
+    )?;
+    let Err(Refusal::Repeats { review, owner }) = admission else {
+        return Ok(admission);
+    };
+    let repeated = audit_settlement_reviews(prepared.scoped_audit_reviews()?)?.find(|dependency| {
+        dependency.owner.as_deref() == Some(owner.as_str())
+            && dependency.state == AuditReviewState::Open
+    });
+    let refusal = match repeated {
+        Some(dependency) => Refusal::Repeats {
+            review: dependency.path.clone(),
+            owner,
+        },
+        None => Refusal::Refused(format!(
+            "the proposal repeats {review}, which is not an effectively open review in the audit scope"
+        )),
+    };
+    Ok(Err(refusal))
+}
+
+/// One settlement address per verified review owner, using the shortest encoded path
+/// and path order to break ties.
+pub(super) fn audit_settlement_reviews(
+    scoped: &[AuditReviewDependency],
+) -> miette::Result<impl Iterator<Item = &AuditReviewDependency>> {
+    let mut by_owner = BTreeMap::new();
+    for review in scoped {
+        if (review.state == AuditReviewState::Open || review.requires_audit_settlement())
+            && let Some(owner) = review.owner.as_deref()
+        {
+            let rank = (
+                serde_json::to_string(&review.path).into_diagnostic()?.len(),
+                review.path.as_str(),
+            );
+            let entry = by_owner.entry(owner).or_insert((rank, review));
+            if rank < entry.0 {
+                *entry = (rank, review);
+            }
+        }
+    }
+    Ok(by_owner.into_values().map(|(_, review)| review))
 }
 
 /// The indices of the resources a review an audit of `prepared`'s subject proposes can rest on:
@@ -324,7 +367,7 @@ fn admit_review(
         }
     }
     let citations = without_cited_origins(citations);
-    if let Some(recorded) = recorded(
+    if let Some(owner) = recorded(
         root,
         prepared,
         subject,
@@ -335,13 +378,18 @@ fn admit_review(
     )? {
         // An open review already records the question; a closed one was settled, and the finding
         // returning is a reassessment of it, not another review.
-        return Ok(Err(if open.iter().any(|review| review.path == recorded) {
-            Refusal::Repeats(recorded)
-        } else {
-            Refusal::Refused(format!(
-                "the proposal repeats the scoped review {recorded}, which is not open; reassess that review instead"
-            ))
-        }));
+        return Ok(Err(
+            if let Some(review) = open.iter().find(|review| review.owner == owner) {
+                Refusal::Repeats {
+                    review: review.path.clone(),
+                    owner,
+                }
+            } else {
+                Refusal::Refused(format!(
+                    "the proposal repeats the scoped review {owner}, which is not open; reassess that review instead"
+                ))
+            },
+        ));
     }
     if let Some(judged) = &subject.loop_guard
         && let Some(review) = open.iter().find(|review| {
@@ -360,14 +408,21 @@ fn admit_review(
         .as_str()
         .unwrap_or_default()
         .to_owned();
+    let distinguished = proposal
+        .distinct_from
+        .iter()
+        .filter(|distinction| !distinction.difference.trim().is_empty())
+        .filter_map(|distinction| {
+            lk_vault::find_page_owner(root, Path::new(&distinction.review))
+                .ok()
+                .flatten()
+        })
+        .map(|owner| page_address(&owner))
+        .collect::<BTreeSet<_>>();
     let undeclared = open
         .iter()
         .filter(|review| review.kind == Some(proposal.kind))
-        .filter(|review| {
-            !proposal.distinct_from.iter().any(|distinction| {
-                distinction.review == review.path && !distinction.difference.trim().is_empty()
-            })
-        })
+        .filter(|review| !distinguished.contains(&review.owner))
         .map(|review| review.path.as_str())
         .collect::<Vec<_>>();
     if !undeclared.is_empty() {
@@ -428,6 +483,7 @@ fn admit_review(
 /// One open review naming a subject, as the review rule compares it.
 struct NamingReview {
     path: String,
+    owner: String,
     revision: String,
     kind: Option<lk_vault::ReviewKind>,
     judged_citation_digest: Option<String>,
@@ -464,7 +520,7 @@ fn judged_input_digest(resources: &[SemanticResource], open: &[NamingReview]) ->
     blake3::hash(&bytes).to_hex()[..32].to_string()
 }
 
-/// The scoped review of the subject this Work read that records the same question: the same
+/// The captured owner address of the scoped review that records the same question: the same
 /// kind, title, judgment and evidence set, whatever its status and evidence order, and
 /// whatever authority the capture first read its page under (a discovery match can read a
 /// review as context).
@@ -562,11 +618,11 @@ fn open_naming(
         else {
             continue;
         };
-        let text =
-            std::fs::read_to_string(lk_vault::page_path(root, Path::new(&path)).into_diagnostic()?)
-                .into_diagnostic()?;
+        let owner = lk_vault::resolve_page_owner(root, Path::new(&path)).into_diagnostic()?;
+        let text = std::fs::read_to_string(root.join(&owner)).into_diagnostic()?;
         open.push(NamingReview {
             revision: lk_core::concept::file_revision(&text),
+            owner: page_address(&owner),
             path,
             kind: review.kind,
             judged_citation_digest: review.judged_citation_digest,
@@ -789,6 +845,7 @@ mod tests {
         };
         let review = |path: &str, revision: &str, unedited: bool| NamingReview {
             path: path.into(),
+            owner: path.into(),
             revision: revision.into(),
             kind: None,
             judged_citation_digest: None,

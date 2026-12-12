@@ -292,6 +292,7 @@ mod tests {
     ) -> AuditReviewDependency {
         AuditReviewDependency {
             path: path.into(),
+            owner: Some(path.into()),
             file_revision: None,
             source_revision: None,
             state: lk_graph::audit::AuditReviewState::Open,

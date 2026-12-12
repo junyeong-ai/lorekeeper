@@ -164,12 +164,16 @@ pub fn validate_assessment_reviews(
     published: &[AuditReviewDependency],
     assessment: &AuditAssessment,
 ) -> Result<(), AuditAssessmentError> {
-    let resolved = |review: &AuditReviewDependency| {
-        assessment
-            .resolutions
-            .iter()
-            .any(|resolution| resolution.review == review.path)
-    };
+    let resolution_paths = assessment
+        .resolutions
+        .iter()
+        .map(|resolution| resolution.review.as_str())
+        .collect::<BTreeSet<_>>();
+    let resolved = scoped
+        .iter()
+        .filter(|review| resolution_paths.contains(review.path.as_str()))
+        .filter_map(|review| review.owner.as_deref())
+        .collect::<BTreeSet<_>>();
     let reviews = || scoped.iter().chain(published);
     for path in &assessment.reviews {
         if !reviews().any(|review| review.path == *path) {
@@ -185,7 +189,15 @@ pub fn validate_assessment_reviews(
                 AuditReviewState::Missing | AuditReviewState::Invalid
             )
         })
-        .or_else(|| reviews().find(|review| !review.state.is_current() && !resolved(review)))
+        .or_else(|| {
+            reviews().find(|review| {
+                !review.state.is_current()
+                    && review
+                        .owner
+                        .as_deref()
+                        .is_none_or(|owner| !resolved.contains(owner))
+            })
+        })
     {
         return Err(AuditAssessmentError::ReviewNotCurrent {
             review: review.path.clone(),
@@ -214,21 +226,17 @@ pub fn check_review_settlement(
     resolutions: &[AuditResolution],
     publishes: bool,
 ) -> Result<(), AuditAssessmentError> {
-    let open = |path: &str| {
-        scoped
-            .iter()
-            .find(|review| review.path == path && review.state == AuditReviewState::Open)
-    };
-    let is_own = |review: &AuditReviewDependency| {
-        review.unedited_publisher == Some(lk_vault::ReviewPublisher::Audit)
-            && matches!(
-                review.state,
-                AuditReviewState::Open | AuditReviewState::NeedsReassessment
-            )
-    };
+    let by_path = scoped
+        .iter()
+        .map(|review| (review.path.as_str(), review))
+        .collect::<BTreeMap<_, _>>();
     let mut referenced = BTreeSet::new();
     for path in review_refs {
-        if open(path).is_none() || !referenced.insert(path.as_str()) {
+        let owner = by_path
+            .get(path.as_str())
+            .filter(|review| review.state == AuditReviewState::Open)
+            .and_then(|review| review.owner.as_deref());
+        if !owner.is_some_and(|owner| referenced.insert(owner)) {
             return Err(AuditAssessmentError::ReviewRefNotOpen {
                 review: path.clone(),
             });
@@ -237,12 +245,12 @@ pub fn check_review_settlement(
     let mut resolved = BTreeSet::new();
     for resolution in resolutions {
         let path = resolution.review.as_str();
-        if !scoped
-            .iter()
-            .any(|review| review.path == path && is_own(review))
-            || referenced.contains(path)
-            || !resolved.insert(path)
-            || resolution.resolution.trim().is_empty()
+        let owner = by_path
+            .get(path)
+            .filter(|review| review.requires_audit_settlement())
+            .and_then(|review| review.owner.as_deref());
+        if resolution.resolution.trim().is_empty()
+            || !owner.is_some_and(|owner| !referenced.contains(owner) && resolved.insert(owner))
         {
             return Err(AuditAssessmentError::ReviewNotResolvable {
                 review: path.to_owned(),
@@ -250,9 +258,11 @@ pub fn check_review_settlement(
         }
     }
     if let Some(review) = scoped.iter().find(|review| {
-        is_own(review)
-            && !referenced.contains(review.path.as_str())
-            && !resolved.contains(review.path.as_str())
+        review.requires_audit_settlement()
+            && review
+                .owner
+                .as_deref()
+                .is_none_or(|owner| !referenced.contains(owner) && !resolved.contains(owner))
     }) {
         return Err(AuditAssessmentError::ReviewUnsettled {
             review: review.path.clone(),
@@ -845,6 +855,9 @@ pub struct AuditReviewEvidence {
 #[derive(Clone, Serialize)]
 pub struct AuditReviewDependency {
     pub path: String,
+    /// The verified owner of this captured review, which may be reached by several paths.
+    #[serde(skip)]
+    pub owner: Option<String>,
     pub file_revision: Option<String>,
     pub source_revision: Option<String>,
     pub state: AuditReviewState,
@@ -856,6 +869,14 @@ pub struct AuditReviewDependency {
 }
 
 impl AuditReviewDependency {
+    pub fn requires_audit_settlement(&self) -> bool {
+        self.unedited_publisher == Some(lk_vault::ReviewPublisher::Audit)
+            && matches!(
+                self.state,
+                AuditReviewState::Open | AuditReviewState::NeedsReassessment
+            )
+    }
+
     fn document(&self) -> Option<AuditPageInput> {
         Some(AuditPageInput {
             path: self.path.clone(),
@@ -1775,7 +1796,18 @@ impl<'a> ReviewDependencyIndex<'a> {
         self.read.check().map_err(GraphError::from)?;
         let owner = match owner {
             Ok(owner) => owner.map(|owner| page_address(&owner)),
-            Err(_) => return review_dependency(root, &subject, path, None, None, &self.read),
+            Err(_) => {
+                return capture_review_dependency(
+                    root,
+                    path,
+                    None,
+                    ReviewDependencyScope::Subject {
+                        subject: &subject,
+                        subjects: None,
+                    },
+                    &self.read,
+                );
+            }
         };
         let lookup = owner.as_deref().unwrap_or(path);
         let declares_subject = self
@@ -1787,14 +1819,17 @@ impl<'a> ReviewDependencyIndex<'a> {
             return Ok(dependency.clone());
         }
         let report = self.load_report(lookup)?;
-        let dependency = review_dependency(
+        let mut dependency = capture_review_dependency(
             root,
-            &subject,
             path,
             report.as_ref(),
-            self.subjects.get(lookup),
+            ReviewDependencyScope::Subject {
+                subject: &subject,
+                subjects: self.subjects.get(lookup),
+            },
             &self.read,
         )?;
+        dependency.owner = owner;
         self.read.check().map_err(GraphError::from)?;
         self.dependencies.insert(key, dependency.clone());
         Ok(dependency)
@@ -1886,13 +1921,14 @@ impl<'a> ReviewDependencyIndex<'a> {
             self.read.check().map_err(GraphError::from)?;
             let owner = owner.as_ref().map(|owner| page_address(owner));
             let report = self.load_report(owner.as_deref().unwrap_or(&path))?;
-            let dependency = capture_review_dependency(
+            let mut dependency = capture_review_dependency(
                 root,
                 &path,
                 report.as_ref(),
                 ReviewDependencyScope::Card,
                 &self.read,
             )?;
+            dependency.owner = owner;
             self.card_dependencies.insert(path, dependency.clone());
             dependencies.push(dependency);
         }
@@ -2057,6 +2093,7 @@ fn scoped_reviews(
         } else {
             result.push(AuditReviewDependency {
                 path: pointer.as_str().unwrap_or("").into(),
+                owner: None,
                 file_revision: None,
                 source_revision: None,
                 state: AuditReviewState::Invalid,
@@ -2258,23 +2295,6 @@ fn published_review_dependency(
     .map(Some)
 }
 
-fn review_dependency(
-    root: &Path,
-    subject: &str,
-    path: &str,
-    report: Option<&lk_vault::ReviewReport>,
-    subjects: Option<&Vec<String>>,
-    read: &lk_vault::ReadControl,
-) -> Result<AuditReviewDependency, GraphError> {
-    capture_review_dependency(
-        root,
-        path,
-        report,
-        ReviewDependencyScope::Subject { subject, subjects },
-        read,
-    )
-}
-
 enum ReviewDependencyScope<'a> {
     Subject {
         subject: &'a str,
@@ -2293,6 +2313,7 @@ fn capture_review_dependency(
     read.check().map_err(GraphError::from)?;
     let mut result = AuditReviewDependency {
         path: path.into(),
+        owner: None,
         file_revision: None,
         source_revision: None,
         state: AuditReviewState::Invalid,
@@ -2335,6 +2356,7 @@ fn review_dependency_from(
 ) -> Result<AuditReviewDependency, GraphError> {
     let mut result = AuditReviewDependency {
         path: path.into(),
+        owner: None,
         file_revision: None,
         source_revision: None,
         state: AuditReviewState::Invalid,
@@ -4733,10 +4755,10 @@ pub fn record_with_guard_controlled(
         let mut reviews = candidate.reviews.clone();
         for settled in &assessment.resolutions {
             let review = reviews
-                .iter_mut()
+                .iter()
                 .find(|review| review.path == settled.review)
                 .expect("a validated resolution names a scoped review");
-            *review = plan_resolution(
+            let dependency = plan_resolution(
                 root,
                 dirs,
                 &candidate.path,
@@ -4745,6 +4767,14 @@ pub fn record_with_guard_controlled(
                 &mut plan,
                 read,
             )?;
+            for review in reviews
+                .iter_mut()
+                .filter(|review| review.owner == dependency.owner)
+            {
+                let path = std::mem::take(&mut review.path);
+                *review = dependency.clone();
+                review.path = path;
+            }
             resolved.push(settled.review.clone());
         }
         reviews.extend(published_here.iter().cloned());
@@ -4855,28 +4885,31 @@ fn plan_resolution(
     read: &lk_vault::ReadControl,
 ) -> Result<AuditReviewDependency, GraphError> {
     read.check().map_err(GraphError::from)?;
+    let owner = review
+        .owner
+        .as_deref()
+        .expect("a validated resolution has an owner");
     let raw = read
-        .read_to_string(&lk_vault::page_path(root, Path::new(&review.path)).map_err(error)?)
+        .read_to_string(&lk_vault::page_path(root, Path::new(owner)).map_err(error)?)
         .map_err(GraphError::from)?;
     if review.file_revision.as_deref() != Some(file_revision(&raw).as_str()) {
-        return Err(GraphError::AuditInputChanged(review.path.clone()));
+        return Err(GraphError::AuditInputChanged(owner.to_owned()));
     }
-    let resolved =
-        lk_vault::plan_review_resolution(root, &review.path, &raw, &settled.resolution, plan)
-            .map_err(|failure| match failure {
-                lk_vault::VaultError::ReviewRefused(reason) => {
-                    AuditAssessmentError::ReviewRefused { reason }.into()
-                }
-                failure => GraphError::from(failure),
-            })?;
-    published_review_dependency(root, dirs, subject, &review.path, &resolved, read)?.ok_or_else(
-        || {
+    let resolved = lk_vault::plan_review_resolution(root, owner, &raw, &settled.resolution, plan)
+        .map_err(|failure| match failure {
+        lk_vault::VaultError::ReviewRefused(reason) => {
+            AuditAssessmentError::ReviewRefused { reason }.into()
+        }
+        failure => GraphError::from(failure),
+    })?;
+    let mut dependency = published_review_dependency(root, dirs, subject, owner, &resolved, read)?
+        .ok_or_else(|| {
             error(format!(
-                "resolved review {} no longer names its subject",
-                review.path
+                "resolved review {owner} no longer names its subject"
             ))
-        },
-    )
+        })?;
+    dependency.owner = Some(owner.to_owned());
+    Ok(dependency)
 }
 
 #[cfg(test)]
@@ -4917,6 +4950,7 @@ mod tests {
             let mut reviews =
                 [AuditReviewState::NeedsReassessment, state].map(|state| AuditReviewDependency {
                     path: format!("wiki/explorations/{state:?}.md"),
+                    owner: None,
                     file_revision: None,
                     source_revision: None,
                     state,
@@ -5058,6 +5092,94 @@ mod tests {
             "---\ntype: exploration\nupdated: 2026-01-01\nreview: {}\n---\n## Judgment\nThe claim needs a documented follow-up.\n",
             json!({"status":"open","subjects":[subject],"evidence":[{"path":evidence,"revision":revision}],"resolution":null})
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn audit_settlement_counts_each_review_owner_once() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let dirs = VaultDirs::default();
+        let subject = "wiki/documents/retries.md";
+        let review = "wiki/explorations/finding.md";
+        let alias = "wiki/explorations/finding-alias.md";
+        let raw = format!("---\ntype: document\nknowledge_review: {alias}\n---\nRetry once.\n");
+        write(root, subject, &raw);
+        let revision = source_revision(&lk_vault::parse_page(&raw).unwrap());
+        let render = |metadata: &serde_json::Value| {
+            format!(
+                "---\ntype: exploration\ntitle: Retries\nreview: {metadata}\n---\nExplain the retry limit.\n"
+            )
+        };
+        let mut metadata = json!({"status":"open","kind":"conflict","subjects":[subject],
+            "evidence":[{"path":subject,"revision":revision}],"resolution":null});
+        metadata["publication_digest"] = json!(lk_vault::publication_digest(
+            &lk_vault::parse_page(&render(&metadata)).unwrap()
+        ));
+        let sealed = render(&metadata);
+        write(root, review, &sealed);
+        std::os::unix::fs::symlink("finding.md", root.join(alias)).unwrap();
+        let selected = || {
+            plan_selected(
+                root,
+                &dirs,
+                *ALL,
+                &scan(root),
+                1,
+                &[subject.into()],
+                u64::MAX,
+            )
+            .unwrap()
+        };
+        let plan = selected();
+        let candidate = &plan.candidates[0];
+        assert_eq!(
+            candidate
+                .reviews
+                .iter()
+                .map(|review| review.path.as_str())
+                .collect::<Vec<_>>(),
+            [alias, review]
+        );
+        assert!(candidate.reviews.iter().all(|review| {
+            review.state == AuditReviewState::Open
+                && review.unedited_publisher == Some(lk_vault::ReviewPublisher::Audit)
+        }));
+        let resolution = AuditResolution {
+            review: alias.into(),
+            resolution: "The subject now states the limit.".into(),
+        };
+        let mut verdict = assessment(candidate);
+        verdict.disposition = AuditDisposition::FollowUp;
+        verdict.review_refs = vec![review.into()];
+        verdict.resolutions = vec![resolution.clone()];
+        assert!(matches!(
+            check_review_settlement(&candidate.reviews, verdict.disposition, &verdict.review_refs,
+                &verdict.resolutions, false),
+            Err(AuditAssessmentError::ReviewNotResolvable { review }) if review == alias
+        ));
+        let record_assessment = |verdict| {
+            record(
+                &MutationSession::acquire(root).unwrap(),
+                &dirs,
+                *ALL,
+                &scan(root),
+                vec![verdict].into(),
+                u64::MAX,
+            )
+        };
+        assert!(matches!(
+            record_assessment(verdict),
+            Err(GraphError::AuditAssessment(AuditAssessmentError::ReviewNotResolvable {
+                review
+            })) if review == alias
+        ));
+        assert_eq!(std::fs::read_to_string(root.join(review)).unwrap(), sealed);
+
+        let mut verdict = assessment(candidate);
+        verdict.resolutions = vec![resolution];
+        record_assessment(verdict).unwrap();
+        assert_eq!(selected().candidates[0].reason, AuditReason::Current);
     }
 
     fn assert_review_checkpoint_parity(root: &Path, dirs: &VaultDirs, paths: &[&str]) {
@@ -6664,6 +6786,7 @@ mod tests {
         )
         .unwrap();
         let citing = |path: &str| AuditReviewDependency {
+            owner: None,
             path: "wiki/explorations/gap.md".into(),
             file_revision: None,
             source_revision: None,
