@@ -1,6 +1,6 @@
 use super::*;
 use crate::commands::drift::is_input_drift;
-use crate::commands::work::audit::{Judged, WholeSubject};
+use crate::commands::work::audit::{Judged, Settlement, WholeSubject};
 
 impl Runner<'_> {
     /// How the subject of each of `originals` stands now, all from one scan.
@@ -546,6 +546,17 @@ impl Runner<'_> {
                 .iter()
                 .map(|indices| batch[indices[0]].clone())
                 .collect::<Vec<_>>();
+            let scoped = match subjects
+                .iter()
+                .map(WholeSubject::scoped_reviews)
+                .collect::<miette::Result<Vec<_>>>()
+            {
+                Ok(scoped) => scoped,
+                Err(error) => {
+                    self.failure("whole audit request", error);
+                    return;
+                }
+            };
             let judgments = match self
                 .request_result(
                     &PendingRequest::Assessments {
@@ -555,7 +566,7 @@ impl Runner<'_> {
                     &request,
                     &execution::audit::schema(),
                     &mut metrics,
-                    |response| execution::audit::decode_batch(response, count),
+                    |response| execution::audit::decode_batch(response, &scoped),
                 )
                 .await
             {
@@ -764,8 +775,20 @@ impl Runner<'_> {
                     Judgment::Complete {
                         disposition,
                         reason,
+                        review_refs,
+                        resolutions,
                         review,
-                    } => match fresh.judge(&self.root, &self.config, disposition, reason, review) {
+                    } => match fresh.judge(
+                        &self.root,
+                        &self.config,
+                        Settlement {
+                            disposition,
+                            reason,
+                            review_refs,
+                            resolutions,
+                        },
+                        review,
+                    ) {
                         Ok(Judged::Assessed(assessment, review)) => Ok((assessment, review)),
                         Ok(Judged::NeedsAction(reason)) => Err(reason),
                         Err(error) => {

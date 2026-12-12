@@ -186,6 +186,17 @@ impl MutationPlan {
         }
     }
 
+    /// Edit `path` from `before`, the bytes earlier steps may pin as an editable dependency:
+    /// an edit from exactly those bytes guards them itself, so it takes their pins' place.
+    pub fn edit_pinned(&mut self, path: impl Into<PathBuf>, before: String, after: String) {
+        let path = path.into();
+        self.steps.retain(|step| {
+            !matches!(step, Step::Edit { path: pinned, before: from, after: to }
+                if *pinned == path && *from == before && *to == before)
+        });
+        self.edit(path, before, after);
+    }
+
     /// Pin an existing dependency even when no replacement is needed: it must hold `expected`
     /// through the rest of the plan and recovery. An editable file is an equal-before/after
     /// edit, so a difference is a writer's conflict; a retained capture is
@@ -1032,6 +1043,32 @@ mod tests {
             "independent"
         );
         assert!(!session.journal.exists());
+    }
+
+    #[test]
+    fn an_edit_from_pinned_bytes_takes_their_pins_place() {
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("r.md"), "read").unwrap();
+        let session = MutationSession::acquire(root.path()).unwrap();
+        let mut plan = MutationPlan::default();
+        plan.require("r.md", "read".into(), crate::Pin::Editable);
+        plan.edit_pinned("r.md", "read".into(), "resolved".into());
+        session.apply(plan).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.path().join("r.md")).unwrap(),
+            "resolved"
+        );
+        let mut plan = MutationPlan::default();
+        plan.require("r.md", "resolved".into(), crate::Pin::Editable);
+        plan.edit("r.md", "resolved".into(), "again".into());
+        assert!(
+            session.apply(plan).is_err(),
+            "an ordinary edit never overrides a pin"
+        );
+        assert_eq!(
+            fs::read_to_string(root.path().join("r.md")).unwrap(),
+            "resolved"
+        );
     }
 
     #[test]

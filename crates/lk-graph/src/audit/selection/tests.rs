@@ -88,6 +88,8 @@ fn a_new_match_keeps_a_screened_receipt_current_and_waits_for_its_screening() {
             disposition: AuditDisposition::Reviewed,
             reason: "The subject agrees with its screened context.".into(),
             reviews: vec![],
+            review_refs: vec![],
+            resolutions: vec![],
         }])
     };
     crate::audit::record(

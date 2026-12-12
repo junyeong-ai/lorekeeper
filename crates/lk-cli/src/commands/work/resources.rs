@@ -387,10 +387,7 @@ impl Prepared {
                 "final assessment must list all exact current scoped review dependencies"
             ));
         }
-        let mut reviews = self
-            .audit_reviews
-            .clone()
-            .ok_or_else(|| miette::miette!("audit capture has no scoped review inventory"))?;
+        let scoped = self.scoped_audit_reviews()?;
         // Each review is judged where its recording beside what this capture read would place it.
         let addresses = if results.reviews.is_empty() {
             Vec::new()
@@ -425,6 +422,7 @@ impl Prepared {
             .iter()
             .map(String::as_str)
             .collect::<BTreeSet<_>>();
+        let mut published_dependencies = Vec::new();
         for (_, dependency) in lk_graph::audit::published_review_dependencies(
             root, &self.dirs, assessment, &published, &self.read,
         )
@@ -442,12 +440,21 @@ impl Prepared {
                 &dependency,
             )
             .map_err(crate::commands::typed_error)?;
-            reviews.push(dependency);
+            published_dependencies.push(dependency);
         }
-        lk_graph::audit::validate_assessment_reviews(&reviews, assessment)
+        lk_graph::audit::validate_assessment_reviews(scoped, &published_dependencies, assessment)
             .map_err(lk_graph::GraphError::from)
             .map_err(miette::Report::msg)?;
         Ok(results.assessments.remove(0))
+    }
+
+    /// The reviews scoped to this audit subject, as its capture read them.
+    pub(in crate::commands) fn scoped_audit_reviews(
+        &self,
+    ) -> miette::Result<&[lk_graph::audit::AuditReviewDependency]> {
+        self.audit_reviews
+            .as_deref()
+            .ok_or_else(|| miette::miette!("audit capture has no scoped review inventory"))
     }
 
     pub fn read_control(&self) -> &lk_vault::ReadControl {
@@ -2263,6 +2270,7 @@ mod tests {
                 state: lk_graph::audit::AuditReviewState::NeedsReassessment,
                 errors: Vec::new(),
                 evidence: Vec::new(),
+                unedited_publisher: None,
             }]),
             selected_owners: None,
         };
@@ -2603,6 +2611,7 @@ mod tests {
             state,
             errors: Vec::new(),
             evidence: Vec::new(),
+            unedited_publisher: None,
         };
         captured
             .review(&dependency(lk_graph::audit::AuditReviewState::Missing))
@@ -3002,6 +3011,7 @@ mod tests {
                 current: None,
                 archived: None,
             }],
+            unedited_publisher: None,
         };
         let read = lk_vault::ReadControl::default();
         let mut capture = Capture::new(&root, &read);
@@ -3124,7 +3134,7 @@ mod tests {
         let review = "wiki/explorations/published.md";
         let metadata = json!({"status":"open","kind":"evidence-gap","subjects":[path],
             "evidence":[{"path":"daily/source.md","revision":candidates[0].evidence[0].revision}],
-            "resolution":null});
+            "resolution":null,"judged_input_digest":"0".repeat(32)});
         let render = |metadata: &serde_json::Value, extra: &str| {
             format!(
                 "---\ntype: exploration\ntitle: Screen candidate gap\nreview: {metadata}\n---\nAn open question.{extra}\n"

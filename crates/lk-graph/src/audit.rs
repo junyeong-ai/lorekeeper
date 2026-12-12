@@ -82,6 +82,23 @@ pub struct AuditAssessment {
     pub reason: String,
     #[serde(default)]
     pub reviews: Vec<String>,
+    /// The open reviews among `reviews` whose question the subject as assessed still leaves
+    /// open: what a follow-up rests on beside a review its recording publishes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_refs: Vec<String>,
+    /// The open reviews among `reviews` an audit published, still exactly as published, that
+    /// the subject as assessed no longer leaves open: its recording resolves each of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolutions: Vec<AuditResolution>,
+}
+
+/// An audit's own open review that an assessment of its subject resolves, and why its
+/// question is settled.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuditResolution {
+    pub review: String,
+    pub resolution: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -112,8 +129,20 @@ pub enum AuditAssessmentError {
         review: String,
         state: AuditReviewState,
     },
-    #[error("audit follow-up requires a current open scoped review")]
+    #[error("audit follow-up requires an open scoped review it rests on, or one it publishes")]
     FollowUpWithoutOpenReview,
+    #[error("an assessment rests only on open reviews of its subject, each once: {review}")]
+    ReviewRefNotOpen { review: String },
+    #[error(
+        "an assessment resolves only open reviews of its subject exactly as an audit published them, each once, with a nonblank resolution and never one it rests on: {review}"
+    )]
+    ReviewNotResolvable { review: String },
+    #[error(
+        "the open review {review} an audit published is neither rested on nor resolved by this assessment"
+    )]
+    ReviewUnsettled { review: String },
+    #[error("a reviewed subject rests on no open review: {review}")]
+    ReviewedRestsOnReview { review: String },
     #[error("audit review must currently assess this subject")]
     UnscopedReview { review: String },
     #[error("a review an audit recording publishes must be a valid open review: {review}")]
@@ -128,41 +157,118 @@ pub enum AuditAssessmentError {
     ReviewRefused { reason: String },
 }
 
-/// Validate scoped review obligations independently of assessment input identity.
+/// Validate scoped review obligations independently of assessment input identity: `scoped`
+/// are the reviews the subject's capture read, `published` those its recording publishes.
 pub fn validate_assessment_reviews(
-    reviews: &[AuditReviewDependency],
+    scoped: &[AuditReviewDependency],
+    published: &[AuditReviewDependency],
     assessment: &AuditAssessment,
 ) -> Result<(), AuditAssessmentError> {
+    let resolved = |review: &AuditReviewDependency| {
+        assessment
+            .resolutions
+            .iter()
+            .any(|resolution| resolution.review == review.path)
+    };
+    let reviews = || scoped.iter().chain(published);
     for path in &assessment.reviews {
-        if !reviews.iter().any(|review| review.path == *path) {
+        if !reviews().any(|review| review.path == *path) {
             return Err(AuditAssessmentError::UnscopedReview {
                 review: path.clone(),
             });
         }
     }
-    if let Some(review) = reviews
-        .iter()
+    if let Some(review) = reviews()
         .find(|review| {
             matches!(
                 review.state,
                 AuditReviewState::Missing | AuditReviewState::Invalid
             )
         })
-        .or_else(|| reviews.iter().find(|review| !review.state.is_current()))
+        .or_else(|| reviews().find(|review| !review.state.is_current() && !resolved(review)))
     {
         return Err(AuditAssessmentError::ReviewNotCurrent {
             review: review.path.clone(),
             state: review.state,
         });
     }
-    if assessment.disposition == AuditDisposition::FollowUp
-        && !reviews
+    check_review_settlement(
+        scoped,
+        assessment.disposition,
+        &assessment.review_refs,
+        &assessment.resolutions,
+        !published.is_empty(),
+    )
+}
+
+/// Checks what an assessment decides about the open reviews `scoped` to its subject: those it
+/// rests on (`review_refs`) and those it resolves, every open review an audit published, still
+/// exactly as published, being one or the other. One whose evidence changed since needs
+/// reassessment, so it cannot be rested on and is resolved; its finding, if it remains, takes a
+/// new review. Any other open review is its author's to close. A follow-up rests on a referenced
+/// review or on one its recording `publishes`; a reviewed subject rests on none.
+pub fn check_review_settlement(
+    scoped: &[AuditReviewDependency],
+    disposition: AuditDisposition,
+    review_refs: &[String],
+    resolutions: &[AuditResolution],
+    publishes: bool,
+) -> Result<(), AuditAssessmentError> {
+    let open = |path: &str| {
+        scoped
             .iter()
-            .any(|review| review.state == AuditReviewState::Open)
-    {
-        return Err(AuditAssessmentError::FollowUpWithoutOpenReview);
+            .find(|review| review.path == path && review.state == AuditReviewState::Open)
+    };
+    let is_own = |review: &AuditReviewDependency| {
+        review.unedited_publisher == Some(lk_vault::ReviewPublisher::Audit)
+            && matches!(
+                review.state,
+                AuditReviewState::Open | AuditReviewState::NeedsReassessment
+            )
+    };
+    let mut referenced = BTreeSet::new();
+    for path in review_refs {
+        if open(path).is_none() || !referenced.insert(path.as_str()) {
+            return Err(AuditAssessmentError::ReviewRefNotOpen {
+                review: path.clone(),
+            });
+        }
     }
-    Ok(())
+    let mut resolved = BTreeSet::new();
+    for resolution in resolutions {
+        let path = resolution.review.as_str();
+        if !scoped
+            .iter()
+            .any(|review| review.path == path && is_own(review))
+            || referenced.contains(path)
+            || !resolved.insert(path)
+            || resolution.resolution.trim().is_empty()
+        {
+            return Err(AuditAssessmentError::ReviewNotResolvable {
+                review: path.to_owned(),
+            });
+        }
+    }
+    if let Some(review) = scoped.iter().find(|review| {
+        is_own(review)
+            && !referenced.contains(review.path.as_str())
+            && !resolved.contains(review.path.as_str())
+    }) {
+        return Err(AuditAssessmentError::ReviewUnsettled {
+            review: review.path.clone(),
+        });
+    }
+    match (disposition, review_refs.first()) {
+        (AuditDisposition::FollowUp, None) if !publishes => {
+            Err(AuditAssessmentError::FollowUpWithoutOpenReview)
+        }
+        (AuditDisposition::Reviewed, Some(review)) => {
+            Err(AuditAssessmentError::ReviewedRestsOnReview {
+                review: review.clone(),
+            })
+        }
+        _ => Ok(()),
+    }
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -744,6 +850,9 @@ pub struct AuditReviewDependency {
     pub state: AuditReviewState,
     pub errors: Vec<String>,
     pub evidence: Vec<AuditReviewEvidence>,
+    /// The automation that published the review, while it is exactly as published.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unedited_publisher: Option<lk_vault::ReviewPublisher>,
 }
 
 impl AuditReviewDependency {
@@ -1620,17 +1729,18 @@ impl<'a> ReviewDependencyIndex<'a> {
     }
 
     /// The reviews naming the subject owned at `owner` that are unedited synthesis
-    /// publications (`lk_vault::ReviewReport::is_unedited_publication`).
-    fn unedited_publications(&self, owner: &str) -> BTreeSet<String> {
+    /// publications (`lk_vault::ReviewReport::unedited_publisher`).
+    fn unedited_synthesis_publications(&self, owner: &str) -> BTreeSet<String> {
+        let synthesis = Some(lk_vault::ReviewPublisher::Synthesis);
         let naming = self.by_subject.get(owner).into_iter().flatten();
         match &self.reports {
             ReviewReports::Scoped { inventory, .. } => naming
-                .filter(|path| inventory.is_unedited_publication(path) == Some(true))
+                .filter(|path| inventory.unedited_publisher(path) == synthesis)
                 .cloned()
                 .collect(),
             ReviewReports::Evaluated(reports) => reports
                 .values()
-                .filter(|report| report.is_unedited_publication())
+                .filter(|report| report.unedited_publisher() == synthesis)
                 .map(|report| report.path.clone())
                 .filter(|path| naming.clone().any(|named| named == path))
                 .collect(),
@@ -1939,6 +2049,7 @@ fn scoped_reviews(
                     "knowledge_review must be an exact vault-relative Markdown address".into(),
                 ],
                 evidence: Vec::new(),
+                unedited_publisher: None,
             });
         }
     }
@@ -2172,6 +2283,7 @@ fn capture_review_dependency(
         state: AuditReviewState::Invalid,
         errors: Vec::new(),
         evidence: Vec::new(),
+        unedited_publisher: None,
     };
     if !exact_page_address(path) {
         result
@@ -2213,6 +2325,7 @@ fn review_dependency_from(
         state: AuditReviewState::Invalid,
         errors: Vec::new(),
         evidence: Vec::new(),
+        unedited_publisher: None,
     };
     result.file_revision = Some(document.file_revision);
     result.source_revision = document.source_revision;
@@ -2223,6 +2336,7 @@ fn review_dependency_from(
         return Ok(result);
     };
     result.errors = report.errors.clone();
+    result.unedited_publisher = report.unedited_publisher();
     result.state = match report.effective_state {
         lk_vault::ReviewEffectiveState::Open => AuditReviewState::Open,
         lk_vault::ReviewEffectiveState::Resolved => AuditReviewState::Resolved,
@@ -2974,7 +3088,8 @@ fn inputs_from_evidence(
                     let roster = ranked_roster(
                         root,
                         &subject_owner,
-                        &review_index.unedited_publications(&page_address(&subject_owner)),
+                        &review_index
+                            .unedited_synthesis_publications(&page_address(&subject_owner)),
                         &plan.queries,
                         ranked,
                         SYNTHESIS_CANDIDATES_PER_QUERY,
@@ -4388,12 +4503,13 @@ pub fn record_with_guard(
     )
 }
 
-/// What a recording published: the subjects it assessed and the addresses of the reviews their
-/// follow-ups published.
+/// What a recording published: the subjects it assessed, the addresses of the reviews their
+/// follow-ups published and of the audits' own reviews their assessments resolved.
 #[derive(Debug, Serialize)]
 pub struct AuditRecordResult {
     pub recorded: Vec<String>,
     pub reviews: Vec<String>,
+    pub resolved: Vec<String>,
 }
 
 /// Whether a recording may discard the retained audit state of `path`, an address its scan holds
@@ -4573,12 +4689,15 @@ pub fn record_with_guard_controlled(
         &published,
         read,
     )?;
+    let mut resolved = Vec::new();
     for (mut assessment, candidate, submitted_reviews) in guarded {
-        let mut reviews = candidate.reviews.clone();
         let read_pages = candidate.read_pages();
         let published_here =
-            published_review_dependencies(root, dirs, &assessment, &published, read)?;
-        for (_, dependency) in &published_here {
+            published_review_dependencies(root, dirs, &assessment, &published, read)?
+                .into_iter()
+                .map(|(_, dependency)| dependency)
+                .collect::<Vec<_>>();
+        for dependency in &published_here {
             check_review_evidence(
                 root,
                 &read_pages,
@@ -4587,16 +4706,34 @@ pub fn record_with_guard_controlled(
                 dirs,
                 dependency,
             )?;
-            reviews.push(dependency.clone());
         }
-        reviews.sort_by(|a, b| a.path.cmp(&b.path));
         validate_assessment_reviews(
-            &reviews,
+            &candidate.reviews,
+            &published_here,
             &AuditAssessment {
                 reviews: submitted_reviews,
                 ..assessment.clone()
             },
         )?;
+        let mut reviews = candidate.reviews.clone();
+        for settled in &assessment.resolutions {
+            let review = reviews
+                .iter_mut()
+                .find(|review| review.path == settled.review)
+                .expect("a validated resolution names a scoped review");
+            *review = plan_resolution(
+                root,
+                dirs,
+                &candidate.path,
+                review,
+                settled,
+                &mut plan,
+                read,
+            )?;
+            resolved.push(settled.review.clone());
+        }
+        reviews.extend(published_here.iter().cloned());
+        reviews.sort_by(|a, b| a.path.cmp(&b.path));
         receipts.next_class = if receipts.entries.contains_key(&assessment.path) {
             AuditClass::Unreviewed
         } else {
@@ -4605,7 +4742,7 @@ pub fn record_with_guard_controlled(
         receipts
             .scopes
             .insert(assessment.path.clone(), candidate.scope.clone());
-        let currency = if published_here.is_empty() {
+        let currency = if published_here.is_empty() && assessment.resolutions.is_empty() {
             candidate.currency_revision.clone()
         } else {
             candidate.currency.revision(
@@ -4686,7 +4823,45 @@ pub fn record_with_guard_controlled(
     Ok(AuditRecordResult {
         recorded: recorded.into_iter().collect(),
         reviews: addresses,
+        resolved,
     })
+}
+
+/// Plans resolving `settled`'s review, the scoped `review` of `subject`, exactly as its capture
+/// read it, in place of the plan's pins of those bytes, and returns the dependency the resolved
+/// page gives the subject, read as a capture reads it once published.
+fn plan_resolution(
+    root: &Path,
+    dirs: &VaultDirs,
+    subject: &str,
+    review: &AuditReviewDependency,
+    settled: &AuditResolution,
+    plan: &mut MutationPlan,
+    read: &lk_vault::ReadControl,
+) -> Result<AuditReviewDependency, GraphError> {
+    read.check().map_err(GraphError::from)?;
+    let raw = read
+        .read_to_string(&lk_vault::page_path(root, Path::new(&review.path)).map_err(error)?)
+        .map_err(GraphError::from)?;
+    if review.file_revision.as_deref() != Some(file_revision(&raw).as_str()) {
+        return Err(GraphError::AuditInputChanged(review.path.clone()));
+    }
+    let resolved =
+        lk_vault::plan_review_resolution(root, &review.path, &raw, &settled.resolution, plan)
+            .map_err(|failure| match failure {
+                lk_vault::VaultError::ReviewRefused(reason) => {
+                    AuditAssessmentError::ReviewRefused { reason }.into()
+                }
+                failure => GraphError::from(failure),
+            })?;
+    published_review_dependency(root, dirs, subject, &review.path, &resolved, read)?.ok_or_else(
+        || {
+            error(format!(
+                "resolved review {} no longer names its subject",
+                review.path
+            ))
+        },
+    )
 }
 
 #[cfg(test)]
@@ -4720,6 +4895,8 @@ mod tests {
             disposition: AuditDisposition::Reviewed,
             reason: "Scoped assessment.".into(),
             reviews: Vec::new(),
+            review_refs: Vec::new(),
+            resolutions: Vec::new(),
         };
         for state in [AuditReviewState::Missing, AuditReviewState::Invalid] {
             let mut reviews =
@@ -4730,10 +4907,11 @@ mod tests {
                     state,
                     errors: Vec::new(),
                     evidence: Vec::new(),
+                    unedited_publisher: None,
                 });
             for _ in 0..2 {
                 assert!(matches!(
-                    validate_assessment_reviews(&reviews, &assessment),
+                    validate_assessment_reviews(&reviews, &[], &assessment),
                     Err(AuditAssessmentError::ReviewNotCurrent { state: actual, .. }) if actual == state
                 ));
                 reviews.reverse();
@@ -4843,7 +5021,21 @@ mod tests {
     }
 
     fn assessment(candidate: &AuditCandidate) -> AuditAssessment {
-        AuditAssessment {path:candidate.path.clone(),file_revision:candidate.file_revision.clone(),input_revision:candidate.input_revision.clone(),disposition:AuditDisposition::Reviewed,reason:"Read the complete source and concept; the scoped claim and relationship are supported.".into(),reviews:vec![]}
+        AuditAssessment {path:candidate.path.clone(),file_revision:candidate.file_revision.clone(),input_revision:candidate.input_revision.clone(),disposition:AuditDisposition::Reviewed,reason:"Read the complete source and concept; the scoped claim and relationship are supported.".into(),reviews:vec![],review_refs:vec![],resolutions:vec![]}
+    }
+
+    /// `candidate`'s follow-up, resting on every open review scoped to it.
+    fn follow_up(candidate: &AuditCandidate) -> AuditAssessment {
+        AuditAssessment {
+            disposition: AuditDisposition::FollowUp,
+            review_refs: candidate
+                .reviews
+                .iter()
+                .filter(|review| review.state == AuditReviewState::Open)
+                .map(|review| review.path.clone())
+                .collect(),
+            ..assessment(candidate)
+        }
     }
 
     fn review_body(subject: &str, evidence: &str, revision: &str) -> String {
@@ -6471,6 +6663,7 @@ mod tests {
                 current: None,
                 archived: None,
             }],
+            unedited_publisher: None,
         };
         let read = BTreeSet::from(["wiki/alias/source.md", "wiki/concepts/term.md"]);
         check_review_evidence(
@@ -6634,8 +6827,7 @@ mod tests {
         assert_eq!(corpus.counts_by_kind[&AuditSubjectKind::Document].total, 2);
         assert_eq!(ready.input.pages, 3);
         let session = MutationSession::acquire(root.path()).unwrap();
-        let mut completed = assessment(candidate);
-        completed.disposition = AuditDisposition::FollowUp;
+        let completed = follow_up(candidate);
         record(
             &session,
             &dirs,
@@ -6979,8 +7171,7 @@ mod tests {
             ready.input.bytes,
             (concept.len() + content.len() + original.len()) as u64
         );
-        let mut completed = assessment(&ready.candidates[0]);
-        completed.disposition = AuditDisposition::FollowUp;
+        let completed = follow_up(&ready.candidates[0]);
         assert!(
             completed.reviews.is_empty(),
             "caller need not repeat automatically scoped paths"
@@ -8615,6 +8806,8 @@ mod tests {
                 disposition: AuditDisposition::Reviewed,
                 reason: "Read the complete source and concept.".into(),
                 reviews: vec![],
+                review_refs: vec![],
+                resolutions: vec![],
             },
         );
         write(
@@ -8848,7 +9041,13 @@ mod tests {
                     .unwrap(),
             )
         });
-        assessments[0].disposition = AuditDisposition::FollowUp;
+        assessments[0] = follow_up(
+            unreviewed
+                .candidates
+                .iter()
+                .find(|candidate| candidate.path == concept("z"))
+                .unwrap(),
+        );
         record(
             &session,
             &dirs,
@@ -9149,8 +9348,7 @@ mod tests {
                 u64::MAX,
             )
             .unwrap();
-            let mut result = assessment(&selected.candidates[0]);
-            result.disposition = AuditDisposition::FollowUp;
+            let result = follow_up(&selected.candidates[0]);
             record(
                 &session,
                 &dirs,
@@ -9197,6 +9395,7 @@ mod tests {
         );
         write(root.path(), review, &content);
         result.reviews = vec![review.into()];
+        result.review_refs = vec![review.into()];
         write(
             root.path(),
             review,

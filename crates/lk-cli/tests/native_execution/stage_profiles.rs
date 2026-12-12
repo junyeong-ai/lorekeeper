@@ -102,7 +102,10 @@ fn bounded_stages_route_hosts_and_keep_the_origin_policy_on_both_engines() {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(report["execution"]["policy_profile"], "primary");
-        assert_eq!(report["execution"]["work"]["max_input_bytes"], 8192);
+        assert_eq!(
+            report["execution"]["work"]["max_input_bytes"],
+            BOUNDED_INPUT_BYTES
+        );
         let calls = routed_calls(&fixture);
         assert_eq!(
             report["semantic_calls"].as_u64().unwrap() as usize,

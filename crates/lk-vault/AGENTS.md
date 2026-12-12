@@ -133,6 +133,12 @@ canonical; SQLite navigation is derived.
   from `RetainedCaptureChanged`, never from error text), needs reassessment on changed
   evidence, otherwise authored status. Open isn't invalid.
   Evidence pins the current assessment, not a union of all historical revisions.
+  An audit's own resolution, still exactly as it wrote it, stays resolved when its
+  evidence changes: the audit judges its subject afresh after any later change.
+- Automation's reviews are known only by a `publication_digest` the page still matches:
+  a synthesis's also records `judged_input_digest`, an audit's never does
+  (`ReviewPublisher`). Automation resolves only an audit's own open review, archiving its
+  prior revision as any review rewrite does (`plan_review_resolution`).
   Associate subjects/evidence by verified page owners while preserving declared
   addresses. Symlink aliases share a review scope; hard-link entries remain distinct.
   Recover typed subjects from the same metadata even when other review fields are

@@ -50,15 +50,25 @@ pub struct KnowledgeReview {
     /// tells a later synthesis whether anything but those publications changed since.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub judged_input_digest: Option<String>,
-    /// For a typed review a synthesis proposed, its `publication_digest` as published. While the
-    /// page's current digest equals it, the review is exactly what automation published; an
-    /// edit makes it an ordinary input. A review without one is never treated as automation's.
+    /// For a typed review a synthesis or an audit published, its `publication_digest` as
+    /// published, or as an audit resolved its own. While the page's current digest equals it,
+    /// the review is exactly what that automation wrote (`ReviewPublisher`); an edit makes it an
+    /// ordinary input. A review without one is never treated as automation's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub publication_digest: Option<String>,
 }
 
+/// The automation that published a review page still exactly as published. A synthesis's
+/// publication records `judged_input_digest`; an audit's never does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ReviewPublisher {
+    Synthesis,
+    Audit,
+}
+
 /// The digest of a review page's frontmatter (its own `review.publication_digest` aside) and
-/// body, which a synthesis-published review records to tell its publication from a later edit.
+/// body, which a review automation publishes records to tell its publication from a later edit.
 pub fn publication_digest(page: &crate::VaultPage) -> String {
     let mut fields = page.frontmatter.fields.clone();
     if let Some(review) = fields
@@ -192,6 +202,18 @@ pub fn find_rss_evidence_binding(
 }
 
 impl KnowledgeReview {
+    /// The automation that published `page`, this review's page, when the page is still exactly
+    /// its publication.
+    fn unedited_publisher(&self, page: &crate::VaultPage) -> Option<ReviewPublisher> {
+        (self.publication_digest.as_deref() == Some(publication_digest(page).as_str())).then(|| {
+            if self.judged_input_digest.is_some() {
+                ReviewPublisher::Synthesis
+            } else {
+                ReviewPublisher::Audit
+            }
+        })
+    }
+
     pub(crate) fn validation_errors(&self, path: &Path, page: &crate::VaultPage) -> Vec<String> {
         let mut errors = Vec::new();
         if page
@@ -568,6 +590,63 @@ pub fn plan_review_repointing(
     Ok(updates)
 }
 
+/// Plans resolving the open review `raw` at `path`, still exactly what an audit published, with
+/// `resolution`, and returns the resolved page, sealed with its own `publication_digest` so it
+/// stays the audit's. The edit takes the place of the plan's pins of `raw`. As in any rewrite of a
+/// review, its prior revision is archived first, so evidence pinned to it stays retrievable.
+pub fn plan_review_resolution(
+    root: &Path,
+    path: &str,
+    raw: &str,
+    resolution: &str,
+    plan: &mut crate::MutationPlan,
+) -> Result<String, VaultError> {
+    let page = parse_page(raw).map_err(VaultError::Frontmatter)?;
+    let mut review = page
+        .frontmatter
+        .get("review")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<KnowledgeReview>(value).ok())
+        .ok_or_else(|| VaultError::ReviewRefused(format!("{path} is not a knowledge review")))?;
+    if review.status != ReviewStatus::Open
+        || review.unedited_publisher(&page) != Some(ReviewPublisher::Audit)
+    {
+        return Err(VaultError::ReviewRefused(format!(
+            "{path} is not an open review exactly as an audit published it"
+        )));
+    }
+    if resolution.trim().is_empty() {
+        return Err(VaultError::ReviewRefused(format!(
+            "resolving {path} requires a resolution"
+        )));
+    }
+    review.status = ReviewStatus::Resolved;
+    review.resolution = Some(resolution.trim().to_owned());
+    let render = |review: &KnowledgeReview| {
+        let value = serde_json::to_string(review)
+            .map_err(|error| VaultError::Serialization(error.to_string()))?;
+        crate::set_frontmatter_field(raw, "review", &value)
+            .ok_or_else(|| VaultError::Frontmatter("review resolution requires frontmatter".into()))
+    };
+    let unsealed = parse_page(&render(&review)?).map_err(VaultError::Frontmatter)?;
+    review.publication_digest = Some(publication_digest(&unsealed));
+    let resolved = render(&review)?;
+    let authored_revision = lk_core::concept::source_revision(&page);
+    let archive = evidence_archive_path(&authored_revision)?;
+    match load_archived_evidence(root, &authored_revision)? {
+        Some(archived) => plan.require(
+            archive,
+            archived
+                .original
+                .expect("parsed archive retains exact bytes"),
+            crate::Pin::Retained,
+        ),
+        None => plan.create(archive, raw.to_owned()),
+    }
+    plan.edit_pinned(path, raw.to_owned(), resolved.clone());
+    Ok(resolved)
+}
+
 /// Current usability of an authored judgment; never rewrites its historical status.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
@@ -734,7 +813,7 @@ pub struct ReviewReport {
     #[serde(skip)]
     scope: ReviewScope,
     #[serde(skip)]
-    is_unedited_publication: bool,
+    unedited_publisher: Option<ReviewPublisher>,
 }
 
 impl ReviewReport {
@@ -744,11 +823,11 @@ impl ReviewReport {
         &self.scope.subjects
     }
 
-    /// Whether the page is exactly what a synthesis published: it records a
-    /// `publication_digest` its current content still matches. An edit, or a review recorded
-    /// without that digest, makes it an ordinary review.
-    pub fn is_unedited_publication(&self) -> bool {
-        self.is_unedited_publication
+    /// The automation that published the page, while it records a `publication_digest` its
+    /// current content still matches. An edit, or a review recorded without that digest, makes
+    /// it an ordinary review.
+    pub fn unedited_publisher(&self) -> Option<ReviewPublisher> {
+        self.unedited_publisher
     }
 
     fn classify(&self) -> ReviewEffectiveState {
@@ -757,6 +836,12 @@ impl ReviewReport {
         };
         if !self.errors.is_empty() {
             ReviewEffectiveState::Invalid
+        } else if review.status == ReviewStatus::Resolved
+            && self.unedited_publisher == Some(ReviewPublisher::Audit)
+        {
+            // An audit's own resolution records its judgment of a subject that any later change
+            // brings back to the audit, so a change in what it cited reopens nothing.
+            ReviewEffectiveState::Resolved
         } else if !self.held_evidence.is_empty() {
             ReviewEffectiveState::Held
         } else if !self.changed_evidence.is_empty() {
@@ -1088,7 +1173,7 @@ struct ReviewMetadata {
     errors: Vec<String>,
     scope: ReviewScope,
     linked: Vec<PathBuf>,
-    is_unedited_publication: bool,
+    unedited_publisher: Option<ReviewPublisher>,
 }
 
 /// One evidence page's state as review evaluation compares it, read once per capture.
@@ -1173,12 +1258,12 @@ impl ReviewInventory {
         })
     }
 
-    /// Whether the review at `path` is an unedited synthesis publication
-    /// (`ReviewReport::is_unedited_publication`).
-    pub fn is_unedited_publication(&self, path: &str) -> Option<bool> {
-        self.entries.get(path).map(|entry| match entry {
-            ReviewEntry::Metadata(metadata) => metadata.is_unedited_publication,
-            ReviewEntry::Evaluated(report) => report.is_unedited_publication,
+    /// The automation that published the review at `path`, while it is unedited
+    /// (`ReviewReport::unedited_publisher`).
+    pub fn unedited_publisher(&self, path: &str) -> Option<ReviewPublisher> {
+        self.entries.get(path).and_then(|entry| match entry {
+            ReviewEntry::Metadata(metadata) => metadata.unedited_publisher,
+            ReviewEntry::Evaluated(report) => report.unedited_publisher,
         })
     }
 
@@ -1348,7 +1433,7 @@ fn review_metadata(
         errors: Vec::new(),
         scope: ReviewScope::default(),
         linked: Vec::new(),
-        is_unedited_publication: false,
+        unedited_publisher: None,
     };
     let page = match content.and_then(|content| {
         parse_page(content.as_ref()).map_err(|error| VaultError::Frontmatter(error.to_string()))
@@ -1378,8 +1463,7 @@ fn review_metadata(
             metadata
                 .errors
                 .extend(review.validation_errors(path, &page));
-            metadata.is_unedited_publication =
-                review.publication_digest.as_deref() == Some(publication_digest(&page).as_str());
+            metadata.unedited_publisher = review.unedited_publisher(&page);
             metadata.review = Some(review);
         }
     }
@@ -1432,7 +1516,7 @@ fn evaluate_review(
         held_evidence: std::collections::BTreeSet::new(),
         errors: metadata.errors.clone(),
         scope: metadata.scope.clone(),
-        is_unedited_publication: metadata.is_unedited_publication,
+        unedited_publisher: metadata.unedited_publisher,
     };
     if let Some(review) = &metadata.review {
         for citation in &review.evidence {
@@ -2785,6 +2869,95 @@ mod tests {
         assert_eq!(reports[0].missing_evidence, vec!["b.md"]);
         assert_eq!(reports[0].errors.len(), 1);
         assert_eq!(reports[0].effective_state, ReviewEffectiveState::Invalid);
+    }
+
+    /// Only an audit resolves its own review, exactly as it published it, and that resolution
+    /// stays settled when what the review cited later changes; an edit makes it its author's.
+    #[test]
+    fn an_audits_own_resolution_stays_settled_when_its_evidence_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = VaultDirs::default();
+        let source = |timeout: &str| format!("---\ntype: document\n---\nTimeout is {timeout}.\n");
+        std::fs::write(dir.path().join("a.md"), source("30 seconds")).unwrap();
+        let evidence = inspect_evidence(dir.path(), &["a.md".into()]).unwrap();
+        let explorations = lk_core::vault_path::explorations_dir(&dirs);
+        std::fs::create_dir_all(dir.path().join(&explorations)).unwrap();
+        let path = lk_core::vault_path::address(&explorations.join("timeout.md"));
+        let publish = |mut review: serde_json::Value| {
+            let render = |review: &serde_json::Value| {
+                format!(
+                    "---\ntype: exploration\ntitle: Timeout\nreview: {review}\n---\nThe summary overstates the timeout.\n"
+                )
+            };
+            review["publication_digest"] =
+                publication_digest(&parse_page(&render(&review)).unwrap()).into();
+            render(&review)
+        };
+        let review = serde_json::json!({"status":"open","kind":"conflict","subjects":["a.md"],
+            "evidence":evidence.citations,"resolution":null});
+        let mut synthesis = review.clone();
+        synthesis["judged_input_digest"] = "0".repeat(32).into();
+        let published = publish(review);
+        for (raw, owner) in [
+            (
+                published.replace("overstates", "misstates"),
+                "an edited review is its author's",
+            ),
+            (
+                publish(synthesis),
+                "a synthesis's review is not the audit's",
+            ),
+        ] {
+            assert!(
+                matches!(
+                    plan_review_resolution(
+                        dir.path(),
+                        &path,
+                        &raw,
+                        "Settled.",
+                        &mut crate::MutationPlan::default()
+                    ),
+                    Err(VaultError::ReviewRefused(_))
+                ),
+                "{owner}"
+            );
+        }
+        std::fs::write(dir.path().join(&path), &published).unwrap();
+        let mut plan = crate::MutationPlan::default();
+        let resolved = plan_review_resolution(
+            dir.path(),
+            &path,
+            &published,
+            "The summary states 30 seconds.",
+            &mut plan,
+        )
+        .unwrap();
+        crate::MutationSession::acquire(dir.path())
+            .unwrap()
+            .apply(plan)
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(&path)).unwrap(),
+            resolved
+        );
+
+        std::fs::write(dir.path().join("a.md"), source("5 seconds")).unwrap();
+        let reports = list_reviews(dir.path(), &dirs).unwrap();
+        assert_eq!(reports[0].changed_evidence, vec!["a.md"]);
+        assert_eq!(
+            reports[0].unedited_publisher(),
+            Some(ReviewPublisher::Audit)
+        );
+        assert_eq!(reports[0].effective_state, ReviewEffectiveState::Resolved);
+        std::fs::write(
+            dir.path().join(&path),
+            resolved.replace("states 30 seconds", "states thirty seconds"),
+        )
+        .unwrap();
+        assert_eq!(
+            list_reviews(dir.path(), &dirs).unwrap()[0].effective_state,
+            ReviewEffectiveState::NeedsReassessment
+        );
     }
 
     #[test]

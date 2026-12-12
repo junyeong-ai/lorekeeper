@@ -19,6 +19,8 @@ pub(super) fn validate_result_capacity(
             .iter()
             .map(|review| review.path.clone())
             .collect(),
+        review_refs: Vec::new(),
+        resolutions: Vec::new(),
     };
     audit::response_limit(&[assessment], limit).map(|_| ())
 }
@@ -42,7 +44,45 @@ fn assessment(prepared: &Prepared) -> miette::Result<lk_graph::audit::AuditAsses
         reason: String::new(),
         reviews: serde_json::from_value(prepared.context["purpose"]["review_dependencies"].clone())
             .into_diagnostic()?,
+        review_refs: Vec::new(),
+        resolutions: Vec::new(),
     })
+}
+
+/// The open reviews naming `prepared`'s subject as its assessment request shows them
+/// (`lk_graph::audit::check_review_settlement`): an assessment rests on each current one it
+/// names, and resolves each one an audit published, still exactly as published, that it does
+/// not, including one whose evidence changed since.
+fn open_reviews(prepared: &Prepared) -> miette::Result<Vec<Value>> {
+    use lk_graph::audit::AuditReviewState;
+    Ok(prepared
+        .scoped_audit_reviews()?
+        .iter()
+        .filter_map(|review| {
+            let audit_published =
+                review.unedited_publisher == Some(lk_vault::ReviewPublisher::Audit);
+            let evidence_changed = review.state == AuditReviewState::NeedsReassessment;
+            (review.state == AuditReviewState::Open || audit_published && evidence_changed).then(
+                || {
+                    json!({"review":review.path, "audit_published":audit_published,
+                        "evidence_changed":evidence_changed})
+                },
+            )
+        })
+        .collect())
+}
+
+/// Shows subject `index` of `request` the open reviews naming it, when there are any.
+fn disclose_open_reviews(
+    request: &mut Value,
+    index: usize,
+    prepared: &Prepared,
+) -> miette::Result<()> {
+    let open = open_reviews(prepared)?;
+    if !open.is_empty() {
+        request["subjects"][index]["open_reviews"] = open.into();
+    }
+    Ok(())
 }
 
 /// Compact JSON bytes an assessment request gives one subject's context cards.
@@ -103,7 +143,7 @@ fn evidence_request(work: &Work, prepared: &Prepared, completed: &Value) -> miet
             "audit finalizer differs from completed Work"
         ));
     }
-    Ok(json!({
+    let mut request = json!({
         "schema":"native-audit-results-v1",
         "subjects":[{"subject_ref":"s0", "work":completed,
             "review_evidence":shown_review_evidence(prepared, completed)}],
@@ -114,7 +154,9 @@ fn evidence_request(work: &Work, prepared: &Prepared, completed: &Value) -> miet
         "instructions":audit::instructions(),
         "contracts":audit::contracts()?,
         "contract_revision":contract_revision()?,
-    }))
+    });
+    disclose_open_reviews(&mut request, 0, prepared)?;
+    Ok(request)
 }
 
 /// The subject's `review_evidence` a bounded assessment can cite: the resources among it that
@@ -170,7 +212,7 @@ pub(super) fn assemble(
     reply: Value,
 ) -> miette::Result<super::generation::Outcome> {
     // The one reply answers this subject, so a reply that breaks the contract is its rejection.
-    let judgment = match audit::decode(reply, "s0") {
+    let judgment = match audit::decode(reply, "s0", prepared.scoped_audit_reviews()?) {
         Ok(judgment) => judgment,
         Err(detail) => {
             return Ok(super::generation::Outcome::Rejected(
@@ -183,14 +225,20 @@ pub(super) fn assemble(
         Judgment::Complete {
             disposition,
             reason,
+            review_refs,
+            resolutions,
             review,
         } => match judge(
             root,
             config,
             prepared,
             &shown_review_evidence(prepared, completed),
-            disposition,
-            reason,
+            Settlement {
+                disposition,
+                reason,
+                review_refs,
+                resolutions,
+            },
             review,
         )? {
             Judged::Assessed(assessment, review) => super::generation::Outcome::Complete(
@@ -215,25 +263,36 @@ pub(in crate::commands) enum Judged {
     NeedsAction(String),
 }
 
+/// A complete judgment of an audit subject apart from the review its follow-up proposes: its
+/// disposition and reason, the open reviews it rests on and the audits' own it resolves.
+pub(in crate::commands) struct Settlement {
+    pub disposition: lk_graph::audit::AuditDisposition,
+    pub reason: String,
+    pub review_refs: Vec<String>,
+    pub resolutions: Vec<lk_graph::audit::AuditResolution>,
+}
+
 /// Judge `prepared`'s subject complete, with the review a follow-up proposes once Rust admits it
 /// on evidence among the `review_evidence` its request showed and the result carrying it fits
 /// `max_result_bytes`; its recording places it. A proposal
-/// repeating an open scoped review leaves the judgment to that review. Any other refused proposal,
-/// one left without an address or one the recording would not publish included, holds the subject
-/// as an action naming the proposed review and the refusal: its finding is recorded nowhere else,
-/// so no follow-up records against another open review in its place.
+/// repeating an open scoped review leaves the judgment to that review, which the follow-up then
+/// rests on. Any other refused proposal, one repeating a review the judgment resolves, one left
+/// without an address or one the recording would not publish included, holds the subject as an
+/// action naming the proposed review and the refusal: its finding is recorded nowhere else, so no
+/// follow-up records against another open review in its place.
 fn judge(
     root: &std::path::Path,
     config: &lk_core::config::Config,
     prepared: &Prepared,
     review_evidence: &[usize],
-    disposition: lk_graph::audit::AuditDisposition,
-    reason: String,
+    settlement: Settlement,
     review: Option<super::ProposedReview>,
 ) -> miette::Result<Judged> {
     let assessment = lk_graph::audit::AuditAssessment {
-        disposition,
-        reason,
+        disposition: settlement.disposition,
+        reason: settlement.reason,
+        review_refs: settlement.review_refs,
+        resolutions: settlement.resolutions,
         ..assessment(prepared)?
     };
     let mut result = lk_graph::audit::AuditResults::from(vec![assessment]);
@@ -250,7 +309,23 @@ fn judge(
                     )
                 })
                 }
-                Err(super::review::Refusal::Repeats(_)) => None,
+                Err(super::review::Refusal::Repeats(repeated)) => {
+                    let assessment = &mut result.assessments[0];
+                    if assessment
+                        .resolutions
+                        .iter()
+                        .any(|resolution| resolution.review == repeated)
+                    {
+                        Some(format!(
+                            "it repeats {repeated}, which this judgment resolves"
+                        ))
+                    } else {
+                        if !assessment.review_refs.contains(&repeated) {
+                            assessment.review_refs.push(repeated);
+                        }
+                        None
+                    }
+                }
                 Err(refusal) => Some(refusal.to_string()),
             };
         if let Some(refusal) = refusal {
@@ -380,8 +455,7 @@ impl WholeSubject {
         &self,
         root: &std::path::Path,
         config: &lk_core::config::Config,
-        disposition: lk_graph::audit::AuditDisposition,
-        reason: String,
+        settlement: Settlement,
         review: Option<super::ProposedReview>,
     ) -> miette::Result<Judged> {
         judge(
@@ -389,10 +463,14 @@ impl WholeSubject {
             config,
             &self.prepared,
             &self.prepared.audit_review_evidence,
-            disposition,
-            reason,
+            settlement,
             review,
         )
+    }
+
+    /// The reviews scoped to this subject, as its capture read them.
+    pub fn scoped_reviews(&self) -> miette::Result<&[lk_graph::audit::AuditReviewDependency]> {
+        self.prepared.scoped_audit_reviews()
     }
 
     pub fn plan_hold(
@@ -568,6 +646,7 @@ pub(in crate::commands) fn whole_request(
         "contract_revision":contract_revision()?,
     });
     for (index, subject) in subjects.iter().enumerate() {
+        disclose_open_reviews(&mut request, index, &subject.prepared)?;
         disclose_context_cards(
             &mut request,
             index,

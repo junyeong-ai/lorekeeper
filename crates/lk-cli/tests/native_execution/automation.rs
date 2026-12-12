@@ -1162,6 +1162,7 @@ fn a_recovery_turn_passes_over_a_held_reduction_its_work_no_longer_readies() {
         )
     );
     let fixture = reducing_audit_fixture("codex", 64, &behavior);
+    bound_below_inspection_frontier(&fixture);
     configure(&fixture, Some(200), 120);
     let json = |args: &[&str]| -> serde_json::Value {
         let output = fixture.command().args(args).output().unwrap();

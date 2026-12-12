@@ -288,7 +288,9 @@ fn a_held_frontier_assessment_leaves_its_work_to_reduce_and_assess_the_root() {
 
 #[test]
 fn bounded_review_refusals_preserve_sealed_state_and_independent_progress() {
+    // The refusal holds the root assessment its reductions lead to, never a frontier's.
     let fixture = bounded_audit_fixture("codex", 64, RECORD_BOUNDED_AUDIT);
+    bound_below_inspection_frontier(&fixture);
     write_review_attention_at(
         &fixture,
         "wiki/concepts/large.md",

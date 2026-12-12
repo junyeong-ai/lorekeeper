@@ -1,4 +1,4 @@
-use lk_graph::audit::{AuditAssessment, AuditDisposition};
+use lk_graph::audit::{AuditAssessment, AuditDisposition, AuditResolution, AuditReviewDependency};
 use miette::IntoDiagnostic;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -10,6 +10,10 @@ pub(in crate::commands) enum Judgment {
     Complete {
         disposition: AuditDisposition,
         reason: String,
+        /// The open scoped reviews whose question the subject still leaves open.
+        review_refs: Vec<String>,
+        /// The audits' own open reviews whose question the subject no longer leaves open.
+        resolutions: Vec<AuditResolution>,
         /// The open review a follow-up publishes for a finding no scoped review records.
         review: Option<ProposedReview>,
     },
@@ -23,6 +27,8 @@ struct Response {
     status: String,
     disposition: Option<AuditDisposition>,
     reason: String,
+    review_refs: Vec<String>,
+    resolutions: Vec<AuditResolution>,
     review: Option<Value>,
 }
 
@@ -36,12 +42,31 @@ pub(in crate::commands) fn schema() -> Value {
                 "status":{"type":"string","enum":["complete","needs-action"]},
                 "disposition":{"anyOf":[{"type":"null"},{"type":"string","enum":["reviewed","follow-up"]}]},
                 "reason":{"type":"string","minLength":1},
+                "review_refs":{"type":"array","items":{"type":"string","minLength":1}},
+                "resolutions":{"type":"array","items":{"type":"object","additionalProperties":false,
+                    "properties":{"review":{"type":"string","minLength":1},
+                        "resolution":{"type":"string","minLength":1}},
+                    "required":["review","resolution"]}},
                 "review":review},
-            "required":["subject_ref","status","disposition","reason","review"]}}},"required":["results"]})
+            "required":["subject_ref","status","disposition","reason","review_refs","resolutions","review"]}}},"required":["results"]})
 }
 
-pub(in crate::commands) fn decode(value: Value, subject_ref: &str) -> miette::Result<Judgment> {
-    for field in ["subject_ref", "status", "disposition", "reason", "review"] {
+/// The judgment `value` gives the subject `subject_ref`, whose capture read the reviews `scoped`
+/// (`lk_graph::audit::check_review_settlement`).
+pub(in crate::commands) fn decode(
+    value: Value,
+    subject_ref: &str,
+    scoped: &[AuditReviewDependency],
+) -> miette::Result<Judgment> {
+    for field in [
+        "subject_ref",
+        "status",
+        "disposition",
+        "reason",
+        "review_refs",
+        "resolutions",
+        "review",
+    ] {
         if value.get(field).is_none() {
             return Err(miette::miette!("missing audit response field: {field}"));
         }
@@ -56,38 +81,56 @@ pub(in crate::commands) fn decode(value: Value, subject_ref: &str) -> miette::Re
     if response.reason.trim().is_empty() {
         return Err(miette::miette!("audit response requires a nonblank reason"));
     }
-    match (
+    let (disposition, review) = match (
         response.status.as_str(),
         response.disposition,
         response.review,
     ) {
-        ("complete", Some(disposition), None) => Ok(Judgment::Complete {
-            disposition,
-            reason: response.reason,
-            review: None,
-        }),
-        ("complete", Some(AuditDisposition::FollowUp), Some(review)) => Ok(Judgment::Complete {
-            disposition: AuditDisposition::FollowUp,
-            reason: response.reason,
-            review: Some(
+        ("complete", Some(disposition), None) => (disposition, None),
+        ("complete", Some(AuditDisposition::FollowUp), Some(review)) => (
+            AuditDisposition::FollowUp,
+            Some(
                 serde_json::from_value(review)
                     .map_err(|_| miette::miette!("invalid audit review proposal"))?,
             ),
-        }),
-        ("needs-action", None, None) => Ok(Judgment::NeedsAction(response.reason)),
-        _ => Err(miette::miette!(
-            "audit response has conflicting or unknown states"
-        )),
-    }
+        ),
+        ("needs-action", None, None)
+            if response.review_refs.is_empty() && response.resolutions.is_empty() =>
+        {
+            return Ok(Judgment::NeedsAction(response.reason));
+        }
+        _ => {
+            return Err(miette::miette!(
+                "audit response has conflicting or unknown states"
+            ));
+        }
+    };
+    lk_graph::audit::check_review_settlement(
+        scoped,
+        disposition,
+        &response.review_refs,
+        &response.resolutions,
+        review.is_some(),
+    )
+    .map_err(|error| miette::miette!("{error}"))?;
+    Ok(Judgment::Complete {
+        disposition,
+        reason: response.reason,
+        review_refs: response.review_refs,
+        resolutions: response.resolutions,
+        review,
+    })
 }
 
-/// Each subject's judgment, in subject order. A reply set its references cannot attribute (a
-/// wrong count, a missing, unknown, repeated or omitted `subject_ref`) is an error; a reply
-/// attributed to its subject that breaks the contract is only that subject's [`Breach`].
+/// Each subject's judgment, in subject order, against the reviews its capture read (`scoped`). A
+/// reply set its references cannot attribute (a wrong count, a missing, unknown, repeated or
+/// omitted `subject_ref`) is an error; a reply attributed to its subject that breaks the contract
+/// is only that subject's [`Breach`].
 pub(in crate::commands) fn decode_batch(
     value: Value,
-    count: usize,
+    scoped: &[&[AuditReviewDependency]],
 ) -> miette::Result<Vec<Result<Judgment, Breach>>> {
+    let count = scoped.len();
     let replies = crate::commands::work::generation::replies(value, count)?;
     let mut ordered = (0..count).map(|_| None).collect::<Vec<_>>();
     for reply in replies {
@@ -101,8 +144,10 @@ pub(in crate::commands) fn decode_batch(
         if ordered[index].is_some() {
             return Err(miette::miette!("audit response repeats a subject_ref"));
         }
-        ordered[index] =
-            Some(decode(reply.clone(), &subject_ref).map_err(|detail| Breach { reply, detail }));
+        ordered[index] = Some(
+            decode(reply.clone(), &subject_ref, scoped[index])
+                .map_err(|detail| Breach { reply, detail }),
+        );
     }
     ordered
         .into_iter()
@@ -124,6 +169,8 @@ pub(in crate::commands) fn response_limit(
             status: "complete".into(),
             disposition: Some(assessment.disposition),
             reason: "x".into(),
+            review_refs: Vec::new(),
+            resolutions: Vec::new(),
             review: None,
         })
         .collect::<Vec<_>>();
@@ -239,41 +286,211 @@ mod tests {
         }
     }
 
+    fn open_review(
+        path: &str,
+        unedited_publisher: Option<lk_vault::ReviewPublisher>,
+    ) -> AuditReviewDependency {
+        AuditReviewDependency {
+            path: path.into(),
+            file_revision: None,
+            source_revision: None,
+            state: lk_graph::audit::AuditReviewState::Open,
+            errors: Vec::new(),
+            evidence: Vec::new(),
+            unedited_publisher,
+        }
+    }
+
+    fn reply(
+        status: &str,
+        disposition: Value,
+        refs: Value,
+        resolutions: Value,
+        review: Value,
+    ) -> Value {
+        json!({"subject_ref":"s0","status":status,"disposition":disposition,
+            "reason":"Read the supplied scope.","review_refs":refs,"resolutions":resolutions,
+            "review":review})
+    }
+
     #[test]
     fn judgments_distinguish_completed_follow_up_from_unfinished_work() {
+        let owner = "wiki/explorations/owner.md";
+        let audit = "wiki/explorations/audit.md";
+        let scoped = [
+            open_review(owner, None),
+            open_review(audit, Some(lk_vault::ReviewPublisher::Audit)),
+        ];
+        let resolved =
+            json!([{"review":audit,"resolution":"The concept now states the condition."}]);
         assert!(matches!(
-            decode(json!({"subject_ref":"s0","status":"complete","disposition":"follow-up","reason":"Current scoped review remains open.","review":null}), "s0").unwrap(),
-            Judgment::Complete { disposition: AuditDisposition::FollowUp, review: None, .. }
+            decode(reply("complete", json!("follow-up"), json!([owner]), resolved.clone(), Value::Null), "s0", &scoped).unwrap(),
+            Judgment::Complete { disposition: AuditDisposition::FollowUp, review: None, ref review_refs, ref resolutions, .. }
+                if review_refs == &[owner] && resolutions.len() == 1
         ));
         assert!(matches!(
-            decode(json!({"subject_ref":"s0","status":"needs-action","disposition":null,"reason":"Required evidence is unavailable.","review":null}), "s0").unwrap(),
+            decode(
+                reply(
+                    "needs-action",
+                    Value::Null,
+                    json!([]),
+                    json!([]),
+                    Value::Null
+                ),
+                "s0",
+                &scoped
+            )
+            .unwrap(),
             Judgment::NeedsAction(_)
         ));
         let review = json!({"kind":"evidence-gap","title":"Unsupported retry policy","body":"No cited source states it.","evidence":[0],"distinct_from":[]});
         assert!(matches!(
-            decode(json!({"subject_ref":"s0","status":"complete","disposition":"follow-up","reason":"The retry policy has no source.","review":review}), "s0").unwrap(),
-            Judgment::Complete { disposition: AuditDisposition::FollowUp, review: Some(_), .. }
+            decode(
+                reply(
+                    "complete",
+                    json!("follow-up"),
+                    json!([]),
+                    resolved.clone(),
+                    review.clone()
+                ),
+                "s0",
+                &scoped
+            )
+            .unwrap(),
+            Judgment::Complete {
+                disposition: AuditDisposition::FollowUp,
+                review: Some(_),
+                ..
+            }
+        ));
+        assert!(matches!(
+            decode(
+                reply(
+                    "complete",
+                    json!("reviewed"),
+                    json!([]),
+                    resolved.clone(),
+                    Value::Null
+                ),
+                "s0",
+                &scoped
+            )
+            .unwrap(),
+            Judgment::Complete {
+                disposition: AuditDisposition::Reviewed,
+                ..
+            }
         ));
         for value in [
-            json!({"subject_ref":"s0","status":"complete","disposition":null,"reason":"Incomplete","review":null}),
-            json!({"subject_ref":"s0","status":"needs-action","disposition":"reviewed","reason":"Conflicting","review":null}),
-            json!({"subject_ref":"s0","status":"complete","disposition":"reviewed","reason":"  ","review":null}),
-            json!({"subject_ref":"s0","status":"complete","reason":"Missing disposition","review":null}),
-            json!({"subject_ref":"s0","status":"complete","disposition":"reviewed","reason":"Claim"}),
-            json!({"subject_ref":"s0","status":"complete","disposition":"reviewed","reason":"Claim","review":null,"path":"forged"}),
-            json!({"subject_ref":"s0","status":"unknown","disposition":null,"reason":"Unknown","review":null}),
-            json!({"subject_ref":"s0","status":"complete","disposition":"reviewed","reason":"Claim","review":review}),
-            json!({"subject_ref":"s0","status":"needs-action","disposition":null,"reason":"Blocked","review":review}),
-            json!({"subject_ref":"s0","status":"complete","disposition":"follow-up","reason":"Claim","review":{"kind":"evidence-gap"}}),
+            json!({"subject_ref":"s0","status":"complete","disposition":null,"reason":"Incomplete","review_refs":[],"resolutions":[],"review":null}),
+            json!({"subject_ref":"s0","status":"needs-action","disposition":"reviewed","reason":"Conflicting","review_refs":[],"resolutions":[],"review":null}),
+            json!({"subject_ref":"s0","status":"complete","disposition":"reviewed","reason":"  ","review_refs":[],"resolutions":resolved,"review":null}),
+            json!({"subject_ref":"s0","status":"complete","reason":"Missing disposition","review_refs":[],"resolutions":[],"review":null}),
+            json!({"subject_ref":"s0","status":"complete","disposition":"reviewed","reason":"Claim","resolutions":resolved,"review":null}),
+            json!({"subject_ref":"s0","status":"complete","disposition":"reviewed","reason":"Claim","review_refs":[],"resolutions":resolved,"review":null,"path":"forged"}),
+            json!({"subject_ref":"s0","status":"unknown","disposition":null,"reason":"Unknown","review_refs":[],"resolutions":[],"review":null}),
+            reply(
+                "complete",
+                json!("reviewed"),
+                json!([]),
+                resolved.clone(),
+                review.clone(),
+            ),
+            reply(
+                "needs-action",
+                Value::Null,
+                json!([]),
+                json!([]),
+                review.clone(),
+            ),
+            reply(
+                "complete",
+                json!("follow-up"),
+                json!([owner]),
+                resolved.clone(),
+                json!({"kind":"evidence-gap"}),
+            ),
+            // The settlement the subject's reviews require (`check_review_settlement`).
+            reply(
+                "needs-action",
+                Value::Null,
+                json!([owner]),
+                json!([]),
+                Value::Null,
+            ),
+            reply(
+                "complete",
+                json!("follow-up"),
+                json!([]),
+                resolved.clone(),
+                Value::Null,
+            ),
+            reply(
+                "complete",
+                json!("follow-up"),
+                json!([owner]),
+                json!([]),
+                Value::Null,
+            ),
+            reply(
+                "complete",
+                json!("reviewed"),
+                json!([owner]),
+                resolved.clone(),
+                Value::Null,
+            ),
+            reply(
+                "complete",
+                json!("reviewed"),
+                json!([]),
+                json!([{"review":owner,"resolution":"Settled."},{"review":audit,"resolution":"Settled."}]),
+                Value::Null,
+            ),
         ] {
-            assert!(decode(value, "s0").is_err());
+            assert!(decode(value, "s0", &scoped).is_err());
         }
+        // An audit's own review whose evidence changed cannot carry a follow-up: it is resolved.
+        let changed = "wiki/explorations/changed.md";
+        let mut stale = open_review(changed, Some(lk_vault::ReviewPublisher::Audit));
+        stale.state = lk_graph::audit::AuditReviewState::NeedsReassessment;
+        let stale = [stale];
+        let review_resolved = json!([{"review":changed,"resolution":"Its evidence changed and the finding is gone."}]);
+        assert!(
+            decode(
+                reply(
+                    "complete",
+                    json!("reviewed"),
+                    json!([]),
+                    review_resolved,
+                    Value::Null
+                ),
+                "s0",
+                &stale
+            )
+            .is_ok()
+        );
+        assert!(
+            decode(
+                reply(
+                    "complete",
+                    json!("follow-up"),
+                    json!([changed]),
+                    json!([]),
+                    Value::Null
+                ),
+                "s0",
+                &stale
+            )
+            .is_err()
+        );
     }
 
     #[test]
     fn batches_bind_unique_complete_references_without_relying_on_response_order() {
-        let response = |reference| json!({"subject_ref":reference,"status":"complete","disposition":"reviewed","reason":"Read the supplied scope.","review":null});
-        let ordered = decode_batch(json!({"results":[response("s1"), response("s0")]}), 2).unwrap();
+        let response = |reference| json!({"subject_ref":reference,"status":"complete","disposition":"reviewed","reason":"Read the supplied scope.","review_refs":[],"resolutions":[],"review":null});
+        let scoped: [&[AuditReviewDependency]; 2] = [&[], &[]];
+        let ordered =
+            decode_batch(json!({"results":[response("s1"), response("s0")]}), &scoped).unwrap();
         assert_eq!(ordered.len(), 2);
         assert!(ordered.iter().all(Result::is_ok));
         for values in [
@@ -282,12 +499,13 @@ mod tests {
             vec![response("s0")],
             vec![response("s0"), json!({"status":"complete"})],
         ] {
-            assert!(decode_batch(json!({"results":values}), 2).is_err());
+            assert!(decode_batch(json!({"results":values}), &scoped).is_err());
         }
-        assert!(decode(response("s1"), "s0").is_err());
+        assert!(decode(response("s1"), "s0", &[]).is_err());
         let mut blank = response("s1");
         blank["reason"] = json!(" ");
-        let ordered = decode_batch(json!({"results":[response("s0"), blank.clone()]}), 2).unwrap();
+        let ordered =
+            decode_batch(json!({"results":[response("s0"), blank.clone()]}), &scoped).unwrap();
         assert!(ordered[0].is_ok());
         let Err(breach) = &ordered[1] else {
             panic!("a blank reason is its subject's breach");
@@ -304,6 +522,8 @@ mod tests {
             disposition: AuditDisposition::Reviewed,
             reason: String::new(),
             reviews: vec!["wiki/explorations/review.md".into()],
+            review_refs: Vec::new(),
+            resolutions: Vec::new(),
         };
         assert!(response_limit(std::slice::from_ref(&assessment), 64).is_err());
         let empty_bytes = serde_json::to_vec(&json!({"assessments":[assessment.clone()]}))
@@ -313,7 +533,7 @@ mod tests {
         assert!(response_limit(std::slice::from_ref(&assessment), empty_bytes + 1).is_ok());
         let allowance = response_limit(std::slice::from_ref(&assessment), 1024).unwrap();
         assert!(allowance < 1024);
-        let response = json!({"results":[{"subject_ref":"s0","status":"complete","disposition":"reviewed","reason":"x".repeat(100),"review":null}]});
+        let response = json!({"results":[{"subject_ref":"s0","status":"complete","disposition":"reviewed","reason":"x".repeat(100),"review_refs":[],"resolutions":[],"review":null}]});
         let result =
             json!({"assessments":[AuditAssessment { reason:"x".repeat(100), ..assessment }]});
         assert_eq!(

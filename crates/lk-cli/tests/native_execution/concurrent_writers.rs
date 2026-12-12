@@ -353,7 +353,7 @@ wrote(None)
 /// Assesses the subject `large` whole, under a configuration whose bounds hold it.
 const ASSESS_ELSEWHERE: &str = r#"
 config=root/'other.yaml'
-config.write_text((root/'config.yaml').read_text().replace('max_input_bytes: 8192','max_input_bytes: 1048576').replace('max_input_bytes: 4096','max_input_bytes: 1048576'))
+config.write_text(__import__('re').sub(r'max_input_bytes: \d+','max_input_bytes: 1048576',(root/'config.yaml').read_text()))
 candidate=cli('wiki','audit-plan','--path','wiki/concepts/large.md',config=config)['candidates'][0]
 assessment={key:candidate[key] for key in ['path','file_revision','input_revision']}
 assessment.update(disposition='reviewed', reason='Written by another writer.', reviews=[])

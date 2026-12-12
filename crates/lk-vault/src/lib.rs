@@ -96,12 +96,13 @@ pub use self::provenance::{
 pub use self::read::{ReadControl, VerifiedFileRevision};
 pub use self::review::{
     EvidenceReport, KnowledgeReview, ReviewEffectiveState, ReviewHealth, ReviewInventory,
-    ReviewKind, ReviewReport, ReviewStatus, archive_evidence, evaluate_review_publication,
-    evidence_archive_path, find_rss_evidence_binding, inspect_evidence, is_archived_evidence,
-    list_reviews, list_reviews_controlled, load_archived_evidence,
-    load_archived_evidence_controlled, load_retained_rss_payload_controlled,
-    plan_document_publication, plan_review_repointing, publication_digest, publish_document,
-    publish_document_expected, publish_document_expected_with_plan,
+    ReviewKind, ReviewPublisher, ReviewReport, ReviewStatus, archive_evidence,
+    evaluate_review_publication, evidence_archive_path, find_rss_evidence_binding,
+    inspect_evidence, is_archived_evidence, list_reviews, list_reviews_controlled,
+    load_archived_evidence, load_archived_evidence_controlled,
+    load_retained_rss_payload_controlled, plan_document_publication, plan_review_repointing,
+    plan_review_resolution, publication_digest, publish_document, publish_document_expected,
+    publish_document_expected_with_plan,
 };
 pub use self::rss_evidence::{
     EvidenceHold, RssCitationInput, RssConceptEvidence, RssEvidenceCapture, RssEvidencePreview,

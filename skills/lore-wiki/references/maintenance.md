@@ -248,7 +248,8 @@ Submit JSON via `lore wiki audit-record --file RESULTS.json`:
     "input_revision": "FROM_CURRENT_AUDIT_CANDIDATE",
     "disposition": "follow-up",
     "reason": "The source states a proposal; the concept describes an observed outcome.",
-    "reviews": ["wiki/explorations/subject-review.md"]
+    "reviews": ["wiki/explorations/subject-review.md"],
+    "review_refs": ["wiki/explorations/subject-review.md"]
   }]
 }
 ```
@@ -260,11 +261,21 @@ fingerprints. The candidate's `currency_revision` only decides when the subject 
 again and is not submitted.
 
 Use `reviewed` after checking supported scope and completing repairs, or `follow-up`
-for a documented unresolved finding. Follow-up requires a current durable open review
+for a documented unresolved finding. Follow-up rests on a current durable open review
 listing the selected concept or document in `review.subjects`; being supporting
 evidence alone does not make a page the assessed subject. Keep its evidence, resolution conditions and any
 contrary observations concrete. Open is a valid judgment; unreadable evidence or a
 failed step must be reported, never recorded as a successful read.
+
+`review_refs` names, once each, the open scoped reviews whose question the subject as
+read still leaves open: a follow-up rests on them or on a review it publishes, and
+`reviewed` names none. A scoped open review whose `unedited_publisher` is `audit` is an
+audit's own, exactly as published: each one an assessment does not name, including one
+that needs reassessment because its evidence changed, takes an entry in `resolutions`,
+`{"review": "PATH", "resolution": "WHY ITS QUESTION NO LONGER APPLIES"}`, and the
+recording resolves it in its journal; the output lists it under `resolved`. An audit's
+own resolved review stays settled when its evidence later changes. Any other open
+review stays for its author to close.
 
 A follow-up whose finding no open review records can publish that review with it:
 add `"reviews": [{"path": "wiki/explorations/NAME.md", "content": "COMPLETE PAGE"}]`,
@@ -313,14 +324,23 @@ Preserve questions, processing blockers, prior evidence and judgments; read cove
 is not semantic verification.
 
 Use `reviewed` once support holds, after any repair you completed. `follow-up`
-requires a current durable open review naming this subject, its evidence, uncertainty
-and resolution conditions; unchanged current findings may remain follow-up. Missing
+rests on a current durable open review naming this subject, its evidence, uncertainty
+and resolution conditions. Missing
 support calls for recovery or an evidence-gap review, never invented support, falsehood
 claims or automatic retirement; a defect left unrepaired (a misattributed claim, omitted
 condition or alias of another scope) is a `follow-up` whose `conflict` review, as below,
 records it for correction: a generated section changes only by the resynthesis that
-review requests, never by this request. A current open review the subject satisfies stays open for its
-owner to close and does not hold the assessment.
+review requests, never by this request.
+
+`open_reviews` lists the open reviews naming this subject. `review_refs` names, once
+each, those whose question the subject as read still leaves open: a `follow-up` rests
+on them or on the review it proposes, and `reviewed` names none. One marked
+`audit_published` is an audit's own: each you do not name takes a `resolutions` entry
+whose `resolution` says why its question no longer applies to the subject as read, and
+Rust resolves it. One marked `evidence_changed` cannot be named: resolve it, and
+propose a review for its finding if that remains. Any other open review the subject
+satisfies stays open for its owner to close and does not hold the assessment.
+`needs-action` names and resolves nothing.
 
 A `follow-up` whose material conflict or evidence gap no open review naming this subject
 records proposes that review in `review`; Rust publishes it, so never write it with a

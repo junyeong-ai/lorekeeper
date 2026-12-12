@@ -15,7 +15,7 @@
 //! concept (everything else it reads is as it was when one of them was published), may not propose
 //! another review of any kind, or rephrased or alternating questions would open review after
 //! review. Its review therefore also records the digest of every other input it was judged against,
-//! unedited publications aside (`judged_input_digest`), and its own `publication_digest`: a
+//! unedited synthesis publications aside (`judged_input_digest`), and its own `publication_digest`: a
 //! publication is unedited while its page still matches that digest, and an operator's edit makes it
 //! an ordinary input, as is a review recorded without one. A refused synthesis proposal never holds
 //! the synthesis: every needs-review reply carries the complete synthesis the finalizer would
@@ -23,7 +23,10 @@
 //! most one review per run; a further admissible proposal waits unrecorded for a later run.
 //!
 //! An audit's review travels with the follow-up it completes and publishes in the journal that
-//! records it (`lk_graph::audit::AuditResults::reviews`); it is an ordinary review.
+//! records it (`lk_graph::audit::AuditResults::reviews`). It records its `publication_digest`
+//! too, without a `judged_input_digest`: while unedited it is the audits' own, which a later
+//! assessment of its subject either rests on or resolves
+//! (`lk_graph::audit::check_review_settlement`).
 
 use std::path::{Path, PathBuf};
 
@@ -342,7 +345,7 @@ fn admit_review(
     }
     if let Some(judged) = &subject.loop_guard
         && let Some(review) = open.iter().find(|review| {
-            review.is_unedited_publication
+            review.unedited_publisher == Some(lk_vault::ReviewPublisher::Synthesis)
                 && review.judged_citation_digest == subject.judged_citation_digest
                 && review.judged_input_digest.as_ref() == Some(judged)
         })
@@ -387,14 +390,14 @@ fn admit_review(
     };
     if let Some(judged) = &subject.loop_guard {
         metadata["judged_input_digest"] = judged.as_str().into();
-        // The digest is taken from the page as it will be read back, so an unedited publication
-        // matches it exactly.
-        let published = match lk_vault::parse_page(&render(&metadata)?) {
-            Ok(page) => page,
-            Err(error) => return refuse(format!("the review cannot be published: {error}")),
-        };
-        metadata["publication_digest"] = lk_vault::publication_digest(&published).into();
     }
+    // The digest is taken from the page as it will be read back, so an unedited publication
+    // matches it exactly.
+    let published = match lk_vault::parse_page(&render(&metadata)?) {
+        Ok(page) => page,
+        Err(error) => return refuse(format!("the review cannot be published: {error}")),
+    };
+    metadata["publication_digest"] = lk_vault::publication_digest(&published).into();
     let publication = lk_vault::ReviewPublication {
         path: lk_vault::review_address(
             &lk_core::vault_path::explorations_dir(&config.vault.dirs),
@@ -429,10 +432,10 @@ struct NamingReview {
     kind: Option<lk_vault::ReviewKind>,
     judged_citation_digest: Option<String>,
     judged_input_digest: Option<String>,
-    /// Whether the page is exactly what automation published: it records a
-    /// `publication_digest` that its current content still matches. A review edited since, or
-    /// one recorded without that digest, is an ordinary input.
-    is_unedited_publication: bool,
+    /// The automation that published the page, while it records a `publication_digest` its
+    /// current content still matches. A review edited since, or one recorded without that
+    /// digest, is an ordinary input.
+    unedited_publisher: Option<lk_vault::ReviewPublisher>,
 }
 
 /// The digest, by address and revision, of what a synthesis's proposal is judged against:
@@ -443,7 +446,7 @@ struct NamingReview {
 fn judged_input_digest(resources: &[SemanticResource], open: &[NamingReview]) -> String {
     let unedited = open
         .iter()
-        .filter(|review| review.is_unedited_publication)
+        .filter(|review| review.unedited_publisher == Some(lk_vault::ReviewPublisher::Synthesis))
         .map(|review| review.path.as_str())
         .collect::<std::collections::BTreeSet<_>>();
     let mut entries = resources
@@ -552,7 +555,7 @@ fn open_naming(
         let Some(report) = inventory.load_report(&path) else {
             continue;
         };
-        let is_unedited_publication = report.is_unedited_publication();
+        let unedited_publisher = report.unedited_publisher();
         let Some(review) = report
             .review
             .filter(|review| review.status == lk_vault::ReviewStatus::Open)
@@ -568,7 +571,7 @@ fn open_naming(
             kind: review.kind,
             judged_citation_digest: review.judged_citation_digest,
             judged_input_digest: review.judged_input_digest,
-            is_unedited_publication,
+            unedited_publisher,
         });
     }
     Ok(open)
@@ -784,13 +787,13 @@ mod tests {
             authority,
             text: String::new(),
         };
-        let review = |path: &str, revision: &str, unedited| NamingReview {
+        let review = |path: &str, revision: &str, unedited: bool| NamingReview {
             path: path.into(),
             revision: revision.into(),
             kind: None,
             judged_citation_digest: None,
             judged_input_digest: None,
-            is_unedited_publication: unedited,
+            unedited_publisher: unedited.then_some(lk_vault::ReviewPublisher::Synthesis),
         };
         let read = vec![
             resource("wiki/documents/source.md", "a", SemanticAuthority::Page),

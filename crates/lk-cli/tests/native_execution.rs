@@ -283,6 +283,13 @@ else:
             return None
         return {'kind':'evidence-gap','title':'Unlinked note evidence gap','body':'No source supports the retry policy this subject states.','evidence':subject['review_evidence'],'distinct_from':[]}
     value={'results':[{'subject_ref':subject['subject_ref'],'status':'complete','disposition':'follow-up' if review(subject) else 'reviewed','reason':'Read the exact supplied subject and its scoped evidence.','review':review(subject)} for subject in request['subjects']]}
+    def settle(reply, subject):
+        open_reviews=subject.get('open_reviews', [])
+        follow_up=reply.get('disposition')=='follow-up' and not reply.get('review')
+        reply.setdefault('review_refs', [review['review'] for review in open_reviews if not review['evidence_changed']] if follow_up else [])
+        reply.setdefault('resolutions', [] if reply['status']!='complete' else [{'review':review['review'],'resolution':'The fixture judges the subject as read to settle this review.'} for review in open_reviews if review['audit_published'] and review['review'] not in reply['review_refs']])
+    for reply, subject in zip(value['results'], request['subjects']):
+        settle(reply, subject)
 if '--output-last-message' in sys.argv:
     Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(value))
 if '--json-schema' in sys.argv:
@@ -788,8 +795,8 @@ fn a_follow_up_publishes_the_review_it_proposes_and_records_against_it() {
     assert_eq!(metadata["status"], "open");
     assert_eq!(metadata["subjects"], serde_json::json!([subject]));
     assert!(
-        metadata["publication_digest"].is_null() && metadata["judged_input_digest"].is_null(),
-        "an audit's review is an ordinary review: {raw}"
+        metadata["publication_digest"].is_string() && metadata["judged_input_digest"].is_null(),
+        "an audit's review records its publication, which marks it the audit's own: {raw}"
     );
     assert!(
         metadata["judged_citation_digest"].is_null(),
@@ -803,6 +810,62 @@ fn a_follow_up_publishes_the_review_it_proposes_and_records_against_it() {
         .unwrap();
     let plan: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
     assert_eq!(plan["follow_up_current"], 1, "{plan}");
+
+    // The changed subject's next assessment no longer rests on the audit's own review, so its
+    // recording resolves that review, archiving the revision it resolved, and the subject stays
+    // current against the resolved review.
+    std::fs::write(
+        &page,
+        "---\ntype: document\ntitle: Report\n---\nService X publication retries are advisory and bounded.\n",
+    )
+    .unwrap();
+    record_discovery(&fixture, subject);
+    std::fs::remove_file(fixture.root().join("audit-review")).unwrap();
+    let (output, result) = fixture.run("knowledge");
+    assert_eq!(
+        result["audit"][0]["assessed_path"],
+        subject,
+        "{result}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let state: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(
+            fixture
+                .root()
+                .join("vault/.lorekeeper/knowledge-audit.json"),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        state["entries"][subject]["disposition"], "reviewed",
+        "{state}"
+    );
+    let resolved = std::fs::read_to_string(fixture.root().join("vault").join(review)).unwrap();
+    let metadata = &lk_core::frontmatter::parse_page(&resolved)
+        .unwrap()
+        .frontmatter
+        .fields["review"];
+    assert_eq!(metadata["status"], "resolved", "{resolved}");
+    assert_eq!(
+        metadata["resolution"], "The fixture judges the subject as read to settle this review.",
+        "{resolved}"
+    );
+    let archive = fixture
+        .root()
+        .join("vault/.lorekeeper/evidence")
+        .join(format!(
+            "{}.md",
+            lk_core::concept::source_revision(&lk_vault::parse_page(&raw).unwrap())
+        ));
+    assert_eq!(std::fs::read_to_string(archive).unwrap(), raw);
+    let plan = fixture
+        .command()
+        .args(["wiki", "audit-plan", "--path", subject])
+        .output()
+        .unwrap();
+    let plan: serde_json::Value = serde_json::from_slice(&plan.stdout).unwrap();
+    assert_eq!(plan["reviewed_current"], 1, "{plan}");
 }
 
 /// A concept citing no source has nothing else a review could rest on, so the evidence gap its
@@ -1732,6 +1795,11 @@ prompt=Path(os.environ['TEST_INTERACTIVE_INPUT']).read_text() if Path(os.environ
 prompt=prompt or '\n'.join(sys.argv[1:])
 prepared_input=json.loads(prompt.split('\nNative request:\n',1)[1]) if '\nNative request:\n' in prompt else None
 audit_final=prepared_input is not None and prepared_input.get('schema')=='native-audit-results-v1'
+def settle(reply, subject):
+    open_reviews=subject.get('open_reviews', [])
+    follow_up=reply.get('disposition')=='follow-up' and not reply.get('review')
+    reply.setdefault('review_refs', [review['review'] for review in open_reviews if not review['evidence_changed']] if follow_up else [])
+    reply.setdefault('resolutions', [] if reply['status']!='complete' else [{'review':review['review'],'resolution':'The fixture judges the subject as read to settle this review.'} for review in open_reviews if review['audit_published'] and review['review'] not in reply['review_refs']])
 def respond(value):
     for reply in value.get('results', []):
         reply['subject_ref']='s0'
@@ -1750,6 +1818,7 @@ def respond(value):
         if (root/'audit-review').exists() and reply['status']=='complete':
             reply['disposition']='follow-up'
             reply['review']={'kind':'evidence-gap','title':'Bounded evidence gap','body':'No source supports the scoped claim this subject states.','evidence':[0] if (root/'review-unshown').exists() else prepared_input['subjects'][0]['review_evidence'],'distinct_from':[]}
+        settle(reply, prepared_input['subjects'][0])
     if '--output-last-message' in sys.argv:
         Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(value))
     if '--json-schema' in sys.argv:
@@ -1825,11 +1894,15 @@ with (root/'bounded-calls.jsonl').open('a') as stream:
 BOUNDED
 "#;
 
+/// The Work input bound of a bounded audit fixture: room for an assessment request's contract
+/// and the frontier of its subject's inspections, below the whole subject.
+const BOUNDED_INPUT_BYTES: u64 = 11008;
+
 fn bounded_audit_fixture(engine: &str, max_calls: usize, behavior: &str) -> Fixture {
     let fixture = Fixture::new(engine, 30, behavior);
     let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
         "  default_profile: primary\n",
-        &format!("  default_profile: primary\n  work: {{max_input_bytes: 8192, max_result_bytes: 1024, max_calls: {max_calls}}}\n"),
+        &format!("  default_profile: primary\n  work: {{max_input_bytes: {BOUNDED_INPUT_BYTES}, max_result_bytes: 1024, max_calls: {max_calls}}}\n"),
     ) + "graph:\n  audit:\n    batch_size: 1\n    subjects: [concept, document]\n    max_input_bytes: 4096\n";
     std::fs::write(&fixture.config, config).unwrap();
     write_audit_concept(&fixture, "large");
@@ -1852,6 +1925,17 @@ fn reducing_audit_fixture(engine: &str, max_calls: usize, behavior: &str) -> Fix
     record_discovery(&fixture, "wiki/concepts/large.md");
     pad_observations(&fixture, 10);
     fixture
+}
+
+/// Lowers a bounded audit fixture's Work bound below the frontier of its subject's inspections,
+/// so no assessment reads them: its Work reduces them, and its root or the reductions' frontier
+/// is assessed.
+fn bound_below_inspection_frontier(fixture: &Fixture) {
+    let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
+        &format!("max_input_bytes: {BOUNDED_INPUT_BYTES},"),
+        "max_input_bytes: 9472,",
+    );
+    std::fs::write(&fixture.config, config).unwrap();
 }
 
 /// Makes the host's observations near their `bytes` allowance, so their whole frontier exceeds
@@ -2239,7 +2323,10 @@ fn native_audit_retains_over_cap_inherited_questions() {
     // parts still reduce under that bound.
     let config = std::fs::read_to_string(&fixture.config)
         .unwrap()
-        .replace("max_input_bytes: 8192", "max_input_bytes: 12288")
+        .replace(
+            &format!("max_input_bytes: {BOUNDED_INPUT_BYTES}"),
+            "max_input_bytes: 12288",
+        )
         .replace("max_result_bytes: 1024", "max_result_bytes: 2048");
     std::fs::write(&fixture.config, config).unwrap();
     let path = fixture.root().join("vault/wiki/concepts/large.md");
@@ -2349,6 +2436,7 @@ fn inherited_context_capacity_defers_before_host_and_allows_independent_audit() 
 fn oversized_audit_completes_through_fresh_bounded_workers_on_both_hosts() {
     for engine in ["claude-code", "codex"] {
         let fixture = reducing_audit_fixture(engine, 64, RECORD_BOUNDED_AUDIT);
+        bound_below_inspection_frontier(&fixture);
         let before = explicit_large_audit(&fixture);
         assert_eq!(before["input"]["status"], "oversized");
         let (output, result) = fixture.run("knowledge");
@@ -2379,7 +2467,7 @@ fn oversized_audit_completes_through_fresh_bounded_workers_on_both_hosts() {
                 assert!(
                     step["request_json_bytes"]
                         .as_u64()
-                        .is_some_and(|bytes| bytes <= 8192)
+                        .is_some_and(|bytes| bytes <= BOUNDED_INPUT_BYTES)
                 );
                 assert!(
                     step["result_json_bytes"]
@@ -2435,7 +2523,7 @@ fn oversized_audit_completes_through_fresh_bounded_workers_on_both_hosts() {
         assert!(
             inspected
                 .iter()
-                .all(|call| call["input_bytes"].as_u64().unwrap() <= 8192)
+                .all(|call| call["input_bytes"].as_u64().unwrap() <= BOUNDED_INPUT_BYTES)
         );
         let status = fixture
             .command()

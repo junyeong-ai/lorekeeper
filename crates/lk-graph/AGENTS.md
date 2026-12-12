@@ -191,7 +191,8 @@ and CLI discovery, not a second graph authority.
   ready candidates; it never persists a subset-local pending order or expands the batch.
 - Scope reviews by their declared subjects, the subject's `knowledge_review` pointer,
   and prior receipt review paths. Omitting result review paths cannot bypass a missing,
-  invalid or stale scoped review. Valid open findings remain durable follow-up.
+  invalid or stale scoped review. Valid open findings remain durable follow-up through
+  the reviews it names.
   Bind authored review/evidence revisions and guard exact read bytes when recording.
   Read/count verified prior evidence only when current evidence differs or is missing;
   an identical archive or bookkeeping-only change does not reopen semantic work.
@@ -214,6 +215,13 @@ and CLI discovery, not a second graph authority.
   The assessment's read identity, and the scope its completed Work guard compares, stay what it read;
   validation, the stored reviews and the currency key read each such review as a capture reads
   it once published (`published_review_dependencies`), so the receipt is current against it.
+- An assessment names the open scoped reviews it rests on (`review_refs`) and resolves each of
+  the audits' own it does not, an open review still exactly as an audit published it
+  (`lk_vault::ReviewPublisher::Audit`), including one whose evidence changed since
+  (`check_review_settlement`). Its recording resolves them in the same journal in place of the
+  capture's pins of them (`lk_vault::plan_review_resolution`), and reads them resolved for the
+  currency key, so the resolution leaves the subject current. Any other open review is its
+  author's to close.
 - Audit completion follows native merge receipts from the same workflow to a currently
   assessed survivor. Merge receipts join the page mutation journal and retain only
   the latest merging workflow. A correlation ID never authorizes a lease bypass.

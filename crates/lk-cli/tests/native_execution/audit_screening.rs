@@ -709,7 +709,7 @@ fn native_audit_screening_indivisible_capacity_without_batch_cap_advances_ready_
     // that smallest request room for the assessment contract's text to change.
     let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
         "max_input_bytes: 65536, max_result_bytes: 16384",
-        "max_input_bytes: 7424, max_result_bytes: 1024",
+        "max_input_bytes: 8064, max_result_bytes: 1024",
     );
     std::fs::write(&fixture.config, config).unwrap();
     let peer_page = fixture.root().join("vault/wiki/documents/candidate-00.md");
