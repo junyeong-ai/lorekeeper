@@ -134,7 +134,8 @@ canonical; SQLite navigation is derived.
   evidence, otherwise authored status. Open isn't invalid.
   Evidence pins the current assessment, not a union of all historical revisions.
   An audit's own resolution, still exactly as it wrote it, stays resolved when its
-  evidence changes: the audit judges its subject afresh after any later change.
+  evidence changes because the audit judges its subject afresh. Held evidence still
+  holds the review.
 - Automation's reviews are known only by a `publication_digest` the page still matches:
   a synthesis's also records `judged_input_digest`, an audit's never does
   (`ReviewPublisher`). Automation resolves only an audit's own open review, archiving its

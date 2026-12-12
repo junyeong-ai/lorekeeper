@@ -1722,13 +1722,11 @@ mod tests {
         });
     }
 
-    #[test]
-    fn rss_event_evidence_holds_while_its_origin_binds_a_subject() {
+    fn bound_rss_review_evidence(root: &Path) -> Vec<Citation> {
         use lk_core::rss_evidence::{
             ConceptEvidence, RSS_EVIDENCE_SCHEMA, RssEventSelection, RssEventSelector,
         };
-        let root = tempfile::tempdir().unwrap();
-        let session = crate::MutationSession::acquire(root.path()).unwrap();
+        let session = crate::MutationSession::acquire(root).unwrap();
         let events = (0..2).map(|index| serde_json::from_value::<lk_core::event::Event>(serde_json::json!({
             "id":format!("rss:2026-10-18:{index:016x}"),"source_id":"rss","source_type":"rss",
             "timestamp":"2026-10-18T00:00:00Z","date":"2026-10-18","title":format!("Title {index}"),"body":format!("Evidence {index}."),
@@ -1756,7 +1754,7 @@ mod tests {
             events: selections.clone(),
         }];
         let write = |path: &str, raw: &str| {
-            let full = root.path().join(path);
+            let full = root.join(path);
             std::fs::create_dir_all(full.parent().unwrap()).unwrap();
             std::fs::write(full, raw).unwrap();
         };
@@ -1772,7 +1770,7 @@ mod tests {
             "wiki/concepts/topic.md",
             "---\ntype: concept\n---\nA scoped claim.\n",
         );
-        let evidence = selections
+        selections
             .into_iter()
             .map(|event| Citation {
                 path: "daily/rss.md".into(),
@@ -1782,7 +1780,18 @@ mod tests {
                     event_id: event.event_id,
                 }),
             })
-            .collect::<Vec<_>>();
+            .collect()
+    }
+
+    #[test]
+    fn rss_event_evidence_holds_while_its_origin_binds_a_subject() {
+        let root = tempfile::tempdir().unwrap();
+        let evidence = bound_rss_review_evidence(root.path());
+        let write = |path: &str, raw: &str| {
+            let full = root.path().join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, raw).unwrap();
+        };
         let review_of = |subject: &str, evidence: &[Citation]| {
             let metadata = serde_json::json!({"status":"open","subjects":[subject],
                 "evidence":evidence,"resolution":null});
@@ -2872,6 +2881,52 @@ mod tests {
         assert_eq!(reports[0].effective_state, ReviewEffectiveState::Invalid);
     }
 
+    fn sealed_review(title: &str, body: &str, mut review: serde_json::Value) -> String {
+        let render = |review: &serde_json::Value| {
+            format!("---\ntype: exploration\ntitle: {title}\nreview: {review}\n---\n{body}\n")
+        };
+        review["publication_digest"] =
+            publication_digest(&parse_page(&render(&review)).unwrap()).into();
+        render(&review)
+    }
+
+    #[test]
+    fn a_resolved_audit_review_is_held_when_its_bound_rss_payload_is_lost() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let dirs = VaultDirs::default();
+        let evidence = bound_rss_review_evidence(root);
+        let pin = &evidence[0];
+        let payload = lk_core::rss_original::event_payload_path(&pin.revision);
+        let metadata = serde_json::json!({"status":"resolved","kind":"conflict",
+            "subjects":["wiki/concepts/topic.md"],"evidence":[pin],
+            "resolution":"The observation and the claim agree."});
+        let explorations = root.join(lk_core::vault_path::explorations_dir(&dirs));
+        std::fs::create_dir_all(&explorations).unwrap();
+        std::fs::write(
+            explorations.join("disagreement.md"),
+            sealed_review("Disagreement", "The source answers the question.", metadata),
+        )
+        .unwrap();
+
+        let report = || list_reviews(root, &dirs).unwrap().remove(0);
+        let bound = report();
+        assert_eq!(bound.unedited_publisher(), Some(ReviewPublisher::Audit));
+        assert_eq!(bound.effective_state, ReviewEffectiveState::Resolved);
+        assert!(bound.changed_evidence.is_empty());
+        assert_eq!(bound.archived_evidence, [pin.path.as_str()]);
+
+        std::fs::remove_file(root.join(&payload)).unwrap();
+        let held = report();
+        assert_eq!(held.unedited_publisher(), Some(ReviewPublisher::Audit));
+        assert_eq!(held.review.as_ref().unwrap().status, ReviewStatus::Resolved);
+        assert_eq!(held.effective_state, ReviewEffectiveState::Held);
+        assert!(held.held_evidence.contains(&crate::EvidenceHold {
+            origin: pin.path.clone().into(),
+            capture: payload.into(),
+        }));
+    }
+
     /// Only an audit resolves its own review, exactly as it published it, and that resolution
     /// stays settled when what the review cited later changes; an edit makes it its author's.
     #[test]
@@ -2884,16 +2939,8 @@ mod tests {
         let explorations = lk_core::vault_path::explorations_dir(&dirs);
         std::fs::create_dir_all(dir.path().join(&explorations)).unwrap();
         let path = lk_core::vault_path::address(&explorations.join("timeout.md"));
-        let publish = |mut review: serde_json::Value| {
-            let render = |review: &serde_json::Value| {
-                format!(
-                    "---\ntype: exploration\ntitle: Timeout\nreview: {review}\n---\nThe summary overstates the timeout.\n"
-                )
-            };
-            review["publication_digest"] =
-                publication_digest(&parse_page(&render(&review)).unwrap()).into();
-            render(&review)
-        };
+        let publish =
+            |review| sealed_review("Timeout", "The summary overstates the timeout.", review);
         let review = serde_json::json!({"status":"open","kind":"conflict","subjects":["a.md"],
             "evidence":evidence.citations,"resolution":null});
         let mut synthesis = review.clone();
