@@ -15,6 +15,9 @@ use lk_core::i18n::Locale;
 use lk_vault::ReviewKind;
 use serde::{Deserialize, Serialize};
 
+/// The opening of the callout a synthesis writes for the evidence-gap reviews it references.
+pub(in crate::commands) const GAP_CALLOUT: &str = "> [!gap] ";
+
 /// An open review naming the synthesized concept: its address, title, kind and authored
 /// revision (`lk_core::concept::source_revision`), and whether the concept's citations changed
 /// since the review judged them. A review that records no judged citations counts as changed.
@@ -200,7 +203,7 @@ pub(super) fn render(
     let mut callouts = Vec::new();
     let gaps = referenced.iter().filter(|review| review.is_gap());
     if gaps.clone().next().is_some() {
-        let mut callout = format!("> [!gap] {}\n", strings.evidence_gap_lead);
+        let mut callout = format!("{GAP_CALLOUT}{}\n", strings.evidence_gap_lead);
         for claim in claims {
             callout.push_str(&format!("> - {}\n", claim.trim()));
         }
@@ -330,7 +333,8 @@ pub(in crate::commands) fn published_state(raw: &str, open: &[OpenReview]) -> Pu
 
 /// The concepts open reviews name, by how their published synthesis stands against them: a
 /// recorded review and a synthesis redone for it are separate events, and a concept without a
-/// publication record is never redone by automation.
+/// publication record is redone by automation only for a follow-up its audit recorded against
+/// the page as it is (`graph::request_review_resyntheses_in_session`).
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
 pub(in crate::commands) struct ReviewedSyntheses {
     pub current: usize,

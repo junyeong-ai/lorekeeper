@@ -329,8 +329,8 @@ and resolution conditions. Missing
 support calls for recovery or an evidence-gap review, never invented support, falsehood
 claims or automatic retirement; a defect left unrepaired (a misattributed claim, omitted
 condition or alias of another scope) is a `follow-up` whose `conflict` review, as below,
-records it for correction: a generated section changes only by the resynthesis that
-review requests, never by this request.
+records it for correction, never this request: a concept's synthesis is redone for it,
+while a document's generated sections stay for its owner to correct.
 
 `open_reviews` lists the open reviews naming this subject. `review_refs` names, once
 each, those whose question the subject as read still leaves open: a `follow-up` rests

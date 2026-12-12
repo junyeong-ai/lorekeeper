@@ -101,8 +101,9 @@ with its `disposition`, `applied_syntheses` counts the syntheses it published, a
 the publication record of their synthesis stands against them: `current` records every one of
 them, `owed` awaits its resynthesis for one opened or retyped since, or one it answered that was
 revised since, `unrecorded`
-carries no record (authored directly, or published before records), so no review requests its
-resynthesis, and the page or record of an `invalid` one cannot be read.
+carries no record (authored directly, or published before records), so its resynthesis is
+requested only while its audit's latest follow-up was recorded against the page as it is, and
+the page or record of an `invalid` one cannot be read.
 
 ## Work steps
 

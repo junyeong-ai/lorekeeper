@@ -359,8 +359,9 @@ pub(crate) struct ReviewCallouts {
     pub requested: Vec<PathBuf>,
     /// Concepts owing an update that cannot take a resynthesis request, so the synthesis stays.
     pub unresynthesizable: Vec<PathBuf>,
-    /// Concepts carrying a gap callout with no publication record. Nothing establishes that
-    /// the callout is Lore's, so it is reported, never a reason to rewrite the synthesis.
+    /// Concepts carrying a gap callout with no publication record and no finding their audit
+    /// recorded against them as they are. Nothing establishes that the callout is Lore's, so it
+    /// is reported, never a reason to rewrite the synthesis.
     pub unrecorded: Vec<PathBuf>,
     /// Concepts whose publication record cannot be read: reported for repair, synthesis kept.
     pub invalid: Vec<PathBuf>,
@@ -371,11 +372,14 @@ pub(crate) struct ReviewCallouts {
 
 /// Requests a resynthesis of every concept whose published synthesis owes the open reviews
 /// naming it an update (`work::published_state`): a review opened, revised or retyped since, or
-/// a referenced one closed. Open reviews are read as a synthesis capture reads them: the
-/// concept's review dependencies, then `work::open_reviews`, so a synthesis published from a
-/// capture is current against it. One review inventory serves every concept and one citation
-/// graph every concept owing a request. A request already pending for the same citations is
-/// reused. Alias addresses are skipped: their owner is scanned under its own address.
+/// a referenced one closed. A concept without a publication record owes one to the open reviews
+/// naming it only while its audit's latest assessment is a follow-up recorded against the page
+/// exactly as it is: that finding judged the synthesis it holds. Open reviews are read as a
+/// synthesis capture reads them: the concept's review dependencies, then `work::open_reviews`,
+/// so a synthesis published from a capture is current against it. One review inventory serves
+/// every concept and one citation graph every concept owing a request. A request already
+/// pending for the same citations is reused. Alias addresses are skipped: their owner is
+/// scanned under its own address.
 pub(crate) fn request_review_resyntheses_in_session(
     config: &lk_core::config::Config,
     session: &lk_vault::MutationSession,
@@ -402,7 +406,14 @@ fn review_callouts(
         lk_vault::VaultError::Io(error) => miette::miette!("{}: {error}", path.display()),
         error => super::typed_error(error),
     };
-    let mut recorded = Vec::new();
+    let follow_ups = lk_graph::audit::follow_up_revisions_controlled(&rc.root, read)
+        .map_err(super::typed_error)?;
+    let is_followed_up = |path: &Path, raw: &str| {
+        follow_ups
+            .get(&lk_core::vault_path::address(path))
+            .is_some_and(|revision| *revision == lk_core::concept::file_revision(raw))
+    };
+    let mut judged = Vec::new();
     let mut pages = std::collections::BTreeMap::new();
     for page in &views.scanned {
         if page.format.as_deref() != Some("concept")
@@ -414,7 +425,8 @@ fn review_callouts(
             .page_text(&rc.root.join(&page.path))
             .map_err(|error| read_failure(&page.path, error))?;
         let has_record = raw.contains(lk_core::frontmatter::field::SYNTHESIS_REVIEWS);
-        if !has_record && !raw.contains("> [!gap] ") {
+        let followed_up = is_followed_up(&page.path, &raw);
+        if !has_record && !followed_up && !raw.contains(super::work::GAP_CALLOUT) {
             continue;
         }
         let owner = lk_vault::resolve_page_owner(&rc.root, &page.path)
@@ -425,13 +437,13 @@ fn review_callouts(
         let Ok(parsed) = lk_vault::parse_page(&raw) else {
             continue;
         };
-        if !has_record {
+        if !has_record && !followed_up {
             callouts.unrecorded.push(page.path.clone());
             continue;
         }
         let address = lk_core::vault_path::address(&page.path);
         pages.insert(address.clone(), parsed);
-        recorded.push((page.path.clone(), address, raw));
+        judged.push((page.path.clone(), address, raw));
     }
     let scope = lk_graph::audit::synthesis_review_dependencies_controlled(
         &rc.root,
@@ -445,7 +457,7 @@ fn review_callouts(
     callouts.held = scope.held.into_keys().map(PathBuf::from).collect();
     let mut reviews = std::collections::BTreeMap::new();
     let mut owed = Vec::new();
-    for (path, address, raw) in recorded {
+    for (path, address, raw) in judged {
         let Some(scoped) = dependencies.get(&address) else {
             continue;
         };
@@ -475,7 +487,15 @@ fn review_callouts(
         })?;
         match super::work::published_state(&raw, &open) {
             super::work::PublishedState::Current => {}
-            super::work::PublishedState::Unrecorded => callouts.unrecorded.push(path),
+            super::work::PublishedState::Unrecorded
+                if !open.is_empty() && is_followed_up(&path, &raw) =>
+            {
+                owed.push(path)
+            }
+            super::work::PublishedState::Unrecorded if raw.contains(super::work::GAP_CALLOUT) => {
+                callouts.unrecorded.push(path)
+            }
+            super::work::PublishedState::Unrecorded => {}
             super::work::PublishedState::Invalid => callouts.invalid.push(path),
             super::work::PublishedState::Owed => owed.push(path),
         }
@@ -1118,6 +1138,56 @@ mod tests {
 
     fn pages(config: &ResolvedConfig) -> Vec<scan::ScannedPage> {
         scan::scan_vault(&config.root, false).unwrap()
+    }
+
+    /// A synthesis without a publication record is redone for a finding its audit recorded
+    /// against the page exactly as it is, and for nothing else.
+    #[cfg(unix)]
+    #[test]
+    fn an_unrecorded_synthesis_is_redone_for_the_follow_up_recorded_against_it() {
+        let (root, mut config) = fixture();
+        config.llm.provider = lk_core::config::LlmProvider::Queue;
+        let root = root.path();
+        std::fs::create_dir_all(root.join("wiki/explorations")).unwrap();
+        std::fs::write(
+            root.join("wiki/explorations/scope.md"),
+            format!("---\ntype: exploration\ntitle: Scope\nreview:\n  status: open\n  kind: conflict\n  subjects: [{TARGET}]\n  evidence: []\n  resolution: null\n---\nThe synthesis misstates its source.\n"),
+        )
+        .unwrap();
+        let sweep = || {
+            let session = lk_vault::MutationSession::acquire(&config.root).unwrap();
+            review_callouts(&config, &session, &lk_vault::ReadControl::default()).unwrap()
+        };
+        let follow_up = |file_revision: &str| {
+            let mut entries = serde_json::Map::new();
+            entries.insert(
+                TARGET.into(),
+                serde_json::json!({"path":TARGET,"file_revision":file_revision,
+                    "input_revision":"0".repeat(64),"disposition":"follow-up",
+                    "reason":"The synthesis misstates its source.",
+                    "reviews":["wiki/explorations/scope.md"]}),
+            );
+            std::fs::create_dir_all(root.join(".lorekeeper")).unwrap();
+            std::fs::write(
+                root.join(".lorekeeper/knowledge-audit.json"),
+                serde_json::json!({"entries":entries,"pending":[],"next_class":"changed"})
+                    .to_string(),
+            )
+            .unwrap();
+        };
+
+        assert!(
+            sweep().requested.is_empty(),
+            "an open review alone never rewrites a synthesis without a record"
+        );
+        follow_up(&"0".repeat(64));
+        assert!(
+            sweep().requested.is_empty(),
+            "a finding against another revision judged another synthesis"
+        );
+        let raw = std::fs::read_to_string(root.join(TARGET)).unwrap();
+        follow_up(&lk_core::concept::file_revision(&raw));
+        assert_eq!(sweep().requested, [PathBuf::from(TARGET)]);
     }
 
     #[cfg(unix)]

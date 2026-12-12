@@ -1535,6 +1535,21 @@ pub fn measure_selection_controlled(
     resources.bound(max_input_bytes)
 }
 
+/// The file revision each subject's latest recorded assessment judged, for the subjects whose
+/// latest assessment is a follow-up: the page exactly as that finding found it.
+pub fn follow_up_revisions_controlled(
+    root: &Path,
+    read: &lk_vault::ReadControl,
+) -> Result<BTreeMap<String, String>, GraphError> {
+    let (_, receipts) = load_controlled(root, read)?;
+    Ok(receipts
+        .entries
+        .into_values()
+        .filter(|assessment| assessment.disposition == AuditDisposition::FollowUp)
+        .map(|assessment| (assessment.path, assessment.file_revision))
+        .collect())
+}
+
 fn load(root: &Path) -> Result<(Option<String>, Receipts), GraphError> {
     load_controlled(root, &lk_vault::ReadControl::default())
 }
