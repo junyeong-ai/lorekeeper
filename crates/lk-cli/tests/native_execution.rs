@@ -1898,6 +1898,9 @@ BOUNDED
 /// and the frontier of its subject's inspections, below the whole subject.
 const BOUNDED_INPUT_BYTES: u64 = 11008;
 
+/// The Work input bound that forces reduction before any assessment reads the inspections.
+const BELOW_INSPECTION_FRONTIER_BYTES: u64 = 9472;
+
 fn bounded_audit_fixture(engine: &str, max_calls: usize, behavior: &str) -> Fixture {
     let fixture = Fixture::new(engine, 30, behavior);
     let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
@@ -1933,7 +1936,7 @@ fn reducing_audit_fixture(engine: &str, max_calls: usize, behavior: &str) -> Fix
 fn bound_below_inspection_frontier(fixture: &Fixture) {
     let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
         &format!("max_input_bytes: {BOUNDED_INPUT_BYTES},"),
-        "max_input_bytes: 9472,",
+        &format!("max_input_bytes: {BELOW_INSPECTION_FRONTIER_BYTES},"),
     );
     std::fs::write(&fixture.config, config).unwrap();
 }
@@ -2467,7 +2470,7 @@ fn oversized_audit_completes_through_fresh_bounded_workers_on_both_hosts() {
                 assert!(
                     step["request_json_bytes"]
                         .as_u64()
-                        .is_some_and(|bytes| bytes <= BOUNDED_INPUT_BYTES)
+                        .is_some_and(|bytes| bytes <= BELOW_INSPECTION_FRONTIER_BYTES)
                 );
                 assert!(
                     step["result_json_bytes"]
@@ -2521,9 +2524,9 @@ fn oversized_audit_completes_through_fresh_bounded_workers_on_both_hosts() {
                 .any(|call| call["child_count"].as_u64().is_some_and(|count| count > 2))
         );
         assert!(
-            inspected
-                .iter()
-                .all(|call| call["input_bytes"].as_u64().unwrap() <= BOUNDED_INPUT_BYTES)
+            inspected.iter().all(
+                |call| call["input_bytes"].as_u64().unwrap() <= BELOW_INSPECTION_FRONTIER_BYTES
+            )
         );
         let status = fixture
             .command()
