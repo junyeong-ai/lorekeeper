@@ -59,7 +59,8 @@ pub struct KnowledgeReview {
 }
 
 /// The automation that published a review page still exactly as published. A synthesis's
-/// publication records `judged_input_digest`; an audit's never does.
+/// publication records `judged_input_digest`; an audit's never does, and names the one subject
+/// it assessed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ReviewPublisher {
@@ -205,13 +206,13 @@ impl KnowledgeReview {
     /// The automation that published `page`, this review's page, when the page is still exactly
     /// its publication.
     fn unedited_publisher(&self, page: &crate::VaultPage) -> Option<ReviewPublisher> {
-        (self.publication_digest.as_deref() == Some(publication_digest(page).as_str())).then(|| {
-            if self.judged_input_digest.is_some() {
-                ReviewPublisher::Synthesis
-            } else {
-                ReviewPublisher::Audit
-            }
-        })
+        if self.publication_digest.as_deref() != Some(publication_digest(page).as_str()) {
+            None
+        } else if self.judged_input_digest.is_some() {
+            Some(ReviewPublisher::Synthesis)
+        } else {
+            (self.subjects.len() == 1).then_some(ReviewPublisher::Audit)
+        }
     }
 
     pub(crate) fn validation_errors(&self, path: &Path, page: &crate::VaultPage) -> Vec<String> {
@@ -836,14 +837,14 @@ impl ReviewReport {
         };
         if !self.errors.is_empty() {
             ReviewEffectiveState::Invalid
+        } else if !self.held_evidence.is_empty() {
+            ReviewEffectiveState::Held
         } else if review.status == ReviewStatus::Resolved
             && self.unedited_publisher == Some(ReviewPublisher::Audit)
         {
             // An audit's own resolution records its judgment of a subject that any later change
             // brings back to the audit, so a change in what it cited reopens nothing.
             ReviewEffectiveState::Resolved
-        } else if !self.held_evidence.is_empty() {
-            ReviewEffectiveState::Held
         } else if !self.changed_evidence.is_empty() {
             ReviewEffectiveState::NeedsReassessment
         } else {
@@ -2897,8 +2898,15 @@ mod tests {
             "evidence":evidence.citations,"resolution":null});
         let mut synthesis = review.clone();
         synthesis["judged_input_digest"] = "0".repeat(32).into();
+        std::fs::write(dir.path().join("b.md"), source("30 seconds")).unwrap();
+        let mut shared = review.clone();
+        shared["subjects"] = serde_json::json!(["a.md", "b.md"]);
         let published = publish(review);
         for (raw, owner) in [
+            (
+                publish(shared),
+                "an audit's review names the one subject it assessed",
+            ),
             (
                 published.replace("overstates", "misstates"),
                 "an edited review is its author's",
