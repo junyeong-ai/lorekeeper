@@ -22,7 +22,8 @@ pub(super) fn validate_result_capacity(
         review_refs: Vec::new(),
         resolutions: Vec::new(),
     };
-    audit::response_limit(&[assessment], limit).map(|_| ())
+    let minimum = with_minimum_settlement(assessment, &candidate.reviews)?;
+    audit::validate_result_capacity(&[minimum], limit)
 }
 
 fn assessment(prepared: &Prepared) -> miette::Result<lk_graph::audit::AuditAssessment> {
@@ -47,6 +48,35 @@ fn assessment(prepared: &Prepared) -> miette::Result<lk_graph::audit::AuditAsses
         review_refs: Vec::new(),
         resolutions: Vec::new(),
     })
+}
+
+/// A follow-up can reference every current audit publication with less JSON than resolving
+/// them. A stale audit publication needs a resolution even in that follow-up.
+fn with_minimum_settlement(
+    mut assessment: lk_graph::audit::AuditAssessment,
+    reviews: &[lk_graph::audit::AuditReviewDependency],
+) -> miette::Result<lk_graph::audit::AuditAssessment> {
+    use lk_graph::audit::{AuditDisposition, AuditResolution, AuditReviewState};
+    for review in super::review::audit_settlement_reviews(reviews)?
+        .filter(|review| review.requires_audit_settlement())
+    {
+        if review.state == AuditReviewState::Open {
+            assessment.review_refs.push(review.path.clone());
+        } else {
+            assessment.resolutions.push(AuditResolution {
+                review: review.path.clone(),
+                resolution: "x".into(),
+            });
+        }
+    }
+    if !assessment.review_refs.is_empty() {
+        assessment.disposition = AuditDisposition::FollowUp;
+    }
+    Ok(assessment)
+}
+
+fn minimum_assessment(prepared: &Prepared) -> miette::Result<lk_graph::audit::AuditAssessment> {
+    with_minimum_settlement(assessment(prepared)?, prepared.scoped_audit_reviews()?)
 }
 
 /// The reviews naming the subject that its assessment can reference or resolve.
@@ -140,7 +170,7 @@ fn evidence_request(work: &Work, prepared: &Prepared, completed: &Value) -> miet
             "review_evidence":shown_review_evidence(prepared, completed)}],
         "max_input_bytes":work.max_input_bytes,
         "max_result_bytes":work.plan.max_result_bytes,
-        "max_response_bytes":audit::response_limit(&[assessment(prepared)?], work.plan.max_result_bytes)?,
+        "max_response_bytes":audit::response_limit(&[minimum_assessment(prepared)?], work.plan.max_result_bytes)?,
         "response_schema":audit::schema(),
         "instructions":audit::instructions(),
         "contracts":audit::contracts()?,
@@ -292,13 +322,7 @@ fn judge(
             match super::review::admit_audit(root, config, prepared, review_evidence, proposal)? {
                 Ok(admitted) => {
                     result.reviews.push(admitted.into_publication());
-                    let bytes = serde_json::to_vec(&result).into_diagnostic()?.len();
-                    let limit = super::limits(config)?.max_result_bytes;
-                    (bytes > limit).then(|| {
-                    format!(
-                        "the result carrying it takes {bytes} bytes, above max_result_bytes {limit}"
-                    )
-                })
+                    None
                 }
                 Err(super::review::Refusal::Repeats {
                     review: repeated,
@@ -336,6 +360,22 @@ fn judge(
         if let Some(refusal) = refusal {
             return refused(&result, proposal, &refusal);
         }
+    }
+    let bytes = serde_json::to_vec(&result).into_diagnostic()?.len();
+    let limit = super::limits(config)?.max_result_bytes;
+    if bytes > limit {
+        if let Some(proposal) = review.as_ref().filter(|_| !result.reviews.is_empty()) {
+            return refused(
+                &result,
+                proposal,
+                &format!(
+                    "the result carrying it takes {bytes} bytes, above max_result_bytes {limit}"
+                ),
+            );
+        }
+        return Ok(Judged::NeedsAction(format!(
+            "the assessment result takes {bytes} bytes, above max_result_bytes {limit}"
+        )));
     }
     match prepared.validate_audit_result(root, &serde_json::to_value(&result).into_diagnostic()?) {
         Ok(assessment) => Ok(Judged::Assessed(assessment, result.reviews.pop())),
@@ -628,7 +668,7 @@ pub(in crate::commands) fn whole_request(
     let bounds = super::limits(config)?;
     let assessments = subjects
         .iter()
-        .map(|subject| assessment(&subject.prepared))
+        .map(|subject| minimum_assessment(&subject.prepared))
         .collect::<miette::Result<Vec<_>>>()?;
     let mut response_limit = audit::response_limit(&assessments, bounds.max_result_bytes)?;
     for subject in subjects {
@@ -731,6 +771,10 @@ mod tests {
         assert_eq!(
             open,
             [json!({"review":REVIEW_ALIAS,"audit_published":true,"evidence_changed":false})]
+        );
+        assert_eq!(
+            minimum_assessment(&prepared).unwrap().review_refs,
+            [REVIEW_ALIAS]
         );
         let resolution = json!({"subject_ref":"s0","status":"complete","disposition":"reviewed",
             "reason":"The finding was settled.","review_refs":[],"review":null,
@@ -853,6 +897,136 @@ mod tests {
         .unwrap();
         assert!(matches!(judged, Judged::NeedsAction(reason)
             if reason.contains(REVIEW_OWNER) && reason.contains("not an effectively open review in the audit scope")));
+    }
+
+    #[test]
+    fn result_capacity_counts_the_smallest_required_settlement() {
+        use lk_graph::audit::{
+            AuditDisposition, AuditResolution, AuditReviewDependency, AuditReviewState,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let path = "wiki/documents/subject.md";
+        let review = "wiki/explorations/finding.md";
+        std::fs::create_dir_all(root.path().join("wiki/documents")).unwrap();
+        std::fs::write(
+            root.path().join(path),
+            "---\ntype: document\n---\nA finding.\n",
+        )
+        .unwrap();
+        let dirs = lk_core::config::VaultDirs::default();
+        let graph = lk_core::config::GraphConfig::default();
+        let scanned = lk_graph::scan::scan_vault(root.path(), false).unwrap();
+        let mut candidate = lk_graph::audit::plan_selected(
+            root.path(),
+            &dirs,
+            (&graph.audit).into(),
+            &scanned,
+            1,
+            &[path.into()],
+            u64::MAX,
+        )
+        .unwrap()
+        .candidates
+        .remove(0);
+        candidate.reviews.push(AuditReviewDependency {
+            path: review.into(),
+            owner: Some(review.into()),
+            file_revision: None,
+            source_revision: None,
+            state: AuditReviewState::Open,
+            errors: vec![],
+            evidence: vec![],
+            unedited_publisher: Some(lk_vault::ReviewPublisher::Audit),
+        });
+        let mut result = lk_graph::audit::AuditAssessment {
+            path: path.into(),
+            file_revision: candidate.file_revision.clone(),
+            input_revision: candidate.input_revision.clone(),
+            disposition: AuditDisposition::FollowUp,
+            reason: "x".into(),
+            reviews: vec![review.into()],
+            review_refs: vec![review.into()],
+            resolutions: vec![],
+        };
+        let size = |assessment| {
+            serde_json::to_vec(&lk_graph::audit::AuditResults::from(vec![assessment]))
+                .unwrap()
+                .len()
+        };
+        let open_floor = size(result.clone()) + r#","resolutions":[]"#.len();
+        assert!(validate_result_capacity(&candidate, open_floor - 1).is_err());
+        validate_result_capacity(&candidate, open_floor).unwrap();
+
+        candidate.reviews[0].state = AuditReviewState::NeedsReassessment;
+        result.disposition = AuditDisposition::Reviewed;
+        result.review_refs.clear();
+        result.resolutions.push(AuditResolution {
+            review: review.into(),
+            resolution: "x".into(),
+        });
+        let resolution_floor = size(result) + r#","review_refs":[]"#.len();
+        assert!(resolution_floor > open_floor);
+        let error = validate_result_capacity(&candidate, resolution_floor - 1).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<super::super::generation::ResultCapacity>()
+                .unwrap()
+                .minimum_bytes,
+            resolution_floor
+        );
+        validate_result_capacity(&candidate, resolution_floor).unwrap();
+    }
+
+    #[test]
+    fn judgment_holds_an_oversized_assessment_without_a_proposal() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("config.yaml");
+        std::fs::write(&config_path,
+            "vault: {root: vault, locale: en}\nidentity: {name: Tester, email: tester@example.com}\nsources:\n  notes: {type: manual, params: {inbox_dir: inbox}}\nexecution:\n  work: {max_result_bytes: 1024}\n",
+        ).unwrap();
+        let config = lk_core::config::Config::load(&config_path).unwrap();
+        let root = config.vault.root.clone();
+        let path = "wiki/documents/subject.md";
+        std::fs::create_dir_all(root.join("wiki/documents")).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join(path), "---\ntype: document\n---\nA finding.\n").unwrap();
+        let scanned = lk_graph::scan::scan_vault(&root, false).unwrap();
+        let plan = lk_graph::audit::plan_selected(
+            &root,
+            &config.vault.dirs,
+            (&config.graph.audit).into(),
+            &scanned,
+            1,
+            &[path.into()],
+            u64::MAX,
+        )
+        .unwrap();
+        let prepared =
+            super::super::resources::audit_candidate(&root, &config, &plan.candidates[0]).unwrap();
+        let judge_reason = |reason: String| {
+            judge(
+                &root,
+                &config,
+                &prepared,
+                &[],
+                Settlement {
+                    disposition: lk_graph::audit::AuditDisposition::Reviewed,
+                    reason,
+                    review_refs: vec![],
+                    resolutions: vec![],
+                },
+                None,
+            )
+            .unwrap()
+        };
+        assert!(matches!(
+            judge_reason("Read the subject.".into()),
+            Judged::Assessed(_, None)
+        ));
+        assert!(
+            matches!(judge_reason("x".repeat(1024)), Judged::NeedsAction(reason)
+            if reason.contains("above max_result_bytes 1024"))
+        );
     }
 
     fn context_cards(count: usize) -> Vec<lk_graph::audit::AuditContextCard> {

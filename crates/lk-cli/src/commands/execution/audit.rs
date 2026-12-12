@@ -157,10 +157,55 @@ pub(in crate::commands) fn decode_batch(
         .collect()
 }
 
+/// The smallest settlement must fit both the stored-result bound and the reply ceiling.
+pub(in crate::commands) fn validate_result_capacity(
+    assessments: &[AuditAssessment],
+    limit: usize,
+) -> miette::Result<()> {
+    response_limit(assessments, limit).map(|_| ())
+}
+
+/// Reserve the largest stored-result overhead over the reply, when both settlement
+/// fields appear on both sides. Check that the smallest settlement fits both bounds.
+/// Assembly checks the exact stored bytes, including any admitted review publication.
 pub(in crate::commands) fn response_limit(
     assessments: &[AuditAssessment],
     limit: usize,
 ) -> miette::Result<usize> {
+    let mut minimum = assessments
+        .iter()
+        .map(|assessment| AuditAssessment {
+            reason: "x".into(),
+            ..assessment.clone()
+        })
+        .collect::<Vec<_>>();
+    let (minimum_stored, minimum_reply) = settlement_sizes(&minimum)?;
+    for assessment in &mut minimum {
+        assessment.review_refs = vec!["x".into()];
+        assessment.resolutions = vec![AuditResolution {
+            review: "x".into(),
+            resolution: "x".into(),
+        }];
+    }
+    let (stored, reply) = settlement_sizes(&minimum)?;
+    let stored_overhead = stored.saturating_sub(reply);
+    let reply_overhead = reply.saturating_sub(stored);
+    let minimum_bytes = minimum_stored.max(
+        minimum_reply
+            .saturating_sub(reply_overhead)
+            .saturating_add(stored_overhead),
+    );
+    if minimum_bytes > limit {
+        return Err(crate::commands::work::generation::ResultCapacity {
+            minimum_bytes,
+            max_result_bytes: limit,
+        }
+        .into());
+    }
+    Ok((limit - stored_overhead).saturating_add(reply_overhead))
+}
+
+fn settlement_sizes(assessments: &[AuditAssessment]) -> miette::Result<(usize, usize)> {
     let responses = assessments
         .iter()
         .enumerate()
@@ -168,36 +213,19 @@ pub(in crate::commands) fn response_limit(
             subject_ref: format!("s{index}"),
             status: "complete".into(),
             disposition: Some(assessment.disposition),
-            reason: "x".into(),
-            review_refs: Vec::new(),
-            resolutions: Vec::new(),
+            reason: assessment.reason.clone(),
+            review_refs: assessment.review_refs.clone(),
+            resolutions: assessment.resolutions.clone(),
             review: None,
         })
         .collect::<Vec<_>>();
     let response_bytes = serde_json::to_vec(&json!({"results":responses}))
         .into_diagnostic()?
         .len();
-    let minimum = assessments
-        .iter()
-        .map(|assessment| AuditAssessment {
-            reason: "x".into(),
-            ..assessment.clone()
-        })
-        .collect::<Vec<_>>();
-    let result_bytes = serde_json::to_vec(&json!({"assessments":minimum}))
+    let result_bytes = serde_json::to_vec(&json!({"assessments":assessments}))
         .into_diagnostic()?
         .len();
-    let envelope = result_bytes.saturating_sub(response_bytes);
-    if result_bytes > limit || response_bytes > limit.saturating_sub(envelope) {
-        return Err(crate::commands::work::generation::ResultCapacity {
-            minimum_bytes: result_bytes.max(response_bytes.saturating_add(envelope)),
-            max_result_bytes: limit,
-        }
-        .into());
-    }
-    limit
-        .checked_sub(envelope)
-        .ok_or_else(|| miette::miette!("audit assessment identity exceeds max_result_bytes"))
+    Ok((result_bytes, response_bytes))
 }
 
 /// The lore-wiki sections a native assessment's request supplies.
@@ -531,7 +559,21 @@ mod tests {
             .unwrap()
             .len();
         assert!(response_limit(std::slice::from_ref(&assessment), empty_bytes).is_err());
-        assert!(response_limit(std::slice::from_ref(&assessment), empty_bytes + 1).is_ok());
+        let settlement_fields = r#","review_refs":[],"resolutions":[]"#.len();
+        assert!(
+            response_limit(
+                std::slice::from_ref(&assessment),
+                empty_bytes + settlement_fields
+            )
+            .is_err()
+        );
+        assert!(
+            response_limit(
+                std::slice::from_ref(&assessment),
+                empty_bytes + settlement_fields + 1
+            )
+            .is_ok()
+        );
         let allowance = response_limit(std::slice::from_ref(&assessment), 1024).unwrap();
         assert!(allowance < 1024);
         let response = json!({"results":[{"subject_ref":"s0","status":"complete","disposition":"reviewed","reason":"x".repeat(100),"review_refs":[],"resolutions":[],"review":null}]});
@@ -539,8 +581,123 @@ mod tests {
             json!({"assessments":[AuditAssessment { reason:"x".repeat(100), ..assessment }]});
         assert_eq!(
             1024 - allowance,
-            serde_json::to_vec(&result).unwrap().len()
+            serde_json::to_vec(&result).unwrap().len() + settlement_fields
                 - serde_json::to_vec(&response).unwrap().len()
         );
+    }
+
+    #[test]
+    fn audit_reply_ceiling_bounds_every_settlement_shape_and_the_batch() {
+        use lk_graph::audit::{AuditResults, AuditReviewState};
+        let publisher = Some(lk_vault::ReviewPublisher::Audit);
+        let current = open_review("wiki/explorations/current.md", publisher);
+        let mut stale = open_review("wiki/explorations/stale.md", publisher);
+        stale.state = AuditReviewState::NeedsReassessment;
+        let other = open_review("wiki/explorations/other.md", publisher);
+        let cases = [
+            (vec![], 0, 0),
+            (vec![current.clone()], 1, 1),
+            (vec![stale], 0, 0),
+            (vec![current, other], 2, 1),
+        ];
+        let assessment =
+            |index: usize, scoped: &[AuditReviewDependency], refs: usize| AuditAssessment {
+                path: format!("wiki/concepts/subject-{index}.md"),
+                file_revision: "f".repeat(64),
+                input_revision: "a".repeat(64),
+                disposition: if refs == 0 {
+                    AuditDisposition::Reviewed
+                } else {
+                    AuditDisposition::FollowUp
+                },
+                reason: "x".into(),
+                reviews: scoped.iter().map(|review| review.path.clone()).collect(),
+                review_refs: scoped[..refs]
+                    .iter()
+                    .map(|review| review.path.clone())
+                    .collect(),
+                resolutions: scoped[refs..]
+                    .iter()
+                    .map(|review| AuditResolution {
+                        review: review.path.clone(),
+                        resolution: "x".into(),
+                    })
+                    .collect(),
+            };
+        let reply = |assessments: &[AuditAssessment]| {
+            json!({"results":assessments.iter().enumerate().map(|(index, assessment)| json!({
+                "subject_ref":format!("s{index}"),"status":"complete","disposition":assessment.disposition,
+                "reason":assessment.reason,"review_refs":assessment.review_refs,
+                "resolutions":assessment.resolutions,"review":null
+            })).collect::<Vec<_>>()})
+        };
+        let reply_bytes = |value: &Value| serde_json::to_vec(value).unwrap().len();
+        let stored_bytes = |assessments| {
+            serde_json::to_vec(&AuditResults::from(assessments))
+                .unwrap()
+                .len()
+        };
+        for batch in cases
+            .iter()
+            .map(|case| vec![case])
+            .chain([vec![&cases[0], &cases[3]]])
+        {
+            let scoped = batch
+                .iter()
+                .map(|case| case.0.as_slice())
+                .collect::<Vec<_>>();
+            let minimum = batch
+                .iter()
+                .enumerate()
+                .map(|(index, (reviews, refs, _))| assessment(index, reviews, *refs))
+                .collect::<Vec<_>>();
+            let error = validate_result_capacity(&minimum, 0).unwrap_err();
+            let floor = error
+                .downcast_ref::<crate::commands::work::generation::ResultCapacity>()
+                .unwrap()
+                .minimum_bytes;
+            let floor_ceiling = response_limit(&minimum, floor).unwrap();
+            let minimum_reply = reply_bytes(&reply(&minimum));
+            let minimum_stored = stored_bytes(minimum.clone());
+            assert!(minimum_reply <= floor_ceiling && minimum_stored <= floor);
+            assert!(minimum_reply == floor_ceiling || minimum_stored == floor);
+            assert!(validate_result_capacity(&minimum, floor - 1).is_err());
+
+            let limit = floor + 256;
+            let ceiling = response_limit(&minimum, limit).unwrap();
+            let mut results = batch
+                .iter()
+                .enumerate()
+                .map(|(index, (reviews, _, refs))| assessment(index, reviews, *refs))
+                .collect::<Vec<_>>();
+            let mut wire = reply(&results);
+            wire["results"][0]["reason"] = json!("x".repeat(1 + ceiling - reply_bytes(&wire)));
+            assert_eq!(reply_bytes(&wire), ceiling);
+            for (judgment, result) in decode_batch(wire, &scoped)
+                .unwrap()
+                .into_iter()
+                .zip(&mut results)
+            {
+                let Ok(Judgment::Complete {
+                    disposition,
+                    reason,
+                    review_refs,
+                    resolutions,
+                    review: None,
+                }) = judgment
+                else {
+                    panic!("the boundary reply is a valid complete assessment");
+                };
+                result.disposition = disposition;
+                result.reason = reason;
+                result.review_refs = review_refs;
+                result.resolutions = resolutions;
+            }
+            let actual = stored_bytes(results);
+            assert!(
+                actual <= limit,
+                "stored result takes {actual} bytes, above {limit}"
+            );
+        }
     }
 }
