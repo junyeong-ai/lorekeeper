@@ -2247,20 +2247,49 @@ fn maintenance_prunes_published_work_only_after_exclusive_access_without_changin
         .join("vault/.lorekeeper/audit-actions/damaged.json");
     std::fs::create_dir_all(damaged.parent().unwrap()).unwrap();
     std::fs::write(&damaged, "{").unwrap();
-    let waiting = fixture
+    let stderr_log = fixture.root().join("maintenance-wait-stderr.log");
+    let seen = || String::from_utf8_lossy(&std::fs::read(&stderr_log).unwrap()).into_owned();
+    let mut waiting = fixture
         .command()
         .args(["maintenance", "--wait-for-vault"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&stderr_log).unwrap())
         .spawn()
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while !seen().contains("Waiting for the vault workflow lease") {
+        assert!(
+            waiting.try_wait().unwrap().is_none(),
+            "maintenance exited before waiting for the lease: {}",
+            seen()
+        );
+        if Instant::now() >= deadline {
+            waiting.kill().unwrap();
+            waiting.wait().unwrap();
+            panic!("maintenance never waited for the lease: {}", seen());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
     assert!(work.exists(), "a held lease keeps the work store");
     drop(lock);
-    let prune = waiting.wait_with_output().unwrap();
-    let stderr = String::from_utf8_lossy(&prune.stderr);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = waiting.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            waiting.kill().unwrap();
+            waiting.wait().unwrap();
+            panic!(
+                "maintenance did not finish after the lease was released: {}",
+                seen()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stderr = seen();
     assert!(
-        !prune.status.success(),
+        !status.success(),
         "a damaged hold record keeps maintenance nonzero: {stderr}"
     );
     assert!(
