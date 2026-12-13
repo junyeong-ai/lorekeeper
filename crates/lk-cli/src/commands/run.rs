@@ -810,6 +810,16 @@ mod native {
         }
     }
 
+    /// The access a result invocation grants its host: roles that only decide read, the others
+    /// may repair their inputs.
+    fn result_access(role: WorkRole) -> execution::AgentAccess {
+        if matches!(role, WorkRole::Discovery | WorkRole::Screening) {
+            execution::AgentAccess::ReadOnly
+        } else {
+            execution::AgentAccess::ReadWrite
+        }
+    }
+
     fn generation_stage(kind: lk_queue::TaskKind) -> ExecutionStage {
         match kind {
             lk_queue::TaskKind::Summarize
@@ -4520,13 +4530,57 @@ mod native {
                 return None;
             }
             let invocation_started = Instant::now();
+            let (sent, output) = match self.result_child_request(
+                metrics,
+                request,
+                schema,
+                budget.max_result_bytes,
+            ) {
+                Ok(invocation) => invocation,
+                Err(error) => {
+                    self.failure("native result host", error);
+                    return None;
+                }
+            };
+            if matches!(pending, PendingRequest::AuditScreening(_)) {
+                *metrics.preparation_duration_ms.get_or_insert(0) +=
+                    invocation_started.elapsed().as_millis() as u64;
+            }
+            match self.reserve_turn(metrics, pending).await {
+                Reservation::Reserved => {}
+                Reservation::Settled(standings) => return Some(ResultReply::Settled(standings)),
+                Reservation::Refused => return None,
+            }
+            let started = Instant::now();
+            let result = self
+                .supervisor
+                .run_request(
+                    sent.command,
+                    sent.timeout,
+                    sent.capture_limit,
+                    sent.input.as_deref(),
+                    self.host_output,
+                )
+                .await;
+            let attempt = execution::ChildAttempt {
+                duration_ms: started.elapsed().as_millis() as u64,
+                result,
+            };
+            self.result_reply(pending, request, &output, attempt, metrics, decode)
+                .await
+        }
+
+        /// The host invocation of `request` for the role `metrics` describes, with the output it
+        /// decodes its reply from. Its private result directory lives as long as that output.
+        fn result_child_request(
+            &self,
+            metrics: &WorkStepMetrics,
+            request: &serde_json::Value,
+            schema: &serde_json::Value,
+            max_result_bytes: usize,
+        ) -> miette::Result<(execution::ChildRequest, execution::result::Output)> {
             let profile = self.agent_profile(metrics);
             let timeout = profile.timeout();
-            let access = if matches!(metrics.role, WorkRole::Discovery | WorkRole::Screening) {
-                execution::AgentAccess::ReadOnly
-            } else {
-                execution::AgentAccess::ReadWrite
-            };
             let invocation = execution::result::build(
                 profile,
                 if metrics.stages == [ExecutionStage::Audit] {
@@ -4539,43 +4593,36 @@ mod native {
                 request,
                 execution::result::Contract {
                     schema,
-                    max_result_bytes: budget.max_result_bytes,
-                    access,
+                    max_result_bytes,
+                    access: result_access(metrics.role),
                 },
-            );
-            let execution::result::Invocation { mut agent, output } = match invocation {
-                Ok(invocation) => invocation,
-                Err(error) => {
-                    self.failure("native result host", error);
-                    return None;
-                }
-            };
+            )?;
+            let execution::result::Invocation { mut agent, output } = invocation;
             self.configure_child(&mut agent.command);
             agent.command.current_dir(&self.root);
-            if matches!(pending, PendingRequest::AuditScreening(_)) {
-                *metrics.preparation_duration_ms.get_or_insert(0) +=
-                    invocation_started.elapsed().as_millis() as u64;
-            }
-            match self.reserve_turn(metrics, pending).await {
-                Reservation::Reserved => {}
-                Reservation::Settled(standings) => return Some(ResultReply::Settled(standings)),
-                Reservation::Refused => return None,
-            }
-            let started = Instant::now();
-            let child = self
-                .supervisor
-                .run_request(
-                    agent.command,
-                    Some(timeout),
-                    output.capture_limit,
-                    Some(&agent.input),
-                    self.host_output,
-                )
-                .await;
-            let duration = started.elapsed().as_millis() as u64;
-            metrics.agent_duration_ms = Some(duration);
-            self.result.semantic_duration_ms += duration;
-            let child = match child {
+            let sent = execution::ChildRequest {
+                command: agent.command,
+                timeout: Some(timeout),
+                capture_limit: output.capture_limit,
+                input: Some(agent.input),
+            };
+            Ok((sent, output))
+        }
+
+        /// Reads what the host returned for `request` as the answer to `pending`, with the
+        /// accounting of a step whose call ended.
+        async fn result_reply<T>(
+            &mut self,
+            pending: &PendingRequest<'_>,
+            request: &serde_json::Value,
+            output: &execution::result::Output,
+            attempt: execution::ChildAttempt,
+            metrics: &mut WorkStepMetrics,
+            decode: impl FnOnce(serde_json::Value) -> miette::Result<T>,
+        ) -> Option<ResultReply<T>> {
+            metrics.agent_duration_ms = Some(attempt.duration_ms);
+            self.result.semantic_duration_ms += attempt.duration_ms;
+            let child = match attempt.result {
                 Ok(child) => child,
                 Err(error) => match self.unstarted_call(metrics, error) {
                     Ok(reason) => return Some(ResultReply::HostUnavailable(reason)),
@@ -4646,8 +4693,10 @@ mod native {
                         metrics.answered = !failure.is_unanswered();
                     }
                     if let execution::result::ResponseError::Remote { failure, .. } = &error
-                        && (matches!(access, execution::AgentAccess::ReadOnly)
-                            || failure.is_unanswered())
+                        && (matches!(
+                            result_access(metrics.role),
+                            execution::AgentAccess::ReadOnly
+                        ) || failure.is_unanswered())
                     {
                         metrics.unanswered = failure.is_unanswered();
                         return Some(ResultReply::InvocationFailed(failure.clone()));
