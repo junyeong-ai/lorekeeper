@@ -18,7 +18,9 @@ and CLI discovery, not a second graph authority.
 - Vault scans (`VaultViews::resolve`, `scan_vault_controlled`) read pages with
   `ReadControl::page_text`: under a page-keeping control, a page that keeps its stamp is not
   opened again within the run. A scan states what exists and what links where; whoever
-  publishes from it guards the current bytes of the pages it derives from.
+  publishes from it guards the current bytes of the pages it derives from. A reconciliation
+  scan may also reuse parsed links and frontmatter at an exact file revision while it lists
+  current membership and resolves owners anew.
 - A page removed beneath or after its scan invalidates it (`VaultError::PageRemoved`): a write
   derived without that page would miss what it holds once it is back. A page that is there and
   cannot be read retains its address and an explicit `PageReadError`, never an empty-success
@@ -44,8 +46,11 @@ and CLI discovery, not a second graph authority.
 - Citation capture drift carries the shared typed diagnostic through vault/CLI adapters.
   Compare existing complete captures on refusal; counts cover every difference while
   examples are bounded. Preserve absent, unreadable and unresolved states distinctly.
-  Diagnostic address digests are not page revisions or evidence authority. No raw
-  page/account data, extra scans, automatic retry or reduced currentness scope.
+  Diagnostic address digests are not page revisions or evidence authority. Verification
+  can keep the citation projection if every graph input revision, resolved existence and
+  destination agrees and no page declares retained RSS bindings. Otherwise derive from the
+  current scan and validate retained evidence, preserving the same complete diagnostics.
+  No raw page/account data, extra scans, automatic retry or reduced currentness scope.
 - Community clustering is topology, not taxonomy or semantic equivalence. Preserve
   original destinations; suggestions guide judgment rather than establish relations.
 - Exit codes distinguish clean (0), structural violations (1), and execution errors

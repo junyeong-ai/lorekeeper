@@ -317,6 +317,8 @@ cards keep their bytes and recorded decisions their keys.
   that check. Refresh reads its capture, search inventory and verification through one
   page-keeping control. A supervised refresh consults the runner's turn store and rechecks
   the complete stamp after receiving a hit. A standalone refresh keeps its own reads.
+  Exact graph bytes, membership and resolutions can
+  prove a projection without re-deriving citations where no retained RSS binding is involved.
   Projection/schema changes bump snapshot version.
   Citation capture drift uses the shared typed error, rather than an I/O string.
   Preserve its bounded diagnostics through callbacks without changing the commit

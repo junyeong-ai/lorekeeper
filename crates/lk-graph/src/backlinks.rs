@@ -770,6 +770,8 @@ pub struct CapturedConceptCitations {
     read: lk_vault::ReadControl,
     file_revisions: BTreeMap<PathBuf, Option<String>>,
     resolutions: BTreeMap<PathBuf, Option<PathBuf>>,
+    existence: VaultExistence,
+    scan: crate::scan::GraphScan,
     projection: lk_vault::ConceptCitationProjection,
     held: BTreeMap<PathBuf, BTreeSet<EvidenceHold>>,
 }
@@ -787,8 +789,9 @@ impl CapturedConceptCitations {
     /// Revalidate graph inputs and their overlapping selected search bytes before SQLite
     /// publication. Search separately guards its own inventory, which can include addresses
     /// excluded by graph scan policy (for example hidden descendants).
-    /// The capture is taken again through the control it was read with: a file that keeps
-    /// the stamp it was read at keeps those bytes, and any other file is read again.
+    /// Enumerate and verify the graph inputs through the original read control. Exact
+    /// revisions and unchanged resolution can prove the projection without deriving it again.
+    /// Graphs using retained RSS bindings also revalidate the original evidence.
     /// This detects drift; it does not freeze external editors after the final check.
     pub fn verify(&self, selected: &[(PathBuf, String)]) -> Result<(), GraphError> {
         self.verify_capture(selected).map(|_| ())
@@ -800,15 +803,14 @@ impl CapturedConceptCitations {
         &self,
         selected: &[(PathBuf, String)],
     ) -> Result<BTreeMap<PathBuf, lk_vault::VerifiedFileRevision>, GraphError> {
-        let current = self.verify_capture(selected)?;
-        current
-            .file_revisions
-            .into_iter()
-            .filter_map(|(path, revision)| revision.map(|revision| (path, revision)))
+        self.verify_capture(selected)?;
+        self.file_revisions
+            .iter()
+            .filter_map(|(path, revision)| revision.as_ref().map(|revision| (path, revision)))
             .map(|(path, file_revision)| {
-                let owner = current
+                let owner = self
                     .resolutions
-                    .get(&path)
+                    .get(path)
                     .and_then(Option::as_ref)
                     .ok_or_else(|| {
                         GraphError::Io(format!(
@@ -816,21 +818,21 @@ impl CapturedConceptCitations {
                             path.display()
                         ))
                     })?
-                    .strip_prefix(&current.root)
+                    .strip_prefix(&self.root)
                     .map_err(|error| GraphError::Io(error.to_string()))?
                     .to_path_buf();
                 Ok((
-                    path,
+                    path.clone(),
                     lk_vault::VerifiedFileRevision {
                         owner,
-                        file_revision,
+                        file_revision: file_revision.clone(),
                     },
                 ))
             })
             .collect()
     }
 
-    fn verify_capture(&self, selected: &[(PathBuf, String)]) -> Result<Self, GraphError> {
+    fn verify_capture(&self, selected: &[(PathBuf, String)]) -> Result<(), GraphError> {
         for (path, revision) in selected {
             if let Some(captured) = self.file_revisions.get(path)
                 && captured.as_ref() != Some(revision)
@@ -844,18 +846,39 @@ impl CapturedConceptCitations {
                 )));
             }
         }
-        let current = capture_concept_citations_controlled(
+        let mut scan = self.scan.clone();
+        let current = CitationInputs::capture(
             &self.root,
             &self.dirs,
             self.follow_links,
             &self.read,
+            &mut scan,
+        )?;
+        if self.matches_inputs(&current)
+            && !current.scanned.pages.iter().any(|page| page.rss_evidence)
+        {
+            return Ok(());
+        }
+        let current = capture_from_scan(
+            &self.root,
+            &self.dirs,
+            self.follow_links,
+            &self.read,
+            current,
+            scan,
         )?;
         if current.projection != self.projection {
             return Err(GraphError::CaptureChanged(Box::new(
                 self.capture_change(&current),
             )));
         }
-        Ok(current)
+        Ok(())
+    }
+    fn matches_inputs(&self, current: &CitationInputs) -> bool {
+        current.scanned.file_revisions == self.file_revisions
+            && current.scanned.file_revisions.values().all(Option::is_some)
+            && current.resolutions == self.resolutions
+            && current.existence == self.existence
     }
 }
 
@@ -885,12 +908,43 @@ pub fn capture_concept_citations_controlled(
     let root = root
         .canonicalize()
         .map_err(|error| GraphError::Io(error.to_string()))?;
-    let scanned = crate::scan::scan_vault_with_revisions_controlled(&root, follow_links, read)?;
-    let graph = CitationGraph::build_controlled(&scanned.pages, &root, dirs, read)?;
-    let concepts = graph.concepts(&scanned.pages, dirs, ConceptScope::All);
-    let held = graph.held_concepts(&scanned.pages, dirs, ConceptScope::All);
+    let mut scan = crate::scan::GraphScan::default();
+    let inputs = CitationInputs::capture(&root, dirs, follow_links, read, &mut scan)?;
+    capture_from_scan(&root, dirs, follow_links, read, inputs, scan)
+}
+
+struct CitationInputs {
+    scanned: crate::scan::ScannedVault,
+    resolutions: BTreeMap<PathBuf, Option<PathBuf>>,
+    existence: VaultExistence,
+}
+
+impl CitationInputs {
+    fn capture(
+        root: &Path,
+        dirs: &VaultDirs,
+        follow_links: bool,
+        read: &lk_vault::ReadControl,
+        scan: &mut crate::scan::GraphScan,
+    ) -> Result<Self, GraphError> {
+        let scanned = scan.capture(root, follow_links, read)?;
+        let resolutions = capture_resolutions(root, dirs, &scanned.pages)?;
+        let existence = VaultExistence::build_at(root, &scanned.pages, dirs)?;
+        Ok(Self {
+            scanned,
+            resolutions,
+            existence,
+        })
+    }
+}
+
+fn capture_resolutions(
+    root: &Path,
+    dirs: &VaultDirs,
+    pages: &[ScannedPage],
+) -> Result<BTreeMap<PathBuf, Option<PathBuf>>, GraphError> {
     let mut addresses = BTreeSet::new();
-    for page in &scanned.pages {
+    for page in pages {
         addresses.insert(page.path.clone());
         addresses.extend(
             page.outgoing
@@ -904,10 +958,10 @@ pub fn capture_concept_citations_controlled(
             .iter()
             .map(|name| Path::new(&dirs.wiki).join(name)),
     );
-    let resolutions = addresses
+    addresses
         .into_iter()
         .map(|path| {
-            let full = lk_vault::page_path(&root, &path)
+            let full = lk_vault::page_path(root, &path)
                 .map_err(|error| GraphError::Io(error.to_string()))?;
             let canonical = match full.canonicalize() {
                 Ok(canonical) => Some(canonical),
@@ -916,7 +970,32 @@ pub fn capture_concept_citations_controlled(
             };
             Ok((path, canonical))
         })
-        .collect::<Result<BTreeMap<_, _>, GraphError>>()?;
+        .collect()
+}
+
+fn capture_from_scan(
+    root: &Path,
+    dirs: &VaultDirs,
+    follow_links: bool,
+    read: &lk_vault::ReadControl,
+    inputs: CitationInputs,
+    scan: crate::scan::GraphScan,
+) -> Result<CapturedConceptCitations, GraphError> {
+    let CitationInputs {
+        scanned,
+        resolutions,
+        existence,
+    } = inputs;
+    let graph = CitationGraph::build_at(
+        &scanned.pages,
+        root,
+        dirs,
+        &existence,
+        ConceptScope::All,
+        read,
+    )?;
+    let concepts = graph.concepts(&scanned.pages, dirs, ConceptScope::All);
+    let held = graph.held_concepts(&scanned.pages, dirs, ConceptScope::All);
     let identity = serde_json::to_string(&(
         &root,
         dirs,
@@ -929,12 +1008,14 @@ pub fn capture_concept_citations_controlled(
     ))
     .map_err(|error| GraphError::Io(error.to_string()))?;
     Ok(CapturedConceptCitations {
-        root,
+        root: root.to_path_buf(),
         dirs: dirs.clone(),
         follow_links,
         read: read.clone(),
         file_revisions: scanned.file_revisions,
         resolutions,
+        existence,
+        scan,
         projection: lk_vault::ConceptCitationProjection {
             input_revision: lk_core::concept::file_revision(&identity),
             concepts,
@@ -2322,7 +2403,16 @@ mod tests {
         assert!(empty.citations.is_empty());
 
         // Bookkeeping does not change source_revision, but snapshot bytes must still agree.
+        let modified = std::fs::metadata(&source).unwrap().modified().unwrap();
         std::fs::write(&source, raw.replace("2026-10-18", "2026-10-19")).unwrap();
+        std::fs::File::open(&source)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        assert!(matches!(
+            captured.verify(&[]),
+            Err(GraphError::CaptureChanged(_))
+        ));
         assert!(matches!(
             prepare(&captured),
             Err(lk_vault::VaultError::CitationCapture(_))

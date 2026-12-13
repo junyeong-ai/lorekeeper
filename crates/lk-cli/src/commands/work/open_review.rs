@@ -334,7 +334,7 @@ pub(in crate::commands) fn published_state(raw: &str, open: &[OpenReview]) -> Pu
 /// The concepts open reviews name, by how their published synthesis stands against them: a
 /// recorded review and a synthesis redone for it are separate events, and a concept without a
 /// publication record is redone by automation only for a follow-up its audit recorded against
-/// the page as it is (`graph::request_review_resyntheses_in_session`).
+/// the page as it is (`graph::reconcile_backlinks_in_session`).
 #[derive(Debug, Default, PartialEq, Eq, Serialize)]
 pub(in crate::commands) struct ReviewedSyntheses {
     pub current: usize,

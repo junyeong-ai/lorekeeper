@@ -123,7 +123,9 @@ pub(crate) fn scan_vault_with_revisions_controlled(
     follow_links: bool,
     read: &lk_vault::ReadControl,
 ) -> Result<ScannedVault, GraphError> {
-    scan_pages(root, follow_links, read, |path| Ok(read.page_text(path)?.0))
+    scan_pages(root, follow_links, read, None, |path| {
+        Ok(read.page_text(path)?.0)
+    })
 }
 
 /// [`scan_vault`] under a caller's cancellation. Pages are read with
@@ -154,12 +156,85 @@ fn walk_failure(root: &Path, failure: &walkdir::Error) -> GraphError {
     }
 }
 
-fn scan_pages<T: std::ops::Deref<Target = str>>(
+/// Parsed pages available to successive scans in one reconciliation or refresh.
+/// The inventory and existence resolution are still live on every use.
+#[derive(Clone, Default)]
+pub struct GraphScan {
+    pages: std::sync::Arc<BTreeMap<PathBuf, (String, ScannedPage)>>,
+}
+
+impl GraphScan {
+    pub(crate) fn capture(
+        &mut self,
+        root: &Path,
+        follow_links: bool,
+        read: &lk_vault::ReadControl,
+    ) -> Result<ScannedVault, GraphError> {
+        let current = scan_pages(root, follow_links, read, Some(self), |path| {
+            Ok(read.page_text(path)?.0)
+        })?;
+        self.pages = std::sync::Arc::new(
+            current
+                .pages
+                .iter()
+                .filter_map(|page| {
+                    current.file_revisions[&page.path]
+                        .as_ref()
+                        .map(|revision| (page.path.clone(), (revision.clone(), page.clone())))
+                })
+                .collect(),
+        );
+        Ok(current)
+    }
+
+    /// Enumerate and read the current inventory, reusing only exact parsed revisions.
+    pub fn scan(
+        &mut self,
+        root: &Path,
+        follow_links: bool,
+        read: &lk_vault::ReadControl,
+    ) -> Result<Vec<ScannedPage>, GraphError> {
+        Ok(self.capture(root, follow_links, read)?.pages)
+    }
+}
+
+#[cfg(test)]
+mod graph_scan_tests {
+    use super::*;
+
+    #[test]
+    fn cached_parsing_checks_full_bytes_and_current_membership() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("source.md");
+        std::fs::write(&path, "[one](one.md)\n").unwrap();
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let read = lk_vault::ReadControl::default().with_immediate_page_reuse();
+        let mut cache = GraphScan::default();
+        assert_eq!(
+            cache.scan(root.path(), false, &read).unwrap()[0].outgoing[0].dest,
+            "one.md"
+        );
+
+        std::fs::write(&path, "[two](two.md)\n").unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(time))
+            .unwrap();
+        let pages = cache.scan(root.path(), false, &read).unwrap();
+        assert_eq!(pages[0].outgoing[0].dest, "two.md");
+
+        std::fs::rename(path, root.path().join("moved.md")).unwrap();
+        let pages = cache.scan(root.path(), false, &read).unwrap();
+        assert_eq!(pages.len(), 1);
+        assert_eq!(pages[0].path, Path::new("moved.md"));
+    }
+}
+
+pub(crate) fn scan_file_paths(
     root: &Path,
     follow_links: bool,
     read: &lk_vault::ReadControl,
-    page_text: impl Fn(&Path) -> Result<T, lk_vault::VaultError> + Sync,
-) -> Result<ScannedVault, GraphError> {
+) -> Result<Vec<PathBuf>, GraphError> {
     read.check().map_err(GraphError::from)?;
     if !root.exists() {
         return Err(GraphError::ScanDirNotFound(root.to_path_buf()));
@@ -213,6 +288,17 @@ fn scan_pages<T: std::ops::Deref<Target = str>>(
     }
     file_paths.sort();
 
+    Ok(file_paths)
+}
+
+fn scan_pages<T: std::ops::Deref<Target = str>>(
+    root: &Path,
+    follow_links: bool,
+    read: &lk_vault::ReadControl,
+    previous: Option<&GraphScan>,
+    page_text: impl Fn(&Path) -> Result<T, lk_vault::VaultError> + Sync,
+) -> Result<ScannedVault, GraphError> {
+    let file_paths = scan_file_paths(root, follow_links, read)?;
     // A page that cannot be READ still EXISTS, and its id comes from the path rather than from
     // anything inside it — so it yields a page with no title and no links rather than vanishing.
     // Dropping it would make a link to a real file on disk read as broken, and leave it out of
@@ -223,10 +309,15 @@ fn scan_pages<T: std::ops::Deref<Target = str>>(
             read.check().map_err(GraphError::from)?;
             let rel = path.strip_prefix(root).unwrap_or(path);
             let (page, revision) = match page_text(path) {
-                Ok(raw) => (
-                    parse_content(path, root, &raw),
-                    Some(lk_core::concept::file_revision(&raw)),
-                ),
+                Ok(raw) => {
+                    let revision = lk_core::concept::file_revision(&raw);
+                    let page = previous
+                        .and_then(|scan| scan.pages.get(rel))
+                        .filter(|(captured, _)| *captured == revision)
+                        .map(|(_, page)| page.clone())
+                        .unwrap_or_else(|| parse_content(path, root, &raw));
+                    (page, Some(revision))
+                }
                 Err(lk_vault::VaultError::Cancelled) => return Err(GraphError::Cancelled),
                 Err(lk_vault::VaultError::Io(error)) => {
                     // A page removed since it was enumerated invalidates this scan: a write derived
@@ -300,6 +391,27 @@ impl VaultViews {
         dirs: &VaultDirs,
         read: &lk_vault::ReadControl,
     ) -> Result<Self, GraphError> {
+        Self::resolve_inner(root, graph, dirs, read, None)
+    }
+
+    /// Resolve live scope and file owners while reusing parsing for exact page revisions.
+    pub fn resolve_reusing(
+        root: &Path,
+        graph: &GraphConfig,
+        dirs: &VaultDirs,
+        read: &lk_vault::ReadControl,
+        scan: &mut GraphScan,
+    ) -> Result<Self, GraphError> {
+        Self::resolve_inner(root, graph, dirs, read, Some(scan))
+    }
+
+    fn resolve_inner(
+        root: &Path,
+        graph: &GraphConfig,
+        dirs: &VaultDirs,
+        read: &lk_vault::ReadControl,
+        scan: Option<&mut GraphScan>,
+    ) -> Result<Self, GraphError> {
         // A configured directory must name exactly one directory on disk. Absent is a typo —
         // silently yielding nothing lets analysis report an empty graph and
         // exit 0, and every analysis command agree the vault has no pages. Two spellings
@@ -310,10 +422,10 @@ impl VaultViews {
             resolve_dir(root, dir)?;
         }
 
-        let scanned = scan_pages(root, graph.scope.follow_links, read, |path| {
-            Ok(read.page_text(path)?.0)
-        })?
-        .pages;
+        let scanned = match scan {
+            Some(scan) => scan.scan(root, graph.scope.follow_links, read)?,
+            None => scan_vault_controlled(root, graph.scope.follow_links, read)?,
+        };
         let existence = VaultExistence::build_at(root, &scanned, dirs)?;
         let excluded = Excludes::compile(&graph.scope.exclude)?;
 
@@ -543,7 +655,7 @@ fn extract_first_heading(body: &str) -> Option<String> {
 /// broken link, and a concept linked only from `daily/` is not an orphan.
 ///
 /// Built from a scan of the vault ROOT, so "absent" means absent from the vault.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VaultExistence {
     exact_ids: HashMap<String, String>,
     /// Each page's owner: the address of the file it reaches, shared by its symlink spellings
@@ -1777,7 +1889,7 @@ mod tests {
         };
         let read = lk_vault::ReadControl::default();
         let pages = scan_vault(root.path(), false).unwrap();
-        let scanned = scan_pages(root.path(), false, &read, |page| {
+        let scanned = scan_pages(root.path(), false, &read, None, |page| {
             let _ = std::fs::remove_file(concepts.join("removed.md"));
             read.read_to_string(page)
         });

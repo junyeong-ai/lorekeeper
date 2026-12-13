@@ -2322,19 +2322,11 @@ mod native {
             let Some((session, _)) = self.mutation_session(name).await else {
                 return false;
             };
-            let synchronized = crate::commands::graph::backlinks_sync_in_session(
+            let synchronized = crate::commands::graph::reconcile_backlinks_in_session(
                 &self.config,
                 &session,
                 self.supervisor.read_control(),
-            )
-            .and_then(|report| {
-                crate::commands::graph::request_review_resyntheses_in_session(
-                    &self.config,
-                    &session,
-                    self.supervisor.read_control(),
-                )
-                .map(|closed| (report, closed))
-            });
+            );
             drop(session);
             if !self.configuration_is_current() {
                 return false;

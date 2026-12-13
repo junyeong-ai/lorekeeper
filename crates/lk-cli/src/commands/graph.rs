@@ -340,16 +340,20 @@ fn lint_resolved(
     lint_report(rc, &g, &views, read)
 }
 
-/// `graph backlinks-sync` under a native run's writer session, read through the run's control.
-pub(crate) fn backlinks_sync_in_session(
+/// Reconcile backlinks followed by review-driven requests under one writer session.
+pub(super) fn reconcile_backlinks_in_session(
     config: &lk_core::config::Config,
     session: &lk_vault::MutationSession,
     read: &lk_vault::ReadControl,
-) -> miette::Result<output::BacklinksSyncReport> {
+) -> miette::Result<(output::BacklinksSyncReport, ReviewCallouts)> {
     let rc = ResolvedConfig::from_config(session.root().to_path_buf(), Some(config));
-    let views = scan::VaultViews::resolve(&rc.root, &rc.graph, &rc.vault_dirs, read)
-        .map_err(super::typed_error)?;
-    synchronize_backlinks(&rc, &views.scanned, false, Some(session), read)
+    let mut scan = scan::GraphScan::default();
+    let views =
+        scan::VaultViews::resolve_reusing(&rc.root, &rc.graph, &rc.vault_dirs, read, &mut scan)
+            .map_err(super::typed_error)?;
+    let report = synchronize_backlinks(&rc, &views.scanned, false, Some(session), read)?;
+    let reviews = review_callouts(&rc, session, read, &mut scan)?;
+    Ok((report, reviews))
 }
 
 /// The concepts the review sweep found owing their synthesis an update, and those it cannot act on.
@@ -379,25 +383,18 @@ pub(crate) struct ReviewCallouts {
 /// every concept and one citation graph every concept owing a request. A request already
 /// pending for the same citations is reused. Alias addresses are skipped: their owner is
 /// scanned under its own address.
-pub(crate) fn request_review_resyntheses_in_session(
-    config: &lk_core::config::Config,
-    session: &lk_vault::MutationSession,
-    read: &lk_vault::ReadControl,
-) -> miette::Result<ReviewCallouts> {
-    let rc = ResolvedConfig::from_config(session.root().to_path_buf(), Some(config));
-    review_callouts(&rc, session, read)
-}
-
 fn review_callouts(
     rc: &ResolvedConfig,
     session: &lk_vault::MutationSession,
     read: &lk_vault::ReadControl,
+    scan: &mut scan::GraphScan,
 ) -> miette::Result<ReviewCallouts> {
     let mut callouts = ReviewCallouts::default();
     if rc.llm.provider != lk_core::config::LlmProvider::Queue {
         return Ok(callouts);
     }
-    let views = scan::VaultViews::resolve(&rc.root, &rc.graph, &rc.vault_dirs, read)
+    let pages = scan
+        .scan(&rc.root, rc.graph.scope.follow_links, read)
         .map_err(super::typed_error)?;
     let read_failure = |path: &Path, error: lk_vault::VaultError| match lk_vault::page_read_failure(
         &rc.root, path, error,
@@ -406,7 +403,7 @@ fn review_callouts(
         error => super::typed_error(error),
     };
     let mut concepts = Vec::new();
-    for page in &views.scanned {
+    for page in &pages {
         if page.format.as_deref() != Some("concept")
             || !lk_core::vault_path::is_concept_page(&page.path, &rc.vault_dirs)
         {
@@ -439,7 +436,7 @@ fn review_callouts(
     let scope = lk_graph::audit::synthesis_review_dependencies_controlled(
         &rc.root,
         &rc.vault_dirs,
-        &views.scanned,
+        &pages,
         &subjects,
         read,
     )
@@ -495,7 +492,7 @@ fn review_callouts(
     }
     callouts.held = scope.held.into_keys().map(PathBuf::from).collect();
     let evidence =
-        lk_graph::backlinks::concept_resyntheses(&views.scanned, &rc.root, &rc.vault_dirs, &owed)
+        lk_graph::backlinks::concept_resyntheses(&pages, &rc.root, &rc.vault_dirs, &owed)
             .map_err(super::typed_error)?;
     for (path, evidence) in owed.into_iter().zip(evidence) {
         read.check().map_err(super::typed_error)?;
@@ -1172,7 +1169,13 @@ mod tests {
     #[cfg(unix)]
     fn sweep(config: &ResolvedConfig) -> ReviewCallouts {
         let session = lk_vault::MutationSession::acquire(&config.root).unwrap();
-        review_callouts(config, &session, &lk_vault::ReadControl::default()).unwrap()
+        review_callouts(
+            config,
+            &session,
+            &lk_vault::ReadControl::default(),
+            &mut scan::GraphScan::default(),
+        )
+        .unwrap()
     }
 
     /// A synthesis without a publication record is redone for a finding its audit recorded
@@ -1267,7 +1270,13 @@ mod tests {
         };
         let sweep = || {
             let session = lk_vault::MutationSession::acquire(&config.root).unwrap();
-            review_callouts(&config, &session, &lk_vault::ReadControl::default()).unwrap()
+            review_callouts(
+                &config,
+                &session,
+                &lk_vault::ReadControl::default(),
+                &mut scan::GraphScan::default(),
+            )
+            .unwrap()
         };
 
         write("");
