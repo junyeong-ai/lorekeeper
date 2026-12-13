@@ -209,6 +209,7 @@ fn native_audit_screening_resumes_partial_packets_without_repeating_paid_decisio
     let (_, first) = fixture.run("knowledge");
     assert_eq!(first["halted"], false, "{first}");
     assert_eq!(first["semantic_calls"], 1, "{first}");
+    assert_eq!(first["work_steps"].as_array().unwrap().len(), 1, "{first}");
     let partial = packet(&fixture);
     assert!(partial["progress"]["not_selected"].as_u64().unwrap() > 0);
     assert!(partial["progress"]["unknown"].as_u64().unwrap() > 0);

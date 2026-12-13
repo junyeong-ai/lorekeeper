@@ -1933,7 +1933,167 @@ fn scheduled_jobs_share_allowance_across_restarts_and_operations() {
     assert_eq!(calls(&second), 0, "{second}");
     assert_eq!(second["stop_reason"], "automation-limit", "{second}");
     assert_eq!(second["runs"][0]["automation"]["stop"], "day-limit");
+    assert_eq!(second["runs"][0]["queue_planning"]["attempts"], 0);
+    assert!(
+        second["runs"][0]["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|stage| {
+                stage["name"] == "queue planning"
+                    && stage["state"] == "skipped"
+                    && stage["skip_reason"] == "call-allowance-spent"
+            })
+    );
     assert_eq!(usage(&fixture)["reserved_calls"], 2);
+}
+
+#[test]
+fn a_single_knowledge_batch_with_an_unreviewed_subject_exits_incomplete() {
+    let fixture = Fixture::new("codex", 30, RECORD_AUDIT);
+    let config = std::fs::read_to_string(&fixture.config).unwrap()
+        + "graph:\n  audit:\n    batch_size: 1\n    subjects: [concept]\n";
+    std::fs::write(&fixture.config, config).unwrap();
+    for name in ["first", "second"] {
+        write_audit_concept(&fixture, name);
+    }
+
+    let (output, report) = fixture.run("knowledge");
+    assert_eq!(report["audit_progress"]["after"]["reviewed_current"], 1);
+    assert_eq!(report["audit_progress"]["after"]["unreviewed"], 1);
+    assert_eq!(
+        (output.status.success(), report["ok"].as_bool()),
+        (false, Some(false)),
+        "one assessed subject does not settle the invocation: {report}"
+    );
+
+    let (output, report) = fixture.run("knowledge");
+    assert_eq!(report["audit_progress"]["after"]["unreviewed"], 0);
+    assert!(output.status.success(), "{report}");
+    assert_eq!(report["ok"], true);
+}
+
+#[test]
+fn spent_audit_coverage_distinguishes_unreadable_from_readable_backlog() {
+    let fixture = Fixture::new("codex", 30, RECORD_AUDIT);
+    configure(&fixture, Some(1), 60);
+    let config = std::fs::read_to_string(&fixture.config).unwrap()
+        + "graph:\n  audit:\n    subjects: [concept, document]\n";
+    std::fs::write(&fixture.config, config).unwrap();
+    write_audit_concept(&fixture, "first");
+    assert_eq!(calls(&run(&fixture, "knowledge", false)), 1);
+
+    let subject = "wiki/documents/due.md";
+    let document = fixture.root().join("vault").join(subject);
+    std::fs::create_dir_all(document.parent().unwrap()).unwrap();
+    for (markers, reason, unreadable) in [
+        ("{summary: pending}", "unfinished summary", false),
+        ("[invalid]", "llm_inputs markers cannot be read", true),
+    ] {
+        std::fs::write(
+            &document,
+            format!(
+                "---\ntype: document\ntitle: Due\nllm_inputs: {markers}\n---\n# Due\n\n## Summary\n"
+            ),
+        )
+        .unwrap();
+        let preview = execution_json(
+            &fixture,
+            &["wiki", "audit-plan", "--ready", "--path", subject],
+        );
+        let expected = &preview["readiness"]["deferred"][0]["reasons"];
+        assert_eq!(
+            *expected,
+            serde_json::json!([format!("{subject}: {reason}")])
+        );
+        let report = run(&fixture, "knowledge", false);
+        let batch = &report["runs"][0];
+        assert_eq!(calls(&report), 0, "{report}");
+        assert_eq!(report["ok"], false, "{report}");
+        assert_eq!(batch["audit_progress"]["after"]["unreviewed"], 1);
+        assert_eq!(batch["audit_deferred"][0]["reasons"], *expected);
+        assert_eq!(
+            batch["stages"].as_array().unwrap().iter().any(|stage| {
+                stage["name"] == "audit final dependencies" && stage["state"] == "failed"
+            }),
+            unreadable,
+            "only unreadable inputs fail the spent coverage check: {report}"
+        );
+    }
+}
+
+#[test]
+fn spent_knowledge_allowance_reports_fresh_completion_without_a_failed_stage() {
+    let fixture = Fixture::new("codex", 30, RECORD_AUDIT);
+    configure(&fixture, Some(1), 60);
+    write_audit_concept(&fixture, "first");
+    assert_eq!(calls(&run(&fixture, "knowledge", false)), 1);
+
+    for outstanding in [false, true] {
+        if outstanding {
+            write_audit_concept(&fixture, "second");
+        }
+        let report = run(&fixture, "knowledge", false);
+        let batch = &report["runs"][0];
+        assert_eq!(calls(&report), 0, "{report}");
+        assert_eq!(batch["ok"], !outstanding, "{report}");
+        assert_eq!(
+            batch["audit_progress"]["after"]["unreviewed"],
+            usize::from(outstanding)
+        );
+        assert_eq!(
+            batch["automation"]["stop"],
+            if outstanding {
+                serde_json::json!("day-limit")
+            } else {
+                serde_json::Value::Null
+            }
+        );
+        assert!(
+            batch["stages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|stage| stage["state"] != "failed"),
+            "{report}"
+        );
+    }
+    assert_eq!(usage(&fixture)["reserved_calls"], 1);
+}
+
+#[test]
+fn duration_spent_during_host_preflight_skips_native_invocation_preparation() {
+    for wave in [false, true] {
+        let fixture = if wave {
+            queue_quantum_fixture(RECORD_BOUNDED_AUDIT, 4, 2, None, 2, 3000)
+        } else {
+            let fixture = Fixture::new("codex", 30, RECORD_AUDIT);
+            write_audit_concept(&fixture, "due");
+            fixture
+        };
+        configure(&fixture, Some(8), 3);
+        let hook = fixture.root().join("on-version");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\ntouch \"$TEST_EXECUTION_ROOT/version-checked\"\nsleep 3\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let report = run(&fixture, if wave { "process" } else { "knowledge" }, false);
+        let batch = &report["runs"][0];
+        assert!(fixture.root().join("version-checked").is_file(), "{report}");
+        assert_eq!(calls(&report), 0, "{report}");
+        assert_eq!(batch["automation"]["stop"], "run-duration", "{report}");
+        assert!(
+            batch["stages"].as_array().unwrap().iter().any(|stage| {
+                stage["name"] == "native invocation preparation"
+                    && stage["skip_reason"] == "call-allowance-spent"
+            }),
+            "{report}"
+        );
+        assert_eq!(batch["automation"]["reserved_calls"], 0);
+        assert!(!fixture.root().join("arguments").exists());
+    }
 }
 
 #[test]

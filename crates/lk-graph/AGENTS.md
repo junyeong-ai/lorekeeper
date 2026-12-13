@@ -123,6 +123,8 @@ and CLI discovery, not a second graph authority.
   `below_min_sources`, outside `total`, and planned after every required subject: the
   class rotation takes the other class's required subject before its own unrequired one.
   `coverage` derives inputs only for receipt holders and equals an automatic plan's.
+  `coverage_with_readiness` derives a fresh corpus capture for the readiness check and
+  stops at coverage counts before batch ordering and input measurement.
 - Check unreadable potential subjects of an included kind before filtering on parsed
   `type`; an unknown format cannot shrink corpus coverage. Exact selections require
   their own subjects and reached subject context, without newly requiring unrelated

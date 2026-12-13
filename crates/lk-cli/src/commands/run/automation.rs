@@ -180,6 +180,8 @@ pub(super) struct Control {
     turn_started: Option<Instant>,
     /// Whether a batch of this invocation retained semantic progress (`BatchEnding`).
     progressed: bool,
+    /// A daily stop cleared during this batch can reopen the campaign at completion.
+    day_limit_rolled_over: bool,
     pub report: Report,
 }
 
@@ -263,6 +265,7 @@ impl Control {
             wait_remaining,
             turn_started: None,
             progressed: false,
+            day_limit_rolled_over: false,
         })
     }
 
@@ -282,7 +285,7 @@ impl Control {
     }
 
     pub fn wait_deadline(&mut self) -> miette::Result<Option<Instant>> {
-        if !self.check_duration() {
+        if !self.can_enter_workflow(today()) {
             return Ok(None);
         }
         if self.wait_remaining.is_zero() {
@@ -349,12 +352,41 @@ impl Control {
             .is_some_and(|started| started.elapsed() >= self.policy.yield_after())
     }
 
+    fn call_stop(&self, count: usize) -> Option<Stop> {
+        self.report
+            .stop
+            .or_else(|| (self.available() < count).then(|| self.limit_stop(count)))
+            .or_else(|| self.duration_elapsed().then_some(Stop::RunDuration))
+    }
+
+    pub fn remember_call_stop(&mut self, stop: Stop) {
+        self.report.stop.get_or_insert(stop);
+    }
+
+    pub fn call_stop_for_vault(
+        &mut self,
+        root: &Path,
+        count: usize,
+    ) -> miette::Result<Option<Stop>> {
+        self.refresh_call_usage(root)?;
+        Ok(self.call_stop(count))
+    }
+
+    pub fn refresh_call_usage(&mut self, root: &Path) -> miette::Result<()> {
+        let date = today();
+        if self.report.utc_date != Some(date) {
+            self.refresh(&Usage::load(root, date)?);
+        }
+        Ok(())
+    }
+
+    fn duration_elapsed(&self) -> bool {
+        self.deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
+    }
+
     pub fn check_duration(&mut self) -> bool {
-        if self.report.stop.is_none()
-            && self
-                .deadline
-                .is_some_and(|deadline| Instant::now() >= deadline)
-        {
+        if self.report.stop.is_none() && self.duration_elapsed() {
             self.report.stop = Some(Stop::RunDuration);
         }
         self.report.stop.is_none()
@@ -362,7 +394,8 @@ impl Control {
 
     /// Starts a workflow turn: called once each time the run acquires the workflow.
     pub fn enter(&mut self, root: &Path) -> miette::Result<bool> {
-        if !self.check_duration() {
+        let date = today();
+        if !self.can_enter_workflow(date) {
             return Ok(false);
         }
         self.turn_started = Some(Instant::now());
@@ -375,7 +408,7 @@ impl Control {
                     })?,
             );
         }
-        let mut usage = Usage::load(root, today())?;
+        let mut usage = Usage::load(root, date)?;
         if self.resume && usage.paused.remove(&self.operation).is_some() {
             usage.save(root)?;
         }
@@ -388,19 +421,43 @@ impl Control {
     }
 
     fn refresh(&mut self, usage: &Usage) {
+        if self.day_limit_is_stale(usage.utc_date) {
+            self.report.stop = None;
+            self.day_limit_rolled_over = true;
+        }
         self.report.utc_date = Some(usage.utc_date);
         self.report.reserved_calls = Some(usage.reserved_calls);
+    }
+
+    fn day_limit_is_stale(&self, date: Date) -> bool {
+        self.report.stop == Some(Stop::DayLimit)
+            && self.report.utc_date.is_some_and(|previous| previous < date)
+    }
+
+    fn can_enter_workflow(&mut self, date: Date) -> bool {
+        if !self.day_limit_is_stale(date) {
+            return self.check_duration();
+        }
+        if self.duration_elapsed() {
+            self.report.stop = Some(Stop::RunDuration);
+            return false;
+        }
+        true
     }
 
     pub fn reserve(&mut self, root: &Path, count: usize) -> miette::Result<bool> {
         if count == 0 {
             return Err(miette::miette!("automation reservations must be positive"));
         }
-        if !self.check_duration() {
+        let date = today();
+        if self.report.stop.is_some() && self.report.utc_date == Some(date) {
             return Ok(false);
         }
-        let mut usage = Usage::load(root, today())?;
+        let mut usage = Usage::load(root, date)?;
         self.refresh(&usage);
+        if self.report.stop.is_some() {
+            return Ok(false);
+        }
         if usage.paused.contains_key(&self.operation) {
             self.report.stop = Some(Stop::Paused);
             return Ok(false);
@@ -426,23 +483,27 @@ impl Control {
             self.report.stop = Some(Stop::RunLimit);
             return Ok(false);
         }
+        if !self.check_duration() {
+            return Ok(false);
+        }
         usage.reserved_calls = reserved;
         usage.save(root)?;
         self.refresh(&usage);
         self.report.run_reservations = run_reservations;
-        Ok(self.check_duration())
+        Ok(true)
     }
 
-    pub fn stop_for_limit(&mut self) {
-        self.report.stop = Some(
-            if self.policy.max_calls_per_day.is_some_and(|limit| {
-                self.report.reserved_calls.expect("admitted usage") >= limit.get()
-            }) {
-                Stop::DayLimit
-            } else {
-                Stop::RunLimit
-            },
-        );
+    fn limit_stop(&self, count: usize) -> Stop {
+        if self.policy.max_calls_per_day.is_some_and(|limit| {
+            limit
+                .get()
+                .saturating_sub(self.report.reserved_calls.expect("admitted usage"))
+                < count
+        }) {
+            Stop::DayLimit
+        } else {
+            Stop::RunLimit
+        }
     }
 
     pub fn pause(&mut self, root: &Path, cause: HaltCause) -> miette::Result<()> {
@@ -470,17 +531,15 @@ impl Control {
     /// deferred drifted work leaves it, and any other ending resets it. A drift halt ends the
     /// invocation and a batch that continues it has progressed, so this batch's conclusion is
     /// the invocation's. The `REPEATED_DRIFT_LIMIT`th consecutive advance pauses the operation,
-    /// naming `REPEATED_DRIFT_STAGE` and the last drift's detail.
-    pub fn conclude(&mut self, root: &Path, ending: BatchEnding<'_>) -> miette::Result<()> {
+    /// naming `REPEATED_DRIFT_STAGE` and the last drift's detail. Returns whether a UTC
+    /// rollover reopened a daily-limited campaign with enough allowance for another batch.
+    pub fn conclude(&mut self, root: &Path, ending: BatchEnding<'_>) -> miette::Result<bool> {
         self.progressed |= ending.progressed;
         let mut usage = Usage::load(root, today())?;
-        match ending.drift.filter(|_| !self.progressed) {
-            None if !self.progressed && ending.drift_deferred => return Ok(()),
-            None => {
-                if usage.drift_runs.remove(&self.operation).is_none() {
-                    return Ok(());
-                }
-            }
+        self.refresh(&usage);
+        let drift_changed = match ending.drift.filter(|_| !self.progressed) {
+            None if !self.progressed && ending.drift_deferred => false,
+            None => usage.drift_runs.remove(&self.operation).is_some(),
             Some(drift) => {
                 let runs = usage.drift_runs.entry(self.operation).or_default();
                 *runs += 1;
@@ -488,11 +547,17 @@ impl Control {
                     let cause = HaltCause::new(REPEATED_DRIFT_STAGE, drift.detail.as_deref());
                     self.pause_in(&mut usage, cause);
                 }
+                true
             }
+        };
+        if drift_changed {
+            usage.save(root)?;
         }
-        usage.save(root)?;
-        self.refresh(&usage);
-        Ok(())
+        let rolled_over = std::mem::take(&mut self.day_limit_rolled_over);
+        if rolled_over {
+            self.report.stop = self.call_stop(1);
+        }
+        Ok(rolled_over && self.report.stop.is_none())
     }
 }
 
@@ -811,6 +876,67 @@ mod tests {
     }
 
     #[test]
+    fn early_call_gate_refreshes_a_stale_utc_day_without_resetting_the_run_allowance() {
+        let directory = fixture();
+        let root = directory.path();
+        let mut control = Control::new(policy(1), ExecutionOperation::Process, false, 2).unwrap();
+        assert!(control.enter(root).unwrap());
+        assert!(control.reserve(root, 1).unwrap());
+        let mut usage = Usage::load(root, today()).unwrap();
+        usage.utc_date = today().yesterday().unwrap();
+        usage.save(root).unwrap();
+        let retained = std::fs::read(path(root).unwrap()).unwrap();
+        control.refresh(&usage);
+        control.remember_call_stop(Stop::DayLimit);
+
+        assert_eq!(control.call_stop_for_vault(root, 1).unwrap(), None);
+        assert_eq!(control.report.utc_date, Some(today()));
+        assert_eq!(control.report.reserved_calls, Some(0));
+        assert_eq!(control.report.run_reservations, 1);
+        assert_eq!(std::fs::read(path(root).unwrap()).unwrap(), retained);
+        assert!(control.reserve(root, 1).unwrap());
+        assert_eq!(control.report.run_reservations, 2);
+    }
+
+    #[test]
+    fn campaign_completion_reopens_daily_allowance_after_utc_rollover() {
+        for (run_limit, expired, stop) in [
+            (2, false, None),
+            (1, false, Some(Stop::RunLimit)),
+            (2, true, Some(Stop::RunDuration)),
+        ] {
+            let directory = fixture();
+            let root = directory.path();
+            let date = today();
+            let mut usage = Usage::load(root, date.yesterday().unwrap()).unwrap();
+            usage.reserved_calls = 1;
+            usage.save(root).unwrap();
+            let retained = std::fs::read(path(root).unwrap()).unwrap();
+            let mut control =
+                Control::new(policy(1), ExecutionOperation::Process, false, run_limit).unwrap();
+            control.refresh(&usage);
+            control.report.run_reservations = 1;
+            control.deadline =
+                Some(Instant::now() + Duration::from_secs(if expired { 0 } else { 60 }));
+            control.remember_call_stop(Stop::DayLimit);
+
+            let ending = || BatchEnding {
+                progressed: false,
+                drift: None,
+                drift_deferred: false,
+            };
+            let renewed = control.conclude(root, ending()).unwrap();
+            assert_eq!(control.report.stop, stop);
+            assert_eq!(renewed, stop.is_none());
+            assert_eq!(control.report.utc_date, Some(date));
+            assert_eq!(control.report.reserved_calls, Some(0));
+            assert_eq!(control.report.run_reservations, 1);
+            assert_eq!(std::fs::read(path(root).unwrap()).unwrap(), retained);
+            assert!(!control.conclude(root, ending()).unwrap());
+        }
+    }
+
+    #[test]
     fn batch_boundaries_do_not_reset_the_scheduled_invocation_allowance() {
         let directory = fixture();
         let root = directory.path();
@@ -843,7 +969,7 @@ mod tests {
         assert_eq!(control.available(), 2);
         assert!(control.reserve(root, 2).unwrap());
         assert_eq!(control.available(), 0);
-        control.stop_for_limit();
+        control.remember_call_stop(control.call_stop(1).unwrap());
         assert_eq!(control.report.stop, Some(Stop::RunLimit));
         let snapshot = status(root, &unlimited).unwrap();
         assert_eq!(snapshot.reserved_calls, 4);

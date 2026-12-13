@@ -3894,6 +3894,33 @@ pub fn coverage(
     ))
 }
 
+/// Reports receipt coverage and checks readiness against the same corpus capture.
+pub fn coverage_with_readiness(
+    root: &Path,
+    dirs: &VaultDirs,
+    corpus: AuditCorpus<'_>,
+    pages: &[ScannedPage],
+    mut check: impl FnMut(&AuditCandidate) -> Result<(), GraphError>,
+    read: &lk_vault::ReadControl,
+) -> Result<AuditCoverage, GraphError> {
+    let (_, receipts) = load_controlled(root, read)?;
+    let scope = Scope::corpus(corpus);
+    let ScopedInputs { candidates, held } =
+        inputs_controlled(root, dirs, pages, &receipts, InputUse::Audit, &scope, read)?;
+    for candidate in &candidates {
+        read.check().map_err(GraphError::from)?;
+        check(candidate)?;
+    }
+    read.check().map_err(GraphError::from)?;
+    Ok(AuditCoverage::build(
+        scope.counts(&candidates),
+        scope.excluded(&subject_kinds(pages, dirs)),
+        (scope.min_sources(), scope.below_min_sources(&candidates)),
+        held.len(),
+        scope.coverage_scope(),
+    ))
+}
+
 /// Rotate changed and never-reviewed work; each class plans by `AuditPriority`, then
 /// first-discovery order.
 /// Report oversized inputs as pending blockers while selecting later fitting work.
@@ -5825,6 +5852,41 @@ mod tests {
         write(root.path(), source, "Changed source evidence.\n");
         assert!(review_dependencies_with_reports(root.path(), &pages, reports).is_err());
         assert_review_checkpoint_parity(root.path(), &dirs, &[path]);
+    }
+
+    #[test]
+    fn readiness_coverage_uses_the_captured_subjects_without_measuring_a_batch() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = VaultDirs::default();
+        for name in ["ready", "waiting"] {
+            write(
+                root.path(),
+                &format!("wiki/documents/{name}.md"),
+                "---\ntype: document\n---\nRetained source.\n",
+            );
+        }
+        let pages = scan(root.path());
+        let mut checked = BTreeSet::new();
+        let captured = coverage_with_readiness(
+            root.path(),
+            &dirs,
+            *ALL,
+            &pages,
+            |candidate| {
+                assert!(checked.insert(candidate.path.clone()));
+                if candidate.path == "wiki/documents/ready.md" {
+                    let page = root.path().join(&candidate.path);
+                    std::fs::remove_file(&page).unwrap();
+                    std::fs::create_dir(page).unwrap();
+                }
+                Ok(())
+            },
+            &lk_vault::ReadControl::default(),
+        )
+        .unwrap();
+        assert_eq!(checked.len(), 2);
+        assert_eq!((captured.total, captured.unreviewed), (2, 2));
+        assert!(!root.path().join(STATE).exists());
     }
 
     #[test]

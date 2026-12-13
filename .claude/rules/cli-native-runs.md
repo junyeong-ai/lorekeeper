@@ -24,11 +24,12 @@ paths:
   manifest alone, as preparation writes before the route was decided again or `work plan`
   leaves, does not, and the whole capture and audit publication judge it the same way, so a
   whole judgment of that subject records while a Work holding records proves its completion.
-  The screening loop plans the batch once and, after recording a packet, reads only that
-  subject again from the scan the recording checked against; a deferral changes the batch
-  and plans it again, and before admission the loop plans once more if it refreshed only
-  screened subjects since its last plan, since the others were read before its calls. A
-  subject whose candidates or inputs changed after it was read (a writer during another
+  While calls remain admissible, the screening loop plans the batch once and, after
+  recording a packet, reads only that subject again from the scan the recording checked
+  against. When a deferral changes the batch, the loop plans it again. Before admission,
+  the loop plans once more if it refreshed only screened subjects since its last plan,
+  since the others were read before its calls. A subject whose candidates or inputs
+  changed after it was read (a writer during another
   subject's packet; `AuditScreeningChanged`, `AuditInputChanged`) is read again once from a
   fresh scan when its packet is prepared; a second change in the run defers it, as does a
   change found while its packet's decisions are recorded. A subject removed from the vault
@@ -58,7 +59,8 @@ paths:
   final coverage checks add current readiness observations without clearing earlier holds.
   Final completion validates canonical assessments and readiness from the same captured
   candidates, not prepublication Work identities or a second plan. It derives only the batch's
-  subjects, and the vault's coverage is aggregated apart from the same scan
+  subjects. When planning proceeds, the vault's coverage is aggregated separately from
+  the same scan
   (`lk_graph::audit::coverage`), so a failure in what only the coverage reads (the
   readability of the subjects it counts, receipt holders' inputs and the backlink authority)
   fails `audit final coverage`, never the batch's completion. Metadata-only edits
@@ -87,42 +89,7 @@ paths:
   stages stop on failure. Cancellation stops further stages. Preserve observed
   cancellation through cleanup errors and report those errors; send group SIGKILL once
   before reaping a forced foreground child.
-- Knowledge --batches is an explicit initial-campaign budget. Each batch uses a fresh
-  workflow lease, while configuration revision and cancellation supervision remain
-  pinned across the campaign, including the first acquired vault's physical identity.
-  Process --batches is a separate queue-only campaign: continue only after typed
-  call-budget exhaustion with newly retained observations, screening, staged requests,
-  discovery/action receipts or verified publication. Cached refusals and
-  already-complete work add no progress. Each checkpoint retains its incomplete outcome;
-  a settled process campaign requires the final batch's full checks to pass. Defaults
-  remain one batch and the configured per-batch calls for manual runs. Scheduled
-  process/knowledge campaigns continue within their single cumulative automation budget.
-- Scheduled process/knowledge runs may yield an owned workflow after new retained
-  progress when admission is contended and the current turn has held it for
-  `execution.automation.yield_after_seconds`; each acquisition starts a new turn, so
-  handoff preparation cannot consume every turn. Settle every launched peer before checking
-  contention; never yield from inside a paid recording wave. Probe admission only,
-  leaving the owned workflow lock intact until the checkpoint returns. A yielded
-  checkpoint is incomplete, not a failure or budget reset. Preserve genuine failed
-  stages in the campaign outcome. Discard captures and revalidate pinned configuration,
-  root and current inputs after reacquisition. Intermediate checkpoints skip global
-  completion tails but verify any recorded selected audit receipts. Uncontended runs
-  keep their existing checks. Cached holds cannot cause zero-progress handoff loops.
-  Original-subject replan allowances also survive checkpoints and proven merges;
-  inherited budget groups never resolve subjects or authorize captured-input reuse.
-  Subjects the invocation deferred or found removed survive checkpoints as well
-  (`AuditDeferrals`): admission and every selected plan of a later batch keep them out.
-  Every deferral a later plan must keep out is retained there and counted through one
-  helper (`Runner::defer_audit_subject`: planning drift skips, measurement drift, admission
-  drift, readiness holds in either route and in an exact plan, screening limits, a second
-  screening reopening, a subject whose host tripped, a held discovery or screening input,
-  a discovery capacity refusal, a subject changed during its discovery, a bounded result or
-  input capacity refusal), and an exact replan leaves a retained subject out of its
-  selection before
-  deriving it, so a further change to that subject cannot stop its peers' plan.
-- A newly retained semantic audit action or other verified progress can advance the
-  next knowledge batch while the overall result stays incomplete. Operational
-  rejections and cached refusals earn no progress and cannot sustain continuation.
+- Campaign budgets, scheduled allowance and workflow turns follow [cli-native-automation.md](cli-native-automation.md).
 - Daily and process classify review health through the shared typed reports.
   Reassessment keeps strict completion nonzero without halting independent queue
   progress, period settlement or automation, and so does a held review (RSS evidence it
@@ -200,103 +167,7 @@ paths:
   revalidation and host work. `mutation_access` measures in-process writer acquisition,
   including waiting, config validation and recovery; queue-planning duration excludes
   it. Child-command waits are not in that metric.
-- Scheduled runs share `execution.automation`'s UTC-day invocation allowance in the
-  physical vault. Its required daily cap may be null for unlimited daily usage;
-  per-run calls, duration, pauses and durable accounting still apply. Cap changes
-  never reset usage or pauses. Under an acquired workflow lease, synchronously reserve
-  complete waves in the atomic operational usage ledger
-  (`.lorekeeper/automation-usage.json`) before spawning; a prepared but unlocked
-  lease grants no ownership. Never refund ambiguous launches, reset usage on config
-  changes, recover corrupt accounting as zero, or detach its writer. This ledger is
-  independent of canonical mutation journals; page, Work and cursor writes still use
-  `MutationSession`. Execution duration starts with the first owned workflow and
-  excludes later controller workflow acquisition waits. Those waits have a separate
-  configured bound; source collection, ingest publication and short writer waits do
-  not use that allowance. Neither allowance renews across batches. Duration limits stop
-  new calls, while returned paid results remain recordable. A pause is for state the
-  operator must repair (accounting, publication integrity, shared configuration). A host
-  environment a scheduled run's preflight finds unable to start (executable, account
-  directory) is a current condition: the run records a failed `host environment` stage per
-  run, excludes only those profiles (`execution::preflight_hosts`, their turns deferred as
-  host-unavailable without holds) and the next run checks again. A host that cannot start
-  at its first call in a scheduled run (no executable, a `ChildStartFailure`, a failed or
-  unsupported `--version`) is excluded the same way (`unstartable_host`), as is one that
-  passed its version check and then cannot start a semantic call (`unstarted_call`, serial
-  or in a wave: that step is unsent, peers that returned still record, and the run
-  replans); cancellation, and any attended run, keep that error fatal. That stage never
-  halts; an unresolvable profile is configuration and still halts, as `host configuration`.
-  Fatal scheduled failures pause that operation: the `automation-usage-v2` ledger records
-  the first faulted stage and at most 1024 bytes of its detail, while the job report
-  keeps the full detail. A failure caused by input drift is not fatal. One typed
-  predicate (`drift::is_input_drift`) decides it: `SourceChanged`, a publication rejection
-  whose kind is an input change (`RejectionKind::is_input_change`, exhaustive; a lost Work
-  manifest, a missing, incomplete or disagreeing seal, a missing or different sealed final
-  result, an observation a frontier seal names, or one beneath a reduction it names, that is gone and a
-  lost sealed roster are `RetainedWorkInvalid`, while an observation recorded again after
-  its seal is `EvidenceScopeChanged`; a result invalid in itself is `InvalidProposal`), a `TaskNotCurrent` whose status means its inputs moved on
-  (`TaskStatus::is_input_change`; one left unreadable or invalid during its call is drift, while an unresolvable
-  target is a fault at once), the audit drift variants of
-  `GraphError`, an assessment recording that meets audit inputs left unfinished after planning
-  (`queue::readiness::UnfinishedAuditInputs`), `VaultError::{MutationConflict, PageRemoved,
-  RssOriginChanged}`. Such a failure records
-  its failed stage and ends the batch with unfinished work retained (`halt_kind:
-  inputs-changed`, campaign stop `inputs-changed`) without pausing; the next run plans
-  from the current vault. A later fault in the same job still pauses it: after a drift
-  halt the final read-only checks run in process and classify what they find (lint, review
-  health and the queue check as a normal run does), so an unreadable page, a lint error, an
-  invalid review, an interrupted mutation journal or queue data that names no target (an
-  unparseable line, or a target that resolves to no page) replaces the drift as the pause
-  cause. A row whose target is known keeps back only that target and what reads it, whatever
-  the repair it waits on: one whose page or cited evidence cannot be read (`Unreadable`), and
-  one whose retained request is invalid or selects an immutable payload that is gone or
-  altered (`InvalidRequest`). Planning passes over it, and the queue check reports it held
-  (`queue completion` failed, `ok: false`) without pausing, so its repair is the only step it
-  waits on. Readiness treats a page whose input markers are not strings, or whose
-  `llm_inputs` record is not a mapping, as an unfinished input (`Unfinished::Unreadable`),
-  so neither a period nor an audit reads it as settled and only the subjects reading it wait. Drift that recurs
-  is bounded: the ledger counts per operation, in the defaulted `drift_runs` field,
-  consecutive scheduled invocations that a drift halt ended before semantic progress in any
-  of their batches (retained progress, a recorded assessment or a committed section-proposal
-  recovery; `automation::BatchEnding`), and the `automation::REPEATED_DRIFT_LIMIT`th (3)
-  such invocation pauses the operation as `repeated input drift` with the last drift's
-  detail. Progress in any batch of an invocation resets the count, as does an ending with
-  neither a halt nor a drift deferral; a fault pause clears it. An invocation that ended
-  without a halt but deferred or superseded work whose inputs changed
-  (`Runner::defer_for_drift`), a cancelled one and one that never held the lease leave it
-  as it is. A drift halt ends the invocation and a batch that continues it has progressed,
-  so each batch's conclusion is its invocation's. Each batch applies its conclusion when it
-  checkpoints: a productive batch's reset stands, and a later batch of the same invocation
-  that is cancelled records nothing, so it neither undoes that reset nor adds a strike. Integrity faults
-  (an immutable capture missing or changed, corrupt state, an unreadable present page),
-  host failures and configuration or root drift remain faults. Keep errors typed down to
-  `Runner::failure` (`commands::typed_error`); a message is never classified. A child the
-  run starts under the lease classifies its own failure with the same predicate
-  (`drift::FailureKind::of`) and writes `drift::ChildFailure` (`kind`, `detail`) into the
-  report the runner names in `LORE_CHILD_FAILURE_REPORT`. The runner creates that file
-  exclusively and owner-only and reads it back through the descriptor it kept, never by
-  its name; the child opens the named file without creating it or following a link, and
-  every process Lore starts goes without the variable (`lk_core::process::command`), so
-  only the one child the runner names can answer. A failed child halts the job as that
-  kind, and as a fault when its report is missing, replaced or unreadable, never from its
-  exit code or text. The descriptor proves which file the runner created, not who wrote it:
-  a process running as the same user can rewrite that file in place, as it can a vault page,
-  a journal or a lock file, so same-user processes are inside this trust boundary. The path
-  is random, created exclusively and absent from every host's environment, and a forged
-  `inputs-changed` report still counts toward `repeated input drift`, which bounds how long
-  it can hide a fault.
-  `queue apply --json` carries the same `kind` in `fatal`, and its report halts as input
-  drift only when that fatal is its one blocker (`Report::failure_kind`). An integrity
-  rejection (`RejectionCause::Integrity`) holds only its group: the apply that found it
-  still publishes the independent valid groups it reaches, and the report it returns
-  cannot continue, so the job pauses as a fault once that apply finishes; native
-  selected-result staging likewise stages the other replies of that host step before the
-  failure pauses the job.
-  Explicit `--resume` clears the pause without clearing usage or semantic holds.
-  Before workflow waiting, a read-only ledger preflight may refuse a proven operation
-  pause under a validated physical-root pin. It neither reserves calls nor clears pauses;
-  absence is not admission. Resume and authoritative admission still require the lease.
-  Invocation failures, host accounting, holds and probes follow cli-native-holds.md and
-  leave the scheduled pause for fatal stages unchanged. Navigation refresh commits beside
+- Navigation refresh commits beside
   readers holding their snapshot because the search index uses write-ahead logging, and a
   refresh that still finds the index busy exits 75 like a changed capture, so the run defers
   instead of pausing.

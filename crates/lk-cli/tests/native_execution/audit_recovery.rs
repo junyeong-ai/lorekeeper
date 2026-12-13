@@ -681,7 +681,7 @@ fn audit_replanning_keeps_the_current_call_budget_and_resumes_paid_nodes() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|stage| stage["name"] == "semantic call budget")
+            .any(is_call_allowance_skip)
     );
     let old = std::fs::read_to_string(fixture.root().join("old-work")).unwrap();
     let mut completed = false;
@@ -707,7 +707,7 @@ fn audit_replanning_keeps_the_current_call_budget_and_resumes_paid_nodes() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|stage| stage["name"] == "semantic call budget"),
+                .any(is_call_allowance_skip),
             "{resumed}"
         );
     }

@@ -103,7 +103,7 @@ mod native {
 
     use super::*;
     use super::{automation, scheduler};
-    use crate::commands::audit::{DeferredAudit, InputAvailability};
+    use crate::commands::audit::{CandidateReadiness, DeferredAudit, InputAvailability};
     use crate::commands::drift::FailureKind;
     use crate::commands::queue::application::{is_semantic_context_changed, is_work_input_changed};
     use crate::commands::work::state::{RequestHold, Standing};
@@ -863,14 +863,30 @@ mod native {
     enum StageState {
         Completed,
         Skipped,
+        #[serde(rename = "failed")]
+        OutstandingWork,
         Failed,
         Cancelled,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "kebab-case")]
+    enum StageSkipReason {
+        CallAllowanceSpent,
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum CallLimit {
+        Manual,
+        Scheduled(automation::Stop),
     }
 
     #[derive(Serialize)]
     struct StageResult {
         name: String,
         state: StageState,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        skip_reason: Option<StageSkipReason>,
         detail: Option<String>,
         /// When the stage was recorded, on the clock `lore.*` events report as
         /// `elapsed_job_ms`. The gap since the previous record also covers unrecorded work
@@ -919,9 +935,9 @@ mod native {
         execution: RequestedExecution,
     }
 
-    #[derive(Serialize)]
+    #[derive(Default, Serialize)]
     struct AuditProgress {
-        before: lk_graph::audit::AuditCoverage,
+        before: Option<lk_graph::audit::AuditCoverage>,
         after: Option<lk_graph::audit::AuditCoverage>,
     }
 
@@ -965,6 +981,8 @@ mod native {
         #[serde(skip)]
         drift_deferred: bool,
         budget_exhausted: bool,
+        #[serde(skip)]
+        queue_settled: bool,
         /// Every host configuration that answered nothing in this job reached
         /// `HOST_FAILURE_LIMIT`, so no host remains admissible; its campaign starts no later
         /// batch.
@@ -974,6 +992,8 @@ mod native {
         yield_reason: Option<YieldReason>,
         #[serde(skip_serializing_if = "Option::is_none")]
         automation: Option<automation::Report>,
+        #[serde(skip)]
+        daily_allowance_renewed: bool,
         #[serde(flatten)]
         work_telemetry: WorkTelemetry,
         queue_planning: QueuePlanningMetrics,
@@ -1015,6 +1035,13 @@ mod native {
         HostFault,
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    enum BatchOutcome {
+        Complete,
+        Checkpoint,
+        Failed,
+    }
+
     impl JobResult {
         fn new(operation: Operation) -> Self {
             Self {
@@ -1030,9 +1057,11 @@ mod native {
                 recovered_section_proposals: 0,
                 drift_deferred: false,
                 budget_exhausted: false,
+                queue_settled: false,
                 host_fault: false,
                 yield_reason: None,
                 automation: None,
+                daily_allowance_renewed: false,
                 work_telemetry: WorkTelemetry::default(),
                 queue_planning: QueuePlanningMetrics::default(),
                 queue_deferred: Vec::new(),
@@ -1054,6 +1083,23 @@ mod native {
 
         fn is_halted(&self) -> bool {
             self.halt.0.is_some()
+        }
+
+        fn has_call_allowance_skip(&self) -> bool {
+            self.stages
+                .iter()
+                .any(|stage| matches!(stage.skip_reason, Some(StageSkipReason::CallAllowanceSpent)))
+        }
+
+        fn audit_is_current(&self) -> bool {
+            self.audit_deferred_count == 0
+                && self
+                    .audit_progress
+                    .as_ref()
+                    .and_then(|progress| progress.after.as_ref())
+                    .is_some_and(|coverage| {
+                        coverage.unreviewed == 0 && coverage.changed == 0 && coverage.held == 0
+                    })
         }
 
         /// Records `name`'s failure as the halt that stops this job. The first halt is kept,
@@ -1129,6 +1175,9 @@ mod native {
                     CampaignStop::NoProgress
                 };
             }
+            if self.daily_allowance_renewed {
+                return CampaignStop::BatchLimit;
+            }
             if matches!(self.operation, Operation::Process) {
                 return if self.ok {
                     CampaignStop::Settled
@@ -1160,12 +1209,9 @@ mod native {
             } else if self.audit_skipped {
                 // No later batch audits either.
                 CampaignStop::NoProgress
-            } else if self.audit.as_ref().is_some_and(Vec::is_empty)
-                && self
-                    .audit_progress
-                    .as_ref()
-                    .and_then(|progress| progress.after.as_ref())
-                    .is_some_and(|coverage| coverage.unreviewed == 0 && coverage.changed == 0)
+            } else if (self.audit.as_ref().is_some_and(Vec::is_empty)
+                || self.has_call_allowance_skip())
+                && self.audit_is_current()
             {
                 CampaignStop::Settled
             } else {
@@ -1173,14 +1219,35 @@ mod native {
             }
         }
 
-        fn is_successful_yield(&self) -> bool {
-            self.yield_reason.is_some()
-                && !self.is_halted()
-                && !self.cancelled
-                && self
+        fn batch_outcome(&self) -> BatchOutcome {
+            let coverage = self
+                .audit_progress
+                .as_ref()
+                .and_then(|progress| progress.after.as_ref());
+            if self.is_halted()
+                || self.cancelled
+                || self.host_fault
+                || coverage.is_some_and(|coverage| coverage.held > 0)
+                || self
                     .stages
                     .iter()
-                    .all(|stage| matches!(stage.state, StageState::Completed | StageState::Skipped))
+                    .any(|stage| matches!(stage.state, StageState::Failed | StageState::Cancelled))
+            {
+                BatchOutcome::Failed
+            } else if self.yield_reason.is_some()
+                || coverage.is_some_and(|coverage| coverage.unreviewed > 0 || coverage.changed > 0)
+                || self
+                    .stages
+                    .iter()
+                    .any(|stage| matches!(stage.state, StageState::OutstandingWork))
+                || (!self.ok && self.has_call_allowance_skip())
+            {
+                BatchOutcome::Checkpoint
+            } else if self.ok {
+                BatchOutcome::Complete
+            } else {
+                BatchOutcome::Failed
+            }
         }
     }
 
@@ -1257,29 +1324,61 @@ mod native {
                     .root();
                 let control = self.automation.as_mut().expect("scheduled run");
                 let concluded = match self.result.pause_cause() {
-                    Some(cause) => control.pause(root, cause.clone()),
+                    Some(cause) => control.pause(root, cause.clone()).map(|()| false),
                     None => control.conclude(root, self.result.batch_ending()),
                 };
-                if let Err(error) = concluded {
-                    self.record(
-                        "automation pause",
-                        StageState::Failed,
-                        Some(error.to_string()),
-                    );
+                match concluded {
+                    Ok(renewed) => self.result.daily_allowance_renewed = renewed,
+                    Err(error) => {
+                        self.record(
+                            "automation pause",
+                            StageState::Failed,
+                            Some(error.to_string()),
+                        );
+                    }
                 }
             }
-            self.result.automation = self
-                .automation
-                .as_ref()
-                .map(|control| control.report.clone());
             self.result.duration_ms = self.started_at.elapsed().as_millis() as u64;
             if self.result.yield_reason.is_some() {
                 self.result.ok = false;
             }
+            let semantic_work_settled = self.result.ok
+                || self.result.queue_settled
+                    && (!matches!(self.result.operation, Operation::Knowledge)
+                        || self.result.audit_skipped
+                        || self.result.audit_is_current());
+            self.result.automation = self.automation.as_ref().map(|control| {
+                let mut report = control.report.clone();
+                if semantic_work_settled
+                    && matches!(
+                        report.stop,
+                        Some(
+                            automation::Stop::DayLimit
+                                | automation::Stop::RunLimit
+                                | automation::Stop::RunDuration
+                        )
+                    )
+                {
+                    report.stop = None;
+                }
+                report
+            });
+            self.result.budget_exhausted &= !semantic_work_settled;
+            self.result.daily_allowance_renewed &= !semantic_work_settled;
             self.result
         }
 
         fn record(&mut self, name: &str, state: StageState, detail: Option<String>) -> bool {
+            self.record_stage(name, state, detail, None)
+        }
+
+        fn record_stage(
+            &mut self,
+            name: &str,
+            state: StageState,
+            detail: Option<String>,
+            skip_reason: Option<StageSkipReason>,
+        ) -> bool {
             let success = matches!(state, StageState::Completed | StageState::Skipped);
             self.result.ok &= success;
             self.result.cancelled |= matches!(state, StageState::Cancelled);
@@ -1288,7 +1387,7 @@ mod native {
                 match state {
                     StageState::Completed => "completed",
                     StageState::Skipped => "skipped",
-                    StageState::Failed => "failed",
+                    StageState::OutstandingWork | StageState::Failed => "failed",
                     StageState::Cancelled => "cancelled",
                 },
                 detail
@@ -1299,6 +1398,7 @@ mod native {
             self.result.stages.push(StageResult {
                 name: name.into(),
                 state,
+                skip_reason,
                 detail,
                 elapsed_job_ms: self.started_at.elapsed().as_millis() as u64,
             });
@@ -1714,13 +1814,7 @@ mod native {
         /// `alone`, the subject its peers were set aside for, was deferred for the run. A batch
         /// its limits ended leaves both to the next run.
         fn is_ended_audit_replanned(&mut self, alone: Option<&str>) -> bool {
-            let limited = self.result.budget_exhausted
-                || self.result.yield_reason.is_some()
-                || self
-                    .result
-                    .automation
-                    .as_ref()
-                    .is_some_and(|report| report.stop.is_some());
+            let limited = self.call_allowance_declined() || self.result.yield_reason.is_some();
             if limited || self.result.is_halted() || self.result.cancelled {
                 return false;
             }
@@ -2385,6 +2479,7 @@ mod native {
         }
 
         fn check_queue(&mut self, name: &str) -> bool {
+            self.result.queue_settled = false;
             let state = match crate::commands::queue::check::inspect_controlled(
                 &self.root,
                 self.supervisor.read_control(),
@@ -2408,17 +2503,24 @@ mod native {
                 return self.failure(name, error);
             }
             if state.is_settled() {
+                self.result.queue_settled = true;
                 return self.record(name, StageState::Completed, None);
             }
-            self.deferred(
+            let status = if state.unreadable == 0 && state.invalid_request == 0 {
+                StageState::OutstandingWork
+            } else {
+                StageState::Failed
+            };
+            self.record(
                 name,
-                format!(
+                status,
+                Some(format!(
                     "{} current tasks, {} unreadable task(s) awaiting the repair of their page or the evidence it cites, {} invalid request(s) awaiting the repair of their queue line or capture, and {} staged results remain; inspect `lore queue check`",
                     state.current,
                     state.unreadable,
                     state.invalid_request,
                     state.staged_results.len()
-                ),
+                )),
             )
         }
 
@@ -2944,6 +3046,10 @@ mod native {
                 };
                 return None;
             }
+            if !self.can_prepare_calls("native invocation preparation") {
+                metrics.outcome = WorkOutcome::Unsent;
+                return None;
+            }
             let (invocation, limit, workload) =
                 match self.observation_invocation(request, metrics.role, metrics, budget) {
                     Ok(invocation) => invocation,
@@ -3391,8 +3497,8 @@ mod native {
             if !self.configuration_is_current() {
                 return true;
             }
-            let control = self.automation.as_ref().expect("scheduled checkpoint");
-            if !control.has_remaining_budget() || !control.may_yield() {
+            let control = self.automation.as_mut().expect("scheduled checkpoint");
+            if !control.may_yield() {
                 return false;
             }
             let Some(lease) = &self.lease else {
@@ -3402,6 +3508,13 @@ mod native {
                 );
                 return true;
             };
+            if let Err(error) = control.refresh_call_usage(lease.root_pin().root()) {
+                self.failure("automation allowance", error);
+                return true;
+            }
+            if !control.has_remaining_budget() {
+                return false;
+            }
             match lease.admission_contended() {
                 Ok(false) => false,
                 Ok(true) => {
@@ -3417,27 +3530,75 @@ mod native {
         }
 
         fn call_budget_available(&mut self) -> bool {
-            self.call_limit_available() && !self.yield_to_waiter()
+            self.can_prepare_calls("semantic request preparation") && !self.yield_to_waiter()
         }
 
-        fn call_limit_available(&mut self) -> bool {
+        fn call_allowance_declined(&self) -> bool {
+            self.result.budget_exhausted
+                || self.automation.as_ref().is_some_and(|control| {
+                    matches!(
+                        control.report.stop,
+                        Some(
+                            automation::Stop::DayLimit
+                                | automation::Stop::RunLimit
+                                | automation::Stop::RunDuration
+                        )
+                    )
+                })
+        }
+
+        fn call_limit(&mut self, count: usize) -> miette::Result<Option<CallLimit>> {
             if let Some(control) = &mut self.automation {
-                if !control.check_duration() {
-                    return self.record_automation_stop();
-                }
-                if control.available() == 0 {
-                    control.stop_for_limit();
-                    return self.record_automation_stop();
+                let lease = self
+                    .lease
+                    .as_ref()
+                    .ok_or_else(|| miette::miette!("an owned vault workflow is required"))?;
+                return control
+                    .call_stop_for_vault(lease.root_pin().root(), count)
+                    .map(|stop| stop.map(CallLimit::Scheduled));
+            }
+            Ok(self.manual_call_limit(count))
+        }
+
+        fn manual_call_limit(&self, count: usize) -> Option<CallLimit> {
+            let work = self
+                .config
+                .execution
+                .effective_work()
+                .expect("validated limits");
+            (work.max_calls.saturating_sub(self.result.semantic_calls) < count)
+                .then_some(CallLimit::Manual)
+        }
+
+        fn can_prepare_calls(&mut self, stage: &str) -> bool {
+            if self.result.is_halted() || self.result.cancelled || !self.configuration_is_current()
+            {
+                return false;
+            }
+            match self.call_limit(1) {
+                Ok(Some(limit)) => self.skip_spent_call_allowance(stage, limit),
+                Ok(None) => true,
+                Err(error) => self.failure("automation allowance", error),
+            }
+        }
+
+        fn skip_spent_call_allowance(&mut self, stage: &str, limit: CallLimit) -> bool {
+            match limit {
+                CallLimit::Manual => self.result.budget_exhausted = true,
+                CallLimit::Scheduled(stop) => {
+                    self.automation
+                        .as_mut()
+                        .expect("scheduled run")
+                        .remember_call_stop(stop);
                 }
             }
-            match self.config.execution.effective_work() {
-                Ok(budget) if self.result.semantic_calls < budget.max_calls => true,
-                Ok(_) => {
-                    self.result.budget_exhausted = true;
-                    self.deferred("semantic call budget", "configured execution.work.max_calls exhausted; unfinished work is retained for the next run")
-                }
-                Err(error) => self.failure("semantic work budget", typed_error(error)),
-            }
+            self.record_stage(
+                stage,
+                StageState::Skipped,
+                Some("semantic call allowance spent".into()),
+                Some(StageSkipReason::CallAllowanceSpent),
+            );
+            false
         }
 
         fn remaining_calls(&self, budget: lk_core::execution::SemanticWorkConfig) -> usize {
@@ -3448,26 +3609,28 @@ mod native {
         }
 
         fn record_automation_stop(&mut self) -> bool {
-            let report = self
+            let stop = self
                 .automation
                 .as_ref()
                 .expect("scheduled run")
                 .report
-                .clone();
-            let already_reported = self
-                .result
-                .automation
-                .as_ref()
-                .is_some_and(|before| before.stop == report.stop);
-            let stop = report.stop.expect("automation stop");
-            self.result.automation = Some(report);
-            if !already_reported {
-                self.deferred(
+                .stop
+                .expect("automation stop");
+            match stop {
+                automation::Stop::DayLimit
+                | automation::Stop::RunLimit
+                | automation::Stop::RunDuration => {
+                    self.result.ok = false;
+                    self.skip_spent_call_allowance(
+                        "scheduled invocation",
+                        CallLimit::Scheduled(stop),
+                    )
+                }
+                automation::Stop::WaitDuration | automation::Stop::Paused => self.deferred(
                     "scheduled invocation",
                     format!("{stop:?}; unfinished work is retained; inspect the automation report"),
-                );
+                ),
             }
-            false
         }
 
         /// Whether `count` calls would be admitted now: the configuration, call limit,
@@ -3475,7 +3638,7 @@ mod native {
         /// without recording a reservation: a cheap check before waiting for the scheduling
         /// claim. The calls are reserved under that claim before any cursor is written.
         fn admits_calls(&mut self, count: usize) -> bool {
-            if !self.configuration_is_current() || !self.call_limit_available() {
+            if !self.configuration_is_current() {
                 return false;
             }
             if self.supervisor.is_cancelled() {
@@ -3485,17 +3648,15 @@ mod native {
                     Some("cancelled before invocation".into()),
                 );
             }
-            if let Some(control) = &mut self.automation
-                && control.available() < count
-            {
-                control.stop_for_limit();
-                return self.record_automation_stop();
+            match self.call_limit(count) {
+                Ok(Some(limit)) => self.skip_spent_call_allowance("call admission", limit),
+                Ok(None) => true,
+                Err(error) => self.failure("automation allowance", error),
             }
-            true
         }
 
         fn reserve_calls(&mut self, count: usize) -> bool {
-            if !self.configuration_is_current() || !self.call_limit_available() {
+            if !self.configuration_is_current() {
                 return false;
             }
             if self.supervisor.is_cancelled() {
@@ -3514,9 +3675,21 @@ mod native {
                 };
                 match control.reserve(lease.root_pin().root(), count) {
                     Ok(true) => {}
-                    Ok(false) => return self.record_automation_stop(),
+                    Ok(false) => {
+                        let stop = control.report.stop.expect("refused reservation");
+                        return if stop == automation::Stop::Paused {
+                            self.record_automation_stop()
+                        } else {
+                            self.skip_spent_call_allowance(
+                                "call reservation",
+                                CallLimit::Scheduled(stop),
+                            )
+                        };
+                    }
                     Err(error) => return self.failure("automation reservation", error),
                 }
+            } else if let Some(limit) = self.manual_call_limit(count) {
+                return self.skip_spent_call_allowance("call reservation", limit);
             }
             if !self.configuration_is_current() {
                 return false;
@@ -3723,6 +3896,9 @@ mod native {
             let Some((session, _)) = self.mutation_session("bounded work progress").await else {
                 return Some(false);
             };
+            if !self.can_prepare_calls("audit evidence preparation") {
+                return Some(false);
+            }
             let captured = match crate::commands::work::prepare_audit_inspections_batch(
                 &session,
                 &self.config,
@@ -3860,6 +4036,16 @@ mod native {
                         self.record_work_step(turn.metrics);
                     }
                     return Some(self.agent_preflight_failure("bounded work receipt", error));
+                }
+                if !self.can_prepare_calls("native invocation preparation") {
+                    self.record_uninvoked_observations(
+                        ready
+                            .into_iter()
+                            .chain([turn])
+                            .chain(pending.map(|(turn, _)| turn))
+                            .collect(),
+                    );
+                    return Some(false);
                 }
                 let timeout = self.agent_profile(&turn.metrics).timeout();
                 let (invocation, capture_limit, workload) = match self.observation_invocation(
@@ -4317,6 +4503,10 @@ mod native {
                     return Some(ResultReply::HostUnavailable(unavailable.to_string()));
                 }
                 self.agent_preflight_failure("native result host", error);
+                return None;
+            }
+            if !self.can_prepare_calls("native invocation preparation") {
+                metrics.outcome = WorkOutcome::Unsent;
                 return None;
             }
             let profile = self.agent_profile(metrics);
@@ -5045,6 +5235,9 @@ mod native {
                 self.refresh_queue_inputs(WRITER_WAITED);
                 return WorkStep::Failed;
             }
+            if !self.can_prepare_calls("whole-section preparation") {
+                return WorkStep::Failed;
+            }
             let started = Instant::now();
             let prepared = crate::commands::work::section::prepare_controlled(
                 &session,
@@ -5392,6 +5585,9 @@ mod native {
                 self.refresh_queue_inputs(WRITER_WAITED);
                 return WorkStep::Failed;
             }
+            if !self.can_prepare_calls("bounded work preparation") {
+                return WorkStep::Failed;
+            }
             let started_at = Instant::now();
             let probed = self
                 .unsent_probe(crate::commands::work::host::ProbeScope::Audit)
@@ -5467,6 +5663,9 @@ mod native {
             };
             if waited {
                 self.refresh_queue_inputs(WRITER_WAITED);
+                return WorkStep::Failed;
+            }
+            if !self.can_prepare_calls("bounded finalization preparation") {
                 return WorkStep::Failed;
             }
             let started_at = Instant::now();
@@ -5850,6 +6049,9 @@ mod native {
                 self.refresh_queue_inputs(WRITER_WAITED);
                 return true;
             }
+            if !self.can_prepare_calls("queue read preparation") {
+                return false;
+            }
             let screenings = match self.prepare_queue_screenings(&session, &screen_targets, jobs) {
                 Ok(Some(turns)) => turns,
                 Ok(None) => {
@@ -5867,6 +6069,9 @@ mod native {
             let mut prepared = std::collections::BTreeMap::new();
             let mut preparation_duration_ms = None;
             if !demands.is_empty() {
+                if !self.can_prepare_calls("queue evidence preparation") {
+                    return false;
+                }
                 let captured = match crate::commands::work::prepare_inspections_batch(
                     &session,
                     &self.config,
@@ -6110,6 +6315,17 @@ mod native {
                         WorkOutcome::Failed,
                     );
                     return self.agent_preflight_failure("bounded queue receipt", error);
+                }
+                if !self.can_prepare_calls("native invocation preparation") {
+                    self.record_uninvoked_queue_reads(
+                        ready
+                            .into_iter()
+                            .chain([(target, turn)])
+                            .chain(pending)
+                            .collect(),
+                        WorkOutcome::Unsent,
+                    );
+                    return false;
                 }
                 let timeout = self.agent_profile(turn.metrics()).timeout();
                 let (invocation, limit, workload) = match self.observation_invocation(
@@ -6730,7 +6946,21 @@ mod native {
             self.finish_screening_attempts(decoded, recorded)
         }
 
-        async fn queue_dispatches(&mut self) -> miette::Result<QueuePlan> {
+        fn recover_queue_sections(
+            &mut self,
+            session: &lk_vault::MutationSession,
+        ) -> miette::Result<()> {
+            self.result.recovered_section_proposals +=
+                crate::commands::queue::rejections::recover_sections_controlled(
+                    session,
+                    &self.config,
+                    &self.config_revision,
+                    self.supervisor.read_control(),
+                )?;
+            Ok(())
+        }
+
+        async fn queue_dispatches(&mut self) -> miette::Result<Option<QueuePlan>> {
             fn flush(
                 batch: &mut Vec<(lk_queue::QueueTask, serde_json::Value)>,
                 jobs: &mut std::collections::BTreeMap<String, QueueDispatch>,
@@ -6748,13 +6978,13 @@ mod native {
             if waited {
                 self.queue_admitted.clear();
             }
-            let recovered = crate::commands::queue::rejections::recover_sections_controlled(
-                &session,
-                &self.config,
-                &self.config_revision,
-                self.supervisor.read_control(),
-            )?;
-            self.result.recovered_section_proposals += recovered;
+            if !self.can_prepare_calls("queue planning") {
+                return Ok(None);
+            }
+            self.recover_queue_sections(&session)?;
+            if !self.can_prepare_calls("queue planning") {
+                return Ok(None);
+            }
             let crate::commands::queue::CurrentTasks {
                 current: mut tasks,
                 held,
@@ -6827,14 +7057,14 @@ mod native {
             }
             let mut keys = targets.keys().cloned().collect();
             let mut jobs = std::collections::BTreeMap::new();
-            if needs_application || !targets.is_empty() && self.remaining_calls(budget) == 0 {
-                return Ok(QueuePlan {
+            if needs_application {
+                return Ok(Some(QueuePlan {
                     jobs,
                     deferred,
                     held,
                     keys,
                     needs_application,
-                });
+                }));
             }
             let admitted = self
                 .queue_admitted
@@ -6868,6 +7098,9 @@ mod native {
                     .read_control()
                     .check()
                     .map_err(typed_error)?;
+                if !self.can_prepare_calls("queue planning") {
+                    return Ok(None);
+                }
                 if jobs.contains_key(&order[next]) || !keys.contains(&order[next]) {
                     next += 1;
                     continue;
@@ -7179,19 +7412,19 @@ mod native {
                     break;
                 }
             }
-            Ok(QueuePlan {
+            Ok(Some(QueuePlan {
                 jobs,
                 deferred,
                 held,
                 keys,
                 needs_application,
-            })
+            }))
         }
 
         async fn expanded_extraction_handoff(
             &mut self,
             tasks: &[lk_queue::QueueTask],
-        ) -> miette::Result<bool> {
+        ) -> miette::Result<Option<bool>> {
             let (session, _) = self
                 .mutation_session("expanded extraction work")
                 .await
@@ -7214,7 +7447,7 @@ mod native {
                 }
                 unfinished = true;
                 if task.kind != lk_queue::TaskKind::ExtractConcepts {
-                    return Ok(false);
+                    return Ok(Some(false));
                 }
                 let current = pending.current_controlled(
                     root,
@@ -7227,31 +7460,30 @@ mod native {
                     || current.input != task.input
                     || current.created_at != task.created_at
                     || !crate::commands::work::has_current_discovery(root, &current)?
-                    || !matches!(
-                        crate::commands::work::prepare_task_controlled(
-                            &session,
-                            &self.config,
-                            &self.config_revision,
-                            &current,
-                            self.supervisor.read_control(),
-                        )?
-                        .work,
-                        crate::commands::work::TaskWork::Partitioned { .. }
-                            | crate::commands::work::TaskWork::Finalization { .. }
-                            | crate::commands::work::TaskWork::RootFinalization { .. }
-                            | crate::commands::work::TaskWork::Source { .. }
-                            | crate::commands::work::TaskWork::Screening { .. }
-                            | crate::commands::work::TaskWork::Admission { .. }
-                    )
                 {
-                    return Ok(false);
+                    return Ok(Some(false));
+                }
+                if !self.can_prepare_calls("expanded extraction preparation") {
+                    return Ok(None);
+                }
+                if matches!(
+                    crate::commands::work::prepare_task_controlled(
+                        &session,
+                        &self.config,
+                        &self.config_revision,
+                        &current,
+                        self.supervisor.read_control(),
+                    )?
+                    .work,
+                    crate::commands::work::TaskWork::WholeInput { .. }
+                ) {
+                    return Ok(Some(false));
                 }
             }
-            Ok(unfinished)
+            Ok(Some(unfinished))
         }
 
         async fn dispatch_queue(&mut self) -> bool {
-            self.take_recovery_turn(crate::commands::work::host::ProbeScope::Queue);
             'planning: loop {
                 let replan = std::mem::take(&mut self.queue_replan);
                 if self.result.is_halted()
@@ -7261,6 +7493,13 @@ mod native {
                     return false;
                 }
                 if self.yield_to_waiter() {
+                    return false;
+                }
+                if !self.can_prepare_calls("queue planning") {
+                    return false;
+                }
+                self.take_recovery_turn(crate::commands::work::host::ProbeScope::Queue);
+                if self.result.is_halted() {
                     return false;
                 }
                 self.queue_turn = None;
@@ -7279,12 +7518,18 @@ mod native {
                 let acquisition_ms = self.result.mutation_access.duration_ms - acquisition_before;
                 self.result.queue_planning.duration_ms +=
                     (started_at.elapsed().as_millis() as u64).saturating_sub(acquisition_ms);
+                let state = match &planned {
+                    Ok(Some(_)) => "completed",
+                    Ok(None) => "skipped",
+                    Err(_) => "failed",
+                };
                 eprintln!(
                     "{}",
-                    serde_json::json!({"type":"lore.queue-planning","state":if planned.is_ok() { "completed" } else { "failed" },"attempt":self.result.queue_planning.attempts,"duration_ms":self.result.queue_planning.duration_ms-before.duration_ms,"prepared_targets":self.result.queue_planning.prepared_targets-before.prepared_targets,"discovery_captures":self.result.queue_planning.discovery_captures-before.discovery_captures,"audit_captures":self.result.queue_planning.audit_captures-before.audit_captures,"elapsed_job_ms":self.started_at.elapsed().as_millis()})
+                    serde_json::json!({"type":"lore.queue-planning","state":state,"attempt":self.result.queue_planning.attempts,"duration_ms":self.result.queue_planning.duration_ms-before.duration_ms,"prepared_targets":self.result.queue_planning.prepared_targets-before.prepared_targets,"discovery_captures":self.result.queue_planning.discovery_captures-before.discovery_captures,"audit_captures":self.result.queue_planning.audit_captures-before.audit_captures,"elapsed_job_ms":self.started_at.elapsed().as_millis()})
                 );
                 let plan = match planned {
-                    Ok(plan) => plan,
+                    Ok(Some(plan)) => plan,
+                    Ok(None) => return false,
                     Err(_) if self.result.is_halted() || self.result.cancelled => return false,
                     Err(error) => return self.failure("queue planning", error),
                 };
@@ -7334,7 +7579,7 @@ mod native {
                     return true;
                 }
                 loop {
-                    if !self.call_budget_available() {
+                    if !self.can_prepare_calls("queue preparation") || self.yield_to_waiter() {
                         return false;
                     }
                     let keys = &plan.keys;
@@ -7588,11 +7833,12 @@ mod native {
                         }
                         if matches!(jobs[&selected], QueueDispatch::WholeInput { .. }) {
                             match self.expanded_extraction_handoff(&unfinished).await {
-                                Ok(true) => {
+                                Ok(Some(true)) => {
                                     self.record("expanded extraction work", StageState::Completed, Some("discovery requires retained source/screening/evidence work or explicit scope admission; replanning unfinished extraction".into()));
                                     continue 'planning;
                                 }
-                                Ok(false) => {}
+                                Ok(Some(false)) => {}
+                                Ok(None) => return false,
                                 Err(_) if self.result.is_halted() || self.result.cancelled => {
                                     return false;
                                 }
@@ -7853,7 +8099,9 @@ mod native {
             self.native("period navigation", &["wiki", "refresh"]).await;
         }
 
-        fn inspect_audit_coverage(&mut self) -> miette::Result<lk_graph::audit::AuditCoverage> {
+        fn inspect_audit_coverage(
+            &mut self,
+        ) -> miette::Result<(lk_graph::audit::AuditCoverage, CandidateReadiness)> {
             let pages = lk_graph::scan::scan_vault_controlled(
                 &self.root,
                 self.config.graph.scope.follow_links,
@@ -7863,20 +8111,19 @@ mod native {
             let mut readiness =
                 InputAvailability::load_controlled(&self.root, self.supervisor.read_control())?;
             let mut deferred_paths = std::collections::BTreeSet::new();
-            let plan = lk_graph::audit::plan_selected_available_partitioned_controlled(
+            let mut corpus_readiness = CandidateReadiness::Ready;
+            let coverage = lk_graph::audit::coverage_with_readiness(
                 &self.root,
                 &self.config.vault.dirs,
                 lk_graph::audit::AuditCorpus::from(&self.config.graph.audit),
                 &pages,
-                self.config.graph.audit.batch_size,
-                &[],
-                self.config.graph.audit.max_input_bytes,
-                &mut |candidate| {
-                    let available = readiness.check(candidate)?;
-                    if !available {
+                |candidate| {
+                    let state = readiness.check_readiness(candidate)?;
+                    corpus_readiness = corpus_readiness.max(state);
+                    if state != CandidateReadiness::Ready {
                         deferred_paths.insert(candidate.path.clone());
                     }
-                    Ok(available)
+                    Ok(())
                 },
                 self.supervisor.read_control(),
             )
@@ -7897,8 +8144,7 @@ mod native {
                 }
             }
             self.result.audit_deferred_count = self.audit_deferred_paths.len();
-            self.count_input_changed(&plan);
-            Ok(plan.coverage())
+            Ok((coverage, corpus_readiness))
         }
 
         /// The plan of the exact selection `paths` that is still due. Subjects this run found
@@ -8045,6 +8291,23 @@ mod native {
             })
         }
 
+        fn plan_screening(
+            &mut self,
+            paths: &[String],
+            stage: &str,
+        ) -> Option<lk_graph::audit::AuditPlan> {
+            if !self.can_prepare_calls("audit screening preparation") {
+                return None;
+            }
+            match self.audit_plan(paths) {
+                Ok(plan) => Some(plan),
+                Err(error) => {
+                    self.failure(stage, error);
+                    None
+                }
+            }
+        }
+
         /// The plan after recording a screening of `path`, or after its candidates drifted. A
         /// recorded screening changes only that subject's selection state, so its candidate is
         /// read again from `screened`, the scan the recording checked against (or a fresh one
@@ -8056,10 +8319,14 @@ mod native {
             mut plan: lk_graph::audit::AuditPlan,
             path: &str,
             screened: Option<Vec<lk_graph::scan::ScannedPage>>,
-        ) -> miette::Result<lk_graph::audit::AuditPlan> {
+            stage: &str,
+        ) -> Option<lk_graph::audit::AuditPlan> {
             let Some(pages) = screened else {
-                return self.audit_plan(paths);
+                return self.plan_screening(paths, stage);
             };
+            if !self.can_prepare_calls("audit screening preparation") {
+                return None;
+            }
             let loaded = lk_graph::audit::load_selected_inputs_controlled(
                 &self.root,
                 &self.config.vault.dirs,
@@ -8069,21 +8336,35 @@ mod native {
             )
             .map_err(typed_error);
             let candidate = match loaded {
-                Ok(mut candidates) => candidates.pop().ok_or_else(|| {
-                    miette::miette!("screened audit subject is no longer selectable: {path}")
-                })?,
+                Ok(mut candidates) => candidates.pop(),
                 Err(error) if crate::commands::drift::is_input_drift(&error) => {
-                    return self.audit_plan(paths);
+                    return self.plan_screening(paths, stage);
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    self.failure(stage, error);
+                    return None;
+                }
             };
-            let slot = plan
+            let Some(candidate) = candidate else {
+                self.failure(
+                    stage,
+                    miette::miette!("screened audit subject is no longer selectable: {path}"),
+                );
+                return None;
+            };
+            let Some(slot) = plan
                 .candidates
                 .iter_mut()
                 .find(|planned| planned.path == path)
-                .ok_or_else(|| miette::miette!("screened audit subject left its plan: {path}"))?;
+            else {
+                self.failure(
+                    stage,
+                    miette::miette!("screened audit subject left its plan: {path}"),
+                );
+                return None;
+            };
             *slot = candidate;
-            Ok(plan)
+            Some(plan)
         }
 
         /// Defers `candidate` for the rest of the run because a page its inputs read changed
@@ -8255,34 +8536,26 @@ mod native {
                     // The other planned subjects were read before the screening calls: plan
                     // them again before admission reads them.
                     refreshed = false;
-                    plan = match self.audit_plan(paths) {
-                        Ok(plan) => plan,
-                        Err(error) => {
-                            self.failure("audit screening replanning", error);
-                            return None;
-                        }
-                    };
+                    plan = self.plan_screening(paths, "audit screening replanning")?;
                     continue;
                 };
-                let packet = match lk_graph::audit::selection::prepare_candidate_packet(
+                if !self.can_prepare_calls("audit screening preparation") {
+                    return None;
+                }
+                let packet = lk_graph::audit::selection::prepare_candidate_packet(
                     &self.root,
                     &self.config.vault.dirs,
                     &candidate,
                     limits,
                     false,
                     self.supervisor.read_control(),
-                ) {
+                );
+                let packet = match packet {
                     Ok(packet) => packet,
                     Err(error @ lk_graph::GraphError::AuditScreeningCapacity { .. }) => {
                         self.defer_audit_screening(&candidate, error.to_string());
                         refreshed = false;
-                        plan = match self.audit_plan(paths) {
-                            Ok(plan) => plan,
-                            Err(error) => {
-                                self.failure("audit screening replanning", error);
-                                return None;
-                            }
-                        };
+                        plan = self.plan_screening(paths, "audit screening replanning")?;
                         continue;
                     }
                     // A writer changed this subject's candidates or inputs after it was read, as
@@ -8298,14 +8571,11 @@ mod native {
                                 "candidate inputs changed repeatedly before screening".into(),
                             );
                             refreshed = false;
-                            plan = match self.audit_plan(paths) {
-                                Ok(plan) => plan,
-                                Err(error) => {
-                                    self.failure("audit screening replanning", error);
-                                    return None;
-                                }
-                            };
+                            plan = self.plan_screening(paths, "audit screening replanning")?;
                             continue;
+                        }
+                        if !self.can_prepare_calls("audit screening preparation") {
+                            return None;
                         }
                         let pages = match lk_graph::scan::scan_vault_controlled(
                             &self.root,
@@ -8319,18 +8589,13 @@ mod native {
                             }
                         };
                         refreshed = true;
-                        plan = match self.replan_screening(
+                        plan = self.replan_screening(
                             paths,
                             plan,
                             &candidate.path,
                             Some(pages),
-                        ) {
-                            Ok(plan) => plan,
-                            Err(error) => {
-                                self.failure("audit screening replanning", error);
-                                return None;
-                            }
-                        };
+                            "audit screening replanning",
+                        )?;
                         continue;
                     }
                     Err(error) => {
@@ -8347,13 +8612,7 @@ mod native {
                         ),
                     );
                     refreshed = false;
-                    plan = match self.audit_plan(paths) {
-                        Ok(plan) => plan,
-                        Err(error) => {
-                            self.failure("audit screening replanning", error);
-                            return None;
-                        }
-                    };
+                    plan = self.plan_screening(paths, "audit screening replanning")?;
                     continue;
                 }
                 if let Some(refresh) = packet.refresh {
@@ -8369,13 +8628,7 @@ mod native {
                             );
                         }
                         refreshed = false;
-                        plan = match self.audit_plan(paths) {
-                            Ok(plan) => plan,
-                            Err(error) => {
-                                self.failure("audit selection replanning", error);
-                                return None;
-                            }
-                        };
+                        plan = self.plan_screening(paths, "audit selection replanning")?;
                         continue;
                     }
                     let result = (|| {
@@ -8424,13 +8677,13 @@ mod native {
                     };
                     drop(session);
                     refreshed = screened.is_some();
-                    plan = match self.replan_screening(paths, plan, &candidate.path, screened) {
-                        Ok(plan) => plan,
-                        Err(error) => {
-                            self.failure("audit selection replanning", error);
-                            return None;
-                        }
-                    };
+                    plan = self.replan_screening(
+                        paths,
+                        plan,
+                        &candidate.path,
+                        screened,
+                        "audit selection replanning",
+                    )?;
                     continue;
                 }
                 let Some(request) = packet.request else {
@@ -8440,13 +8693,7 @@ mod native {
                             .into(),
                     );
                     refreshed = false;
-                    plan = match self.audit_plan(paths) {
-                        Ok(plan) => plan,
-                        Err(error) => {
-                            self.failure("audit selection replanning", error);
-                            return None;
-                        }
-                    };
+                    plan = self.plan_screening(paths, "audit selection replanning")?;
                     continue;
                 };
                 let packet_revision = packet
@@ -8470,13 +8717,7 @@ mod native {
                         "complete native screening request exceeds max_input_bytes".into(),
                     );
                     refreshed = false;
-                    plan = match self.audit_plan(paths) {
-                        Ok(plan) => plan,
-                        Err(error) => {
-                            self.failure("audit screening replanning", error);
-                            return None;
-                        }
-                    };
+                    plan = self.plan_screening(paths, "audit screening replanning")?;
                     continue;
                 }
                 let schema = execution::preparation::screening_schema();
@@ -8493,13 +8734,7 @@ mod native {
                     Ok(Some(reason)) => {
                         self.defer_audit_screening(&candidate, reason);
                         refreshed = false;
-                        plan = match self.audit_plan(paths) {
-                            Ok(plan) => plan,
-                            Err(error) => {
-                                self.failure("audit screening replanning", error);
-                                return None;
-                            }
-                        };
+                        plan = self.plan_screening(paths, "audit screening replanning")?;
                         continue;
                     }
                     Ok(None) => {}
@@ -8526,26 +8761,14 @@ mod native {
                         );
                     }
                     refreshed = false;
-                    plan = match self.audit_plan(paths) {
-                        Ok(plan) => plan,
-                        Err(error) => {
-                            self.failure("audit screening replanning", error);
-                            return None;
-                        }
-                    };
+                    plan = self.plan_screening(paths, "audit screening replanning")?;
                     continue;
                 }
                 if let Some(ResultReply::HostUnavailable(reason)) = &response {
                     self.record_work_step(metrics);
                     self.defer_audit_for_host([candidate.path.as_str()], reason);
                     refreshed = false;
-                    plan = match self.audit_plan(paths) {
-                        Ok(plan) => plan,
-                        Err(error) => {
-                            self.failure("audit selection replanning", error);
-                            return None;
-                        }
-                    };
+                    plan = self.plan_screening(paths, "audit selection replanning")?;
                     continue;
                 }
                 let output = match response {
@@ -8592,13 +8815,7 @@ mod native {
                             return None;
                         }
                         refreshed = false;
-                        plan = match self.audit_plan(paths) {
-                            Ok(plan) => plan,
-                            Err(error) => {
-                                self.failure("audit screening replanning", error);
-                                return None;
-                            }
-                        };
+                        plan = self.plan_screening(paths, "audit screening replanning")?;
                         continue;
                     }
                 };
@@ -8680,13 +8897,13 @@ mod native {
                 };
                 self.record_work_step(metrics);
                 refreshed = screened.is_some();
-                plan = match self.replan_screening(paths, plan, &candidate.path, screened) {
-                    Ok(plan) => plan,
-                    Err(error) => {
-                        self.failure("audit screening replanning", error);
-                        return None;
-                    }
-                };
+                plan = self.replan_screening(
+                    paths,
+                    plan,
+                    &candidate.path,
+                    screened,
+                    "audit screening replanning",
+                )?;
             }
         }
 
@@ -8697,6 +8914,9 @@ mod native {
             let mut jobs = std::collections::BTreeMap::new();
             for candidate in candidates {
                 let (session, _) = self.mutation_session("bounded audit planning").await?;
+                if !self.can_prepare_calls("bounded audit planning") {
+                    return None;
+                }
                 match crate::commands::work::prepare_audit_controlled(
                     &session,
                     &self.config,
@@ -8727,6 +8947,9 @@ mod native {
         /// keeps only due subjects) until each has current discovery, so a recipe an edit
         /// invalidated is discovered again before either route.
         async fn replan_audit(&mut self, paths: &[String]) -> Option<lk_graph::audit::AuditPlan> {
+            if !self.can_prepare_calls("audit planning") {
+                return None;
+            }
             let mut plan = match self.audit_plan(paths) {
                 Ok(plan) => plan,
                 Err(error) => {
@@ -8756,6 +8979,9 @@ mod native {
                 if !self.discover_audit(&missing).await {
                     return None;
                 }
+                if !self.can_prepare_calls("audit planning") {
+                    return None;
+                }
                 plan = match self.audit_plan(paths) {
                     Ok(plan) => plan,
                     Err(error) => {
@@ -8766,11 +8992,24 @@ mod native {
             }
         }
 
-        async fn admit_audit(&mut self) -> miette::Result<lk_graph::audit::AuditPlan> {
+        async fn admit_audit(&mut self) -> miette::Result<Option<lk_graph::audit::AuditPlan>> {
+            #[derive(Debug)]
+            struct AllowanceSpent(CallLimit);
+            impl std::fmt::Display for AllowanceSpent {
+                fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                    formatter.write_str("audit admission's semantic call allowance is spent")
+                }
+            }
+            impl std::error::Error for AllowanceSpent {}
+            impl miette::Diagnostic for AllowanceSpent {}
+
             let (session, _) = self
                 .mutation_session("audit admission")
                 .await
                 .ok_or_else(|| miette::miette!("audit admission did not acquire writer access"))?;
+            if !self.can_prepare_calls("audit admission") {
+                return Ok(None);
+            }
             let pages = lk_graph::scan::scan_vault_controlled(
                 &self.root,
                 self.config.graph.scope.follow_links,
@@ -8788,6 +9027,25 @@ mod native {
             let mut capacity_deferred = Vec::new();
             let mut drifted = Vec::new();
             let carried = std::cell::RefCell::new(crate::commands::audit::CarriedError::default());
+            let manual_limit = self.manual_call_limit(1);
+            let automation = std::cell::RefCell::new(self.automation.as_deref_mut());
+            let require_allowance = || {
+                let limit = if let Some(control) = automation.borrow_mut().as_mut() {
+                    control
+                        .call_stop_for_vault(session.root(), 1)
+                        .map_err(|error| carried.borrow_mut().carry(error))?
+                        .map(CallLimit::Scheduled)
+                } else {
+                    manual_limit
+                };
+                if let Some(limit) = limit {
+                    Err(carried
+                        .borrow_mut()
+                        .carry(miette::Report::new(AllowanceSpent(limit))))
+                } else {
+                    Ok(())
+                }
+            };
             let plan = lk_graph::audit::admit_available_partitioned_controlled(
                 &session,
                 &self.config.vault.dirs,
@@ -8824,6 +9082,7 @@ mod native {
                         .read_control()
                         .check()
                         .map_err(lk_graph::GraphError::from)?;
+                    require_allowance()?;
                     let reason = match crate::commands::work::audit_processing_hold_controlled(
                         &self.root,
                         &self.config,
@@ -8878,6 +9137,7 @@ mod native {
                     Ok(false)
                 },
                 |candidates, mutation| {
+                    require_allowance()?;
                     let mut selected = InputAvailability::load_controlled(
                         &self.root,
                         self.supervisor.read_control(),
@@ -8893,8 +9153,17 @@ mod native {
                         .map_err(|error| carried.borrow_mut().carry(error))
                 },
                 self.supervisor.read_control(),
-            )
-            .map_err(|error| carried.into_inner().restore(error))?;
+            );
+            let plan = match plan.map_err(|error| carried.into_inner().restore(error)) {
+                Ok(plan) => Some(plan),
+                Err(error) => {
+                    let Some(spent) = error.downcast_ref::<AllowanceSpent>() else {
+                        return Err(error);
+                    };
+                    self.skip_spent_call_allowance("audit admission", spent.0);
+                    None
+                }
+            };
             // The count is what this invocation met and left unassessed: an admission adds what
             // it checked (a probe's admission checks its focus alone) and replaces the details it
             // checked again, while verification removes what a later batch assessed.
@@ -8928,7 +9197,9 @@ mod native {
                 self.defer_for_drift("audit inputs changed", format!("{path}: {reason}"));
                 self.defer_audit_subject(&path, reason, None);
             }
-            self.count_input_changed(&plan);
+            if let Some(plan) = &plan {
+                self.count_input_changed(plan);
+            }
             Ok(plan)
         }
 
@@ -8948,20 +9219,19 @@ mod native {
                 }
             };
             match self.verify_audit(&pages, batch) {
-                Ok(verified) => {
-                    self.result.audit = Some(verified.completed);
-                    if self.result.audit_deferred_count > 0 {
-                        self.deferred("audit completion", format!("{} checked audit subjects require fresh assessment or completed inputs", self.result.audit_deferred_count));
-                    } else {
-                        self.record("audit completion", StageState::Completed, None);
-                    }
+                Ok((verified, state)) => {
+                    self.result.audit = Some(verified);
+                    let detail = (self.result.audit_deferred_count > 0).then(|| {
+                        format!("{} checked audit subjects require fresh assessment or completed inputs", self.result.audit_deferred_count)
+                    });
+                    self.record("audit completion", state, detail);
                 }
                 Err(error) => {
                     self.failure("audit completion", error);
                     return;
                 }
             }
-            if self.result.audit_progress.is_none() {
+            if self.result.audit_progress.is_none() || self.result.has_call_allowance_skip() {
                 return;
             }
             match lk_graph::audit::coverage(
@@ -8986,7 +9256,7 @@ mod native {
             &mut self,
             pages: &[lk_graph::scan::ScannedPage],
             batch: &[lk_graph::audit::AuditCandidate],
-        ) -> miette::Result<lk_graph::audit::AuditVerification> {
+        ) -> miette::Result<(Vec<lk_graph::audit::AuditCompletion>, StageState)> {
             let workflow = self
                 .lease
                 .as_ref()
@@ -9001,8 +9271,9 @@ mod native {
                 batch,
                 workflow.id(),
                 |candidate| {
-                    checked.insert(candidate.path.clone(), candidate.clone());
-                    readiness.check(candidate)
+                    let state = readiness.check_readiness(candidate)?;
+                    checked.insert(candidate.path.clone(), (candidate.clone(), state));
+                    Ok(state == CandidateReadiness::Ready)
                 },
                 self.supervisor.read_control(),
             )
@@ -9024,13 +9295,16 @@ mod native {
                     self.result.audit_deferred.retain(|item| &item.path != path);
                 }
             }
+            let mut readable_pending = 0;
             for path in &verified.pending {
-                if !readiness
-                    .deferred()
-                    .iter()
-                    .any(|deferred| &deferred.path == path)
-                {
-                    readiness.defer(&checked[path], vec!["audit inputs changed after assessment; retained for a fresh assessment".into()]);
+                let (candidate, state) = &checked[path];
+                match state {
+                    CandidateReadiness::Ready => {
+                        readable_pending += 1;
+                        readiness.defer(candidate, vec!["audit inputs changed after assessment; retained for a fresh assessment".into()]);
+                    }
+                    CandidateReadiness::OutstandingWork => readable_pending += 1,
+                    CandidateReadiness::Blocked => {}
                 }
                 self.audit_deferred_paths.insert(path.clone());
             }
@@ -9041,7 +9315,12 @@ mod native {
                 .audit_deferred
                 .truncate(super::super::audit::MAX_DEFERRED_DETAILS);
             self.result.audit_deferred_count = self.audit_deferred_paths.len();
-            Ok(verified)
+            let state = match self.result.audit_deferred_count {
+                0 => StageState::Completed,
+                count if count == readable_pending => StageState::OutstandingWork,
+                _ => StageState::Failed,
+            };
+            Ok((verified.completed, state))
         }
 
         fn inspect_review_health(&mut self) -> bool {
@@ -9116,9 +9395,12 @@ mod native {
                 .expect("inspected review health")
                 .needs_reassessment;
             if pending > 0 {
-                self.deferred(
+                self.record(
                     "knowledge reviews",
-                    format!("{pending} reviews require reassessment; inspect `lore wiki reviews`"),
+                    StageState::OutstandingWork,
+                    Some(format!(
+                        "{pending} reviews require reassessment; inspect `lore wiki reviews`"
+                    )),
                 );
             } else {
                 self.record("knowledge reviews", StageState::Completed, None);
@@ -9150,29 +9432,38 @@ mod native {
                     return;
                 }
             }
-            if let Some(batch) = self.audit_batch.take() {
+            let batch = self.audit_batch.take();
+            let empty = batch.is_none() && self.result.audit.as_ref().is_some_and(Vec::is_empty);
+            if let Some(batch) = batch {
                 self.complete_audit(&batch);
-            } else if self.result.yield_reason.is_none()
-                && self.result.audit.as_ref().is_some_and(Vec::is_empty)
+            }
+            let allowance_spent = self.result.has_call_allowance_skip();
+            if self.result.yield_reason.is_some()
+                || self.result.is_halted()
+                || self.result.cancelled
+                || !(empty || allowance_spent && self.config.invokes_semantic_hosts())
             {
-                match self.inspect_audit_coverage() {
-                    Ok(coverage) => {
-                        if let Some(progress) = &mut self.result.audit_progress {
-                            progress.after = Some(coverage);
-                        }
-                        if self.result.audit_deferred_count > 0 {
-                            self.deferred(
-                                "audit final dependencies",
-                                format!(
-                                    "{} checked audit subjects have unfinished inputs; retained for later assessment",
-                                    self.result.audit_deferred_count,
-                                ),
-                            );
-                        }
+                return;
+            }
+            match self.inspect_audit_coverage() {
+                Ok((coverage, readiness)) => {
+                    self.result.audit_progress.get_or_insert_default().after = Some(coverage);
+                    if readiness == CandidateReadiness::Blocked
+                        || !allowance_spent && self.result.audit_deferred_count > 0
+                    {
+                        self.deferred(
+                            "audit final dependencies",
+                            format!(
+                                "{} checked audit subjects have unfinished inputs; retained for later assessment",
+                                self.result.audit_deferred_count,
+                            ),
+                        );
+                    } else if allowance_spent {
+                        self.result.ok &= self.result.audit_is_current();
                     }
-                    Err(error) => {
-                        self.failure("audit final coverage", error);
-                    }
+                }
+                Err(error) => {
+                    self.failure("audit final coverage", error);
                 }
             }
         }
@@ -9205,7 +9496,7 @@ mod native {
         /// again.
         async fn plan_audit(&mut self) -> bool {
             use crate::commands::work::AuditRoute;
-            if !self.inspect_review_health() {
+            if !self.inspect_review_health() || !self.can_prepare_calls("audit planning") {
                 return false;
             }
             self.take_recovery_turn(crate::commands::work::host::ProbeScope::Audit);
@@ -9213,7 +9504,8 @@ mod native {
                 .probe_target(crate::commands::work::host::ProbeScope::Audit)
                 .is_some();
             let mut plan = match self.admit_audit().await {
-                Ok(plan) => plan,
+                Ok(Some(plan)) => plan,
+                Ok(None) => return false,
                 Err(_) if self.result.is_halted() || self.result.cancelled => return false,
                 Err(error) => {
                     self.failure("audit planning", error);
@@ -9233,7 +9525,7 @@ mod native {
                 return !self.result.is_halted();
             }
             self.result.audit_progress = Some(AuditProgress {
-                before: plan.coverage(),
+                before: Some(plan.coverage()),
                 after: None,
             });
             if !plan.held.is_empty() {
@@ -9280,7 +9572,7 @@ mod native {
                     return false;
                 }
                 if let Some(progress) = &mut self.result.audit_progress {
-                    progress.after = Some(progress.before.clone());
+                    progress.after = progress.before.clone();
                 }
                 self.record(
                     "knowledge audit",
@@ -9334,6 +9626,9 @@ mod native {
                     else {
                         return false;
                     };
+                    if !self.can_prepare_calls("audit request planning") {
+                        return false;
+                    }
                     let mut left = std::collections::BTreeSet::new();
                     let mut whole = None;
                     for candidate in &plan.candidates {
@@ -9471,7 +9766,10 @@ mod native {
                             None => break None,
                         }
                     };
-                    if wave_replan.is_none() && !self.call_budget_available() {
+                    if wave_replan.is_none()
+                        && (!self.can_prepare_calls("audit evidence preparation")
+                            || self.yield_to_waiter())
+                    {
                         return false;
                     }
                     // A released probe's subject takes its turn alone, outside the round-robin
@@ -9769,15 +10067,10 @@ mod native {
                 break;
             }
         }
-        let ok = if matches!(operation, Operation::Process) && batch_limit > 1 {
-            stop_reason == CampaignStop::Settled
-        } else {
-            outcomes
-                .iter()
-                .all(|result| result.ok || result.is_successful_yield())
-        };
+        let ok = campaign_succeeded(&outcomes);
         if json {
             let value = if batch_limit == 1 {
+                outcomes[0].ok = ok;
                 serde_json::to_value(&outcomes[0])
             } else {
                 Ok(serde_json::json!({
@@ -9798,6 +10091,16 @@ mod native {
             ));
         }
         Ok(())
+    }
+
+    fn campaign_succeeded(outcomes: &[JobResult]) -> bool {
+        let Some((last, earlier)) = outcomes.split_last() else {
+            return false;
+        };
+        last.batch_outcome() == BatchOutcome::Complete
+            && earlier
+                .iter()
+                .all(|result| result.batch_outcome() != BatchOutcome::Failed)
     }
 
     async fn execute(
@@ -9923,7 +10226,10 @@ mod native {
             } else {
                 *campaign_root = Some(pin.clone());
             }
-            if runner.automation.is_some() && runner.config.invokes_semantic_hosts() {
+            if runner.automation.is_some()
+                && runner.config.invokes_semantic_hosts()
+                && runner.can_prepare_calls("host environment preflight")
+            {
                 match execution::preflight_hosts(&runner.config.execution, operation.semantic()) {
                     Ok(unavailable) => runner.exclude_unavailable_hosts(unavailable),
                     Err(error) => {
@@ -9972,18 +10278,135 @@ mod native {
             assert_eq!(result.campaign_stop(), CampaignStop::NoProgress);
             result.work_telemetry.retained_progress.evidence_nodes = 1;
             assert_eq!(result.campaign_stop(), CampaignStop::Yielded);
-            assert!(result.is_successful_yield());
+            assert_eq!(result.batch_outcome(), BatchOutcome::Checkpoint);
             result.stages.push(StageResult {
                 name: "required evidence".into(),
                 state: StageState::Failed,
+                skip_reason: None,
                 detail: None,
                 elapsed_job_ms: 0,
             });
-            assert!(!result.is_successful_yield());
+            assert_eq!(result.batch_outcome(), BatchOutcome::Failed);
             result.halt_on("required evidence", FailureKind::Fault, None);
             assert_eq!(result.campaign_stop(), CampaignStop::Failed);
             result.cancelled = true;
             assert_eq!(result.campaign_stop(), CampaignStop::Cancelled);
+        }
+
+        #[test]
+        fn queue_backlog_after_rollover_can_settle_in_a_later_batch() {
+            let operation = Operation::Process;
+            let mut checkpoint = JobResult::new(operation);
+            checkpoint.ok = false;
+            checkpoint.daily_allowance_renewed = true;
+            checkpoint.stages.extend([
+                allowance_skip(),
+                StageResult {
+                    name: "queue completion".into(),
+                    state: StageState::OutstandingWork,
+                    skip_reason: None,
+                    detail: Some("2 current tasks".into()),
+                    elapsed_job_ms: 0,
+                },
+            ]);
+            assert_eq!(checkpoint.campaign_stop(), CampaignStop::BatchLimit);
+            assert!(!campaign_succeeded(std::slice::from_ref(&checkpoint)));
+            let settled = JobResult::new(operation);
+            assert_eq!(settled.campaign_stop(), CampaignStop::Settled);
+            assert!(
+                campaign_succeeded(&[checkpoint, settled]),
+                "the queue check read successfully and its backlog was cleared"
+            );
+        }
+
+        #[test]
+        fn outstanding_audit_coverage_can_settle_in_a_later_batch() {
+            let operation = Operation::Knowledge;
+            let mut checkpoint = JobResult::new(operation);
+            checkpoint.ok = false;
+            checkpoint.work_telemetry.retained_progress.action_receipts = 1;
+            checkpoint.audit_progress = Some(AuditProgress {
+                after: Some(audit_coverage(true)),
+                ..AuditProgress::default()
+            });
+            assert_eq!(checkpoint.campaign_stop(), CampaignStop::BatchLimit);
+            assert!(!campaign_succeeded(std::slice::from_ref(&checkpoint)));
+            let mut settled = JobResult::new(operation);
+            settled.audit = Some(Vec::new());
+            settled.audit_progress = Some(AuditProgress {
+                after: Some(audit_coverage(false)),
+                ..AuditProgress::default()
+            });
+            assert_eq!(settled.campaign_stop(), CampaignStop::Settled);
+            assert!(
+                campaign_succeeded(&[checkpoint, settled]),
+                "the audit coverage check ran and a later batch settled the pending subject"
+            );
+        }
+
+        #[test]
+        fn a_failed_graph_lint_keeps_a_settled_campaign_nonzero() {
+            let operation = Operation::Process;
+            let mut failed = JobResult::new(operation);
+            failed.ok = false;
+            failed.budget_exhausted = true;
+            failed.work_telemetry.retained_progress.evidence_nodes = 1;
+            failed.stages.extend([
+                allowance_skip(),
+                StageResult {
+                    name: "graph lint".into(),
+                    state: StageState::Failed,
+                    skip_reason: None,
+                    detail: None,
+                    elapsed_job_ms: 0,
+                },
+            ]);
+            assert_eq!(failed.campaign_stop(), CampaignStop::BatchLimit);
+            let settled = JobResult::new(operation);
+            assert_eq!(settled.campaign_stop(), CampaignStop::Settled);
+            assert!(
+                !campaign_succeeded(&[failed, settled]),
+                "settlement cannot erase a failed lint stage"
+            );
+        }
+
+        fn allowance_skip() -> StageResult {
+            StageResult {
+                name: "semantic request preparation".into(),
+                state: StageState::Skipped,
+                skip_reason: Some(StageSkipReason::CallAllowanceSpent),
+                detail: None,
+                elapsed_job_ms: 0,
+            }
+        }
+
+        fn audit_coverage(outstanding: bool) -> lk_graph::audit::AuditCoverage {
+            let vault = tempfile::tempdir().unwrap();
+            let dirs = lk_core::config::VaultDirs::default();
+            if outstanding {
+                let directory = vault.path().join(lk_core::vault_path::concepts_dir(&dirs));
+                std::fs::create_dir_all(&directory).unwrap();
+                std::fs::write(
+                    directory.join("awaiting-audit.md"),
+                    "---\ntype: concept\ntitle: Awaiting audit\n---\n# Awaiting audit\n",
+                )
+                .unwrap();
+            }
+            let pages = lk_graph::scan::scan_vault(vault.path(), false).unwrap();
+            let config = lk_core::config::GraphAuditConfig {
+                min_sources: 0,
+                ..lk_core::config::GraphAuditConfig::default()
+            };
+            let coverage = lk_graph::audit::coverage(
+                vault.path(),
+                &dirs,
+                (&config).into(),
+                &pages,
+                &lk_vault::ReadControl::default(),
+            )
+            .unwrap();
+            assert_eq!(coverage.unreviewed, usize::from(outstanding));
+            coverage
         }
 
         #[test]
@@ -10067,6 +10490,10 @@ mod native {
             result.halt = HaltState::default();
             result.budget_exhausted = false;
             assert_eq!(result.campaign_stop(), CampaignStop::Deferred);
+            result.work_telemetry.retained_progress = RetainedProgress::default();
+            result.daily_allowance_renewed = true;
+            assert_eq!(result.campaign_stop(), CampaignStop::BatchLimit);
+            result.daily_allowance_renewed = false;
             result.ok = true;
             assert_eq!(result.campaign_stop(), CampaignStop::Settled);
         }

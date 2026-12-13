@@ -429,7 +429,8 @@ fn knowledge_reserves_pending_order_before_discovery_across_call_limited_runs() 
     assert_eq!(planned["candidates"][0]["path"], "wiki/documents/z.md");
     assert_eq!(std::fs::read(&state_path).unwrap(), before);
     let (output, result) = fixture.run("knowledge");
-    assert!(output.status.success(), "{result}");
+    assert!(!output.status.success(), "{result}");
+    assert_eq!(result["audit_progress"]["after"]["unreviewed"], 1);
     assert_eq!(result["semantic_calls"], 1, "{result}");
     assert_eq!(result["audit"][0]["assessed_path"], "wiki/documents/z.md");
     assert_eq!(
@@ -449,7 +450,8 @@ fn knowledge_reserves_pending_order_before_discovery_across_call_limited_runs() 
     assert_eq!(reserved["entries"].as_object().unwrap().len(), 1);
     assert!(reserved["discovery"]["wiki/documents/a.md"].is_object());
     let (output, result) = fixture.run("knowledge");
-    assert!(output.status.success(), "{result}");
+    assert!(!output.status.success(), "{result}");
+    assert_eq!(result["audit_progress"]["after"]["unreviewed"], 1);
     assert_eq!(result["semantic_calls"], 1, "{result}");
     assert_eq!(result["audit"][0]["assessed_path"], "wiki/documents/a.md");
     assert_eq!(
@@ -508,11 +510,12 @@ fn knowledge_discovers_unlinked_documents_before_assessment() {
     );
     let (output, result) = fixture.run("knowledge");
     assert!(
-        output.status.success(),
+        !output.status.success(),
         "{}\n{}",
         result,
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_eq!(result["audit_progress"]["after"]["unreviewed"], 1);
     assert_eq!(result["semantic_calls"], 3);
     let selected: serde_json::Value = serde_json::from_slice(
         &fixture
@@ -1951,6 +1954,10 @@ fn pad_observations(fixture: &Fixture, bytes: usize) {
     .unwrap();
 }
 
+fn is_call_allowance_skip(stage: &serde_json::Value) -> bool {
+    stage["state"] == "skipped" && stage["skip_reason"] == "call-allowance-spent"
+}
+
 fn bounded_calls(fixture: &Fixture) -> Vec<serde_json::Value> {
     let path = fixture.root().join("bounded-calls.jsonl");
     if !path.exists() {
@@ -2051,7 +2058,7 @@ fn selected_profile_budget_reaches_controller_and_worker_commands() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|stage| stage["name"] == "semantic call budget" && stage["state"] == "failed"),
+                .any(is_call_allowance_skip),
             "{result}"
         );
         let calls = bounded_calls(&fixture);
@@ -2966,6 +2973,22 @@ fn process_campaign_resumes_retained_nodes_with_fresh_leases_and_explicit_limits
         for run in runs.iter().take(2) {
             assert_eq!(run["budget_exhausted"], true, "{report}");
             assert_eq!(run["retained_progress"]["evidence_nodes"], 1, "{report}");
+            assert!(
+                run["stages"].as_array().unwrap().iter().any(|stage| {
+                    stage["name"] == "queue completion"
+                        && stage["state"] == "failed"
+                        && stage["detail"]
+                            .as_str()
+                            .unwrap()
+                            .contains("1 current tasks")
+                }),
+                "{report}"
+            );
+        }
+        if settled {
+            let last = runs.last().unwrap();
+            assert_eq!(last["ok"], true, "{report}");
+            assert_eq!(last["queue_planning"]["attempts"], 1, "{report}");
         }
         let calls = bounded_calls(&fixture);
         assert_eq!(calls.len(), 2);
@@ -3267,7 +3290,7 @@ fn resumed_knowledge_batches_share_budget_across_oversized_subjects() {
                 .as_array()
                 .unwrap()
                 .iter()
-                .any(|stage| stage["name"] == "semantic call budget"),
+                .any(is_call_allowance_skip),
             "{result}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
@@ -3688,7 +3711,7 @@ fn native_queue_checks_synthesis_readiness_only_inside_the_fair_preparation_wind
             .as_array()
             .unwrap()
             .iter()
-            .any(|stage| stage["name"] == "queue planning"),
+            .any(|stage| stage["name"] == "queue planning" && stage["state"] == "failed"),
         "{next}"
     );
     assert!(planned_queue_subjects(&fixture).is_empty());
@@ -5484,9 +5507,11 @@ fn progressive_large_source_observations_feed_guarded_admitted_work_before_publi
             continue;
         }
         assert!(
-            report["stages"].as_array().unwrap().iter().any(|stage| {
-                stage["name"] == "semantic call budget" && stage["state"] == "failed"
-            }),
+            report["stages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(is_call_allowance_skip),
             "bounded admitted work must progress or report its explicit budget: {report}"
         );
         assert_eq!(std::fs::read_to_string(&target).unwrap(), before);
@@ -5717,9 +5742,11 @@ fn bounded_audit_resumes_call_budgets_and_exit_zero_cannot_forge_a_receipt() {
         }
         assert_eq!(result["ok"], false);
         assert!(
-            result["stages"].as_array().unwrap().iter().any(|stage| {
-                stage["name"] == "semantic call budget" && stage["state"] == "failed"
-            }),
+            result["stages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(is_call_allowance_skip),
             "{result}"
         );
         let receipts: serde_json::Value = serde_json::from_slice(
@@ -5817,18 +5844,21 @@ fn knowledge_campaign_releases_each_lease_and_stops_on_failure_without_losing_pr
 
 #[test]
 fn audit_completion_requires_this_workflows_native_merge_and_current_survivor() {
-    for (action, expected) in [
-        ("merge_pair a-duplicate z-canonical || exit 31", true),
+    for (action, verifies_survivor, settles) in [
+        ("merge_pair a-duplicate z-canonical || exit 31", true, false),
         (
             "merge_pair a-duplicate m-intermediate || exit 31\nmerge_pair m-intermediate z-canonical || exit 31",
+            true,
             true,
         ),
         (
             "rm \"$TEST_EXECUTION_ROOT/vault/wiki/concepts/a-duplicate.md\"",
             false,
+            false,
         ),
         (
             "LORE_WORKFLOW_ID=ffffffffffffffffffffffffffffffff merge_pair a-duplicate z-canonical || exit 31",
+            false,
             false,
         ),
     ] {
@@ -5874,12 +5904,12 @@ MERGE
         let (output, result) = fixture.run("knowledge");
         assert_eq!(
             output.status.success(),
-            expected,
+            settles,
             "{action}\n{result}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
-        assert_eq!(result["ok"], expected);
-        if expected {
+        assert_eq!(result["ok"], settles);
+        if verifies_survivor {
             assert_eq!(
                 result["audit"][0]["requested_path"],
                 "wiki/concepts/a-duplicate.md"
@@ -5887,6 +5917,30 @@ MERGE
             assert_eq!(
                 result["audit"][0]["assessed_path"],
                 "wiki/concepts/z-canonical.md"
+            );
+            assert_eq!(
+                result["audit_progress"]["after"]["unreviewed"],
+                usize::from(!settles)
+            );
+        } else {
+            let original = "wiki/concepts/a-duplicate.md";
+            let completions = &result["audit"];
+            assert!(
+                completions.is_null()
+                    || completions
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .all(|entry| entry["requested_path"] != original),
+                "{action} wrongly credited completion of {original}: {result}"
+            );
+            assert!(
+                result["audit_deferred"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|entry| entry["path"] == original),
+                "{action} must defer {original}: {result}"
             );
         }
         assert!(!concepts.join("a-duplicate.md").exists());
@@ -6703,7 +6757,7 @@ fn parallel_native_observers_respect_remaining_call_budget() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|stage| { stage["name"] == "semantic call budget" && stage["state"] == "failed" })
+            .any(is_call_allowance_skip)
     );
     assert_parallel_no_publication(&fixture);
 }
@@ -7033,7 +7087,7 @@ fn native_synthesis_queue_planning_captures_two_ready_subjects_once_per_checkpoi
             .as_array()
             .unwrap()
             .iter()
-            .any(|stage| { stage["name"] == "semantic call budget" && stage["state"] == "failed" })
+            .any(is_call_allowance_skip)
     );
     let subjects = planned_queue_subjects(&fixture);
     assert_eq!(subjects.len(), 2);
@@ -7206,9 +7260,13 @@ BATCH"#;
         }
         let (_, report) = fixture.run("process");
         assert_eq!(report["semantic_calls"], 1, "{report}");
-        // An answerless invocation, summary or selected batch, is held and the run replans
-        // for its other work, which the exhausted call budget then retains.
-        assert_eq!(report["queue_planning"]["attempts"], 2, "{report}");
+        // An answerless invocation holds its selection. The rest waits for a new allowance.
+        assert_eq!(report["queue_planning"]["attempts"], 1, "{report}");
+        assert!(report["stages"].as_array().unwrap().iter().any(|stage| {
+            stage["name"] == "queue planning"
+                && stage["state"] == "skipped"
+                && stage["skip_reason"] == "call-allowance-spent"
+        }));
         assert_eq!(
             report["queue_planning"]["prepared_targets"],
             if start_at_summary { 1 } else { 2 },
@@ -7387,8 +7445,8 @@ fn knowledge_campaign_retains_partial_bounded_batch_completion_at_the_call_limit
         .unwrap();
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert!(
-        !output.status.success(),
-        "the first exhausted batch remains incomplete: {report}"
+        output.status.success(),
+        "the final audit settles the campaign: {report}"
     );
     let runs = report["runs"].as_array().unwrap();
     assert_eq!(
@@ -7397,6 +7455,9 @@ fn knowledge_campaign_retains_partial_bounded_batch_completion_at_the_call_limit
         "{report}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
+    assert_eq!(report["ok"], true, "{report}");
+    assert_eq!(runs[0]["ok"], false, "{report}");
+    assert_eq!(runs[1]["ok"], true, "{report}");
     for (index, run) in runs.iter().enumerate() {
         assert_eq!(run["cancelled"], false, "{report}");
         assert_eq!(run["halted"], false, "{report}");

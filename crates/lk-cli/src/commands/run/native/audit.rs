@@ -217,7 +217,7 @@ impl Runner<'_> {
         // Subjects screened again after their screening reopened; a second reopening defers.
         let mut rescreened = std::collections::BTreeSet::new();
         while !pending.is_empty() {
-            if !self.call_budget_available() || !self.configuration_is_current() {
+            if !self.can_prepare_calls("audit assessment preparation") || self.yield_to_waiter() {
                 return;
             }
             let originals = pending
@@ -405,6 +405,9 @@ impl Runner<'_> {
                 // Another writer ran; the subjects captured above may be stale.
                 continue;
             }
+            if !self.can_prepare_calls("audit request planning") {
+                return;
+            }
             let mut required = Vec::with_capacity(subjects.len());
             let mut left = false;
             for (subject, indexes) in subjects.iter().zip(&slots) {
@@ -457,7 +460,9 @@ impl Runner<'_> {
                     continue;
                 };
                 let outcome = loop {
-                    if !self.call_budget_available() {
+                    if !self.can_prepare_calls("audit evidence preparation")
+                        || self.yield_to_waiter()
+                    {
                         return;
                     }
                     match self.bounded_step(work, ExecutionStage::Audit).await {

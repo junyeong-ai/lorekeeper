@@ -16,7 +16,7 @@ pub(crate) struct InputReadiness {
 
 struct ApprovedPage {
     revision: String,
-    reasons: Vec<String>,
+    reasons: BTreeMap<String, InputIssue>,
 }
 
 /// Why a recorded semantic input is not finished. The repairs differ: an unanswered section is
@@ -38,6 +38,24 @@ impl Unfinished {
             Self::MissingSection => format!("{key} section missing"),
             Self::Unreadable => format!("{key} markers cannot be read"),
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InputIssue {
+    Section(Unfinished),
+    Task(TaskStatus),
+    StagedResult,
+}
+
+impl InputIssue {
+    pub(crate) fn is_outstanding_work(self) -> bool {
+        matches!(
+            self,
+            Self::Section(Unfinished::Unanswered)
+                | Self::Task(TaskStatus::Current)
+                | Self::StagedResult
+        )
     }
 }
 
@@ -193,7 +211,7 @@ impl InputReadiness {
         &self.read
     }
 
-    fn page(&mut self, root: &Path, path: &str) -> miette::Result<Vec<String>> {
+    fn page(&mut self, root: &Path, path: &str) -> miette::Result<BTreeMap<String, InputIssue>> {
         self.read.check().into_diagnostic()?;
         let full = lk_vault::page_path(root, Path::new(path))
             .map_err(|error| miette::miette!("{error}"))?;
@@ -226,8 +244,13 @@ impl InputReadiness {
             lk_vault::parse_page(&raw).map_err(|error| miette::miette!("{path}: {error}"))?;
         let mut reasons = unfinished_inputs(&page)
             .into_iter()
-            .map(|(key, reason)| format!("{path}: {}", reason.describe(key)))
-            .collect::<BTreeSet<_>>();
+            .map(|(key, reason)| {
+                (
+                    format!("{path}: {}", reason.describe(key)),
+                    InputIssue::Section(reason),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
         for task in self.tasks.get(&owner).into_iter().flatten() {
             self.read.check().into_diagnostic()?;
             let target = resolve_target_path(&task.target.vault_path)
@@ -263,16 +286,21 @@ impl InputReadiness {
                 ) || status == TaskStatus::Done
                     && task.kind == lk_queue::TaskKind::ExtractConcepts)
             {
-                reasons.insert(format!("{path}: unpublished result {}", task.task_id));
+                reasons.insert(
+                    format!("{path}: unpublished result {}", task.task_id),
+                    InputIssue::StagedResult,
+                );
             }
             if matches!(
                 status,
                 TaskStatus::Current | TaskStatus::Unreadable | TaskStatus::InvalidRequest
             ) {
-                reasons.insert(format!("{path}: {} task {}", status.as_str(), task.task_id));
+                reasons.insert(
+                    format!("{path}: {} task {}", status.as_str(), task.task_id),
+                    InputIssue::Task(status),
+                );
             }
         }
-        let reasons = reasons.into_iter().collect::<Vec<_>>();
         self.read.check().into_diagnostic()?;
         self.pages.insert(
             owner,
@@ -293,7 +321,7 @@ impl InputReadiness {
             self.read.check().into_diagnostic()?;
             if !approved.reasons.is_empty() {
                 return Err(miette::Report::new(UnfinishedAuditInputs(
-                    approved.reasons.clone(),
+                    approved.reasons.keys().cloned().collect(),
                 )));
             }
             let relative = owner
@@ -348,7 +376,7 @@ impl InputReadiness {
             let owner = lk_vault::canonical_page(root, Path::new(&citation.path))
                 .map_err(crate::commands::typed_error)?;
             if owner != target {
-                reasons.extend(self.page(root, &citation.path)?);
+                reasons.extend(self.page(root, &citation.path)?.into_keys());
             }
         }
         self.read.check().into_diagnostic()?;
@@ -359,15 +387,15 @@ impl InputReadiness {
         &mut self,
         root: &Path,
         candidate: &lk_graph::audit::AuditCandidate,
-    ) -> miette::Result<Vec<String>> {
+    ) -> miette::Result<BTreeMap<String, InputIssue>> {
         self.read.check().into_diagnostic()?;
-        let mut reasons = BTreeSet::new();
+        let mut reasons = BTreeMap::new();
         for path in candidate.read_pages() {
             self.read.check().into_diagnostic()?;
             reasons.extend(self.page(root, path)?);
         }
         self.read.check().into_diagnostic()?;
-        Ok(reasons.into_iter().collect())
+        Ok(reasons)
     }
 
     pub fn require_ready(
@@ -379,7 +407,9 @@ impl InputReadiness {
         if unfinished.is_empty() {
             Ok(())
         } else {
-            Err(miette::Report::new(UnfinishedAuditInputs(unfinished)))
+            Err(miette::Report::new(UnfinishedAuditInputs(
+                unfinished.into_keys().collect(),
+            )))
         }
     }
 }
@@ -506,14 +536,13 @@ mod tests {
         let mut readiness = InputReadiness::load_controlled(root.path(), &read).unwrap();
         PAGE_READS.with_borrow_mut(Vec::clear);
         let reasons = readiness.page(root.path(), path).unwrap();
-        assert!(
-            reasons
-                .iter()
-                .any(|reason| reason.contains(&tasks[0].task_id))
+        assert_eq!(
+            reasons.get(&format!("{path}: current task {}", tasks[0].task_id)),
+            Some(&InputIssue::Task(TaskStatus::Current)),
         );
         assert!(
             !reasons
-                .iter()
+                .keys()
                 .any(|reason| reason.contains(&tasks[1].task_id))
         );
         assert_eq!(readiness.page(root.path(), path).unwrap(), reasons);
@@ -814,12 +843,14 @@ mod tests {
             "wiki/documents/subject.md",
             "---\ntype: document\nllm_inputs: unstructured\n---\nAuthored source.\n",
         );
-        assert!(
-            InputReadiness::load(root.path())
-                .unwrap()
-                .require_ready(root.path(), &candidate(root.path()))
-                .is_err()
+        let subject = candidate(root.path());
+        let mut readiness = InputReadiness::load(root.path()).unwrap();
+        let issues = readiness.unfinished(root.path(), &subject).unwrap();
+        assert_eq!(
+            issues.values().copied().collect::<Vec<_>>(),
+            [InputIssue::Section(Unfinished::Unreadable)],
         );
+        assert!(readiness.require_ready(root.path(), &subject).is_err());
     }
 
     #[test]

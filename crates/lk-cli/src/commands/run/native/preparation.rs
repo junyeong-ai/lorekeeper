@@ -374,6 +374,9 @@ impl Runner<'_> {
     }
 
     pub(super) async fn discover_extraction(&mut self, task: &lk_queue::QueueTask) -> bool {
+        if !self.can_prepare_calls("extraction discovery preparation") {
+            return false;
+        }
         let subject = match DiscoverySubject::load(
             &self.root,
             &task.target.vault_path,
@@ -521,6 +524,9 @@ impl Runner<'_> {
     }
 
     pub(super) async fn discover_audit(&mut self, paths: &[String]) -> bool {
+        if !self.can_prepare_calls("audit discovery preparation") {
+            return false;
+        }
         let mut subjects = Vec::new();
         for path in paths {
             match DiscoverySubject::load(&self.root, path, self.supervisor.read_control()) {

@@ -22,6 +22,11 @@ paths:
   including casing and empty values. Refuse credential-bearing proxy endpoints without
   printing their values; do not capture arbitrary environment variables.
 
+## Workflow admission
+
+A scheduled checkpoint probes the admission claim for a waiter. It retains the owned
+workflow lock until the checkpoint returns.
+
 ## Installation and credentials
 
 `commands/installation.rs` performs artifact/schema synchronization using the NEW

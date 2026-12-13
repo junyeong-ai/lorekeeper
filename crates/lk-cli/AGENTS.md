@@ -86,7 +86,8 @@ related owner when a change crosses boundaries.
 
 | Area | Rules |
 |---|---|
-| Native sequencing, host supervision, budgets, pauses and audit admission | [cli-native-runs.md](../../.claude/rules/cli-native-runs.md) |
+| Native sequencing, host supervision and audit admission | [cli-native-runs.md](../../.claude/rules/cli-native-runs.md) |
+| Native campaigns, scheduled allowances, workflow turns and pauses | [cli-native-automation.md](../../.claude/rules/cli-native-automation.md) |
 | Invocation failures, host accounting, holds and probes | [cli-native-holds.md](../../.claude/rules/cli-native-holds.md) |
 | Saved Work, coverage, evidence and finalization | [cli-semantic-work.md](../../.claude/rules/cli-semantic-work.md) |
 | Extraction roster, screening decisions, store and holds, sealed results and work cost | [cli-extraction.md](../../.claude/rules/cli-extraction.md) |

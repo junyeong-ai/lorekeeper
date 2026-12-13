@@ -149,6 +149,8 @@ paths:
   it as that contract states. Changed scope/proposals require revalidation before host
   admission.
   Unknown/fatal state and abnormal child termination stop; never classify error text.
+  `queue apply --json` carries the typed failure kind in `fatal`. The report halts as
+  input drift only when that fatal entry is its sole blocker (`Report::failure_kind`).
   Classify retained rejected tasks before capturing current semantic scope. Done,
   stale, missing-target, unreadable and invalid-request tasks receive no new host admission;
   deterministic apply still owns reapplication or retirement, and an unreadable or
@@ -158,7 +160,10 @@ paths:
   publication rereads that evidence; any other failure of that evidence, such as a binding
   link the extraction rewrites, is left to apply. A native run's report lists each such target in
   `queue_deferred` with the task and the repair it awaits, and its queue check reports both
-  as held without pausing, since each names the target it keeps back. An `invalid-request` row's
+  as held without pausing, since each names the target it keeps back. Readiness treats
+  non-string input markers and a non-mapping `llm_inputs` record as unfinished input
+  (`Unfinished::Unreadable`). Periods and audits that read those inputs wait for repair.
+  An `invalid-request` row's
   retained request fails its own validation (generation policy, retained input, or synthesis
   citations, each judged as an address and selector before any cited page is read), or the
   immutable RSS payload a citation itself selects, or the manifest or a payload an
@@ -197,8 +202,9 @@ paths:
   section recovery; incomplete or unsealed Work, a stored Work that lost its manifest, a
   sealed final result that is missing or differs, an observation its seal rests on that is gone,
   or a sealed roster the store no longer holds (`retained-work-invalid`,
-  `RejectionCause::Integrity`, never input drift) stays held for its store to be repaired, and
-  it stops the report (`Report::can_continue`), so a native run halts as a fault and a
+  `RejectionCause::Integrity`, never input drift) stays held for its store to be repaired.
+  Apply still publishes independent valid groups it reaches. Its report prevents the
+  run from continuing (`Report::can_continue`), so a native run halts as a fault and a
   scheduled operation pauses; native staging returns it as that failure instead of holding
   the proposal. An observation recorded again beneath a seal is no damage: a synthesis result is
   refused as changed evidence until the Work is finished again, which replaces it, and an

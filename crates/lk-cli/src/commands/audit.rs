@@ -311,6 +311,13 @@ pub(super) struct InputAvailability {
     deferred_count: usize,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum CandidateReadiness {
+    Ready,
+    OutstandingWork,
+    Blocked,
+}
+
 impl InputAvailability {
     pub fn load(root: &Path) -> miette::Result<Self> {
         Self::load_controlled(root, &lk_vault::ReadControl::default())
@@ -326,24 +333,37 @@ impl InputAvailability {
     }
 
     pub fn check(&mut self, candidate: &AuditCandidate) -> Result<bool, lk_graph::GraphError> {
+        Ok(self.check_readiness(candidate)? == CandidateReadiness::Ready)
+    }
+
+    pub fn check_readiness(
+        &mut self,
+        candidate: &AuditCandidate,
+    ) -> Result<CandidateReadiness, lk_graph::GraphError> {
         let captured = self.readiness.unfinished(&self.root, candidate);
         self.readiness
             .read_control()
             .check()
             .map_err(lk_graph::GraphError::from)?;
-        let reasons = match captured {
-            Ok(reasons) => reasons,
+        let (state, reasons) = match captured {
+            Ok(reasons) if reasons.is_empty() => return Ok(CandidateReadiness::Ready),
+            Ok(reasons) => {
+                let state = if reasons.values().all(|issue| issue.is_outstanding_work()) {
+                    CandidateReadiness::OutstandingWork
+                } else {
+                    CandidateReadiness::Blocked
+                };
+                (state, reasons.into_keys().collect())
+            }
             // A page its inputs read was removed after it was derived: this subject waits for a
             // later plan, and its peers stay available.
             Err(error) if error.downcast_ref::<super::work::SourceChanged>().is_some() => {
-                vec![error.to_string()]
+                (CandidateReadiness::Blocked, vec![error.to_string()])
             }
             Err(error) => return Err(lk_graph::GraphError::Io(error.to_string())),
         };
-        if reasons.is_empty() {
-            return Ok(true);
-        }
-        Ok(self.defer(candidate, reasons))
+        self.defer(candidate, reasons);
+        Ok(state)
     }
 
     pub fn defer(&mut self, candidate: &AuditCandidate, reasons: Vec<String>) -> bool {
