@@ -1,6 +1,168 @@
 use super::*;
 
 #[test]
+fn scheduled_period_child_reports_input_drift_without_pausing() {
+    use std::io::Write;
+
+    use lk_core::{config::VaultDirs, vault_path::VaultPath};
+    use rustix::fs::{Mode, OFlags};
+
+    let fixture = Fixture::with_whole_sections("codex", 30, "exit 91");
+    configure(&fixture, Some(8), 60);
+    let config = std::fs::read_to_string(&fixture.config).unwrap();
+    std::fs::write(
+        &fixture.config,
+        config
+            .replace(
+                "sources:\n  notes:\n    type: manual\n    params: {inbox_dir: inbox}\n    labels: [knowledge]\n    concept_policy: supported-new\n",
+                "sources:\n  completed:\n    type: tasks\n    concept_policy: disabled\npersonal:\n  tasks: {}\n  tracked_sources: [completed]\n",
+            )
+            .replace("  root: vault\n", "  root: vault\n  timezone: UTC\n"),
+    )
+    .unwrap();
+    let day = "2020-01-05";
+    let vault = fixture.root().join("vault");
+    task_history::record(
+        &lk_task::TransitionLog::new(&vault),
+        &[lk_task::Transition::new(
+            "7k2p".parse().unwrap(),
+            lk_task::TransitionKind::Done,
+            "Review evidence",
+            "2020-01-05T12:00:00Z".parse().unwrap(),
+        )
+        .with_note(Some("Checked retained source evidence.".into()))],
+        &jiff::tz::TimeZone::UTC,
+    )
+    .unwrap();
+    for args in [
+        &["ingest", "--date", day][..],
+        &["run", "process"],
+        &["synthesis", "weekly", "--date", day, "--defer"],
+    ] {
+        let output = fixture.command().args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let input = VaultPath::work_log(&VaultDirs::default(), day.parse().unwrap());
+    let before = std::fs::read_to_string(vault.join(&input)).unwrap();
+    let templates = fixture.root().join("templates");
+    std::fs::create_dir(&templates).unwrap();
+    let template = templates.join("weekly-review.md.jinja");
+    let source = include_str!("../../../../templates/weekly-review.md.jinja");
+    let replacement = fixture.root().join("weekly-review.md.jinja");
+    std::fs::write(&replacement, source).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&template)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let output = fixture.root().join("scheduled-period.json");
+    let diagnostics = fixture.root().join("scheduled-period.stderr");
+    let mut child = fixture
+        .command()
+        .arg("--template-dir")
+        .arg(&templates)
+        .args(["run", "daily", "--scheduled", "--json"])
+        .stdout(std::fs::File::create(&output).unwrap())
+        .stderr(std::fs::File::create(&diagnostics).unwrap())
+        .spawn()
+        .unwrap();
+    // The weekly render reads its template after the period child captures its inputs.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut writer = loop {
+        match rustix::fs::open(&template, OFlags::WRONLY | OFlags::NONBLOCK, Mode::empty()) {
+            Ok(fd) => break std::fs::File::from(fd),
+            Err(rustix::io::Errno::NXIO) => {}
+            Err(error) => panic!("open period template pipe: {error}"),
+        }
+        if child.try_wait().unwrap().is_some() {
+            panic!(
+                "the scheduled period child exited before rendering: {}",
+                std::fs::read_to_string(&diagnostics).unwrap()
+            );
+        }
+        if Instant::now() >= deadline {
+            stop_period_controller(&mut child);
+            panic!("the scheduled period child did not open the template");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    std::fs::write(
+        vault.join(&input),
+        format!("{before}\nEdited the work log.\n"),
+    )
+    .unwrap();
+    std::fs::rename(replacement, template).unwrap();
+    writer.write_all(source.as_bytes()).unwrap();
+    drop(writer);
+
+    let Some(status) = wait_for_period_controller(&mut child, Duration::from_secs(15)) else {
+        stop_period_controller(&mut child);
+        panic!("the scheduled period run did not exit after rendering");
+    };
+    assert!(!status.success());
+    let report: serde_json::Value = serde_json::from_slice(&std::fs::read(output).unwrap())
+        .unwrap_or_else(|error| {
+            panic!("{error}: {}", std::fs::read_to_string(diagnostics).unwrap())
+        });
+    assert_eq!(report["halt_kind"], "inputs-changed", "{report}");
+    let stage = report["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|stage| stage["name"] == "period resume base")
+        .expect("period resume stage");
+    assert_eq!(stage["state"], "failed", "{stage}");
+    assert!(
+        stage["detail"]
+            .as_str()
+            .unwrap()
+            .contains(&input.to_string()),
+        "{stage}"
+    );
+    assert!(usage(&fixture)["paused"].as_object().unwrap().is_empty());
+}
+
+fn wait_for_period_controller(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn stop_period_controller(child: &mut std::process::Child) {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    // The controller forwards cancellation to the supervised stage's process group.
+    let pid = Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap();
+    match kill_process(pid, Signal::TERM) {
+        Ok(()) | Err(rustix::io::Errno::SRCH) => {}
+        Err(error) => panic!("terminate scheduled period controller: {error}"),
+    }
+    assert!(
+        wait_for_period_controller(child, Duration::from_secs(12)).is_some(),
+        "the scheduled period controller did not stop its supervised child"
+    );
+}
+
+#[test]
 fn daily_review_reassessment_defers_without_pausing_and_invalid_reviews_remain_fatal() {
     for invalid in [false, true] {
         let fixture = Fixture::new("codex", 30, "exit 91");
