@@ -839,13 +839,20 @@ pub(super) async fn run_prepared(
     // A page this tool writes into the vault, so it goes through the writer that refuses to
     // replace a page of another format rather than around it.
     let agents_rel = std::path::Path::new(&dirs.wiki).join(lk_core::vault_path::SCHEMA_FILE);
-    let full = vault_root.join(&agents_rel);
-    // This write replaces the file wholesale, and `lore validate` prompts for it on every run
-    // over a copy that differs for any reason — including a hand edit. Which of the two happened
-    // is not decidable from the bytes, so the output names what the write DID rather than
-    // guessing: an operator who finds an addendum gone can at least see where it went.
-    let replacing = tokio::fs::try_exists(&full).await.unwrap_or(false);
-
+    let full = lk_vault::writable_page_path(&vault_root, &agents_rel)
+        .map_err(|error| miette::miette!("write AGENTS.md: {error}"))?;
+    let replacing = match std::fs::read(&full) {
+        Ok(existing) if existing == content.as_bytes() => {
+            pin.validate()?;
+            validate()?;
+            eprintln!("Kept {}", full.display());
+            return Ok(());
+        }
+        Ok(_) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        Err(error) => return Err(miette::miette!("read {}: {error}", full.display())),
+    };
+    // Changed bytes still go through the writer's format guard before replacement.
     pin.validate()?;
     validate()?;
     lk_vault::VaultWriter::new(&vault_root)
@@ -861,6 +868,31 @@ pub(super) async fn run_prepared(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_identical_schema_keeps_the_existing_file() {
+        use std::os::unix::fs::MetadataExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let prepared = || super::super::RootConfig {
+            root: root.path().to_path_buf(),
+            config: None,
+            pin: super::super::ConfigurationPin::Absent,
+        };
+        let path = root.path().join("wiki/AGENTS.md");
+        run_prepared(prepared(), false, || Ok(())).await.unwrap();
+        let inode = std::fs::metadata(&path).unwrap().ino();
+        run_prepared(prepared(), false, || Ok(())).await.unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
+
+        std::fs::write(&path, "---\ntype: concept\n---\n# Authored\n").unwrap();
+        assert!(run_prepared(prepared(), false, || Ok(())).await.is_err());
+        assert_eq!(
+            std::fs::read_to_string(path).unwrap(),
+            "---\ntype: concept\n---\n# Authored\n"
+        );
+    }
 
     /// The spec an agent writes a page from must name the language that vault is written in,
     /// and must name only that one. The naming policy read "the established Korean" in every
