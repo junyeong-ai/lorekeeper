@@ -277,7 +277,7 @@ impl Supervisor {
                 .map_err(|e| miette::miette!("interrupt handler: {e}"))?,
             terminate: signal(SignalKind::terminate())
                 .map_err(|e| miette::miette!("termination handler: {e}"))?,
-            read: lk_vault::ReadControl::new(cancelled.clone()).with_page_reuse(),
+            read: lk_vault::ReadControl::new(cancelled.clone()),
             signal_flags: Vec::new(),
         };
         for signal in [signal_hook::consts::SIGINT, signal_hook::consts::SIGTERM] {
@@ -286,6 +286,14 @@ impl Supervisor {
             supervisor.signal_flags.push(id);
         }
         Ok(supervisor)
+    }
+
+    pub(super) fn start_turn(&mut self) {
+        self.read.reset_reuse();
+    }
+
+    pub(super) fn end_turn(&mut self) {
+        self.read.clear_reuse();
     }
 
     pub fn read_control(&self) -> &lk_vault::ReadControl {
@@ -389,13 +397,60 @@ impl Supervisor {
         output: ChildOutput,
     ) -> miette::Result<ChildResult> {
         let mut child = RunningChild::spawn(command, input.is_some(), output)?;
+        self.supervise(&mut child, timeout, capture_limit, input)
+            .await
+    }
+
+    /// Give the refresh child the only peer of this turn's store connection.
+    pub(super) async fn run_with_turn_store(
+        &mut self,
+        mut command: tokio::process::Command,
+        root: &Path,
+    ) -> miette::Result<ChildResult> {
+        use std::os::fd::OwnedFd;
+
+        let (parent, child) =
+            std::os::unix::net::UnixStream::pair().map_err(crate::commands::typed_error)?;
+        parent
+            .set_nonblocking(true)
+            .map_err(crate::commands::typed_error)?;
+        let parent =
+            tokio::net::UnixStream::from_std(parent).map_err(crate::commands::typed_error)?;
+        command.env(lk_core::process::TURN_STORE_STDIN_ENV, "1");
+        let mut child = RunningChild::spawn_with_stdin(
+            command,
+            Stdio::from(OwnedFd::from(child)),
+            ChildOutput::Forward,
+        )?;
+        let read = self.read.clone();
+        let serving = read.serve_turn_store(root, parent);
+        let running = self.supervise(&mut child, None, None, None);
+        tokio::pin!(running);
+        tokio::select! {
+            result = &mut running => result,
+            result = serving => {
+                if let Err(error) = result {
+                    tracing::debug!(%error, "native refresh disconnected from the turn read store");
+                }
+                running.await
+            }
+        }
+    }
+
+    async fn supervise(
+        &mut self,
+        child: &mut RunningChild,
+        timeout: Option<Duration>,
+        capture_limit: Option<usize>,
+        input: Option<&[u8]>,
+    ) -> miette::Result<ChildResult> {
         let cancellation = async {
             tokio::select! {
                 _ = self.interrupt.recv() => ChildCancellation::Interrupted,
                 _ = self.terminate.recv() => ChildCancellation::Terminated,
             }
         };
-        run_child(&mut child, timeout, capture_limit, input, cancellation).await
+        run_child(child, timeout, capture_limit, input, cancellation).await
     }
 
     pub async fn run_requests(
@@ -470,15 +525,27 @@ struct RunningChild {
 #[cfg(unix)]
 impl RunningChild {
     fn spawn(
-        mut command: tokio::process::Command,
+        command: tokio::process::Command,
         input: bool,
+        output: ChildOutput,
+    ) -> miette::Result<Self> {
+        Self::spawn_with_stdin(
+            command,
+            if input { Stdio::piped() } else { Stdio::null() },
+            output,
+        )
+    }
+
+    fn spawn_with_stdin(
+        mut command: tokio::process::Command,
+        stdin: Stdio,
         output: ChildOutput,
     ) -> miette::Result<Self> {
         use rustix::process::Pid;
         command
             .process_group(0)
             .kill_on_drop(true)
-            .stdin(if input { Stdio::piped() } else { Stdio::null() })
+            .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let child = command.spawn().map_err(ChildStartFailure)?;
@@ -1392,6 +1459,24 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn a_new_owned_turn_starts_with_an_empty_read_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source.md");
+        std::fs::write(&source, "unchanged").unwrap();
+        let mut supervisor = Supervisor::new().unwrap();
+        supervisor.start_turn();
+        supervisor.read = supervisor.read.clone().with_immediate_page_reuse();
+        assert!(!supervisor.read_control().page_text(&source).unwrap().1);
+        assert!(supervisor.read_control().page_text(&source).unwrap().1);
+
+        supervisor.end_turn();
+        assert_eq!(supervisor.read_control().kept_page_count(), 0);
+        supervisor.start_turn();
+        assert_eq!(supervisor.read_control().kept_page_count(), 0);
+        assert!(!supervisor.read_control().page_text(&source).unwrap().1);
+    }
+
     #[tokio::test]
     async fn native_hosts_receive_complete_stdin_without_argument_expansion() {
         use std::os::unix::fs::PermissionsExt;

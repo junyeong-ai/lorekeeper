@@ -1375,6 +1375,7 @@ mod native {
             });
             self.result.budget_exhausted &= !semantic_work_settled;
             self.result.daily_allowance_renewed &= !semantic_work_settled;
+            self.supervisor.end_turn();
             self.result
         }
 
@@ -2290,7 +2291,7 @@ mod native {
             };
             let completed = self
                 .supervisor
-                .run_request(command, None, None, None, execution::ChildOutput::Forward)
+                .run_with_turn_store(command, &self.root)
                 .await;
             match completed {
                 Ok(result)
@@ -2507,7 +2508,7 @@ mod native {
                 && let Err(error) =
                     crate::commands::queue::readiness::InputReadiness::load_controlled(
                         &self.root,
-                        self.supervisor.read_control(),
+                        &self.supervisor.read_control().fresh(),
                     )
             {
                 return self.failure(name, error);
@@ -2706,6 +2707,7 @@ mod native {
                     self.root = lease.root_pin().root().to_path_buf();
                     self.config.vault.root = self.root.clone();
                     self.result.workflow_id = Some(lease.id().clone());
+                    self.supervisor.start_turn();
                     self.lease = Some(lease);
                     if !self.inherit_host_probe() {
                         return false;
@@ -7901,7 +7903,7 @@ mod native {
             if self.result.is_halted() || self.result.cancelled {
                 return false;
             }
-            let state = match crate::commands::queue::check::inspect_controlled(
+            let state = match crate::commands::queue::check::inspect_for_selection(
                 &self.root,
                 self.supervisor.read_control(),
             ) {
@@ -7917,7 +7919,7 @@ mod native {
                 {
                     return false;
                 }
-                let state = match crate::commands::queue::check::inspect_controlled(
+                let state = match crate::commands::queue::check::inspect_for_selection(
                     &self.root,
                     self.supervisor.read_control(),
                 ) {

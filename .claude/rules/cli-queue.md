@@ -148,6 +148,7 @@ paths:
   rejection would replace it, and the publication or retirement answering the task retires
   it as that contract states. Changed scope/proposals require revalidation before host
   admission.
+  The runner reads the typed report from the apply child.
   Unknown/fatal state and abnormal child termination stop; never classify error text.
   `queue apply --json` carries the typed failure kind in `fatal`. The report halts as
   input drift only when that fatal entry is its sole blocker (`Report::failure_kind`).
@@ -252,7 +253,9 @@ paths:
   that promise nor fabricates input. Reuse exact pending requests through lk-queue.
 - `queue check` is read-only: report current/unreadable/unparseable tasks,
   unpublished results, and pending journals without recovery. Final checks follow
-  backlink reconciliation, not precede it.
+  backlink reconciliation. Drain inspection may use the turn's kept files for work
+  selection. Final settlement reads current pending rows, staged results, targets, and evidence.
+  Publication receipts and destructive retirement still capture and guard exact bytes.
 - `queue packet` emits `version: 2` only when it carries RSS event evidence, each item
   with its exact `lore wiki original … --event … --revision …` argv in
   `selected_event_command`; packets without event evidence stay `version: 1`.

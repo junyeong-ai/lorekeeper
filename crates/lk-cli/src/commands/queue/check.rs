@@ -40,6 +40,17 @@ pub(crate) fn inspect_controlled(
     root: &Path,
     read: &lk_vault::ReadControl,
 ) -> miette::Result<QueueSettlement> {
+    inspect_using(root, &read.fresh())
+}
+
+pub(in crate::commands) fn inspect_for_selection(
+    root: &Path,
+    read: &lk_vault::ReadControl,
+) -> miette::Result<QueueSettlement> {
+    inspect_using(root, read)
+}
+
+fn inspect_using(root: &Path, read: &lk_vault::ReadControl) -> miette::Result<QueueSettlement> {
     read.check().into_diagnostic()?;
     let load = queue_load_controlled(root, read)?;
     let results = root
@@ -121,5 +132,24 @@ mod tests {
         let read = lk_vault::ReadControl::new(Arc::new(AtomicBool::new(true)));
         assert!(inspect_controlled(directory.path(), &read).is_err());
         assert!(!directory.path().join(".lorekeeper").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn final_settlement_rereads_pending_rows_with_a_stale_cache_entry() {
+        let directory = tempfile::tempdir().unwrap();
+        let queue = directory.path().join(".lorekeeper/queue");
+        std::fs::create_dir_all(&queue).unwrap();
+        let path = queue.join("pending.jsonl");
+        std::fs::write(&path, "x\n").unwrap();
+        let read = lk_vault::ReadControl::default().with_kept_file_fixture(&path, b" \n".to_vec());
+        assert!(
+            inspect_for_selection(directory.path(), &read)
+                .unwrap()
+                .is_settled()
+        );
+        let final_state = inspect_controlled(directory.path(), &read).unwrap();
+        assert_eq!(final_state.unparseable_lines, 1);
+        assert!(!final_state.is_settled());
     }
 }

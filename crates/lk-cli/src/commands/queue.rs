@@ -834,6 +834,18 @@ fn read_tasks(file: &Path) -> miette::Result<QueueFile> {
     lk_queue::read_tasks(file).map_err(|e| miette::miette!("read {}: {e}", file.display()))
 }
 
+fn read_tasks_controlled(
+    file: &Path,
+    control: &lk_vault::ReadControl,
+) -> miette::Result<QueueFile> {
+    match control.kept_file_bytes(file) {
+        Ok(Some(raw)) => lk_queue::decode_tasks(file, &raw)
+            .map_err(|error| miette::miette!("read {}: {error}", file.display())),
+        Ok(None) => read_tasks(file),
+        Err(error) => Err(miette::miette!("read {}: {error}", file.display())),
+    }
+}
+
 fn read_pending_tasks(queue: &Path) -> miette::Result<PendingTasks> {
     read_pending_tasks_controlled(queue, &lk_vault::ReadControl::default())
 }
@@ -849,12 +861,7 @@ fn read_pending_tasks_controlled(
     };
     for file in pending_queue_files_controlled(queue, control)? {
         control.check().into_diagnostic()?;
-        let captured = match control.kept_file_bytes(&file) {
-            Ok(Some(raw)) => lk_queue::decode_tasks(&file, &raw)
-                .map_err(|error| miette::miette!("read {}: {error}", file.display())),
-            Ok(None) => read_tasks(&file),
-            Err(error) => Err(miette::miette!("read {}: {error}", file.display())),
-        };
+        let captured = read_tasks_controlled(&file, control);
         control.check().into_diagnostic()?;
         let read = match captured {
             Ok(read) => read,
@@ -1952,16 +1959,25 @@ pub(crate) fn queue_load_controlled(
     };
     for file in pending_queue_files_controlled(&queue_dir, control)? {
         control.check().into_diagnostic()?;
-        let captured = lk_queue::read_tasks(&file);
+        let captured = read_tasks_controlled(&file, control);
         control.check().into_diagnostic()?;
         let read = match captured {
             Ok(read) => read,
             Err(_) if lk_queue::is_retired(&file) => continue,
-            Err(error) => return Err(miette::miette!("read {}: {error}", file.display())),
+            Err(error) => return Err(error),
         };
         load.unparseable += read.unparseable;
         for task in read.tasks {
-            match classify_task_controlled(vault_root, &task, &mut revisions, control)? {
+            // The selection control may keep inputs. Settlement supplies a fresh control.
+            let classified = classify_with_reader_controlled(
+                vault_root,
+                &task,
+                &mut revisions,
+                Artifact::Task,
+                &mut |path| selection_text(vault_root, path, control),
+                control,
+            )?;
+            match classified.status {
                 s if s.is_work() => load.work += 1,
                 TaskStatus::InvalidTarget => load.invalid_target += 1,
                 status => load.held.extend(HeldTask::build(&task, status)),

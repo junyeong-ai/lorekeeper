@@ -48,6 +48,30 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[test]
+fn standalone_refresh_does_not_consult_a_turn_store() {
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let fixture = Fixture::new("codex", 20, "exit 99");
+    let (mut observer, input) = UnixStream::pair().unwrap();
+    let read = std::thread::spawn(move || observer.read(&mut [0; 4]).unwrap());
+    let output = fixture
+        .command()
+        .args(["wiki", "refresh"])
+        .stdin(Stdio::from(OwnedFd::from(input)))
+        .env(lk_core::process::TURN_STORE_STDIN_ENV, "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(read.join().unwrap(), 0);
+}
+
 // Invocation timeout fixtures keep the full version-preflight allowance.
 const INVOCATION_TIMEOUT_SECONDS: u64 = 10;
 

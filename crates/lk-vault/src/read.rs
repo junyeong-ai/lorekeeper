@@ -1,12 +1,15 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::VaultError;
+
+#[cfg(unix)]
+mod shared;
 
 /// Exact bytes and vault-relative owner checked in the current verification phase.
 /// The owner is an address, preserving distinct hard links rather than inode identity.
@@ -23,13 +26,23 @@ pub struct ReadControl {
     cancelled: Option<Arc<AtomicBool>>,
     page_texts: Option<Arc<Kept<PageText>>>,
     file_bytes: Option<Arc<Kept<Vec<u8>>>>,
+    #[cfg(unix)]
+    remote: Option<Arc<shared::Client>>,
 }
 
-/// A kept page text with the page a traversal parsed from it, which lives exactly as long as
-/// the text stays kept.
+/// Page bytes with a slot for a traversal's parsed representation when retained locally.
 pub(crate) struct PageText {
     pub(crate) text: Arc<str>,
     pub(crate) parsed: Mutex<Option<crate::search::ParsedPage>>,
+}
+
+impl PageText {
+    fn from_bytes(bytes: Vec<u8>) -> Result<Arc<Self>, VaultError> {
+        Ok(Arc::new(Self {
+            text: utf8(bytes)?.into(),
+            parsed: Mutex::default(),
+        }))
+    }
 }
 
 impl AsRef<[u8]> for PageText {
@@ -42,8 +55,7 @@ impl ReadControl {
     pub fn new(cancelled: Arc<AtomicBool>) -> Self {
         Self {
             cancelled: Some(cancelled),
-            page_texts: None,
-            file_bytes: None,
+            ..Self::default()
         }
     }
 
@@ -54,6 +66,24 @@ impl ReadControl {
         self.page_texts = Some(Arc::new(Kept::new(UNSETTLED, PAGE_BUDGET)));
         self.file_bytes = Some(Arc::new(Kept::new(UNSETTLED, FILE_BUDGET)));
         self
+    }
+
+    /// Start with empty stores while retaining the supervisor's cancellation flag.
+    pub fn reset_reuse(&mut self) {
+        *self = self.fresh().with_page_reuse();
+    }
+
+    /// Drop the owned turn's contents while retaining cancellation supervision.
+    pub fn clear_reuse(&mut self) {
+        *self = self.fresh();
+    }
+
+    /// Retain cancellation supervision for reads that must consult the file itself.
+    pub fn fresh(&self) -> Self {
+        Self {
+            cancelled: self.cancelled.clone(),
+            ..Self::default()
+        }
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -79,6 +109,8 @@ impl ReadControl {
 
     fn open(&self, path: &Path) -> Result<std::fs::File, VaultError> {
         self.check()?;
+        #[cfg(test)]
+        TEST_FILE_OPENS.with(|opens| opens.set(opens.get() + 1));
         let file = std::fs::File::open(path);
         self.check()?;
         Ok(file?)
@@ -138,6 +170,22 @@ impl ReadControl {
         self
     }
 
+    /// Seed bytes at the on-disk stamp so a fixture can exercise reads of stale cache entries.
+    #[cfg(all(unix, any(test, feature = "test-util")))]
+    pub fn with_kept_file_fixture(mut self, path: &Path, bytes: Vec<u8>) -> Self {
+        let stamp = FileStamp::of(path).expect("fixture file must exist");
+        assert_eq!(stamp.length, bytes.len() as u64);
+        assert!(bytes.len() <= FILE_BUDGET);
+        let mut kept = Kept::new(Duration::ZERO, FILE_BUDGET);
+        let entries = kept.entries.get_mut().expect("new fixture store");
+        entries.bytes = bytes.len();
+        entries
+            .contents
+            .insert(path.to_path_buf(), (stamp, Arc::new(bytes)));
+        self.file_bytes = Some(Arc::new(kept));
+        self
+    }
+
     /// How many page texts this control keeps: a read that bypassed reuse keeps none.
     #[cfg(any(test, feature = "test-util"))]
     pub fn kept_page_count(&self) -> usize {
@@ -177,12 +225,11 @@ impl ReadControl {
         &self,
         path: &Path,
     ) -> Result<Option<(Arc<PageText>, bool)>, VaultError> {
-        self.kept(self.page_texts.as_deref(), path, |bytes| {
-            Ok(Arc::new(PageText {
-                text: utf8(bytes)?.into(),
-                parsed: Mutex::default(),
-            }))
-        })
+        #[cfg(unix)]
+        if let Some(remote) = &self.remote {
+            return remote.read(self, path, shared::Kind::Page, PageText::from_bytes);
+        }
+        self.kept(self.page_texts.as_deref(), path, PageText::from_bytes)
     }
 
     /// The complete bytes of a file other than a page, such as a pending queue file, when this
@@ -191,6 +238,12 @@ impl ReadControl {
     /// changed while it was read, so the caller reads the current file incrementally rather
     /// than holding it whole. Kept apart from page texts so large files never displace pages.
     pub fn kept_file_bytes(&self, path: &Path) -> Result<Option<Arc<Vec<u8>>>, VaultError> {
+        #[cfg(unix)]
+        if let Some(remote) = &self.remote {
+            return remote
+                .read(self, path, shared::Kind::File, |bytes| Ok(Arc::new(bytes)))
+                .map(|kept| kept.map(|(bytes, _)| bytes));
+        }
         self.kept(self.file_bytes.as_deref(), path, |bytes| {
             Ok(Arc::new(bytes))
         })
@@ -211,29 +264,28 @@ impl ReadControl {
         let Some(kept) = kept else {
             return Ok(None);
         };
-        self.check()?;
-        let Some(stamp) = FileStamp::of(path) else {
-            return Ok(None);
-        };
-        if let Some(content) = kept.find(path, stamp) {
-            return Ok(Some((content, true)));
+        loop {
+            self.check()?;
+            let Some(stamp) = FileStamp::of(path) else {
+                return Ok(None);
+            };
+            match kept.admit(path, stamp) {
+                Admission::Hit(content) => return Ok(Some((content, true))),
+                Admission::Pending(deadline) => kept.wait_for_fill(path, stamp, deadline),
+                Admission::Bypass => return Ok(None),
+                Admission::Fill(fill) => {
+                    let Some(bytes) = self.read_stamped(path, stamp)? else {
+                        return Ok(None);
+                    };
+                    let content = content(bytes)?;
+                    if FileStamp::of(path) != Some(stamp) {
+                        return Ok(None);
+                    }
+                    fill.publish(content.clone());
+                    return Ok(Some((content, false)));
+                }
+            }
         }
-        let length = usize::try_from(stamp.length).unwrap_or(usize::MAX);
-        if !stamp.settled_before(SystemTime::now(), kept.unsettled) || !kept.admits(path, length) {
-            kept.replace(path, None);
-            return Ok(None);
-        }
-        let Some(bytes) = self.read_stamped(path, stamp)? else {
-            kept.replace(path, None);
-            return Ok(None);
-        };
-        let content = content(bytes)?;
-        if FileStamp::of(path) != Some(stamp) {
-            kept.replace(path, None);
-            return Ok(None);
-        }
-        kept.replace(path, Some((stamp, content.clone())));
-        Ok(Some((content, false)))
     }
 }
 
@@ -248,13 +300,44 @@ impl ReadControl {
 /// while refusing admission keeps reuse for the files that fit.
 struct Kept<T: ?Sized> {
     unsettled: Duration,
+    fill_timeout: Duration,
     budget: usize,
     entries: Mutex<Entries<T>>,
+    completed: Condvar,
+}
+
+type FillKey = (PathBuf, FileStamp);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FillDeadline {
+    Reading(Instant),
+    #[cfg(unix)]
+    Uploading(Instant),
+}
+
+impl FillDeadline {
+    fn at(self) -> Instant {
+        match self {
+            Self::Reading(deadline) => deadline,
+            #[cfg(unix)]
+            Self::Uploading(deadline) => deadline,
+        }
+    }
+
+    fn is_expired_read(self, now: Instant) -> bool {
+        matches!(self, Self::Reading(deadline) if deadline <= now)
+    }
+}
+
+struct Reservation {
+    deadline: FillDeadline,
+    length: usize,
 }
 
 struct Entries<T: ?Sized> {
     contents: HashMap<PathBuf, (FileStamp, Arc<T>)>,
     bytes: usize,
+    filling: HashMap<FillKey, Reservation>,
 }
 
 impl<T: ?Sized> std::fmt::Debug for Kept<T> {
@@ -274,55 +357,144 @@ impl<T: ?Sized + AsRef<[u8]>> Kept<T> {
     fn new(unsettled: Duration, budget: usize) -> Self {
         Self {
             unsettled,
+            fill_timeout: Duration::from_secs(30),
             budget,
             entries: Mutex::new(Entries {
                 contents: HashMap::new(),
                 bytes: 0,
+                filling: HashMap::new(),
             }),
+            completed: Condvar::new(),
         }
     }
 
-    /// Whether `length` more bytes fit once the path's previous content, which can no longer
-    /// match, is dropped.
-    fn admits(&self, path: &Path, length: usize) -> bool {
-        self.entries.lock().is_ok_and(|entries| {
-            let previous = entries
-                .contents
-                .get(path)
-                .map_or(0, |(_, content)| (**content).as_ref().len());
-            (entries.bytes - previous)
-                .checked_add(length)
-                .is_some_and(|total| total <= self.budget)
-        })
-    }
-
-    fn find(&self, path: &Path, stamp: FileStamp) -> Option<Arc<T>> {
-        let entries = self.entries.lock().ok()?;
-        entries
-            .contents
-            .get(path)
-            .filter(|(kept, _)| *kept == stamp)
-            .map(|(_, content)| content.clone())
-    }
-
-    /// Drops the path's previous content, which can no longer match, and keeps `read` when
-    /// it is present and fits the budget.
-    fn replace(&self, path: &Path, read: Option<(FileStamp, Arc<T>)>) {
+    fn admit(&self, path: &Path, stamp: FileStamp) -> Admission<'_, T> {
         let Ok(mut entries) = self.entries.lock() else {
-            return;
+            return Admission::Bypass;
         };
+        if let Some((saved, content)) = entries.contents.get(path)
+            && *saved == stamp
+        {
+            return Admission::Hit(content.clone());
+        }
+        let now = Instant::now();
+        let Entries { bytes, filling, .. } = &mut *entries;
+        filling.retain(|_, reservation| {
+            let active = !reservation.deadline.is_expired_read(now);
+            if !active {
+                *bytes -= reservation.length;
+            }
+            active
+        });
+        let key = (path.to_path_buf(), stamp);
+        if let Some(reservation) = entries.filling.get(&key) {
+            return if reservation.deadline.at() > now {
+                Admission::Pending(reservation.deadline)
+            } else {
+                // A timed-out upload is still charged until its socket operation unwinds.
+                Admission::Bypass
+            };
+        }
         if let Some((_, previous)) = entries.contents.remove(path) {
             entries.bytes -= (*previous).as_ref().len();
         }
-        if let Some((stamp, content)) = read {
-            let length = (*content).as_ref().len();
-            if entries.bytes + length <= self.budget {
-                entries.bytes += length;
-                entries
-                    .contents
-                    .insert(path.to_path_buf(), (stamp, content));
+        let Ok(length) = usize::try_from(stamp.length) else {
+            return Admission::Bypass;
+        };
+        if !stamp.settled_before(SystemTime::now(), self.unsettled)
+            || length > self.budget - entries.bytes
+        {
+            return Admission::Bypass;
+        }
+        entries.bytes += length;
+        let deadline = FillDeadline::Reading(now + self.fill_timeout);
+        entries
+            .filling
+            .insert(key.clone(), Reservation { deadline, length });
+        Admission::Fill(Fill {
+            kept: self,
+            key,
+            deadline,
+            length,
+            content: None,
+        })
+    }
+
+    fn wait_for_fill(&self, path: &Path, stamp: FileStamp, deadline: FillDeadline) {
+        let key = (path.to_path_buf(), stamp);
+        if let Ok(entries) = self.entries.lock() {
+            drop(self.completed.wait_timeout_while(
+                entries,
+                deadline.at().saturating_duration_since(Instant::now()),
+                |entries| {
+                    entries
+                        .filling
+                        .get(&key)
+                        .is_some_and(|reservation| reservation.deadline == deadline)
+                },
+            ));
+        }
+    }
+}
+
+enum Admission<'a, T: ?Sized> {
+    Hit(Arc<T>),
+    Pending(FillDeadline),
+    Bypass,
+    Fill(Fill<'a, T>),
+}
+
+struct Fill<'a, T: ?Sized> {
+    kept: &'a Kept<T>,
+    key: FillKey,
+    deadline: FillDeadline,
+    length: usize,
+    content: Option<Arc<T>>,
+}
+
+impl<T: ?Sized + AsRef<[u8]>> Fill<'_, T> {
+    #[cfg(unix)]
+    fn begin_upload(&mut self, timeout: Duration) -> Option<Instant> {
+        let mut entries = self.kept.entries.lock().ok()?;
+        let reservation = entries.filling.get_mut(&self.key)?;
+        let now = Instant::now();
+        if reservation.deadline != self.deadline
+            || !matches!(self.deadline, FillDeadline::Reading(deadline) if deadline > now)
+        {
+            return None;
+        }
+        let deadline = now + timeout;
+        self.deadline = FillDeadline::Uploading(deadline);
+        reservation.deadline = self.deadline;
+        Some(deadline)
+    }
+
+    fn publish(mut self, content: Arc<T>) {
+        debug_assert_eq!((*content).as_ref().len(), self.length);
+        self.content = Some(content);
+    }
+}
+
+impl<T: ?Sized> Drop for Fill<'_, T> {
+    fn drop(&mut self) {
+        if let Ok(mut entries) = self.kept.entries.lock()
+            && entries
+                .filling
+                .get(&self.key)
+                .is_some_and(|reservation| reservation.deadline == self.deadline)
+        {
+            entries.filling.remove(&self.key);
+            let (path, stamp) = &self.key;
+            if let Some(content) = self.content.take()
+                && !self.deadline.is_expired_read(Instant::now())
+                && !entries.contents.contains_key(path)
+            {
+                entries.contents.insert(path.clone(), (*stamp, content));
+            } else {
+                entries.bytes -= self.length;
             }
         }
+        self.kept.completed.notify_all();
     }
 }
 
@@ -341,13 +513,14 @@ const FILE_BUDGET: usize = 256 << 20;
 
 /// The status-change time cannot be set by `utimes`, so it bounds the last write even
 /// when the modification time was rewound.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(unix, derive(serde::Serialize, serde::Deserialize))]
 struct FileStamp {
     device: u64,
     inode: u64,
     length: u64,
-    modified: SystemTime,
-    changed: SystemTime,
+    modified: i128,
+    changed: i128,
 }
 
 impl FileStamp {
@@ -362,16 +535,14 @@ impl FileStamp {
     #[cfg(unix)]
     fn from_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
-        let changed = SystemTime::UNIX_EPOCH.checked_add(Duration::new(
-            u64::try_from(metadata.ctime()).ok()?,
-            u32::try_from(metadata.ctime_nsec()).ok()?,
-        ))?;
+        let nanos =
+            |seconds: i64, nanos: i64| i128::from(seconds) * 1_000_000_000 + i128::from(nanos);
         Some(Self {
             device: metadata.dev(),
             inode: metadata.ino(),
             length: metadata.len(),
-            modified: metadata.modified().ok()?,
-            changed,
+            modified: nanos(metadata.mtime(), metadata.mtime_nsec()),
+            changed: nanos(metadata.ctime(), metadata.ctime_nsec()),
         })
     }
 
@@ -381,10 +552,17 @@ impl FileStamp {
     }
 
     fn settled_before(self, read_started: SystemTime, unsettled: Duration) -> bool {
-        read_started
-            .checked_sub(unsettled)
-            .is_some_and(|settled| self.modified.max(self.changed) < settled)
+        let nanos = match read_started.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(duration) => duration.as_nanos() as i128,
+            Err(error) => -(error.duration().as_nanos() as i128),
+        };
+        self.modified.max(self.changed) < nanos - unsettled.as_nanos() as i128
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FILE_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -420,6 +598,7 @@ mod tests {
             cancelled: None,
             page_texts: Some(Arc::new(Kept::new(unsettled, budget))),
             file_bytes: Some(Arc::new(Kept::new(unsettled, budget))),
+            ..ReadControl::default()
         }
     }
 

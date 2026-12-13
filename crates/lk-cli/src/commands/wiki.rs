@@ -856,6 +856,7 @@ pub async fn run(opts: &super::GlobalOptions, cmd: WikiCommand) -> miette::Resul
                 &session,
                 &config.vault.dirs,
                 config.graph.scope.follow_links,
+                &lk_vault::ReadControl::default().with_page_reuse(),
             )
             .map_err(|error| miette::miette!("prepare discovery snapshot: {error}"))?;
             println!(
@@ -1307,6 +1308,7 @@ pub async fn run_refresh_with_wait(
     wait_for_vault: bool,
 ) -> miette::Result<()> {
     let super::RootConfig { root, config, pin } = super::resolve_root_config(opts, root_override)?;
+    let read = refresh_read_control(&root)?;
     refuse_navigation_inbox_overlap(&root, config.as_ref())?;
     let locale = config
         .as_ref()
@@ -1326,6 +1328,7 @@ pub async fn run_refresh_with_wait(
         config
             .as_ref()
             .is_some_and(|config| config.graph.scope.follow_links),
+        &read,
     ) {
         Ok(snapshot) => snapshot,
         Err(error)
@@ -1356,19 +1359,41 @@ pub async fn run_refresh_with_wait(
     Ok(())
 }
 
+fn refresh_read_control(_root: &std::path::Path) -> miette::Result<lk_vault::ReadControl> {
+    #[cfg(unix)]
+    if std::env::var_os(lk_core::process::TURN_STORE_STDIN_ENV).as_deref()
+        == Some(std::ffi::OsStr::new("1"))
+        && let Some(workflow) = super::workflow::VaultRootPin::inherited()?
+    {
+        use rustix::io::{FdFlags, fcntl_dupfd_cloexec, fcntl_getfd, fcntl_setfd};
+        use std::os::unix::net::UnixStream;
+
+        workflow.validate_target(_root)?;
+        let stdin = std::io::stdin();
+        let flags = fcntl_getfd(&stdin).map_err(super::typed_error)?;
+        fcntl_setfd(&stdin, flags | FdFlags::CLOEXEC).map_err(super::typed_error)?;
+        let socket = UnixStream::from(fcntl_dupfd_cloexec(&stdin, 3).map_err(super::typed_error)?);
+        socket.peer_addr().map_err(super::typed_error)?;
+        return Ok(
+            lk_vault::ReadControl::default().with_turn_store(workflow.root().to_path_buf(), socket)
+        );
+    }
+    Ok(lk_vault::ReadControl::default().with_page_reuse())
+}
+
 fn prepare_discovery_snapshot(
     session: &lk_vault::MutationSession,
     dirs: &lk_core::config::VaultDirs,
     follow_links: bool,
+    read: &lk_vault::ReadControl,
 ) -> Result<lk_vault::SearchSnapshot, lk_vault::VaultError> {
     // The search inventory and the final verification read the pages the citation capture
     // just read; keeping the capture's texts spares opening again a page that keeps its stamp.
-    let read = lk_vault::ReadControl::default().with_page_reuse();
     let captured = lk_graph::backlinks::capture_concept_citations_controlled(
         session.root(),
         dirs,
         follow_links,
-        &read,
+        read,
     )
     .map_err(lk_graph::GraphError::into_vault_error)?;
     if !captured.held().is_empty() {
@@ -1381,7 +1406,7 @@ fn prepare_discovery_snapshot(
         session,
         dirs,
         captured.projection(),
-        &read,
+        read,
         |selected| {
             captured
                 .verify_file_revisions(selected)

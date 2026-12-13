@@ -37,8 +37,9 @@ paths:
   contention; never yield from inside a paid recording wave. Check for a waiter through the
   [workflow admission probe](cli-installation.md#workflow-admission). A yielded
   checkpoint is incomplete, not a failure or budget reset. Preserve genuine failed
-  stages in the campaign outcome. Discard captures and revalidate pinned configuration,
-  root and current inputs after reacquisition. Intermediate checkpoints skip global
+  stages in the campaign outcome. Discard captures and the turn read store when the lease
+  ends. Revalidate pinned configuration, root and current inputs after reacquisition.
+  Intermediate checkpoints skip global
   completion tails but verify any recorded selected audit receipts. Uncontended runs
   keep their existing checks. Cached holds cannot cause zero-progress handoff loops.
   Original-subject replan allowances also survive checkpoints and proven merges;

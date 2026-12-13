@@ -199,10 +199,13 @@ canonical; SQLite navigation is derived.
   (`search::CollectionFiles`) and builds its vocabulary from that listing's concept
   collection before traversing the same files. A run's supervising `ReadControl` may supply
   a body an earlier read returned while the file keeps its device, inode, size, mtime and
-  ctime, never one changed within the settling window before that read (`read.rs`). A write
-  that leaves all five unchanged (a filesystem without reliable timestamps, a store through a
-  shared mapping whose page was already dirty) is invisible to that check until a later
-  process, whose control starts empty, reads the file afresh:
+  ctime, never one changed within the settling window before that read (`read.rs`). A native
+  run shares those bytes with its supervised refresh child for one owned workflow turn.
+  The store starts empty on acquisition and is discarded at release, including between
+  campaign batches. An independent standalone command starts empty. A write that leaves
+  all five fields unchanged (a filesystem without reliable timestamps, a store through a
+  shared mapping whose page was already dirty) can stay invisible to an eligible read
+  until the next turn or standalone command reads the file afresh:
   `kept_page` for discovery traversals, `page_text` for vault scans, the review inventory,
   work selection and backlink planning, `kept_file_bytes` for other files selection reads,
   such as pending queue files. A whole read is held only for a file the control keeps: its stamp, taken before the
@@ -210,11 +213,11 @@ canonical; SQLite navigation is derived.
   `kept_page_text`/`kept_file_bytes` read nothing, so the vocabulary reads
   only that page's header and queue files are decoded incrementally. The vocabulary reads
   each page it keeps whole, so the traversal does not open it again; a body that is not
-  UTF-8 still never fails the vocabulary, which then reads only its header. A kept text also
-  keeps the page a traversal parsed from it, match projection included (`read::PageText`): a
-  later traversal listing that text at the same address and collection takes that page
-  instead of parsing it again, and the page goes when the text does; a page whose text is not
-  kept is parsed and projected for each use. Page texts and other files keep separate byte
+  UTF-8 still never fails the vocabulary, which then reads only its header. A locally
+  retained text keeps the page a traversal parsed from it, including the match projection
+  (`read::PageText`). A later traversal in that process reuses the parsed page at the
+  same address and collection. A supervised refresh's search traversals receive bytes
+  and parse the page for each use. Page texts and other files keep separate byte
   budgets that refuse admission rather than evicting, so large queue files never displace
   pages; capture matching batches bound the pages held in flight by count and bytes. Matched
   rereads, recorded evidence and publication guards always read current bytes. Vocabulary
@@ -312,9 +315,8 @@ cards keep their bytes and recorded decisions their keys.
   overlapping search inputs. Enumerate the complete graph and search inventories again,
   check owners and revalidate every file; never reuse an earlier phase's revisions without
   that check. Refresh reads its capture, search inventory and verification through one
-  page-keeping control: a file that keeps the stamp it was read at keeps those bytes, any
-  other is read again. A write that check cannot see (read surfaces above) reaches the
-  snapshot at the next refresh that completes, since each starts from an empty control.
+  page-keeping control. A supervised refresh consults the runner's turn store and rechecks
+  the complete stamp after receiving a hit. A standalone refresh keeps its own reads.
   Projection/schema changes bump snapshot version.
   Citation capture drift uses the shared typed error, rather than an I/O string.
   Preserve its bounded diagnostics through callbacks without changing the commit

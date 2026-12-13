@@ -9,11 +9,15 @@ use std::ffi::OsStr;
 /// and the run sets it again on the one child it names.
 pub const CHILD_FAILURE_REPORT_ENV: &str = "LORE_CHILD_FAILURE_REPORT";
 
+/// Marks a native refresh whose standard input is its private turn-store socket.
+pub const TURN_STORE_STDIN_ENV: &str = "LORE_TURN_STORE_STDIN";
+
 /// A process to start, without the variables that address only the process Lore was given.
 pub fn command(program: impl AsRef<OsStr>) -> std::process::Command {
     #[expect(clippy::disallowed_methods, reason = "the one process constructor")]
     let mut command = std::process::Command::new(program);
     command.env_remove(CHILD_FAILURE_REPORT_ENV);
+    command.env_remove(TURN_STORE_STDIN_ENV);
     command
 }
 

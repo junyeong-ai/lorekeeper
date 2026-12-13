@@ -24,7 +24,7 @@ paths:
   drift reaches the command result without becoming a generic I/O string. `wiki refresh`
   exits 75 (sysexits `EX_TEMPFAIL`) when that drift refuses its capture: it published
   nothing and a later refresh repeats it.
-  A capture refusal remains incomplete and stops native continuation.
+  A capture refusal leaves the native refresh stage incomplete while independent stages continue.
 - Browse metadata with query=None; reject query-only/date-sort combinations in the
   library too. Declared-created bounds compose with queries; created sorting is browse-only.
   Exact repository/provider scopes match declared ownership, not concept evidence membership.

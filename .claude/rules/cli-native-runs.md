@@ -101,10 +101,10 @@ paths:
   or not, is reopened while one of its child periods is unsettled, quarters before years, so
   no review is published from a period no longer settled; a retained one is then synthesized
   again from its children.
-  Backlink reconciliation and graph lint run inside the run through the shared graph
-  owners and the run's read control; reconciliation also requests the resynthesis of a
-  concept whose recorded open reviews changed since its synthesis (cli-native-results.md). A concept page reconciliation skips and a lint
-  violation name their pages: they keep completion nonzero without halting or pausing.
+  Backlinks, queue retirement, lint, queue completion and review health run inside the runner
+  through their shared owners. Reconciliation requests resynthesis when a concept's recorded
+  open reviews changed since its synthesis (cli-native-results.md). Reconciliation skips and
+  lint violations name their pages and keep completion nonzero without halting or pausing.
   So does a concept whose evidence is held (an RSS original its binding on a citing page
   names is gone or altered, `lk_vault::EvidenceHold`): reconciliation and audit planning (`audit evidence
   holds`) name it, it keeps its recorded state and stays out of plans and coverage counts
@@ -115,16 +115,23 @@ paths:
   classification meets the damage; damage that appears after it, under a publication's own
   guard or a pending journal's replay, stays that guard's integrity fault.
   Failed reads, publication conflicts and checks that could not complete stay fatal.
-  Navigation refresh stays a child process so cancellation can stop its capture; its
-  capture-changed exit (`wiki refresh`, 75: the vault changed during its capture, the search
-  index was held, or the entry guide was edited before its replacement) records the stage
-  failed and continues without halting or pausing for a later run to refresh; any other
-  failure reports its kind and error through the child report like every child the run
-  starts.
+  Navigation refresh stays a supervised child so cancellation can stop its capture.
+  The runner gives this child a private socket to its owned turn's page and file stores.
+  The child checks complete stamps itself; the runner serves bytes without vault I/O.
+  Fills reserve a path and stamp while the child reads outside the socket exchange. The
+  connection can wait between frames while outstanding reservations expire. An accepted
+  upload gets its own bounded transfer window and holds its byte budget until it ends.
+  A failed or timed-out lookup reads the vault directly.
+  The socket closes on further exec. Schema, queue apply, and audit publication use their
+  guarded reads, and semantic hosts inherit no store connection. A refresh exit 75
+  (capture drift, a busy index, or an edited guide) records a failed stage and continues.
+  The runner records stages directly, reading queue apply's typed report and child failures
+  through the usual channel. After a drift halt it still runs independent read-only checks.
+  Final queue settlement uses current bytes with the runner's cancellation supervision.
   Their stage records carry the counts and the first skipped pages; `lore graph lint`
   and `lore graph backlinks-sync --dry-run` report the rest.
-  Queue retirement runs inside the run under its own writer claim, after the first
-  reconciliation and before planning, through the shared prune owner, so planning reads
+  Queue retirement runs under its own writer claim after the first reconciliation and
+  before planning, through the shared prune owner, so planning reads
   only work still owed. It retires pending rows only, leaving sidecar retention to
   maintenance; a retirement that cannot complete keeps completion nonzero without
   halting or pausing, and unclassifiable rows stay for the final queue check.
