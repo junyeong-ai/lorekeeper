@@ -248,6 +248,12 @@ canonical; SQLite navigation is derived.
   concept pages. Custom Sources, legacy citation lists and other page roles retain
   their text. Live matching, indexed text, openings, excerpts and discovery cards share
   this projection; original bytes and document section locators remain authoritative.
+- Live, indexed and card discovery evaluate their queries through one `BatchMatcher`
+  (`search/batch.rs`): patterns compile once per batch and each projected field is scanned
+  once for every term. Its ranks, order, query revisions and input hashes equal single-query
+  `search::match_query`, the reference its differential tests compare. The forms a match needs
+  beyond the projection (names, whitespace-compacted lines, stems) are built inside one page's
+  match and dropped with it; a page the control retains keeps only the folded summary and text.
 - Browse filters/facets/pagination have distinct counts: facets before metadata/date
   filters, total after, pagination last. Each facet pages distinct values in exact-value
   order, independently of hit pagination. Search previews at most 3 scoped reviews;

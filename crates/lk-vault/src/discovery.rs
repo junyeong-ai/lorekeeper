@@ -237,9 +237,10 @@ fn invalid(message: &str) -> VaultError {
     std::io::Error::other(message).into()
 }
 
-struct CapturePlan {
+struct CapturePlan<'a> {
     queries: Vec<DiscoveryQuery>,
-    plans: Vec<QueryPlan>,
+    plans: Vec<&'a QueryPlan>,
+    batch_indexes: Vec<usize>,
     roster: DiscoveryRoster,
     subject: Option<PathBuf>,
     matched: BTreeMap<String, MatchedOwner>,
@@ -254,12 +255,54 @@ struct MatchedOwner {
     queries: BTreeMap<usize, QueryMatch>,
 }
 
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 struct QueryMatch {
-    rank: search::SearchRank,
-    identity: bool,
+    rank: search::MatchRank,
+    tie: Arc<search::SearchTie>,
 }
 
-impl CapturePlan {
+impl<'a> CapturePlan<'a> {
+    /// The plan of `recipe`, whose queries all belong to the sorted `batch_queries` that
+    /// `batch_plans` evaluate together.
+    fn build(
+        recipe: &DiscoveryRecipe,
+        root: &Path,
+        batch_queries: &[&DiscoveryQuery],
+        batch_plans: &'a [QueryPlan],
+    ) -> Result<Self, VaultError> {
+        let queries = recipe
+            .queries
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let batch_indexes = queries
+            .iter()
+            .map(|query| {
+                batch_queries
+                    .binary_search(&query)
+                    .expect("capture query in batch")
+            })
+            .collect::<Vec<_>>();
+        let plans = batch_indexes
+            .iter()
+            .map(|&index| &batch_plans[index])
+            .collect();
+        let subject = match &recipe.subject {
+            Some(subject) if !queries.is_empty() => Some(crate::resolve_page_owner(root, subject)?),
+            _ => None,
+        };
+        Ok(Self {
+            queries,
+            plans,
+            batch_indexes,
+            roster: recipe.roster,
+            subject,
+            matched: BTreeMap::new(),
+        })
+    }
+
     /// Decide roster membership per query and report each query's coverage.
     fn select(&mut self) -> Vec<DiscoveryQueryCoverage> {
         let mut rostered = BTreeSet::new();
@@ -270,7 +313,7 @@ impl CapturePlan {
                 .iter()
                 .filter_map(|(owner, matched)| Some((matched.queries.get(&index)?, owner)))
                 .collect::<Vec<_>>();
-            ranked.sort_by(|left, right| left.0.rank.cmp(&right.0.rank));
+            ranked.sort_by(|left, right| left.0.cmp(right.0));
             coverage.push(DiscoveryQueryCoverage {
                 matched: ranked.len(),
                 rostered: 0,
@@ -280,7 +323,7 @@ impl CapturePlan {
                 DiscoveryRoster::Ranked(limit) => limit.get(),
             };
             for (matched, owner) in ranked {
-                if !matched.identity {
+                if !matched.rank.is_identity() {
                     if places == 0 {
                         continue;
                     }
@@ -444,43 +487,35 @@ type CaptureMatches = Vec<(usize, BTreeMap<usize, QueryMatch>)>;
 /// The queries one page matches in each capture, by capture and query index.
 fn capture_page_matches(
     mut page: search::Page,
-    captures: &[CapturePlan],
+    captures: &[CapturePlan<'_>],
+    matcher: &search::BatchMatcher<'_>,
+    indexes: &[usize],
+    scratch: &mut search::MatchScratch,
     read: &crate::ReadControl,
 ) -> Result<(search::Page, CaptureMatches), VaultError> {
     read.check()?;
     page.projection.get_or_insert_with(Default::default);
     let matches = {
-        let matcher = search::PageMatcher::from_page(&page);
+        let projection = page.match_projection();
+        let ranks = matcher.match_page(&page, &projection, indexes, scratch, read)?;
+        let mut tie = None;
         captures
             .iter()
             .enumerate()
             .filter_map(|(capture_index, capture)| {
                 let queries = capture
-                    .queries
+                    .batch_indexes
                     .iter()
-                    .zip(&capture.plans)
                     .enumerate()
-                    .filter_map(|(index, (query, plan))| {
-                        let options = SearchOptions {
-                            query: Some(&query.query),
-                            phrase: query.phrase,
-                            spacing: query.spacing,
-                            knowledge_status: None,
-                            ..Default::default()
-                        };
-                        let (matched, phrase, spacing) = matcher.match_query(
-                            &options,
-                            &plan.spellings,
-                            &plan.terms,
-                            plan.identity.as_deref(),
-                        )?;
+                    .filter_map(|(index, &batch_index)| {
+                        let rank = ranks[batch_index]?;
                         Some((
                             index,
                             QueryMatch {
-                                rank: search::SearchRank::build(
-                                    &page, &options, matched, phrase, spacing,
-                                ),
-                                identity: matched == search::MatchField::Identity,
+                                rank,
+                                tie: Arc::clone(tie.get_or_insert_with(|| {
+                                    Arc::new(search::SearchTie::from_page(&page))
+                                })),
                             },
                         ))
                     })
@@ -495,7 +530,7 @@ fn capture_page_matches(
 /// Record one page's matches under its verified owner in each capture.
 fn merge_capture_matches(
     root: &Path,
-    captures: &mut [CapturePlan],
+    captures: &mut [CapturePlan<'_>],
     page: &search::Page,
     matches: CaptureMatches,
 ) -> Result<(), VaultError> {
@@ -544,7 +579,7 @@ fn merge_capture_matches(
                             entry.insert(matched);
                         }
                         std::collections::btree_map::Entry::Occupied(mut entry) => {
-                            if matched.rank < entry.get().rank {
+                            if &matched < entry.get() {
                                 entry.insert(matched);
                             }
                         }
@@ -589,43 +624,20 @@ fn capture_discovery_batch_inner(
         )?,
         None => search::ConceptVocabulary::default(),
     };
+    let batch_queries = recipes
+        .iter()
+        .flat_map(|recipe| &recipe.queries)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let batch_plans = live_query_plans(&batch_queries, &vocabulary);
+    drop(vocabulary);
+    let matcher =
+        search::BatchMatcher::build(&discovery_options(&batch_queries), &batch_plans, read)?;
     let mut captures = recipes
         .iter()
-        .map(|recipe| {
-            let queries = recipe
-                .queries
-                .iter()
-                .cloned()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .collect::<Vec<_>>();
-            let plans = queries
-                .iter()
-                .map(|query| {
-                    let identity = identity_key(&query.query);
-                    QueryPlan {
-                        spellings: vocabulary.spellings(identity.as_deref()),
-                        terms: search::query_terms(&query.query, query.phrase),
-                        identity,
-                    }
-                })
-                .collect();
-            let subject = match &recipe.subject {
-                Some(subject) if !queries.is_empty() => {
-                    Some(crate::resolve_page_owner(&root, subject)?)
-                }
-                _ => None,
-            };
-            Ok(CapturePlan {
-                queries,
-                plans,
-                roster: recipe.roster,
-                subject,
-                matched: BTreeMap::new(),
-            })
-        })
+        .map(|recipe| CapturePlan::build(recipe, &root, &batch_queries, &batch_plans))
         .collect::<Result<Vec<_>, VaultError>>()?;
-    drop(vocabulary);
     let mut owned_reviews;
     let mut reviews = match reviews {
         Some(ReviewCapture::Inventory(inventory)) => {
@@ -656,14 +668,16 @@ fn capture_discovery_batch_inner(
         // as one pass would.
         let mut batch = Vec::with_capacity(DISCOVERY_BATCH_PAGES);
         let mut batch_bytes = 0;
+        let indexes = (0..matcher.len()).collect::<Vec<_>>();
         let mut record = |batch: &mut Vec<search::Page>,
-                          captures: &mut Vec<CapturePlan>|
+                          captures: &mut Vec<CapturePlan<'_>>|
          -> Result<(), VaultError> {
             let matched = std::mem::take(batch)
                 .into_par_iter()
-                .map(|page| {
+                .map_init(Default::default, |scratch, page| {
                     let started_at = measured.then(std::time::Instant::now);
-                    let matched = capture_page_matches(page, captures, read)?;
+                    let matched =
+                        capture_page_matches(page, captures, &matcher, &indexes, scratch, read)?;
                     let elapsed =
                         started_at.map_or(0, |started_at| started_at.elapsed().as_micros() as u64);
                     Ok((matched, elapsed))
@@ -833,7 +847,7 @@ fn build_card(
     outline: &[crate::DocumentSection],
     path: &str,
     query_indexes: &[usize],
-    capture: &CapturePlan,
+    capture: &CapturePlan<'_>,
     reviews: crate::ReviewCounts,
 ) -> Result<DiscoveryCandidateCard, VaultError> {
     let queries = &capture.queries;
@@ -1068,7 +1082,23 @@ fn discover_matches(
         .into_iter()
         .collect::<Vec<_>>();
     let options = discovery_options(&queries);
-    let plans = queries
+    let plans = live_query_plans(&queries, &vocabulary);
+    drop(vocabulary);
+    let matcher = search::BatchMatcher::build(&options, &plans, read)?;
+    let indexes = (0..matcher.len()).collect::<Vec<_>>();
+    match_query_pages(Some(&matcher), rank, read, |record| {
+        search::visit_listed_pages(&files, None, read, |page, _| {
+            record(page, indexes.as_slice())
+        })
+    })?
+    .finish(&queries, &plans, read)
+}
+
+fn live_query_plans(
+    queries: &[&DiscoveryQuery],
+    vocabulary: &search::ConceptVocabulary,
+) -> Vec<QueryPlan> {
+    queries
         .iter()
         .map(|query| {
             let identity = identity_key(&query.query);
@@ -1078,13 +1108,7 @@ fn discover_matches(
                 identity,
             }
         })
-        .collect::<Vec<_>>();
-    drop(vocabulary);
-    let patterns = match_queries(&options, &plans);
-    match_query_pages(&patterns, rank, read, |record| {
-        search::visit_listed_pages(&files, None, read, |page, _| record(page, 0..plans.len()))
-    })?
-    .finish(&queries, &plans, read)
+        .collect()
 }
 
 fn discovery_options<'a>(queries: &[&'a DiscoveryQuery]) -> Vec<SearchOptions<'a>> {
@@ -1100,42 +1124,35 @@ fn discovery_options<'a>(queries: &[&'a DiscoveryQuery]) -> Vec<SearchOptions<'a
         .collect()
 }
 
-fn match_queries<'a>(
-    options: &[SearchOptions<'_>],
-    plans: &'a [QueryPlan],
-) -> Vec<search::MatchQuery<'a>> {
-    options
-        .iter()
-        .zip(plans)
-        .map(|(options, plan)| {
-            search::MatchQuery::new(
-                options,
-                &plan.spellings,
-                &plan.terms,
-                plan.identity.as_deref(),
-            )
-        })
-        .collect()
-}
-
 const DISCOVERY_BATCH_PAGES: usize = 256;
 const DISCOVERY_BATCH_BYTES: usize = 16 << 20;
 
-fn match_query_pages<I: IntoIterator<Item = usize> + Send>(
-    patterns: &[search::MatchQuery<'_>],
+fn match_query_pages<I: AsRef<[usize]> + Send>(
+    matcher: Option<&search::BatchMatcher<'_>>,
     rank: bool,
     read: &crate::ReadControl,
     visit: impl FnOnce(
         &mut dyn FnMut(search::Page, I) -> Result<(), VaultError>,
     ) -> Result<(), VaultError>,
 ) -> Result<QueryMatches, VaultError> {
-    let mut matches = QueryMatches::new(patterns.len(), rank);
+    let mut matches = QueryMatches::new(matcher.map_or(0, search::BatchMatcher::len), rank);
     let mut batch = Vec::with_capacity(DISCOVERY_BATCH_PAGES);
     let mut bytes = 0usize;
-    let record = |batch: &mut Vec<_>, matches: &mut QueryMatches| -> Result<(), VaultError> {
+    let record = |batch: &mut Vec<(search::Page, I)>,
+                  matches: &mut QueryMatches|
+     -> Result<(), VaultError> {
         let matched = std::mem::take(batch)
             .into_par_iter()
-            .map(|(page, indexes)| match_page_queries(page, patterns, indexes, rank, read))
+            .map_init(search::MatchScratch::default, |scratch, (page, indexes)| {
+                match_page_queries(
+                    page,
+                    matcher.expect("recorded pages have a matcher"),
+                    indexes.as_ref(),
+                    rank,
+                    scratch,
+                    read,
+                )
+            })
             .collect::<Result<Vec<_>, VaultError>>()?;
         matches.record(matched);
         Ok(())
@@ -1166,20 +1183,20 @@ struct PageMatches {
 
 fn match_page_queries(
     mut page: search::Page,
-    patterns: &[search::MatchQuery<'_>],
-    indexes: impl IntoIterator<Item = usize>,
+    matcher: &search::BatchMatcher<'_>,
+    indexes: &[usize],
     rank: bool,
+    scratch: &mut search::MatchScratch,
     read: &crate::ReadControl,
 ) -> Result<Option<PageMatches>, VaultError> {
     page.projection.get_or_insert_with(Default::default);
-    let matcher = search::PageMatcher::for_queries(&page);
-    let mut matches = Vec::new();
-    for index in indexes {
-        read.check()?;
-        if let Some((field, phrase, spacing)) = matcher.match_prepared(&patterns[index]) {
-            matches.push((index, search::MatchRank::new(field, phrase, spacing)));
-        }
-    }
+    let projection = page.match_projection();
+    let ranks = matcher.match_page(&page, &projection, indexes, scratch, read)?;
+    let matches = indexes
+        .iter()
+        .zip(ranks)
+        .filter_map(|(&index, &rank)| Some((index, rank?)))
+        .collect::<Vec<_>>();
     Ok((!matches.is_empty()).then(|| PageMatches {
         citation: Citation::at_revision(&page.rel_path, source_revision(&page.page)),
         tie: rank.then(|| search::SearchTie::from_page(&page)),
@@ -1327,29 +1344,25 @@ fn indexed_queries_with(
             },
         )?;
     }
-    let patterns = plans
+    let matcher = plans
         .as_ref()
         .ok()
-        .map(|plans| match_queries(&options, plans));
+        .map(|plans| search::BatchMatcher::build(&options, plans, read))
+        .transpose()?;
     let mut unchanged = true;
-    let matches = match_query_pages(
-        patterns.as_deref().unwrap_or_default(),
-        rank,
-        read,
-        |record| {
-            visit(&mut |page, _| {
-                if let Some((revision, indexes)) = captured.remove(&page.rel_path) {
-                    unchanged &= revision == page.file_revision;
-                    if unchanged && !indexes.is_empty() {
-                        record(page, indexes)?;
-                    }
-                } else {
-                    unchanged = false;
+    let matches = match_query_pages(matcher.as_ref(), rank, read, |record| {
+        visit(&mut |page, _| {
+            if let Some((revision, indexes)) = captured.remove(&page.rel_path) {
+                unchanged &= revision == page.file_revision;
+                if unchanged && !indexes.is_empty() {
+                    record(page, indexes)?;
                 }
-                Ok(())
-            })
-        },
-    )?;
+            } else {
+                unchanged = false;
+            }
+            Ok(())
+        })
+    })?;
     if !unchanged || !captured.is_empty() {
         return Ok(None);
     }
@@ -1364,6 +1377,454 @@ mod tests {
         let path = root.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, body).unwrap();
+    }
+
+    /// Names of concepts that each own their spellings alone, so a query equal to one is
+    /// read under every spelling its concept declares.
+    const OWNED_NAMES: [&str; 6] = [
+        "Message Queue",
+        "queueing",
+        "메시지 큐",
+        "Cache Tier",
+        "cached",
+        "캐시 계층",
+    ];
+
+    /// A deterministic corpus: generated pages draw their names and prose from a fixed
+    /// vocabulary in several spellings, so many concepts share each key, and a few pages
+    /// pin the cases a generator cannot: concepts that own their names alone, prose that
+    /// reaches them by stem or by spacing, and prose that must not match.
+    fn write_discovery_corpus(root: &Path) {
+        use unicode_normalization::UnicodeNormalization;
+
+        let vocabulary = [
+            "정책",
+            "정 책",
+            "정책을",
+            "분산 시스템",
+            "분산시스템",
+            "지식 그래프의",
+            "KnowLEDGE GRAPH",
+            "ＲＥＴＲＹ",
+            "retries",
+            "retry2",
+            "daily",
+            "ai",
+            "xAI.y",
+            "A B",
+            "a b",
+            "Xa-bA",
+            "foo-한글",
+            "xfoo-한글",
+            "J\u{30c}",
+            "a-a",
+            "xa-a-a",
+            "xa a a",
+            "a very long English phrase with several distinct words",
+        ];
+        let spelled = |text: &str, variant: usize| match variant % 5 {
+            0 => text.nfd().collect::<String>(),
+            1 => text.to_uppercase(),
+            2 => text.replace(' ', "\t "),
+            _ => text.to_owned(),
+        };
+        for index in 0..193 {
+            let pick = |salt: usize| {
+                let word = vocabulary[(index * (salt * 2 + 1) + salt * salt) % vocabulary.len()];
+                spelled(word, index + salt)
+            };
+            let collection = if index % 5 == 0 {
+                "concepts"
+            } else {
+                "documents"
+            };
+            let role = if collection == "concepts" {
+                "concept"
+            } else {
+                "document"
+            };
+            write(
+                root,
+                &format!("wiki/{collection}/page-{index:03}.md"),
+                &format!(
+                    "---\ntype: {role}\ntitle: {}\naliases: [{}, {}]\nsource_count: {}\n---\n\
+                     ## 요약\n{} **{}**\n{}\n\n## 상세\n- {}\n- {}\n\n[link](hidden-target.md)\n",
+                    serde_json::to_string(&pick(0)).unwrap(),
+                    serde_json::to_string(&pick(1)).unwrap(),
+                    serde_json::to_string(&pick(2)).unwrap(),
+                    index % 4,
+                    pick(3),
+                    pick(4),
+                    pick(5),
+                    pick(6),
+                    pick(7),
+                ),
+            );
+        }
+        for (path, body) in [
+            (
+                "wiki/concepts/message-queue.md",
+                "---\ntype: concept\ntitle: Message Queue\naliases: [queueing, 메시지 큐]\n---\n\
+                 ## Summary\nDurable ordered delivery.\n",
+            ),
+            (
+                "wiki/concepts/cache-tier.md",
+                "---\ntype: concept\ntitle: Cache Tier\naliases: [cached, 캐시 계층]\n---\n\
+                 ## Summary\nA faster copy of hot data.\n",
+            ),
+            // An alias reached through its English stem.
+            (
+                "wiki/documents/mq-stem.md",
+                "---\ntype: document\n---\n## Summary\nWorkers drain queues overnight.\n",
+            ),
+            // The name spelled with extra spacing, solid, and split across blocks.
+            (
+                "wiki/documents/mq-spaced.md",
+                "---\ntype: document\n---\n## Summary\nOverview.\n\n## Notes\nThe message  queue backs off.\n",
+            ),
+            (
+                "wiki/documents/mq-solid.md",
+                "---\ntype: document\n---\n## Summary\nThe messagequeue is solid.\n",
+            ),
+            (
+                "wiki/documents/mq-split.md",
+                "---\ntype: document\n---\n## Summary\nOverview.\n\n메시지\n\n큐\n",
+            ),
+            (
+                "wiki/documents/mq-korean.md",
+                "---\ntype: document\n---\n## Summary\n메시지 큐는 비동기 전달을 맡는다.\n\n\
+                 ## Notes\n메시지  큐와 캐시계층.\n",
+            ),
+            // Names: contained, solid, and equal to the concept's title.
+            (
+                "wiki/documents/mq-name.md",
+                "---\ntype: document\ntitle: Message Queue Patterns\n---\n## Summary\nPatterns.\n",
+            ),
+            (
+                "wiki/documents/mq-variant.md",
+                "---\ntype: document\ntitle: MessageQueue\n---\n## Summary\nA solid name.\n",
+            ),
+            (
+                "wiki/documents/mq-identity.md",
+                "---\ntype: document\ntitle: Message Queue\naliases: [Cache Tier]\n---\n\
+                 ## Summary\nA page that is named alike.\n",
+            ),
+            // One spelling in the opening and another further down: the opening ranks.
+            (
+                "wiki/documents/ct-fields.md",
+                "---\ntype: document\n---\n## Summary\nCached reads stay close.\n\n\
+                 ## Notes\nThe cache tier warms first.\n",
+            ),
+            (
+                "wiki/documents/ct-text.md",
+                "---\ntype: document\n---\n## Summary\nOverview.\n\n## Notes\nThe CACHE TIER warms.\n",
+            ),
+        ] {
+            write(root, path, body);
+        }
+        write(
+            root,
+            "wiki/documents/overlap.md",
+            "---\ntype: document\n---\n## Summary\nxa-a-a\n\nxa a a\n",
+        );
+        write(
+            root,
+            "wiki/documents/spacing-boundary.md",
+            "---\ntype: document\n---\n## Summary\nx a\u{2003}b y\n",
+        );
+    }
+
+    /// Every spelling of a vocabulary term and of each owned name, under every option pair.
+    fn discovery_corpus_queries() -> Vec<DiscoveryQuery> {
+        use unicode_normalization::UnicodeNormalization;
+
+        let terms = [
+            "정책",
+            "정 책",
+            "정책을",
+            "분산 시스템",
+            "분산시스템",
+            "지식 그래프의",
+            "KnowLEDGE GRAPH",
+            "ＲＥＴＲＹ",
+            "retries",
+            "retry2",
+            "daily",
+            "ai",
+            "xAI.y",
+            "A B",
+            "a b",
+            "Xa-bA",
+            "foo-한글",
+            "xfoo-한글",
+            "J\u{30c}",
+            "a-a",
+            "xa-a-a",
+            "xa a a",
+            "a very long English phrase with several distinct words",
+            "지식그래프",
+            "ai 정책",
+            "a a",
+            "hidden-target",
+            "MessageQueue",
+            "message  queue",
+            "메시지큐",
+            "cache tier",
+            "Queues",
+        ];
+        terms
+            .into_iter()
+            .chain(OWNED_NAMES)
+            .enumerate()
+            .flat_map(|(index, term)| {
+                let respelled = match index % 5 {
+                    0 => term.nfd().collect::<String>(),
+                    1 => term.to_uppercase(),
+                    2 => term.replace(' ', "\t "),
+                    _ => term.to_owned(),
+                };
+                [term.to_owned(), respelled]
+            })
+            .flat_map(|query| {
+                (0..4).map(move |flags| DiscoveryQuery {
+                    query: query.clone(),
+                    phrase: flags & 1 != 0,
+                    spacing: flags & 2 != 0,
+                })
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// What single-query search decides for each of the plans' queries on one page.
+    fn single_query_ranks(
+        page: &search::Page,
+        options: &[SearchOptions<'_>],
+        plans: &[&QueryPlan],
+    ) -> Vec<(usize, search::MatchRank)> {
+        options
+            .iter()
+            .zip(plans)
+            .enumerate()
+            .filter_map(|(index, (options, plan))| {
+                let (field, phrase, spacing) = search::match_query(
+                    page,
+                    options,
+                    &plan.spellings,
+                    &plan.terms,
+                    plan.identity.as_deref(),
+                )?;
+                Some((index, search::MatchRank::new(field, phrase, spacing)))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn batch_matching_equals_single_query_search_on_every_discovery_path() {
+        use search::MatchField::{Identity, Name, NameVariant, Summary, Text};
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let dirs = VaultDirs::default();
+        let read = crate::ReadControl::default().with_page_reuse();
+        write_discovery_corpus(root);
+        let queries = discovery_corpus_queries();
+        let ordered = queries.iter().collect::<Vec<_>>();
+        let options = discovery_options(&ordered);
+        let files =
+            search::CollectionFiles::knowledge_controlled(root, &dirs, None, &read).unwrap();
+        let plans = live_query_plans(
+            &ordered,
+            &search::ConceptVocabulary::from_files(&files, None, &read).unwrap(),
+        );
+        assert!(
+            plans
+                .iter()
+                .zip(&ordered)
+                .filter(|(_, query)| OWNED_NAMES.contains(&query.query.as_str()))
+                .all(|(plan, _)| !plan.spellings.is_empty()),
+            "an owned name reads under its concept's spellings"
+        );
+        assert!(plans.iter().any(|plan| plan.spellings.is_empty()));
+
+        let plan_refs = plans.iter().collect::<Vec<_>>();
+        let mut reference = QueryMatches::new(queries.len(), true);
+        let mut ranks = BTreeSet::new();
+        search::visit_listed_pages(&files, None, &read, |page, _| {
+            let matches = single_query_ranks(&page, &options, &plan_refs);
+            ranks.extend(matches.iter().map(|&(_, rank)| rank));
+            if !matches.is_empty() {
+                reference.pages.push(PageMatches {
+                    citation: Citation::at_revision(&page.rel_path, source_revision(&page.page)),
+                    tie: Some(search::SearchTie::from_page(&page)),
+                    matches,
+                });
+            }
+            Ok(())
+        })
+        .unwrap();
+        let reference = reference.finish(&ordered, &plans, &read).unwrap();
+
+        let mut expected = BTreeSet::from([
+            search::MatchRank::new(Identity, false, false),
+            search::MatchRank::new(NameVariant, false, true),
+        ]);
+        for field in [Name, Summary, Text] {
+            for (phrase, spacing) in [(true, false), (false, false), (false, true)] {
+                expected.insert(search::MatchRank::new(field, phrase, spacing));
+            }
+        }
+        let unreached = expected.difference(&ranks).collect::<Vec<_>>();
+        assert!(unreached.is_empty(), "no query reaches {unreached:?}");
+
+        let live = discover_ranked_query_matches_controlled(root, &dirs, &queries, &read).unwrap();
+        for query in &queries {
+            assert_eq!(live.matches[query], reference.matches[query], "{query:?}");
+            assert_eq!(
+                live.ranked.as_ref().unwrap()[query],
+                reference.ranked.as_ref().unwrap()[query],
+                "{query:?}",
+            );
+        }
+        assert_eq!(live.query_revisions, reference.query_revisions);
+
+        let reached = |query: &str, phrase, spacing| -> Vec<&str> {
+            live.matches[&DiscoveryQuery {
+                query: query.into(),
+                phrase,
+                spacing,
+            }]
+                .iter()
+                .map(|hit| hit.path.as_str())
+                .collect()
+        };
+        let overlap = "wiki/documents/overlap.md";
+        assert!(
+            reached("a b", true, true).contains(&"wiki/documents/spacing-boundary.md"),
+            "a spacing query reaches the words split by a space"
+        );
+        for query in ["a-a", "a a"] {
+            assert!(!reached(query, true, false).contains(&overlap), "{query}");
+        }
+        let queue = reached("Message Queue", true, true);
+        for path in [
+            "wiki/documents/mq-stem.md",
+            "wiki/documents/mq-spaced.md",
+            "wiki/documents/mq-solid.md",
+            "wiki/documents/mq-korean.md",
+            "wiki/documents/mq-variant.md",
+        ] {
+            assert!(queue.contains(&path), "{path}");
+        }
+        assert!(
+            !reached("Message Queue", true, false).contains(&"wiki/documents/mq-solid.md"),
+            "spacing is opt-in"
+        );
+        for (query, spacing) in [
+            ("Message Queue", true),
+            ("메시지 큐", true),
+            ("메시지큐", true),
+        ] {
+            assert!(
+                !reached(query, true, spacing).contains(&"wiki/documents/mq-split.md"),
+                "a name does not bridge two blocks: {query}"
+            );
+        }
+
+        let session = crate::MutationSession::acquire(root).unwrap();
+        crate::prepare_search(&session, &dirs).unwrap();
+        let indexed = indexed_queries(root, &dirs, &queries, true, &read)
+            .unwrap()
+            .unwrap();
+        assert_eq!(indexed, reference);
+    }
+
+    #[test]
+    fn card_captures_match_each_query_as_single_query_search_does() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let dirs = VaultDirs::default();
+        let read = crate::ReadControl::default().with_page_reuse();
+        write_discovery_corpus(root);
+        let queries = discovery_corpus_queries();
+        // Recipes overlap and list queries in an order unlike the batch's, so a capture's
+        // query index differs from its batch index.
+        let recipes = [
+            DiscoveryRecipe::complete(queries.iter().step_by(2).rev().cloned().collect()),
+            DiscoveryRecipe::complete(
+                queries
+                    .iter()
+                    .skip(1)
+                    .step_by(3)
+                    .chain(queries.iter().take(40))
+                    .cloned()
+                    .collect(),
+            ),
+        ];
+        let batch_queries = recipes
+            .iter()
+            .flat_map(|recipe| &recipe.queries)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        let files =
+            search::CollectionFiles::knowledge_controlled(root, &dirs, None, &read).unwrap();
+        let batch_plans = live_query_plans(
+            &batch_queries,
+            &search::ConceptVocabulary::from_files(&files, None, &read).unwrap(),
+        );
+        let matcher =
+            search::BatchMatcher::build(&discovery_options(&batch_queries), &batch_plans, &read)
+                .unwrap();
+        let captures = recipes
+            .iter()
+            .map(|recipe| CapturePlan::build(recipe, root, &batch_queries, &batch_plans))
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            captures[0]
+                .batch_indexes
+                .iter()
+                .enumerate()
+                .any(|(index, &batch)| index != batch)
+        );
+        let indexes = (0..matcher.len()).collect::<Vec<_>>();
+        let mut scratch = search::MatchScratch::default();
+        let mut compared = [0; 2];
+        search::visit_listed_pages(&files, None, &read, |page, _| {
+            let (page, matches) =
+                capture_page_matches(page, &captures, &matcher, &indexes, &mut scratch, &read)?;
+            let tie = search::SearchTie::from_page(&page);
+            let actual = matches
+                .into_iter()
+                .map(|(capture, matched)| {
+                    assert!(matched.values().all(|matched| *matched.tie == tie));
+                    (
+                        capture,
+                        matched
+                            .into_iter()
+                            .map(|(index, matched)| (index, matched.rank))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect::<Vec<_>>();
+            let expected = captures
+                .iter()
+                .enumerate()
+                .filter_map(|(index, capture)| {
+                    let queries = capture.queries.iter().collect::<Vec<_>>();
+                    let ranks =
+                        single_query_ranks(&page, &discovery_options(&queries), &capture.plans);
+                    compared[index] += ranks.len();
+                    (!ranks.is_empty()).then_some((index, ranks))
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(actual, expected, "{}", page.rel_path.display());
+            Ok(())
+        })
+        .unwrap();
+        assert!(compared.iter().all(|&count| count > 0), "{compared:?}");
     }
 
     fn complete(query_sets: &[Vec<DiscoveryQuery>]) -> Vec<DiscoveryRecipe> {

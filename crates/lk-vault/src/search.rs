@@ -23,9 +23,12 @@ use lk_core::config::{SourceType, VaultDirs};
 use lk_core::frontmatter::KnowledgeStatus;
 use lk_core::vault_path::{concepts_dir, documents_dir, explorations_dir};
 use pulldown_cmark::{Event, Tag, TagEnd};
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfkc_quick};
 
 use crate::VaultError;
+
+mod batch;
+pub(super) use batch::{BatchMatcher, MatchScratch};
 
 pub(super) const REVIEW_PREVIEW_LIMIT: usize = 3;
 pub(super) const KNOWLEDGE_TEXT_POLICY: &str = "knowledge-text-v1";
@@ -1089,7 +1092,7 @@ impl SearchRank {
 }
 
 /// Query-dependent part of relevance order, followed by a page's shared tie breaker.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct MatchRank(u8, MatchField);
 
 impl MatchRank {
@@ -1398,17 +1401,16 @@ pub(super) struct QueryPlan {
 }
 
 /// Normalized query keys shared by every page that evaluates the same plan.
-pub(super) struct MatchQuery<'a> {
+struct MatchQuery<'a> {
     phrase: Option<String>,
     spacing: bool,
     spellings: &'a [String],
     terms: &'a [String],
-    identity: Option<&'a str>,
-    name_variant: Option<(String, String)>,
+    name: QueryName<'a>,
 }
 
 impl<'a> MatchQuery<'a> {
-    pub(super) fn new(
+    fn new(
         options: &SearchOptions<'_>,
         spellings: &'a [String],
         terms: &'a [String],
@@ -1419,13 +1421,48 @@ impl<'a> MatchQuery<'a> {
             spacing: options.spacing,
             spellings,
             terms,
-            identity,
-            name_variant: identity.map(|key| (fold_name(key), spacing_key(key))),
+            name: QueryName {
+                identity,
+                variant: identity.map(|key| (fold_name(key), spacing_key(key))),
+            },
+        }
+    }
+
+    fn needles(&self) -> &'a [String] {
+        if self.spellings.is_empty() {
+            self.terms
+        } else {
+            self.spellings
         }
     }
 }
 
-pub(super) struct PageMatcher<'a> {
+struct QueryName<'a> {
+    identity: Option<&'a str>,
+    variant: Option<(String, String)>,
+}
+
+impl QueryName<'_> {
+    fn field(&self, names: &[NameKeys]) -> Option<MatchField> {
+        if let Some(key) = self.identity
+            && names
+                .iter()
+                .any(|name| name.identity.as_deref() == Some(key))
+        {
+            return Some(MatchField::Identity);
+        }
+        if let Some((folded, compact)) = &self.variant
+            && names
+                .iter()
+                .any(|name| name.folded != *folded && name.spacing == *compact)
+        {
+            return Some(MatchField::NameVariant);
+        }
+        None
+    }
+}
+
+struct PageMatcher<'a> {
     names: Vec<NameKeys>,
     fields: [MatchText<'a>; 3],
 }
@@ -1449,25 +1486,13 @@ impl NameKeys {
 }
 
 impl<'a> PageMatcher<'a> {
-    pub(super) fn from_page(page: &'a Page) -> Self {
+    fn from_page(page: &'a Page) -> Self {
         Self::build(page.names().collect(), page.match_projection())
-    }
-
-    pub(super) fn for_queries(page: &'a Page) -> Self {
-        let mut matcher = Self::from_page(page);
-        for field in &mut matcher.fields {
-            field.matches = Some(RefCell::default());
-        }
-        matcher
     }
 
     fn build(names: Vec<&'a str>, projection: Cow<'a, MatchProjection>) -> Self {
         let names = names.into_iter().map(NameKeys::new).collect::<Vec<_>>();
-        let name_text = names
-            .iter()
-            .map(|name| name.folded.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let name_text = joined_names(&names);
         let (summary, text) = match projection {
             Cow::Borrowed(projection) => (
                 Cow::Borrowed(projection.summary.as_str()),
@@ -1493,7 +1518,7 @@ impl<'a> PageMatcher<'a> {
         ]
     }
 
-    pub(super) fn match_query(
+    fn match_query(
         &self,
         options: &SearchOptions<'_>,
         spellings: &[String],
@@ -1503,10 +1528,7 @@ impl<'a> PageMatcher<'a> {
         self.match_prepared(&MatchQuery::new(options, spellings, terms, identity))
     }
 
-    pub(super) fn match_prepared(
-        &self,
-        query: &MatchQuery<'_>,
-    ) -> Option<(MatchField, bool, bool)> {
+    fn match_prepared(&self, query: &MatchQuery<'_>) -> Option<(MatchField, bool, bool)> {
         let Some(phrase) = &query.phrase else {
             return Some((MatchField::Catalog, false, false));
         };
@@ -1514,14 +1536,7 @@ impl<'a> PageMatcher<'a> {
         let matched = exact.or_else(|| {
             query
                 .spacing
-                .then(|| {
-                    match_fields_by(
-                        query.terms,
-                        query.spellings,
-                        &self.fields(),
-                        |field, term| field.contains_spacing(term),
-                    )
-                })
+                .then(|| self.match_fields(query, |field, term| field.contains_spacing(term)))
                 .flatten()
         })?;
         let phrase = self
@@ -1539,36 +1554,42 @@ impl<'a> PageMatcher<'a> {
     /// Rank by the weakest field needed to match every term. Summary covers only
     /// the opening statement, so a long synthesis cannot claim every query as its subject.
     fn match_page(&self, query: &MatchQuery<'_>) -> Option<MatchField> {
-        if let Some(key) = query.identity
-            && self
-                .names
-                .iter()
-                .any(|name| name.identity.as_deref() == Some(key))
-        {
-            return Some(MatchField::Identity);
-        }
-        if let Some((folded, compact)) = &query.name_variant
-            && self
-                .names
-                .iter()
-                .any(|name| name.folded != *folded && name.spacing == *compact)
-        {
-            return Some(MatchField::NameVariant);
-        }
-        match_fields_by(
-            query.terms,
-            query.spellings,
-            &self.fields(),
-            |field, term| field.contains(term),
+        query
+            .name
+            .field(&self.names)
+            .or_else(|| self.match_fields(query, |field, term| field.contains(term)))
+    }
+
+    fn match_fields(
+        &self,
+        query: &MatchQuery<'_>,
+        contains: impl Fn(&MatchText<'_>, &str) -> bool,
+    ) -> Option<MatchField> {
+        let fields = self.fields();
+        match_term_fields(
+            !query.spellings.is_empty(),
+            query.needles().iter().map(|needle| {
+                fields
+                    .iter()
+                    .find(|(_, text)| contains(text, needle))
+                    .map(|(field, _)| *field)
+            }),
         )
     }
+}
+
+fn joined_names(names: &[NameKeys]) -> String {
+    names
+        .iter()
+        .map(|name| name.folded.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 struct MatchText<'a> {
     text: Cow<'a, str>,
     stems: RefCell<StemIndex>,
-    matches: Option<RefCell<std::collections::HashMap<String, bool>>>,
-    spacing: std::cell::OnceCell<Vec<SpacingLine>>,
+    spacing: std::cell::OnceCell<SpacingText>,
 }
 
 impl<'a> MatchText<'a> {
@@ -1576,7 +1597,6 @@ impl<'a> MatchText<'a> {
         Self {
             text,
             stems: RefCell::new(StemIndex::default()),
-            matches: None,
             spacing: std::cell::OnceCell::new(),
         }
     }
@@ -1587,30 +1607,11 @@ impl<'a> MatchText<'a> {
         !needle.is_empty()
             && self
                 .spacing
-                .get_or_init(|| {
-                    self.text
-                        .lines()
-                        .map(|line| SpacingLine::of(&self.text, line))
-                        .collect()
-                })
-                .iter()
-                .any(|line| line.contains(&self.text, &needle))
+                .get_or_init(|| SpacingText::new(&self.text))
+                .contains(&needle)
     }
 
     fn contains(&self, term: &str) -> bool {
-        if let Some(matches) = &self.matches {
-            let mut matches = matches.borrow_mut();
-            if let Some(found) = matches.get(term) {
-                return *found;
-            }
-            let found = self.contains_term(term);
-            matches.insert(term.to_owned(), found);
-            return found;
-        }
-        self.contains_term(term)
-    }
-
-    fn contains_term(&self, term: &str) -> bool {
         self.text
             .match_indices(term)
             .any(|(at, _)| has_term_boundaries(&self.text, term, at, at + term.len()))
@@ -1909,25 +1910,15 @@ impl MatchProjection {
     }
 }
 
-fn match_fields_by(
-    terms: &[String],
-    spellings: &[String],
-    fields: &[(MatchField, &MatchText<'_>)],
-    contains: impl Fn(&MatchText<'_>, &str) -> bool,
+fn match_term_fields(
+    any_needle: bool,
+    mut fields: impl Iterator<Item = Option<MatchField>>,
 ) -> Option<MatchField> {
-    let field_of = |needle: &str| {
-        fields
-            .iter()
-            .find(|(_, text)| contains(text, needle))
-            .map(|(field, _)| *field)
-    };
-    if !spellings.is_empty() {
-        return spellings.iter().filter_map(|name| field_of(name)).min();
+    if any_needle {
+        fields.flatten().min()
+    } else {
+        fields.try_fold(MatchField::Name, |worst, field| Some(worst.max(field?)))
     }
-    terms
-        .iter()
-        .map(|term| field_of(term))
-        .try_fold(MatchField::Name, |worst, field| Some(worst.max(field?)))
 }
 
 /// Does `text` hold `term` as a word of its own, rather than inside a longer one?
@@ -1975,62 +1966,86 @@ pub(super) fn ascii_words(text: &str) -> impl Iterator<Item = &str> {
 }
 
 fn has_term_boundaries(text: &str, term: &str, start: usize, end: usize) -> bool {
-    let (Some(first), Some(last)) = (term.chars().next(), term.chars().last()) else {
-        return false;
-    };
-    let open_anywhere = !first.is_ascii_alphanumeric();
-    let close_anywhere = !last.is_ascii_alphanumeric();
-    let before = text[..start].chars().next_back();
-    let after = text[end..].chars().next();
-    (open_anywhere || !before.is_some_and(|c| c.is_ascii_alphanumeric()))
-        && (close_anywhere || !after.is_some_and(|c| c.is_ascii_alphanumeric()))
+    !term.is_empty() && TermEdges::new(term).allow(text, &[], start, end)
+}
+
+#[derive(Clone, Copy)]
+struct TermEdges {
+    start: bool,
+    end: bool,
+}
+
+impl TermEdges {
+    fn new(term: &str) -> Self {
+        Self {
+            start: term
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric),
+            end: term
+                .as_bytes()
+                .last()
+                .is_some_and(u8::is_ascii_alphanumeric),
+        }
+    }
+
+    fn allow(self, text: &str, gaps: &[bool], start: usize, end: usize) -> bool {
+        let bytes = text.as_bytes();
+        (!self.start
+            || start == 0
+            || !bytes[start - 1].is_ascii_alphanumeric()
+            || gaps.get(start) == Some(&true))
+            && (!self.end
+                || end == bytes.len()
+                || !bytes[end].is_ascii_alphanumeric()
+                || gaps.get(end) == Some(&true))
+    }
 }
 
 fn contains_spacing_term(text: &str, term: &str) -> bool {
     let needle = spacing_key(term);
-    !needle.is_empty()
-        && text
-            .lines()
-            .any(|line| SpacingLine::of(text, line).contains(text, &needle))
+    !needle.is_empty() && SpacingText::new(text).contains(&needle)
 }
 
-/// One line of a text with its whitespace removed, keeping each kept byte's offset in the line
-/// so a match in the compacted form is checked for word boundaries in the original.
-struct SpacingLine {
-    line: Range<usize>,
-    compact: String,
-    original: Vec<usize>,
+/// Compact each line independently. Gaps mark where removed whitespace still separates
+/// ASCII words. Line separators stay in the text so a needle cannot bridge two lines.
+struct SpacingText {
+    text: String,
+    gaps: Vec<bool>,
 }
 
-impl SpacingLine {
-    fn of(text: &str, line: &str) -> Self {
-        let start = line.as_ptr() as usize - text.as_ptr() as usize;
-        let mut compact = String::new();
-        let mut original = Vec::new();
-        for (at, character) in line.char_indices() {
-            if !character.is_whitespace() {
-                compact.push(character);
-                original.extend(at..at + character.len_utf8());
+impl SpacingText {
+    fn new(text: &str) -> Self {
+        let mut compact = String::with_capacity(text.len());
+        let mut gaps = Vec::with_capacity(text.len());
+        for (index, line) in text.lines().enumerate() {
+            if index != 0 {
+                compact.push('\n');
+                gaps.push(false);
+            }
+            let mut gap = false;
+            for character in line.chars() {
+                if character.is_whitespace() {
+                    gap = true;
+                } else {
+                    compact.push(character);
+                    gaps.push(gap);
+                    gaps.resize(compact.len(), false);
+                    gap = false;
+                }
             }
         }
         Self {
-            line: start..start + line.len(),
-            compact,
-            original,
+            text: compact,
+            gaps,
         }
     }
 
-    fn contains(&self, text: &str, needle: &str) -> bool {
-        let line = &text[self.line.clone()];
-        self.compact.match_indices(needle).any(|(start, _)| {
-            let end = start + needle.len();
-            has_term_boundaries(
-                line,
-                needle,
-                self.original[start],
-                self.original[end - 1] + 1,
-            )
-        })
+    fn contains(&self, needle: &str) -> bool {
+        let edges = TermEdges::new(needle);
+        self.text
+            .match_indices(needle)
+            .any(|(start, _)| edges.allow(&self.text, &self.gaps, start, start + needle.len()))
     }
 }
 
@@ -2680,7 +2695,16 @@ pub(crate) fn opening_statement(body: &str) -> Option<String> {
 /// spelling matches the composed one a page was written with — the same normalization every
 /// slug in the vault goes through.
 pub(super) fn fold(text: &str) -> String {
-    text.nfkc().flat_map(char::to_lowercase).collect()
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let mut folded = String::with_capacity(text.len());
+    if is_nfkc_quick(text.chars()) == IsNormalized::Yes {
+        folded.extend(text.chars().flat_map(char::to_lowercase));
+    } else {
+        folded.extend(text.nfkc().flat_map(char::to_lowercase));
+    }
+    folded
 }
 
 fn string_array(page: &lk_core::frontmatter::VaultPage, key: &str) -> Vec<String> {
@@ -4053,6 +4077,131 @@ mod tests {
         let numeric = MatchText::new(Cow::Borrowed("retry2"));
         assert!(!numeric.contains("retry"));
         assert!(!numeric.contains("retry"));
+    }
+
+    /// Retrieval folds names and prose alike, so a fast path that folded differently would
+    /// split a page from the very query written for it.
+    #[test]
+    fn fold_equals_compatibility_composition_then_lowercase() {
+        let spec = |text: &str| text.nfkc().flat_map(char::to_lowercase).collect::<String>();
+        for text in [
+            "",
+            "Retry-Policy 42",
+            "Cafe\u{301}",
+            "Café",
+            "\u{110c}\u{1165}\u{11bc}\u{110e}\u{1162}\u{11a8}",
+            "정책 Policy",
+            "ＲＥＴＲＹ\u{3000}２",
+            "ﬁne ① ㌀",
+            "İstanbul",
+            "ǅ Σίσυφος ẞ",
+            "A\u{30a}ngstro\u{308}m",
+            "J\u{30c} e\u{301}\u{323}",
+            "x\u{200b}y\u{feff}",
+        ] {
+            assert_eq!(fold(text), spec(text), "{text:?}");
+        }
+        assert_eq!(fold("Cafe\u{301}"), "café");
+        assert_eq!(fold("ＲＥＴＲＹ"), "retry");
+        assert_eq!(
+            fold("\u{110c}\u{1165}\u{11bc}\u{110e}\u{1162}\u{11a8}"),
+            "정책"
+        );
+    }
+
+    /// Whitespace between the words of a needle never matters, a line end always does, and
+    /// the needle's own edges still have to stand at word edges of the original text.
+    #[test]
+    fn spacing_matches_across_blanks_within_a_line_and_respects_word_edges() {
+        for (text, needle, expected) in [
+            ("ab", "ab", true),
+            ("a b", "ab", true),
+            ("a\u{3000}b", "ab", true),
+            ("x ab y", "ab", true),
+            ("x a b y", "ab", true),
+            ("x ab", "ab", true),
+            ("xab y", "ab", false),
+            ("x a by", "ab", false),
+            ("xa b y", "ab", false),
+            ("t ab", "ab", true),
+            ("ta b", "ab", false),
+            ("a-b", "ab", false),
+            ("ab-c", "ab", true),
+            ("a\nb", "ab", false),
+            ("a\r\nb", "ab", false),
+            ("a b\nc d", "ab", true),
+            ("a b\nc d", "cd", true),
+            ("a b\nc d", "bc", false),
+            ("정 책", "정책", true),
+            ("가정 책을", "정책", true),
+            ("정\n책", "정책", false),
+            ("x 정 책", "x정책", true),
+            ("é a b", "ab", true),
+            ("éab", "ab", true),
+            ("ab é", "ab", true),
+            ("abé", "ab", true),
+            ("정 a b 책", "ab", true),
+            ("정a b책", "ab", true),
+        ] {
+            assert_eq!(
+                SpacingText::new(text).contains(needle),
+                expected,
+                "{text:?} {needle:?}"
+            );
+            assert_eq!(
+                contains_spacing_term(text, needle),
+                expected,
+                "{text:?} {needle:?}"
+            );
+        }
+        assert!(!contains_spacing_term("a b", " "));
+        let compact = SpacingText::new("정 a\n b");
+        assert_eq!(compact.text, "정a\nb");
+        assert_eq!(compact.gaps.len(), compact.text.len());
+    }
+
+    /// A term's edges are decided by the term's own first and last byte, whatever script the
+    /// neighbouring characters are written in.
+    #[test]
+    fn term_edges_follow_the_term_and_ignore_the_script_beside_it() {
+        let bounded = |text: &str, term: &str| {
+            text.match_indices(term)
+                .any(|(at, _)| has_term_boundaries(text, term, at, at + term.len()))
+        };
+        for (text, term, expected) in [
+            ("ai", "ai", true),
+            ("daily", "ai", false),
+            ("xai", "ai", false),
+            ("aix", "ai", false),
+            ("ai-slop", "ai", true),
+            ("openai-codex", "ai", false),
+            ("ai정책", "ai", true),
+            ("정책ai", "ai", true),
+            ("éai", "ai", true),
+            ("aié", "ai", true),
+            ("한a", "a", true),
+            ("a한", "a", true),
+            ("x한글y", "한글", true),
+            ("foo-한글y", "foo-한글", true),
+            ("xfoo-한글", "foo-한글", false),
+            ("한글-foox", "한글-foo", false),
+            ("한글-foo 끝", "한글-foo", true),
+            ("xa-a", "-a", true),
+            ("xa-ab", "-a", false),
+            ("a-b", "a-", true),
+            ("2", "2", true),
+            ("claude-35", "5", false),
+        ] {
+            assert_eq!(bounded(text, term), expected, "{text:?} {term:?}");
+        }
+        assert!(!has_term_boundaries("ai", "", 0, 0));
+        let edges = TermEdges::new("한a");
+        assert!(edges.allow("x한a", &[], 1, 5));
+        assert!(!edges.allow("x한ab", &[], 1, 5));
+        let attached = TermEdges::new("ab");
+        assert!(!attached.allow("xaby", &[false; 4], 1, 3));
+        assert!(!attached.allow("xaby", &[false, true, false, false], 1, 3));
+        assert!(attached.allow("xaby", &[false, true, false, true], 1, 3));
     }
 
     /// The other half of the same rule: Korean writes a noun and its particle as one word, so
