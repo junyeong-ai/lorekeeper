@@ -53,6 +53,57 @@ with (root/'screen-calls.jsonl').open('a') as stream:
     stream.write(json.dumps({'request':hashlib.sha256(json.dumps(request,sort_keys=True).encode()).hexdigest(),
         'subject_text':subject.decode('utf-8'),
         'keys':[card['candidate']['path'] for card in request['candidates']]})+'\n')
+reason='The declared scope is inapplicable, or its explicit prerequisite is unresolved.'
+wave=root/'screen-wave'
+if wave.exists():
+    # Peers of one wave rendezvous before any of them answers, so a call that is sent alone
+    # fails.
+    import time
+    config=json.loads(wave.read_text())
+    digest=hashlib.sha256(json.dumps(request,sort_keys=True).encode()).hexdigest()
+    path=request['subject']['path']
+    name=path.rsplit('/',1)[-1]
+    reason='Wave decision for '+path
+    lock=root/('inflight-'+hashlib.sha256(path.encode()).hexdigest())
+    if config.get('exclusive'):
+        try: lock.open('x').close()
+        except FileExistsError: raise SystemExit(77)
+    marker=root/('screen-start-'+digest+'.json')
+    staged=root/(marker.name+'.tmp')
+    staged.write_text(json.dumps({'subject':path,'pid':os.getpid()}))
+    staged.rename(marker)
+    deadline=time.monotonic()+15
+    while len(list(root.glob('screen-start-*.json')))<config.get('expected',1):
+        if time.monotonic()>deadline: raise SystemExit('screening peers did not overlap')
+        time.sleep(.01)
+    starts=sorted(root.glob('screen-start-*.json'))
+    peers=sorted(json.loads(start.read_text())['subject'] for start in starts)
+    (root/('screen-overlap-'+digest+'.json')).write_text(json.dumps(peers))
+    if config.get('wait'):
+        while True: time.sleep(1)
+    if config.get('fail')==name:
+        (root/'screen-failed').write_text('')
+        raise SystemExit(51)
+    if config.get('fail'):
+        # The failing peer ends first, so its profile answers after the failure.
+        while not (root/'screen-failed').exists(): time.sleep(.01)
+        time.sleep(.5)
+    if config.get('hold'):
+        try: (root/'first-paid').open('x').close(); first=True
+        except FileExistsError: first=False
+        if first:
+            # The first paid call outlasts the arrival of a contending workflow.
+            deadline=time.monotonic()+20
+            while not (root/'contender-queued').exists():
+                assert time.monotonic()<deadline, 'contender did not queue'
+                time.sleep(.005)
+    if config.get('edit')==name:
+        # A writer changes one of this packet's own candidates while the wave runs.
+        page=root/'vault'/request['candidates'][0]['candidate']['path']
+        page.write_text(page.read_text()+'\nA concurrent correction.\n')
+    if config.get('delete')==name:
+        (root/'vault'/path).unlink()
+    lock.unlink(missing_ok=True)
 if mode=='failed': raise SystemExit(51)
 if mode=='delete-subject' and request['subject']['path'].endswith('a-subject.md'):
     # A writer removes the subject itself while its packet runs.
@@ -76,7 +127,7 @@ if mode=='edit-peer' and not (root/'peer-edited').exists():
             page.write_text(page.read_text()+'\nA concurrent correction.\n')
 response={'status':'complete','reason':None,'decisions':[{'candidate_ref':card['candidate_ref'],
     'decision':('defer' if mode=='defer-first' and card['candidate']['path'].endswith('/candidate-00.md') else 'inspect' if mode=='inspect' else 'not-selected'),
-    'reason':'The declared scope is inapplicable, or its explicit prerequisite is unresolved.'}
+    'reason':reason}
     for card in request['candidates']]}
 if mode=='missing': response['decisions']=[]
 if mode=='other-packet': response['decisions'][0]['candidate_ref']='unassigned'
@@ -776,4 +827,384 @@ fn native_audit_screening_indivisible_capacity_without_batch_cap_advances_ready_
         plan["candidates"][0]["discovery"]["selection"]["unknown"],
         1
     );
+}
+
+const WAVE_SUBJECTS: [&str; 3] = ["alpha", "beta", "gamma"];
+
+pub(super) fn wave_subject(name: &str) -> String {
+    format!("wiki/concepts/subject-{name}.md")
+}
+
+/// Concept subjects named `alpha`, `beta` and `gamma`, each with its own documents (one per
+/// entry of `candidates`, spread over three queries so each query's roster holds all of its
+/// own), whose screening hosts rendezvous as `wave` says.
+pub(super) fn wave_fixture(
+    engine: &str,
+    candidates: &[usize],
+    parallel: usize,
+    calls: usize,
+    wave: serde_json::Value,
+) -> Fixture {
+    let fixture = Fixture::new(engine, 30, &format!("{SCREEN}\n{RECORD_AUDIT}"));
+    let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
+        "  default_profile: primary\n",
+        &format!("  default_profile: primary\n  work: {{max_input_bytes: 65536, max_result_bytes: 16384, max_calls: {calls}, max_parallel: {parallel}}}\n"),
+    ) + &format!(
+        "graph:\n  audit: {{batch_size: {}, subjects: [concept]}}\n",
+        candidates.len()
+    );
+    std::fs::write(&fixture.config, config).unwrap();
+    std::fs::write(fixture.root().join("screen-mode"), "not-selected").unwrap();
+    std::fs::write(
+        fixture.root().join("screen-wave"),
+        serde_json::to_vec(&wave).unwrap(),
+    )
+    .unwrap();
+    let vault = fixture.root().join("vault");
+    std::fs::create_dir_all(vault.join("wiki/concepts")).unwrap();
+    std::fs::create_dir_all(vault.join("wiki/documents")).unwrap();
+    for (name, count) in WAVE_SUBJECTS.iter().zip(candidates) {
+        std::fs::write(
+            vault.join(wave_subject(name)),
+            format!("---\ntype: concept\ntitle: Subject {name}\n---\n## Synthesis\nA scoped claim.\n\n## Sources\n"),
+        )
+        .unwrap();
+        for index in 0..*count {
+            std::fs::write(
+                vault.join(format!("wiki/documents/{name}-{index:02}.md")),
+                format!("---\ntype: document\ntitle: Candidate {name} {index:02}\n---\nThe scope{name}{} scope covers candidate {index:02}.\n", index % 3),
+            )
+            .unwrap();
+        }
+        let queries = (0..3)
+            .map(|query| format!("scope{name}{query}"))
+            .collect::<Vec<_>>();
+        discover(
+            &fixture,
+            &wave_subject(name),
+            &queries.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+    }
+    fixture
+}
+
+/// The `lore.audit-screening-wave` events a run printed.
+fn wave_events(output: &std::process::Output) -> Vec<serde_json::Value> {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|event| event["type"] == "lore.audit-screening-wave")
+        .collect()
+}
+
+/// The subjects each screening host saw running beside it, one set per host.
+fn overlaps(fixture: &Fixture) -> Vec<BTreeSet<String>> {
+    std::fs::read_dir(fixture.root())
+        .unwrap()
+        .filter_map(|entry| {
+            let path = entry.unwrap().path();
+            path.file_name()?
+                .to_string_lossy()
+                .starts_with("screen-overlap-")
+                .then(|| {
+                    serde_json::from_slice::<BTreeSet<String>>(&std::fs::read(path).unwrap())
+                        .unwrap()
+                })
+        })
+        .collect()
+}
+
+/// Every recorded packet, by the subject it screened.
+pub(super) fn recorded_packets(fixture: &Fixture) -> BTreeMap<String, Vec<serde_json::Value>> {
+    let mut packets = BTreeMap::<String, Vec<_>>::new();
+    let store = fixture.root().join("vault/.lorekeeper/audit-selection");
+    for subject in std::fs::read_dir(store).into_iter().flatten() {
+        for file in std::fs::read_dir(subject.unwrap().path().join("packets"))
+            .into_iter()
+            .flatten()
+        {
+            let packet: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(file.unwrap().path()).unwrap()).unwrap();
+            packets
+                .entry(packet["request"]["subject"].as_str().unwrap().to_owned())
+                .or_default()
+                .push(packet);
+        }
+    }
+    packets
+}
+
+fn screening_steps<'a>(report: &'a serde_json::Value, outcome: &str) -> Vec<&'a serde_json::Value> {
+    report["work_steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|step| step["role"] == "screening" && step["outcome"] == outcome)
+        .collect()
+}
+
+fn has_stage(report: &serde_json::Value, name: &str) -> bool {
+    report["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|stage| stage["name"] == name)
+}
+
+#[test]
+fn audit_screening_sends_distinct_subjects_as_one_wave_on_both_hosts() {
+    for engine in ["codex", "claude-code"] {
+        let fixture = wave_fixture(engine, &[3, 3, 3], 3, 3, serde_json::json!({"expected": 3}));
+        let (output, report) = fixture.run("knowledge");
+        assert_eq!(report["halted"], false, "{engine}: {report}");
+        assert_eq!(report["semantic_calls"], 3, "{engine}: {report}");
+        assert_eq!(
+            report["retained_progress"]["screening_packets"], 3,
+            "{engine}: {report}"
+        );
+        let events = wave_events(&output);
+        assert_eq!(events.len(), 1, "{engine}: {events:?}");
+        assert_eq!(events[0]["request_count"], 3);
+        assert_eq!(events[0]["max_parallel"], 3);
+        let subjects = WAVE_SUBJECTS
+            .iter()
+            .map(|name| wave_subject(name))
+            .collect::<BTreeSet<_>>();
+        let seen = overlaps(&fixture);
+        assert_eq!(seen.len(), 3, "{engine}");
+        assert!(seen.iter().all(|peers| *peers == subjects), "{seen:?}");
+        // Each reply answers the request its own host read: its reasons name its subject.
+        let packets = recorded_packets(&fixture);
+        assert_eq!(packets.len(), 3, "{engine}");
+        for (subject, packets) in &packets {
+            assert_eq!(packets.len(), 1, "{subject}");
+            for decision in packets[0]["decisions"].as_array().unwrap() {
+                assert_eq!(decision["reason"], format!("Wave decision for {subject}"));
+            }
+            assert_eq!(
+                json(&fixture, &["wiki", "audit-candidates", subject])["progress"]["unknown"],
+                0
+            );
+        }
+        assert_eq!(screening_steps(&report, "recorded").len(), 3, "{report}");
+    }
+}
+
+#[test]
+fn a_subject_has_one_screening_packet_in_flight_while_its_peers_overlap() {
+    // The first subject needs two packets; the host refuses a packet whose subject has another
+    // one running.
+    let fixture = wave_fixture(
+        "codex",
+        &[21, 3],
+        4,
+        3,
+        serde_json::json!({"expected": 2, "exclusive": true}),
+    );
+    let (output, report) = fixture.run("knowledge");
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(report["semantic_calls"], 3, "{report}");
+    let sizes = wave_events(&output)
+        .iter()
+        .map(|event| event["request_count"].as_u64().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(sizes, [2, 1], "{report}");
+    let keys = calls(&fixture)
+        .iter()
+        .flat_map(|call| call["keys"].as_array().unwrap().clone())
+        .map(|key| key.as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(keys.len(), 24, "each candidate is screened once");
+    assert_eq!(keys.iter().collect::<BTreeSet<_>>().len(), 24);
+    for name in &WAVE_SUBJECTS[..2] {
+        let subject = wave_subject(name);
+        assert_eq!(
+            json(&fixture, &["wiki", "audit-candidates", &subject])["progress"]["unknown"],
+            0
+        );
+    }
+}
+
+#[test]
+fn a_failed_screening_peer_is_held_and_its_wave_peers_record() {
+    // The last subject of the plan fails and ends before its peers answer through the same
+    // profile, and it settles after them: its hold stands released by the time it is recorded.
+    let fixture = wave_fixture(
+        "codex",
+        &[3, 3, 3],
+        3,
+        3,
+        serde_json::json!({"expected": 3, "fail": "subject-gamma.md"}),
+    );
+    let planned = json(&fixture, &["wiki", "audit-plan"])["candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|candidate| candidate["path"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    assert_eq!(planned, WAVE_SUBJECTS.map(wave_subject));
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(report["semantic_calls"], 3, "{report}");
+    assert_eq!(
+        recorded_packets(&fixture).into_keys().collect::<Vec<_>>(),
+        [wave_subject("alpha"), wave_subject("beta")],
+        "{report}"
+    );
+    assert_eq!(screening_steps(&report, "recorded").len(), 2, "{report}");
+    assert_eq!(screening_steps(&report, "failed").len(), 1, "{report}");
+    let held = report["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|stage| stage["name"] == "audit screening input held")
+        .collect::<Vec<_>>();
+    assert_eq!(held.len(), 1, "{report}");
+    assert_eq!(
+        held[0]["detail"],
+        "native invocation exited with status 51; no provider cause was classified",
+        "{report}"
+    );
+    assert_eq!(
+        report["retained_progress"]["action_receipts"], 0,
+        "{report}"
+    );
+}
+
+#[test]
+fn a_candidate_edited_during_a_wave_defers_its_subject_alone() {
+    let fixture = wave_fixture(
+        "codex",
+        &[3, 3, 3],
+        3,
+        3,
+        serde_json::json!({"expected": 3, "edit": "subject-alpha.md"}),
+    );
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(report["semantic_calls"], 3, "{report}");
+    assert_eq!(
+        recorded_packets(&fixture).into_keys().collect::<Vec<_>>(),
+        [wave_subject("beta"), wave_subject("gamma")],
+        "{report}"
+    );
+    assert_eq!(
+        screening_steps(&report, "inputs-changed").len(),
+        1,
+        "{report}"
+    );
+    assert!(has_stage(&report, "audit inputs changed"), "{report}");
+}
+
+#[test]
+fn a_subject_removed_during_a_wave_is_deferred_and_its_peers_record() {
+    let fixture = wave_fixture(
+        "codex",
+        &[3, 3, 3],
+        3,
+        3,
+        serde_json::json!({"expected": 3, "delete": "subject-beta.md"}),
+    );
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["halted"], false, "{report}");
+    assert!(
+        !fixture
+            .root()
+            .join("vault")
+            .join(wave_subject("beta"))
+            .exists()
+    );
+    assert_eq!(
+        recorded_packets(&fixture).into_keys().collect::<Vec<_>>(),
+        [wave_subject("alpha"), wave_subject("gamma")],
+        "{report}"
+    );
+    assert!(has_stage(&report, "audit subject removed"), "{report}");
+}
+
+#[test]
+fn an_audit_screening_wave_stays_within_the_remaining_call_allowance() {
+    let fixture = wave_fixture(
+        "codex",
+        &[3, 3, 3],
+        4,
+        2,
+        serde_json::json!({"expected": 2}),
+    );
+    let (output, report) = fixture.run("knowledge");
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(report["semantic_calls"], 2, "{report}");
+    assert_eq!(wave_events(&output)[0]["request_count"], 2);
+    assert_eq!(recorded_packets(&fixture).len(), 2, "{report}");
+    assert!(
+        report["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|stage| stage["skip_reason"] == "call-allowance-spent"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_cancelled_audit_screening_wave_records_nothing_and_reaps_every_host() {
+    let fixture = wave_fixture(
+        "codex",
+        &[3, 3, 3],
+        3,
+        3,
+        serde_json::json!({"expected": 3, "wait": true}),
+    );
+    let output = fixture.root().join("cancelled-screening.json");
+    let mut child = fixture
+        .command()
+        .args(["run", "knowledge", "--json"])
+        .stdout(std::fs::File::create(&output).unwrap())
+        .stderr(std::fs::File::create(fixture.root().join("cancelled-screening.log")).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while overlaps(&fixture).len() < 3 {
+        assert!(Instant::now() < deadline, "screening peers never started");
+        assert!(child.try_wait().unwrap().is_none());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    rustix::process::kill_process(
+        rustix::process::Pid::from_raw(i32::try_from(child.id()).unwrap()).unwrap(),
+        rustix::process::Signal::INT,
+    )
+    .unwrap();
+    while child.try_wait().unwrap().is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "cancelled screening did not stop"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let report: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output).unwrap()).unwrap();
+    assert_eq!(report["cancelled"], true, "{report}");
+    assert_eq!(report["semantic_calls"], 3, "{report}");
+    for entry in std::fs::read_dir(fixture.root()).unwrap() {
+        let path = entry.unwrap().path();
+        if path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("screen-start-")
+        {
+            let marker: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            assert!(
+                !Command::new("kill")
+                    .args(["-0", &marker["pid"].as_i64().unwrap().to_string()])
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+    }
+    assert!(recorded_packets(&fixture).is_empty(), "{report}");
+    assert_eq!(screening_steps(&report, "cancelled").len(), 3, "{report}");
 }

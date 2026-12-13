@@ -424,6 +424,43 @@ mod native {
         metric_index: usize,
     }
 
+    /// An audit screening packet prepared for its call: its subject as the plan read it, the
+    /// request its host answers and the hold that guards that request.
+    struct AuditScreeningTurn {
+        candidate: lk_graph::audit::AuditCandidate,
+        request: lk_graph::audit::selection::ScreeningRequest,
+        packet_revision: String,
+        native: serde_json::Value,
+        binding: crate::commands::work::preparation::Binding,
+        metrics: WorkStepMetrics,
+    }
+
+    enum AuditScreeningPreparation {
+        Turn(Box<AuditScreeningTurn>),
+        /// The subject needs no call: preparation deferred it, read it again or refreshed its
+        /// inventory, and `ScreeningReplan` says how the plan follows.
+        Handled,
+        /// The run stops: a failure or a spent allowance ended it.
+        Stopped,
+    }
+
+    /// How the plan follows what a screening wave did: planned again when a deferral changed the
+    /// batch, otherwise only the subjects it screened are read again, from the scan of the last
+    /// recording that kept one.
+    #[derive(Default)]
+    struct ScreeningReplan {
+        batch_changed: bool,
+        screened: Vec<String>,
+        pages: Option<Vec<lk_graph::scan::ScannedPage>>,
+    }
+
+    impl ScreeningReplan {
+        fn reload(&mut self, path: &str, pages: Vec<lk_graph::scan::ScannedPage>) {
+            self.screened.push(path.to_owned());
+            self.pages = Some(pages);
+        }
+    }
+
     enum QueueReadTurn {
         Evidence(ObservationTurn),
         Screening(ScreeningAttempt),
@@ -3807,13 +3844,7 @@ mod native {
             if self.passes_probe_turn(metrics) {
                 return Reservation::Refused;
             }
-            let started = Instant::now();
-            let standings = self.standings(&session, request);
-            if matches!(request, PendingRequest::AuditScreening(_)) {
-                *metrics.preparation_duration_ms.get_or_insert(0) +=
-                    started.elapsed().as_millis() as u64;
-            }
-            let standings = match standings {
+            let standings = match self.standings(&session, request) {
                 Ok(standings) => standings,
                 Err(error) => {
                     self.failure("call admission", error);
@@ -4529,7 +4560,6 @@ mod native {
                 metrics.outcome = WorkOutcome::Unsent;
                 return None;
             }
-            let invocation_started = Instant::now();
             let (sent, output) = match self.result_child_request(
                 metrics,
                 request,
@@ -4542,10 +4572,6 @@ mod native {
                     return None;
                 }
             };
-            if matches!(pending, PendingRequest::AuditScreening(_)) {
-                *metrics.preparation_duration_ms.get_or_insert(0) +=
-                    invocation_started.elapsed().as_millis() as u64;
-            }
             match self.reserve_turn(metrics, pending).await {
                 Reservation::Reserved => {}
                 Reservation::Settled(standings) => return Some(ResultReply::Settled(standings)),
@@ -8355,19 +8381,14 @@ mod native {
         }
 
         fn audit_screening_limits(
-            &self,
-        ) -> miette::Result<lk_graph::audit::selection::ScreeningLimits> {
-            let budget = self
-                .config
-                .execution
-                .effective_work()
-                .map_err(typed_error)?;
-            Ok(lk_graph::audit::selection::ScreeningLimits {
+            budget: lk_core::execution::SemanticWorkConfig,
+        ) -> lk_graph::audit::selection::ScreeningLimits {
+            lk_graph::audit::selection::ScreeningLimits {
                 max_input_bytes: budget.max_input_bytes,
                 max_result_bytes: budget.max_result_bytes,
                 max_candidates: 20,
                 max_batches: budget.max_screening_batches.map(|value| value.get()),
-            })
+            }
         }
 
         fn plan_screening(
@@ -8387,20 +8408,23 @@ mod native {
             }
         }
 
-        /// The plan after recording a screening of `path`, or after its candidates drifted. A
-        /// recorded screening changes only that subject's selection state, so its candidate is
-        /// read again from `screened`, the scan the recording checked against (or a fresh one
-        /// after drift), and the other planned subjects stand; a deferral (`screened` is `None`),
+        /// The plan after a screening wave. A recorded screening changes only its subject's
+        /// selection state, so the subjects it screened are read again together from the scan
+        /// their last recording checked against and the other planned subjects stand; a deferral,
         /// or a subject changed since that scan, changes the batch, which is planned again.
         fn replan_screening(
             &mut self,
             paths: &[String],
             mut plan: lk_graph::audit::AuditPlan,
-            path: &str,
-            screened: Option<Vec<lk_graph::scan::ScannedPage>>,
+            replan: ScreeningReplan,
             stage: &str,
         ) -> Option<lk_graph::audit::AuditPlan> {
-            let Some(pages) = screened else {
+            let ScreeningReplan {
+                batch_changed,
+                screened,
+                pages,
+            } = replan;
+            let Some(pages) = pages.filter(|_| !batch_changed && !screened.is_empty()) else {
                 return self.plan_screening(paths, stage);
             };
             if !self.can_prepare_calls("audit screening preparation") {
@@ -8411,7 +8435,7 @@ mod native {
                 &self.root,
                 &self.config.vault.dirs,
                 &pages,
-                &[path.to_owned()],
+                &screened,
                 self.supervisor.read_control(),
             )
             .map_err(typed_error);
@@ -8421,8 +8445,11 @@ mod native {
                 .get_or_insert_with(Default::default)
                 .screened_subject_reload_duration_ms
                 .get_or_insert(0) += started.elapsed().as_millis() as u64;
-            let candidate = match loaded {
-                Ok(mut candidates) => candidates.pop(),
+            let mut loaded = match loaded {
+                Ok(candidates) => candidates
+                    .into_iter()
+                    .map(|candidate| (candidate.path.clone(), candidate))
+                    .collect::<std::collections::BTreeMap<_, _>>(),
                 Err(error) if crate::commands::drift::is_input_drift(&error) => {
                     return self.plan_screening(paths, stage);
                 }
@@ -8431,25 +8458,24 @@ mod native {
                     return None;
                 }
             };
-            let Some(candidate) = candidate else {
-                self.failure(
-                    stage,
-                    miette::miette!("screened audit subject is no longer selectable: {path}"),
-                );
-                return None;
-            };
-            let Some(slot) = plan
-                .candidates
-                .iter_mut()
-                .find(|planned| planned.path == path)
-            else {
-                self.failure(
-                    stage,
-                    miette::miette!("screened audit subject left its plan: {path}"),
-                );
-                return None;
-            };
-            *slot = candidate;
+            for path in &screened {
+                // A subject a writer removed after its recording is typed by the plan.
+                let Some(candidate) = loaded.remove(path) else {
+                    return self.plan_screening(paths, stage);
+                };
+                let Some(slot) = plan
+                    .candidates
+                    .iter_mut()
+                    .find(|planned| planned.path == *path)
+                else {
+                    self.failure(
+                        stage,
+                        miette::miette!("screened audit subject left its plan: {path}"),
+                    );
+                    return None;
+                };
+                *slot = candidate;
+            }
             Some(plan)
         }
 
@@ -8587,35 +8613,43 @@ mod native {
             });
         }
 
+        /// Screens the selected subjects' candidates in waves until each has its decisions: one
+        /// packet for each of up to `max_parallel` distinct subjects with an incomplete
+        /// selection, within the remaining call allowance. A subject's next packet is prepared
+        /// only after its previous one is recorded, so no subject has two packets in flight.
         async fn screen_audit_inputs(
             &mut self,
             paths: &[String],
             mut plan: lk_graph::audit::AuditPlan,
         ) -> Option<lk_graph::audit::AuditPlan> {
             // A subject removed from the vault leaves the selection (`audit_plan`).
-            let limits = match self.audit_screening_limits() {
-                Ok(limits) => limits,
+            let budget = match self.config.execution.effective_work() {
+                Ok(budget) => budget,
                 Err(error) => {
-                    self.failure("audit screening budget", error);
+                    self.failure("audit screening budget", typed_error(error));
                     return None;
                 }
             };
+            let limits = Self::audit_screening_limits(budget);
+            let schema = execution::preparation::screening_schema();
             let mut drifted = std::collections::BTreeSet::new();
             // Whether only screened subjects were read again since the last complete plan.
             let mut refreshed = false;
             loop {
-                let Some(candidate) = plan
+                let incomplete = plan
                     .candidates
                     .iter()
-                    .find(|candidate| {
+                    .enumerate()
+                    .filter(|(_, candidate)| {
                         candidate
                             .discovery
                             .as_ref()
                             .and_then(|discovery| discovery.selection.as_ref())
                             .is_some_and(|progress| !progress.is_ready())
                     })
-                    .cloned()
-                else {
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>();
+                if incomplete.is_empty() {
                     if !refreshed {
                         return Some(plan);
                     }
@@ -8624,30 +8658,178 @@ mod native {
                     refreshed = false;
                     plan = self.plan_screening(paths, "audit screening replanning")?;
                     continue;
-                };
-                if !self.can_prepare_calls("audit screening preparation") {
+                }
+                // The yield checkpoint: every peer of the previous wave is recorded.
+                if !self.can_prepare_calls("audit screening preparation") || self.yield_to_waiter()
+                {
                     return None;
                 }
-                let preparing = Instant::now();
-                let packet = lk_graph::audit::selection::prepare_candidate_packet_measured(
-                    &self.root,
-                    &self.config.vault.dirs,
-                    &candidate,
-                    limits,
-                    false,
-                    self.supervisor.read_control(),
-                );
-                let (packet, discovery_io) = match packet {
-                    Ok(packet) => packet,
-                    Err(error @ lk_graph::GraphError::AuditScreeningCapacity { .. }) => {
-                        self.defer_audit_screening(&candidate, error.to_string());
-                        refreshed = false;
-                        plan = self.plan_screening(paths, "audit screening replanning")?;
-                        continue;
+                let width = self.wave_limit(budget).max(1);
+                let mut replan = ScreeningReplan::default();
+                let mut turns = Vec::new();
+                for index in incomplete {
+                    if turns.len() == width {
+                        break;
                     }
-                    // A writer changed this subject's candidates or inputs after it was read, as
-                    // while another subject's packet ran: read it again once, and defer it when
-                    // they change again.
+                    match self
+                        .prepare_audit_screening(
+                            plan.candidates[index].clone(),
+                            &schema,
+                            limits,
+                            &mut drifted,
+                            &mut replan,
+                        )
+                        .await
+                    {
+                        AuditScreeningPreparation::Turn(turn) => turns.push(*turn),
+                        AuditScreeningPreparation::Handled => {}
+                        AuditScreeningPreparation::Stopped => return None,
+                    }
+                }
+                if !turns.is_empty()
+                    && !self
+                        .send_audit_screenings(
+                            turns,
+                            &schema,
+                            budget,
+                            limits,
+                            &mut drifted,
+                            &mut replan,
+                        )
+                        .await
+                {
+                    return None;
+                }
+                refreshed = !replan.batch_changed && !replan.screened.is_empty();
+                plan = self.replan_screening(paths, plan, replan, "audit screening replanning")?;
+            }
+        }
+
+        /// Prepares `candidate`'s next packet. A subject that needs no call is settled here: a
+        /// writer's change to its candidates or inputs reads it again once and then defers it, a
+        /// capacity limit, a hold or no candidate to screen defers it, and a stale inventory is
+        /// refreshed.
+        async fn prepare_audit_screening(
+            &mut self,
+            candidate: lk_graph::audit::AuditCandidate,
+            schema: &serde_json::Value,
+            limits: lk_graph::audit::selection::ScreeningLimits,
+            drifted: &mut std::collections::BTreeSet<String>,
+            replan: &mut ScreeningReplan,
+        ) -> AuditScreeningPreparation {
+            let preparing = Instant::now();
+            let packet = lk_graph::audit::selection::prepare_candidate_packet_measured(
+                &self.root,
+                &self.config.vault.dirs,
+                &candidate,
+                limits,
+                false,
+                self.supervisor.read_control(),
+            );
+            let (packet, discovery_io) = match packet {
+                Ok(packet) => packet,
+                Err(error @ lk_graph::GraphError::AuditScreeningCapacity { .. }) => {
+                    self.defer_audit_screening(&candidate, error.to_string());
+                    replan.batch_changed = true;
+                    return AuditScreeningPreparation::Handled;
+                }
+                // A writer changed this subject's candidates or inputs after it was read, as
+                // while another subject's packet ran: read it again once, and defer it when
+                // they change again.
+                Err(
+                    lk_graph::GraphError::AuditScreeningChanged
+                    | lk_graph::GraphError::AuditInputChanged(_),
+                ) => {
+                    if !drifted.insert(candidate.path.clone()) {
+                        self.defer_audit_inputs(
+                            &candidate,
+                            "candidate inputs changed repeatedly before screening".into(),
+                        );
+                        replan.batch_changed = true;
+                        return AuditScreeningPreparation::Handled;
+                    }
+                    if !self.can_prepare_calls("audit screening preparation") {
+                        return AuditScreeningPreparation::Stopped;
+                    }
+                    match lk_graph::scan::scan_vault_controlled(
+                        &self.root,
+                        self.config.graph.scope.follow_links,
+                        self.supervisor.read_control(),
+                    ) {
+                        Ok(pages) => replan.reload(&candidate.path, pages),
+                        Err(error) => {
+                            self.failure("audit screening replanning", typed_error(error));
+                            return AuditScreeningPreparation::Stopped;
+                        }
+                    }
+                    return AuditScreeningPreparation::Handled;
+                }
+                Err(error) => {
+                    self.failure("audit screening preparation", typed_error(error));
+                    return AuditScreeningPreparation::Stopped;
+                }
+            };
+            if let Some(io) = discovery_io {
+                self.result
+                    .work_telemetry
+                    .screening_preparation_io
+                    .accumulate(io);
+            }
+            if let Some(admission) = packet.admission {
+                self.defer_audit_screening(
+                    &candidate,
+                    format!(
+                        "complete discovery needs {} packets, above max_screening_batches {}",
+                        admission.required_batches, admission.maximum_batches
+                    ),
+                );
+                replan.batch_changed = true;
+                return AuditScreeningPreparation::Handled;
+            }
+            if let Some(refresh) = packet.refresh {
+                let Some((session, waited)) =
+                    self.mutation_session("audit selection refresh").await
+                else {
+                    return AuditScreeningPreparation::Stopped;
+                };
+                if waited {
+                    drop(session);
+                    if !drifted.insert(candidate.path.clone()) {
+                        self.defer_audit_inputs(
+                            &candidate,
+                            "writer contention repeated during candidate inventory refresh".into(),
+                        );
+                    }
+                    replan.batch_changed = true;
+                    return AuditScreeningPreparation::Handled;
+                }
+                let result = (|| {
+                    let pages = lk_graph::scan::scan_vault_controlled(
+                        session.root(),
+                        self.config.graph.scope.follow_links,
+                        self.supervisor.read_control(),
+                    )?;
+                    crate::commands::audit::record_screening_controlled(
+                        &session,
+                        &self.config.vault.dirs,
+                        &pages,
+                        refresh,
+                        limits,
+                        self.supervisor.read_control(),
+                    )
+                    .map(|_| pages)
+                })();
+                drop(session);
+                match result {
+                    Ok(pages) => replan.reload(&candidate.path, pages),
+                    Err(lk_graph::GraphError::AuditSubjectRemoved(_)) => {
+                        self.defer_removed_audit_subject(&candidate.path, Some(&candidate));
+                        replan.batch_changed = true;
+                    }
+                    Err(held @ lk_graph::GraphError::EvidenceHeld { .. }) => {
+                        self.defer_audit_inputs(&candidate, held.to_string());
+                        replan.batch_changed = true;
+                    }
                     Err(
                         lk_graph::GraphError::AuditScreeningChanged
                         | lk_graph::GraphError::AuditInputChanged(_),
@@ -8655,194 +8837,316 @@ mod native {
                         if !drifted.insert(candidate.path.clone()) {
                             self.defer_audit_inputs(
                                 &candidate,
-                                "candidate inputs changed repeatedly before screening".into(),
-                            );
-                            refreshed = false;
-                            plan = self.plan_screening(paths, "audit screening replanning")?;
-                            continue;
-                        }
-                        if !self.can_prepare_calls("audit screening preparation") {
-                            return None;
-                        }
-                        let pages = match lk_graph::scan::scan_vault_controlled(
-                            &self.root,
-                            self.config.graph.scope.follow_links,
-                            self.supervisor.read_control(),
-                        ) {
-                            Ok(pages) => pages,
-                            Err(error) => {
-                                self.failure("audit screening replanning", typed_error(error));
-                                return None;
-                            }
-                        };
-                        refreshed = true;
-                        plan = self.replan_screening(
-                            paths,
-                            plan,
-                            &candidate.path,
-                            Some(pages),
-                            "audit screening replanning",
-                        )?;
-                        continue;
-                    }
-                    Err(error) => {
-                        self.failure("audit screening preparation", typed_error(error));
-                        return None;
-                    }
-                };
-                if let Some(io) = discovery_io {
-                    self.result
-                        .work_telemetry
-                        .screening_preparation_io
-                        .accumulate(io);
-                }
-                if let Some(admission) = packet.admission {
-                    self.defer_audit_screening(
-                        &candidate,
-                        format!(
-                            "complete discovery needs {} packets, above max_screening_batches {}",
-                            admission.required_batches, admission.maximum_batches
-                        ),
-                    );
-                    refreshed = false;
-                    plan = self.plan_screening(paths, "audit screening replanning")?;
-                    continue;
-                }
-                if let Some(refresh) = packet.refresh {
-                    let (session, waited) =
-                        self.mutation_session("audit selection refresh").await?;
-                    if waited {
-                        drop(session);
-                        if !drifted.insert(candidate.path.clone()) {
-                            self.defer_audit_inputs(
-                                &candidate,
-                                "writer contention repeated during candidate inventory refresh"
+                                "candidate inputs changed repeatedly during inventory refresh"
                                     .into(),
                             );
                         }
-                        refreshed = false;
-                        plan = self.plan_screening(paths, "audit selection replanning")?;
+                        replan.batch_changed = true;
+                    }
+                    Err(error) => {
+                        self.failure("audit selection refresh", typed_error(error));
+                        return AuditScreeningPreparation::Stopped;
+                    }
+                }
+                return AuditScreeningPreparation::Handled;
+            }
+            let Some(request) = packet.request else {
+                self.defer_audit_screening(
+                    &candidate,
+                    "no discovery candidate awaits screening; retained for later assessment".into(),
+                );
+                replan.batch_changed = true;
+                return AuditScreeningPreparation::Handled;
+            };
+            let packet_revision = packet
+                .request_revision
+                .expect("prepared request has a revision");
+            let native = match execution::preparation::screening_request(&request, &packet_revision)
+            {
+                Ok(native) => native,
+                Err(error) => {
+                    self.failure("audit screening request", error);
+                    return AuditScreeningPreparation::Stopped;
+                }
+            };
+            let request_json_bytes = serde_json::to_vec(&native)
+                .expect("native screening serializes")
+                .len();
+            if request_json_bytes > limits.max_input_bytes {
+                self.defer_audit_screening(
+                    &candidate,
+                    "complete native screening request exceeds max_input_bytes".into(),
+                );
+                replan.batch_changed = true;
+                return AuditScreeningPreparation::Handled;
+            }
+            let binding = match crate::commands::work::preparation::Binding::audit_screening(
+                &request, &native, schema,
+            ) {
+                Ok(binding) => binding,
+                Err(error) => {
+                    self.failure("audit screening binding", error);
+                    return AuditScreeningPreparation::Stopped;
+                }
+            };
+            match binding.held(&self.root) {
+                Ok(Some(reason)) => {
+                    self.defer_audit_screening(&candidate, reason);
+                    replan.batch_changed = true;
+                    return AuditScreeningPreparation::Handled;
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    self.failure("audit screening hold", error);
+                    return AuditScreeningPreparation::Stopped;
+                }
+            }
+            let mut metrics = WorkStepMetrics::new(WorkRole::Screening);
+            metrics.request_json_bytes = Some(request_json_bytes);
+            metrics.preparation_duration_ms = Some(preparing.elapsed().as_millis() as u64);
+            AuditScreeningPreparation::Turn(Box::new(AuditScreeningTurn {
+                candidate,
+                request,
+                packet_revision,
+                native,
+                binding,
+                metrics,
+            }))
+        }
+
+        fn record_uninvoked_audit_screenings(
+            &mut self,
+            turns: Vec<AuditScreeningTurn>,
+            outcome: WorkOutcome,
+        ) {
+            for mut turn in turns {
+                turn.metrics.outcome = if self.result.cancelled {
+                    WorkOutcome::Cancelled
+                } else {
+                    outcome
+                };
+                self.record_work_step(turn.metrics);
+            }
+        }
+
+        /// Sends the prepared packets of one wave, one call each, and settles every returned
+        /// peer before returning. Under the claim that reserves their calls, a packet another
+        /// writer answered or changed leaves the wave, the open ones are reserved together, and
+        /// no cursor turn is written. Returns whether the run goes on.
+        async fn send_audit_screenings(
+            &mut self,
+            turns: Vec<AuditScreeningTurn>,
+            schema: &serde_json::Value,
+            budget: lk_core::execution::SemanticWorkConfig,
+            limits: lk_graph::audit::selection::ScreeningLimits,
+            drifted: &mut std::collections::BTreeSet<String>,
+            replan: &mut ScreeningReplan,
+        ) -> bool {
+            if self.result.is_halted() || self.result.cancelled || !self.configuration_is_current()
+            {
+                self.record_uninvoked_audit_screenings(turns, WorkOutcome::Unsent);
+                return false;
+            }
+            let mut ready = Vec::new();
+            let mut requests = Vec::new();
+            let mut outputs = Vec::new();
+            let mut pending = turns.into_iter();
+            while let Some(mut turn) = pending.next() {
+                if self.passes_probe_turn(&mut turn.metrics) {
+                    self.record_uninvoked_audit_screenings(
+                        ready.into_iter().chain([turn]).chain(pending).collect(),
+                        WorkOutcome::Unsent,
+                    );
+                    return false;
+                }
+                turn.metrics.channel = HostChannel::Result;
+                if let Err(error) = self.prepare_agent(&mut turn.metrics).await {
+                    if let Some(unavailable) = error.downcast_ref::<HostUnavailable>() {
+                        // A turn routed to a host this run tripped is deferred alone; the wave
+                        // still sends the turns of healthy hosts.
+                        let reason = unavailable.to_string();
+                        turn.metrics.outcome = WorkOutcome::Unsent;
+                        self.defer_audit_for_host([turn.candidate.path.as_str()], &reason);
+                        self.record_work_step(turn.metrics);
+                        replan.batch_changed = true;
                         continue;
                     }
-                    let result = (|| {
-                        let pages = lk_graph::scan::scan_vault_controlled(
-                            session.root(),
-                            self.config.graph.scope.follow_links,
-                            self.supervisor.read_control(),
-                        )?;
-                        crate::commands::audit::record_screening_controlled(
-                            &session,
-                            &self.config.vault.dirs,
-                            &pages,
-                            refresh,
-                            limits,
-                            self.supervisor.read_control(),
-                        )
-                        .map(|_| pages)
-                    })();
-                    let screened = match result {
-                        Ok(pages) => Some(pages),
-                        Err(lk_graph::GraphError::AuditSubjectRemoved(_)) => {
-                            self.defer_removed_audit_subject(&candidate.path, Some(&candidate));
-                            None
-                        }
-                        Err(held @ lk_graph::GraphError::EvidenceHeld { .. }) => {
-                            self.defer_audit_inputs(&candidate, held.to_string());
-                            None
-                        }
-                        Err(
-                            lk_graph::GraphError::AuditScreeningChanged
-                            | lk_graph::GraphError::AuditInputChanged(_),
-                        ) => {
-                            if !drifted.insert(candidate.path.clone()) {
-                                self.defer_audit_inputs(
-                                    &candidate,
-                                    "candidate inputs changed repeatedly during inventory refresh"
-                                        .into(),
-                                );
-                            }
-                            None
-                        }
-                        Err(error) => {
-                            self.failure("audit selection refresh", typed_error(error));
-                            return None;
-                        }
-                    };
-                    drop(session);
-                    refreshed = screened.is_some();
-                    plan = self.replan_screening(
-                        paths,
-                        plan,
-                        &candidate.path,
-                        screened,
-                        "audit selection replanning",
-                    )?;
-                    continue;
-                }
-                let Some(request) = packet.request else {
-                    self.defer_audit_screening(
-                        &candidate,
-                        "no discovery candidate awaits screening; retained for later assessment"
-                            .into(),
+                    self.record_uninvoked_audit_screenings(
+                        ready.into_iter().chain([turn]).chain(pending).collect(),
+                        WorkOutcome::Failed,
                     );
-                    refreshed = false;
-                    plan = self.plan_screening(paths, "audit selection replanning")?;
-                    continue;
-                };
-                let packet_revision = packet
-                    .request_revision
-                    .expect("prepared request has a revision");
-                let native =
-                    match execution::preparation::screening_request(&request, &packet_revision) {
-                        Ok(native) => native,
-                        Err(error) => {
-                            self.failure("audit screening request", error);
-                            return None;
-                        }
-                    };
-                if serde_json::to_vec(&native)
-                    .expect("native screening serializes")
-                    .len()
-                    > limits.max_input_bytes
-                {
-                    self.defer_audit_screening(
-                        &candidate,
-                        "complete native screening request exceeds max_input_bytes".into(),
-                    );
-                    refreshed = false;
-                    plan = self.plan_screening(paths, "audit screening replanning")?;
-                    continue;
+                    return self.agent_preflight_failure("native result host", error);
                 }
-                let schema = execution::preparation::screening_schema();
-                let binding = match crate::commands::work::preparation::Binding::audit_screening(
-                    &request, &native, &schema,
+                if !self.can_prepare_calls("native invocation preparation") {
+                    self.record_uninvoked_audit_screenings(
+                        ready.into_iter().chain([turn]).chain(pending).collect(),
+                        WorkOutcome::Unsent,
+                    );
+                    return false;
+                }
+                let building = Instant::now();
+                let (request, output) = match self.result_child_request(
+                    &turn.metrics,
+                    &turn.native,
+                    schema,
+                    budget.max_result_bytes,
                 ) {
-                    Ok(binding) => binding,
+                    Ok(invocation) => invocation,
                     Err(error) => {
-                        self.failure("audit screening binding", error);
-                        return None;
+                        self.record_uninvoked_audit_screenings(
+                            ready.into_iter().chain([turn]).chain(pending).collect(),
+                            WorkOutcome::Failed,
+                        );
+                        return self.failure("native result host", error);
                     }
                 };
-                match binding.held(&self.root) {
-                    Ok(Some(reason)) => {
-                        self.defer_audit_screening(&candidate, reason);
-                        refreshed = false;
-                        plan = self.plan_screening(paths, "audit screening replanning")?;
-                        continue;
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        self.failure("audit screening hold", error);
-                        return None;
+                *turn.metrics.preparation_duration_ms.get_or_insert(0) +=
+                    building.elapsed().as_millis() as u64;
+                ready.push(turn);
+                requests.push(request);
+                outputs.push(output);
+            }
+            if ready.is_empty() {
+                return true;
+            }
+            if !self.admits_calls(ready.len()) {
+                self.record_uninvoked_audit_screenings(ready, WorkOutcome::Unsent);
+                return false;
+            }
+            let remaining_calls = self.remaining_calls(budget);
+            let mut sent = Vec::new();
+            let mut sent_requests = Vec::new();
+            let mut sent_outputs = Vec::new();
+            {
+                let Some((_claim, _)) = self.mutation_session("audit screening scheduling").await
+                else {
+                    self.record_uninvoked_audit_screenings(ready, WorkOutcome::Failed);
+                    return false;
+                };
+                // Preparing the hosts and waiting for the claim let another writer in.
+                if ready
+                    .iter_mut()
+                    .any(|turn| self.passes_probe_turn(&mut turn.metrics))
+                {
+                    self.record_uninvoked_audit_screenings(ready, WorkOutcome::Unsent);
+                    return false;
+                }
+                let mut standings = Vec::with_capacity(ready.len());
+                for turn in &mut ready {
+                    let judging = Instant::now();
+                    let standing = self.packet_standing(&turn.request);
+                    *turn.metrics.preparation_duration_ms.get_or_insert(0) +=
+                        judging.elapsed().as_millis() as u64;
+                    match standing {
+                        Ok(standing) => standings.push(standing),
+                        Err(error) => {
+                            self.record_uninvoked_audit_screenings(ready, WorkOutcome::Unsent);
+                            return self.failure("call admission", error);
+                        }
                     }
                 }
-                let mut metrics = WorkStepMetrics::new(WorkRole::Screening);
-                let pending = PendingRequest::AuditScreening(&request);
-                metrics.preparation_duration_ms = Some(preparing.elapsed().as_millis() as u64);
-                let response = self
-                    .request_result(&pending, &native, &schema, &mut metrics, Ok)
+                for (((mut turn, request), output), standing) in
+                    ready.into_iter().zip(requests).zip(outputs).zip(standings)
+                {
+                    if standing.is_open() {
+                        sent.push(turn);
+                        sent_requests.push(request);
+                        sent_outputs.push(output);
+                        continue;
+                    }
+                    turn.metrics.outcome = unsent_outcome(std::slice::from_ref(&standing));
+                    if standing == Standing::Changed && !drifted.insert(turn.candidate.path.clone())
+                    {
+                        self.defer_audit_inputs(
+                            &turn.candidate,
+                            "candidate inputs changed repeatedly before screening".into(),
+                        );
+                    }
+                    self.record_work_step(turn.metrics);
+                    replan.batch_changed = true;
+                }
+                if sent.is_empty() {
+                    return true;
+                }
+                if !self.reserve_calls(sent.len()) {
+                    self.record_uninvoked_audit_screenings(sent, WorkOutcome::Unsent);
+                    return false;
+                }
+            }
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "type":"lore.audit-screening-wave",
+                    "request_count":sent_requests.len(),
+                    "max_parallel":budget.max_parallel,
+                    "remaining_calls":remaining_calls,
+                    "elapsed_job_ms":self.started_at.elapsed().as_millis(),
+                })
+            );
+            let attempts = self
+                .supervisor
+                .run_requests(sent_requests, self.host_output)
+                .await;
+            if attempts
+                .iter()
+                .any(|attempt| attempt.result.as_ref().is_ok_and(|child| child.cancelled))
+            {
+                self.record(
+                    "native result host",
+                    StageState::Cancelled,
+                    Some(
+                        "parallel audit screening interrupted; unfinished packets retained".into(),
+                    ),
+                );
+                for (mut turn, attempt) in sent.into_iter().zip(attempts) {
+                    turn.metrics.agent_duration_ms = Some(attempt.duration_ms);
+                    self.result.semantic_duration_ms += attempt.duration_ms;
+                    turn.metrics.outcome = WorkOutcome::Cancelled;
+                    self.record_work_step(turn.metrics);
+                }
+                return false;
+            }
+            let mut continued = true;
+            for ((mut turn, output), attempt) in sent.into_iter().zip(sent_outputs).zip(attempts) {
+                let reply = self
+                    .result_reply(
+                        &PendingRequest::AuditScreening(&turn.request),
+                        &turn.native,
+                        &output,
+                        attempt,
+                        &mut turn.metrics,
+                        Ok,
+                    )
                     .await;
-                if let Some(ResultReply::Settled(standings)) = &response {
+                continued &= self
+                    .settle_audit_screening(turn, reply, limits, drifted, replan)
+                    .await;
+            }
+            continued
+        }
+
+        /// Settles one returned packet on its own: records its decisions, holds its failure or
+        /// defers its subject. A peer's outcome decides nothing here, though a peer's answer
+        /// through the same profile after this failure can release the hold it records.
+        /// Returns whether the run goes on.
+        async fn settle_audit_screening(
+            &mut self,
+            turn: AuditScreeningTurn,
+            reply: Option<ResultReply<serde_json::Value>>,
+            limits: lk_graph::audit::selection::ScreeningLimits,
+            drifted: &mut std::collections::BTreeSet<String>,
+            replan: &mut ScreeningReplan,
+        ) -> bool {
+            let AuditScreeningTurn {
+                candidate,
+                request,
+                packet_revision,
+                binding,
+                mut metrics,
+                ..
+            } = turn;
+            let disposition = match reply {
+                Some(ResultReply::Settled(standings)) => {
                     self.record_work_step(metrics);
                     // A recorded packet leaves the next one to prepare. A changed one is read
                     // again once, as before its call.
@@ -8854,151 +9158,144 @@ mod native {
                             "candidate inputs changed repeatedly before screening".into(),
                         );
                     }
-                    refreshed = false;
-                    plan = self.plan_screening(paths, "audit screening replanning")?;
-                    continue;
+                    replan.batch_changed = true;
+                    return true;
                 }
-                if let Some(ResultReply::HostUnavailable(reason)) = &response {
+                Some(ResultReply::HostUnavailable(reason)) => {
                     self.record_work_step(metrics);
-                    self.defer_audit_for_host([candidate.path.as_str()], reason);
-                    refreshed = false;
-                    plan = self.plan_screening(paths, "audit selection replanning")?;
-                    continue;
+                    self.defer_audit_for_host([candidate.path.as_str()], &reason);
+                    replan.batch_changed = true;
+                    return true;
                 }
-                let output = match response {
-                    Some(ResultReply::Complete(response)) => {
-                        match execution::preparation::screening_output(
-                            response.clone(),
-                            &request,
-                            packet_revision,
-                        ) {
-                            Ok(execution::preparation::Outcome::Complete(output)) => Ok(output),
-                            Ok(execution::preparation::Outcome::NeedsAction(reason)) => Err(
-                                crate::commands::work::preparation::Disposition::needs_action(
-                                    reason,
-                                ),
-                            ),
-                            Err(_) => Err(self.invalid_preparation_response(&response, &metrics)),
+                Some(ResultReply::Complete(response)) => {
+                    match execution::preparation::screening_output(
+                        response.clone(),
+                        &request,
+                        packet_revision,
+                    ) {
+                        Ok(execution::preparation::Outcome::Complete(output)) => {
+                            return self
+                                .record_audit_screening(
+                                    &candidate, &request, output, limits, metrics, replan,
+                                )
+                                .await;
                         }
-                    }
-                    Some(ResultReply::InvocationFailed(failure)) => Err(
-                        crate::commands::work::preparation::Disposition::invocation_failed(failure),
-                    ),
-                    Some(ResultReply::HostUnavailable(_) | ResultReply::Settled(_)) => {
-                        unreachable!("an unsent screening is replanned before its outcome")
-                    }
-                    None => {
-                        self.record_work_step(metrics);
-                        return None;
-                    }
-                };
-                let output = match output {
-                    Ok(output) => output,
-                    Err(disposition) => {
-                        let continued = self
-                            .hold_audit_screening(
-                                &candidate,
-                                &request,
-                                &binding,
-                                disposition,
-                                &mut metrics,
-                            )
-                            .await;
-                        self.record_work_step(metrics);
-                        if !continued {
-                            return None;
+                        Ok(execution::preparation::Outcome::NeedsAction(reason)) => {
+                            crate::commands::work::preparation::Disposition::needs_action(reason)
                         }
-                        refreshed = false;
-                        plan = self.plan_screening(paths, "audit screening replanning")?;
-                        continue;
+                        Err(_) => self.invalid_preparation_response(&response, &metrics),
                     }
-                };
-                let started = Instant::now();
-                let (session, _) = self.mutation_session("audit screening recording").await?;
-                let recorded = (|| {
-                    let pages = lk_graph::scan::scan_vault_controlled(
-                        session.root(),
-                        self.config.graph.scope.follow_links,
-                        self.supervisor.read_control(),
-                    )?;
-                    crate::commands::audit::record_screening_controlled(
-                        &session,
-                        &self.config.vault.dirs,
-                        &pages,
-                        output,
-                        limits,
-                        self.supervisor.read_control(),
-                    )
-                    .map(|changed| (changed, pages))
-                })();
-                drop(session);
-                metrics.revalidation_record_duration_ms =
-                    Some(started.elapsed().as_millis() as u64);
-                let screened = match recorded {
-                    Ok((changed, pages)) => {
-                        metrics.outcome = if changed {
-                            WorkOutcome::Recorded
-                        } else {
-                            WorkOutcome::AlreadyComplete
-                        };
-                        Some(pages)
-                    }
-                    Err(lk_graph::GraphError::AuditScreeningChanged) => {
-                        match self.packet_standing(&request) {
-                            // Another writer's decisions of the packet are kept.
-                            Ok(Standing::Answered) => {
-                                metrics.outcome = WorkOutcome::AlreadyComplete;
-                            }
-                            Ok(_) => {
-                                metrics.outcome = WorkOutcome::InputsChanged;
-                                self.defer_audit_inputs(
-                                    &candidate,
-                                    "assigned candidate inputs changed; discard the old judgment"
-                                        .into(),
-                                );
-                            }
-                            Err(error) => {
-                                self.record_work_step(metrics);
-                                self.failure("audit screening recording", error);
-                                return None;
-                            }
-                        }
-                        None
-                    }
-                    Err(lk_graph::GraphError::AuditInputChanged(path)) => {
-                        metrics.outcome = WorkOutcome::InputsChanged;
-                        self.defer_audit_inputs(
-                            &candidate,
-                            format!("its input {path} changed during its packet; discard the old judgment"),
-                        );
-                        None
-                    }
-                    Err(lk_graph::GraphError::AuditSubjectRemoved(_)) => {
-                        metrics.outcome = WorkOutcome::InputsChanged;
-                        self.defer_removed_audit_subject(&candidate.path, Some(&candidate));
-                        None
-                    }
-                    Err(held @ lk_graph::GraphError::EvidenceHeld { .. }) => {
-                        metrics.outcome = WorkOutcome::InputsChanged;
-                        self.defer_audit_inputs(&candidate, held.to_string());
-                        None
-                    }
-                    Err(error) => {
-                        self.record_work_step(metrics);
-                        self.failure("audit screening recording", typed_error(error));
-                        return None;
-                    }
-                };
+                }
+                Some(ResultReply::InvocationFailed(failure)) => {
+                    crate::commands::work::preparation::Disposition::invocation_failed(failure)
+                }
+                None => {
+                    self.record_work_step(metrics);
+                    return false;
+                }
+            };
+            let continued = self
+                .hold_audit_screening(&candidate, &request, &binding, disposition, &mut metrics)
+                .await;
+            self.record_work_step(metrics);
+            replan.batch_changed = true;
+            continued
+        }
+
+        /// Records `output`, the decisions a host returned for `request`, under its own writer
+        /// access and a fresh scan. A subject whose candidates or inputs changed, or that left
+        /// the vault, is deferred alone. Returns whether the run goes on.
+        async fn record_audit_screening(
+            &mut self,
+            candidate: &lk_graph::audit::AuditCandidate,
+            request: &lk_graph::audit::selection::ScreeningRequest,
+            output: lk_graph::audit::selection::ScreeningOutput,
+            limits: lk_graph::audit::selection::ScreeningLimits,
+            mut metrics: WorkStepMetrics,
+            replan: &mut ScreeningReplan,
+        ) -> bool {
+            let started = Instant::now();
+            let Some((session, _)) = self.recording_session("audit screening recording").await
+            else {
+                metrics.outcome = WorkOutcome::Failed;
                 self.record_work_step(metrics);
-                refreshed = screened.is_some();
-                plan = self.replan_screening(
-                    paths,
-                    plan,
-                    &candidate.path,
-                    screened,
-                    "audit screening replanning",
+                return false;
+            };
+            let recorded = (|| {
+                let pages = lk_graph::scan::scan_vault_controlled(
+                    session.root(),
+                    self.config.graph.scope.follow_links,
+                    self.supervisor.read_control(),
                 )?;
+                crate::commands::audit::record_screening_controlled(
+                    &session,
+                    &self.config.vault.dirs,
+                    &pages,
+                    output,
+                    limits,
+                    self.supervisor.read_control(),
+                )
+                .map(|changed| (changed, pages))
+            })();
+            drop(session);
+            metrics.revalidation_record_duration_ms = Some(started.elapsed().as_millis() as u64);
+            match recorded {
+                Ok((changed, pages)) => {
+                    metrics.outcome = if changed {
+                        WorkOutcome::Recorded
+                    } else {
+                        WorkOutcome::AlreadyComplete
+                    };
+                    replan.reload(&candidate.path, pages);
+                }
+                Err(lk_graph::GraphError::AuditScreeningChanged) => {
+                    match self.packet_standing(request) {
+                        // Another writer's decisions of the packet are kept.
+                        Ok(Standing::Answered) => {
+                            metrics.outcome = WorkOutcome::AlreadyComplete;
+                        }
+                        Ok(_) => {
+                            metrics.outcome = WorkOutcome::InputsChanged;
+                            self.defer_audit_inputs(
+                                candidate,
+                                "assigned candidate inputs changed; discard the old judgment"
+                                    .into(),
+                            );
+                        }
+                        Err(error) => {
+                            self.record_work_step(metrics);
+                            return self.failure("audit screening recording", error);
+                        }
+                    }
+                    replan.batch_changed = true;
+                }
+                Err(lk_graph::GraphError::AuditInputChanged(path)) => {
+                    metrics.outcome = WorkOutcome::InputsChanged;
+                    self.defer_audit_inputs(
+                        candidate,
+                        format!(
+                            "its input {path} changed during its packet; discard the old judgment"
+                        ),
+                    );
+                    replan.batch_changed = true;
+                }
+                Err(lk_graph::GraphError::AuditSubjectRemoved(_)) => {
+                    metrics.outcome = WorkOutcome::InputsChanged;
+                    self.defer_removed_audit_subject(&candidate.path, Some(candidate));
+                    replan.batch_changed = true;
+                }
+                Err(held @ lk_graph::GraphError::EvidenceHeld { .. }) => {
+                    metrics.outcome = WorkOutcome::InputsChanged;
+                    self.defer_audit_inputs(candidate, held.to_string());
+                    replan.batch_changed = true;
+                }
+                Err(error) => {
+                    self.record_work_step(metrics);
+                    return self.failure("audit screening recording", typed_error(error));
+                }
             }
+            self.record_work_step(metrics);
+            true
         }
 
         async fn prepare_audit_jobs(

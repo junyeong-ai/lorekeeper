@@ -102,6 +102,16 @@ impl Disposition {
         }
     }
 
+    /// What the attempt records, as the reason its subject waits: the failure's own text, or
+    /// the action a model asked for.
+    #[cfg(unix)]
+    pub(in crate::commands) fn reason(&self) -> String {
+        match self {
+            Self::InvocationFailed { failure, .. } => failure.to_string(),
+            Self::NeedsAction { reason, .. } => reason.clone(),
+        }
+    }
+
     fn validate(&self) -> miette::Result<()> {
         match self {
             Self::InvocationFailed { failure, .. } => failure.validate(),

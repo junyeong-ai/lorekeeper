@@ -2721,6 +2721,108 @@ fn a_paused_scheduled_operation_reports_without_waiting_for_an_owned_workflow() 
 }
 
 #[test]
+fn a_waiting_workflow_gets_a_settled_audit_screening_wave() {
+    use std::io::Write;
+    // The first paid call outlasts the contender's arrival, so the checkpoint falls after the
+    // wave of two packets and before the third subject's.
+    let fixture =
+        audit_screening::wave_fixture("codex", &[3, 3, 3], 2, 8, serde_json::json!({"hold": true}));
+    configure(&fixture, None, 60);
+    let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
+        "max_run_seconds: 60}",
+        "max_run_seconds: 60, yield_after_seconds: 0}",
+    );
+    std::fs::write(&fixture.config, config).unwrap();
+    let owner = fixture
+        .command()
+        .args(["run", "knowledge", "--scheduled", "--wait", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let wait_for = |path: &Path| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !path.exists() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    };
+    let started = wait_for(&fixture.root().join("first-paid"));
+    let mut contender = fixture
+        .command()
+        .args([
+            "workflow",
+            "--wait",
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf entered > \"$TEST_EXECUTION_ROOT/contender-entered\"; read task_release",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let admission = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(
+            fixture
+                .root()
+                .join("vault/.lorekeeper/workflow-admission.lock"),
+        )
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let queued = loop {
+        match admission.try_lock() {
+            Ok(()) => admission.unlock().unwrap(),
+            Err(std::fs::TryLockError::WouldBlock) => break true,
+            Err(error) => panic!("{error}"),
+        }
+        if Instant::now() >= deadline {
+            break false;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    std::fs::write(fixture.root().join("contender-queued"), "ready").unwrap();
+    let entered = wait_for(&fixture.root().join("contender-entered"));
+    let at_checkpoint = usage(&fixture);
+    let paid = audit_screening::recorded_packets(&fixture);
+    contender
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"release\n")
+        .unwrap();
+    let contender = contender.wait_with_output().unwrap();
+    let output = owner.wait_with_output().unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(started && queued && entered, "{report}");
+    assert!(
+        contender.status.success(),
+        "{}",
+        String::from_utf8_lossy(&contender.stderr)
+    );
+    // Both packets of the wave were recorded before the yield, and none was lost to it.
+    assert_eq!(at_checkpoint["reserved_calls"], 2, "{report}");
+    assert_eq!(paid.len(), 2, "{report}");
+    let runs = report["runs"].as_array().unwrap();
+    assert_eq!(runs[0]["yield_reason"], "workflow-contention", "{report}");
+    assert_eq!(runs[0]["halted"], false);
+    assert_eq!(runs[0]["semantic_calls"], 2, "{report}");
+    assert_eq!(runs[0]["retained_progress"]["screening_packets"], 2);
+    let finished = audit_screening::recorded_packets(&fixture);
+    for (subject, packets) in &paid {
+        assert_eq!(finished[subject], *packets, "{subject}");
+    }
+    assert_eq!(finished.len(), 3, "{report}");
+    assert!(usage(&fixture)["paused"].as_object().unwrap().is_empty());
+}
+
+#[test]
 fn a_waiting_workflow_gets_a_settled_parallel_wave_without_renewing_the_run_budget() {
     use std::io::Write;
     let behavior = RECORD_BOUNDED_AUDIT.replacen(

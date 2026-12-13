@@ -34,7 +34,8 @@ paths:
   progress when admission is contended and the current turn has held it for
   `execution.automation.yield_after_seconds`; each acquisition starts a new turn, so
   handoff preparation cannot consume every turn. Settle every launched peer before checking
-  contention; never yield from inside a paid recording wave. Check for a waiter through the
+  contention; never yield from inside a paid recording wave (the audit screening loop checks
+  once before each wave's preparation). Check for a waiter through the
   [workflow admission probe](cli-installation.md#workflow-admission). A yielded
   checkpoint is incomplete, not a failure or budget reset. Preserve genuine failed
   stages in the campaign outcome. Discard captures and the turn read store when the lease

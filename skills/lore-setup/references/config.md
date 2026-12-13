@@ -212,7 +212,8 @@ knowledge batch. These bound serialized JSON and invocation attempts, not total
 context, tokens or billing. Large requests are inspected/reduced in fresh sessions;
 exhaustion preserves verified work and reports incompletion.
 `execution.work.max_parallel` defaults to 1. Raising it permits concurrent ready
-evidence inspection/reduction and distinct-target screening requests, bounded by
+evidence inspection/reduction, distinct-target screening requests and an audit batch's
+screening packets for distinct subjects (one packet at a time for each subject), bounded by
 the remaining call budget. Interactive sessions, finalization and publication remain
 serial; recording rechecks current inputs, so changed inputs refuse old observations.
 Parallelism does not increase `max_calls` or guarantee a speedup.

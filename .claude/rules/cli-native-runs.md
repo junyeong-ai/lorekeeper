@@ -24,18 +24,30 @@ paths:
   manifest alone, as preparation writes before the route was decided again or `work plan`
   leaves, does not, and the whole capture and audit publication judge it the same way, so a
   whole judgment of that subject records while a Work holding records proves its completion.
-  While calls remain admissible, the screening loop plans the batch once and, after
-  recording a packet, reads only that subject again from the scan the recording checked
-  against. When a deferral changes the batch, the loop plans it again. Before admission,
-  the loop plans once more if it refreshed only screened subjects since its last plan,
-  since the others were read before its calls. A subject whose candidates or inputs
-  changed after it was read (a writer during another
-  subject's packet; `AuditScreeningChanged`, `AuditInputChanged`) is read again once from a
-  fresh scan when its packet is prepared; a second change in the run defers it, as does a
-  change found while its packet's decisions are recorded. A subject removed from the vault
-  during its own packet
-  (`GraphError::AuditSubjectRemoved`) is deferred and leaves the batch, whose peers are
-  planned again; an unreadable subject stays fatal. Drift never halts the loop.
+  While calls remain admissible, the screening loop plans the batch once and sends its
+  packets in waves: one packet for each of up to `execution.work.max_parallel` distinct
+  subjects whose selection is incomplete, in plan order, within the remaining call
+  allowance; a subject's next packet is prepared only after its previous one is recorded, so
+  no subject has two packets in flight. After a wave it reads only the subjects it recorded
+  again, in one load from the scan of its last recording. When a deferral changes the batch,
+  the loop plans it again. Before admission, the loop plans once more if it refreshed only
+  screened subjects since its last plan, since the others were read before its calls. A
+  subject whose candidates or inputs changed after it was read (a writer during any packet
+  of a wave; `AuditScreeningChanged`, `AuditInputChanged`) is read again once from a fresh
+  scan when its packet is prepared; a second change in the run defers it, as does a change
+  found while its packet's decisions are recorded, which defers that subject alone. A
+  subject removed from the vault during its own packet (`GraphError::AuditSubjectRemoved`)
+  is deferred and leaves the batch, whose peers are planned again; an unreadable subject
+  stays fatal. Drift never halts the loop.
+  An audit screening wave judges each packet under the claim that reserves its calls
+  (`packet_standing`): a packet another writer answered or changed leaves the wave, the open
+  ones are reserved together and sent, and no cursor turn is written. Every launched peer
+  settles before the loop checks the allowance or the yield checkpoint: each returned reply
+  is recorded under its own writer access, so one peer's failure, hold, drift or removal
+  never discards another's, and a failure of the run still lets the remaining paid replies
+  record. A failed peer's hold stands released when its profile answered a peer of the wave
+  after the failure, and its subject is deferred for the run all the same. Cancellation
+  records nothing.
   Every selected replan keeps only due subjects: an exact plan keeps current ones, but a
   subject a writer assessed since admission (a manual `wiki audit-record` during another
   subject's call) is settled and no route sends it again; one whose input changed while

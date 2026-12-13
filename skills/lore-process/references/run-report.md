@@ -155,9 +155,11 @@ identify an OS latency cause, and the counters never authorize cache reuse.
 During execution, stderr carries `lore.queue-planning` events at local checkpoint start
 and end, `lore.work-step` events for retained steps as they finish, and
 `lore.queue-read-wave` before an admitted queue wave with its request counts, configured
-parallel limit and remaining calls. A wave event describes dispatched requests, not
-observed concurrency. Events use existing measurements and establish no publication,
-inference time or cost.
+parallel limit and remaining calls. A knowledge run's audit screening sends its packets
+in waves of distinct subjects and prints `lore.audit-screening-wave` before each with
+its request count, configured parallel limit and remaining calls. A wave event describes
+dispatched requests, not observed concurrency. Events use existing measurements and
+establish no publication, inference time or cost.
 
 ## Batch campaigns
 

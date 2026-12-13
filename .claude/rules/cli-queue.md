@@ -53,7 +53,8 @@ paths:
   Publication, changed phase bindings, deferral and writer-wait replanning discard
   admission; restart/cancellation retain the already reserved next target.
 - `execution.work.max_parallel` defaults to 1 and bounds simultaneous dependency-ready
-  evidence observers and distinct-target candidate screening within remaining calls.
+  evidence observers, distinct-target candidate screening and an audit batch's
+  distinct-subject screening packets (cli-native-runs.md) within remaining calls.
   Compatible roles share a fair contiguous prefix; serial finalizers and discovery
   remain boundaries. Never filter past those boundaries or reserve skipped targets: a
   target none of whose wave turns is sent (its host tripped in the run) leaves the eligible

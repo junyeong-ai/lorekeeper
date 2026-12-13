@@ -157,7 +157,7 @@ impl Runner<'_> {
     ) -> bool {
         let path = candidate.path.as_str();
         let started = Instant::now();
-        let Some((session, _)) = self.mutation_session("audit screening attempt").await else {
+        let Some((session, _)) = self.recording_session("audit screening attempt").await else {
             return false;
         };
         let recorded = (|| -> miette::Result<RequestHold> {
@@ -192,7 +192,7 @@ impl Runner<'_> {
                 .check()
                 .map_err(typed_error)?;
             session.apply(plan).map_err(typed_error)?;
-            recorded_hold(session.root(), binding).map(RequestHold::Held)
+            Ok(RequestHold::Held(disposition.reason()))
         })();
         drop(session);
         metrics.revalidation_record_duration_ms = Some(started.elapsed().as_millis() as u64);
