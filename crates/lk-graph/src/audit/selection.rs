@@ -673,7 +673,7 @@ fn capture_cards(
     dirs: &lk_core::config::VaultDirs,
     candidate: &AuditCandidate,
     read: &ReadControl,
-) -> Result<CardCapture, GraphError> {
+) -> Result<(CardCapture, lk_vault::DiscoveryCaptureMetrics), GraphError> {
     let discovery = candidate
         .discovery
         .as_ref()
@@ -687,7 +687,7 @@ fn capture_cards(
     };
     let mut inventory =
         lk_vault::ReviewInventory::load_controlled(root, dirs, read).map_err(GraphError::from)?;
-    let (captures, _) = lk_vault::capture_discovery_batch_with_inventory(
+    let (captures, discovery_io) = lk_vault::capture_discovery_batch_with_inventory(
         root,
         dirs,
         std::slice::from_ref(&recipe),
@@ -697,7 +697,10 @@ fn capture_cards(
     .map_err(GraphError::from)?;
     let capture = captures.first().expect("one recipe's capture");
     let reviews = ReviewDependencyIndex::from_inventory(root, &mut inventory, read)?;
-    cards_from_capture(root, candidate, capture, reviews)
+    Ok((
+        cards_from_capture(root, candidate, capture, reviews)?,
+        discovery_io,
+    ))
 }
 
 fn cards_from_capture(
@@ -888,6 +891,19 @@ pub fn prepare_candidate_packet(
     reassess: bool,
     read: &ReadControl,
 ) -> Result<CandidatePacket, GraphError> {
+    prepare_candidate_packet_measured(root, dirs, candidate, limits, reassess, read)
+        .map(|(packet, _)| packet)
+}
+
+/// Prepare a packet and report the live card capture it needed, if any.
+pub fn prepare_candidate_packet_measured(
+    root: &Path,
+    dirs: &lk_core::config::VaultDirs,
+    candidate: &AuditCandidate,
+    limits: ScreeningLimits,
+    reassess: bool,
+    read: &ReadControl,
+) -> Result<(CandidatePacket, Option<lk_vault::DiscoveryCaptureMetrics>), GraphError> {
     if limits.max_candidates == 0 || limits.max_candidates > 100 {
         return Err(error("audit screening packet requires 1..100 candidates"));
     }
@@ -897,8 +913,8 @@ pub fn prepare_candidate_packet(
         .and_then(|discovery| discovery.selection.as_ref())
         .ok_or_else(|| error("audit subject needs screened discovery"))?;
     let needs_cards = progress.unknown != 0 || reassess && progress.deferred != 0;
-    let (request, planned_batches) = if needs_cards {
-        let captured = capture_cards(root, dirs, candidate, read)?;
+    let (request, planned_batches, discovery_io) = if needs_cards {
+        let (captured, discovery_io) = capture_cards(root, dirs, candidate, read)?;
         let planned_batches = if progress.unknown != 0 && limits.max_batches.is_some() {
             let fresh = progress
                 .rows
@@ -940,9 +956,10 @@ pub fn prepare_candidate_packet(
         (
             build_packet(candidate, &eligible, &captured.cards, limits, reassess)?,
             planned_batches,
+            Some(discovery_io),
         )
     } else {
-        (None, None)
+        (None, None, None)
     };
     let admission = planned_batches
         .zip(limits.max_batches)
@@ -957,14 +974,17 @@ pub fn prepare_candidate_packet(
         purpose_revision: progress.purpose_revision.clone(),
         inventory_revision: progress.inventory_revision.clone(),
     });
-    Ok(CandidatePacket {
-        progress: progress.clone(),
-        scope_batches: planned_batches,
-        admission,
-        request_revision,
-        request,
-        refresh,
-    })
+    Ok((
+        CandidatePacket {
+            progress: progress.clone(),
+            scope_batches: planned_batches,
+            admission,
+            request_revision,
+            request,
+            refresh,
+        },
+        discovery_io,
+    ))
 }
 
 pub fn state_reference(candidate: &AuditCandidate) -> Result<Option<StateReference>, GraphError> {
@@ -1153,7 +1173,7 @@ pub fn guard_packet(
         return Ok(PacketStatus::Changed);
     }
     let captured = match capture_cards(root, dirs, candidate, read) {
-        Ok(captured) => captured,
+        Ok((captured, _)) => captured,
         Err(GraphError::AuditScreeningChanged) => return Ok(PacketStatus::Changed),
         Err(error) => return Err(error),
     };
@@ -1196,7 +1216,7 @@ pub fn guard_ready(
     if state_reference(candidate)?.is_none() {
         return Ok(());
     }
-    let captured = capture_cards(root, dirs, candidate, read)?;
+    let (captured, _) = capture_cards(root, dirs, candidate, read)?;
     captured.guard(root, mutation, read)?;
     let progress = candidate
         .discovery
@@ -1272,7 +1292,7 @@ pub fn record_with_guard(
     if supplied_purpose != &progress.purpose_revision {
         return Err(GraphError::AuditScreeningChanged);
     }
-    let captured = capture_cards(root, dirs, &candidate, read)?;
+    let (captured, _) = capture_cards(root, dirs, &candidate, read)?;
     let mut mutation = MutationPlan::default();
     captured.guard(root, &mut mutation, read)?;
     super::guard_candidate_controlled(&mut mutation, root, &candidate, read)?;

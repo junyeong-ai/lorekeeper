@@ -167,6 +167,13 @@ paths:
   revalidation and host work. `mutation_access` measures in-process writer acquisition,
   including waiting, config validation and recovery; queue-planning duration excludes
   it. Child-command waits are not in that metric.
+  Audit screening's `preparation_duration_ms` measures building its packet and native
+  invocation through the standing check. It excludes host preflight, writer acquisition,
+  and call and cursor reservation. `screening_preparation_io` includes the existing capture
+  metrics for audit packet preparation as well as queue screening. `audit_planning`
+  measures separate elapsed durations for audit admission, selected planning and
+  reloading a screened subject. Admission excludes the writer acquisition measured in
+  `mutation_access`.
 - Navigation refresh commits beside
   readers holding their snapshot because the search index uses write-ahead logging, and a
   refresh that still finds the index busy exits 75 like a changed capture, so the run defers

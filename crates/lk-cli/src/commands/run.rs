@@ -881,6 +881,13 @@ mod native {
         Scheduled(automation::Stop),
     }
 
+    #[derive(Default, Serialize)]
+    struct AuditPlanningMetrics {
+        admission_duration_ms: Option<u64>,
+        selected_planning_duration_ms: Option<u64>,
+        screened_subject_reload_duration_ms: Option<u64>,
+    }
+
     #[derive(Serialize)]
     struct StageResult {
         name: String,
@@ -997,6 +1004,8 @@ mod native {
         #[serde(flatten)]
         work_telemetry: WorkTelemetry,
         queue_planning: QueuePlanningMetrics,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        audit_planning: Option<AuditPlanningMetrics>,
         /// The targets the latest queue reading held, up to `audit::MAX_DEFERRED_DETAILS`:
         /// those its plan deferred and those whose pending task awaits a repair.
         /// `queue_deferred_count` counts them all.
@@ -1064,6 +1073,7 @@ mod native {
                 daily_allowance_renewed: false,
                 work_telemetry: WorkTelemetry::default(),
                 queue_planning: QueuePlanningMetrics::default(),
+                audit_planning: None,
                 queue_deferred: Vec::new(),
                 queue_deferred_count: 0,
                 mutation_access: MutationAccessMetrics::default(),
@@ -3793,7 +3803,13 @@ mod native {
             if self.passes_probe_turn(metrics) {
                 return Reservation::Refused;
             }
-            let standings = match self.standings(&session, request) {
+            let started = Instant::now();
+            let standings = self.standings(&session, request);
+            if matches!(request, PendingRequest::AuditScreening(_)) {
+                *metrics.preparation_duration_ms.get_or_insert(0) +=
+                    started.elapsed().as_millis() as u64;
+            }
+            let standings = match standings {
                 Ok(standings) => standings,
                 Err(error) => {
                     self.failure("call admission", error);
@@ -4509,6 +4525,7 @@ mod native {
                 metrics.outcome = WorkOutcome::Unsent;
                 return None;
             }
+            let invocation_started = Instant::now();
             let profile = self.agent_profile(metrics);
             let timeout = profile.timeout();
             let access = if matches!(metrics.role, WorkRole::Discovery | WorkRole::Screening) {
@@ -4541,6 +4558,10 @@ mod native {
             };
             self.configure_child(&mut agent.command);
             agent.command.current_dir(&self.root);
+            if matches!(pending, PendingRequest::AuditScreening(_)) {
+                *metrics.preparation_duration_ms.get_or_insert(0) +=
+                    invocation_started.elapsed().as_millis() as u64;
+            }
             match self.reserve_turn(metrics, pending).await {
                 Reservation::Reserved => {}
                 Reservation::Settled(standings) => return Some(ResultReply::Settled(standings)),
@@ -8156,6 +8177,21 @@ mod native {
         /// measured stays deferred for the run, one a writer removed leaves the selection, and
         /// their peers are planned again.
         fn audit_plan(&mut self, paths: &[String]) -> miette::Result<lk_graph::audit::AuditPlan> {
+            let started = Instant::now();
+            let plan = self.plan_selected_audit(paths);
+            *self
+                .result
+                .audit_planning
+                .get_or_insert_with(Default::default)
+                .selected_planning_duration_ms
+                .get_or_insert(0) += started.elapsed().as_millis() as u64;
+            plan
+        }
+
+        fn plan_selected_audit(
+            &mut self,
+            paths: &[String],
+        ) -> miette::Result<lk_graph::audit::AuditPlan> {
             let (plan, readiness, checked_paths, deferred_paths) = loop {
                 // A subject the invocation deferred or found removed is not derived again, so a
                 // further change to it cannot stop its peers' plan.
@@ -8327,6 +8363,7 @@ mod native {
             if !self.can_prepare_calls("audit screening preparation") {
                 return None;
             }
+            let started = Instant::now();
             let loaded = lk_graph::audit::load_selected_inputs_controlled(
                 &self.root,
                 &self.config.vault.dirs,
@@ -8335,6 +8372,12 @@ mod native {
                 self.supervisor.read_control(),
             )
             .map_err(typed_error);
+            *self
+                .result
+                .audit_planning
+                .get_or_insert_with(Default::default)
+                .screened_subject_reload_duration_ms
+                .get_or_insert(0) += started.elapsed().as_millis() as u64;
             let candidate = match loaded {
                 Ok(mut candidates) => candidates.pop(),
                 Err(error) if crate::commands::drift::is_input_drift(&error) => {
@@ -8542,7 +8585,8 @@ mod native {
                 if !self.can_prepare_calls("audit screening preparation") {
                     return None;
                 }
-                let packet = lk_graph::audit::selection::prepare_candidate_packet(
+                let preparing = Instant::now();
+                let packet = lk_graph::audit::selection::prepare_candidate_packet_measured(
                     &self.root,
                     &self.config.vault.dirs,
                     &candidate,
@@ -8550,7 +8594,7 @@ mod native {
                     false,
                     self.supervisor.read_control(),
                 );
-                let packet = match packet {
+                let (packet, discovery_io) = match packet {
                     Ok(packet) => packet,
                     Err(error @ lk_graph::GraphError::AuditScreeningCapacity { .. }) => {
                         self.defer_audit_screening(&candidate, error.to_string());
@@ -8603,6 +8647,12 @@ mod native {
                         return None;
                     }
                 };
+                if let Some(io) = discovery_io {
+                    self.result
+                        .work_telemetry
+                        .screening_preparation_io
+                        .accumulate(io);
+                }
                 if let Some(admission) = packet.admission {
                     self.defer_audit_screening(
                         &candidate,
@@ -8745,6 +8795,7 @@ mod native {
                 }
                 let mut metrics = WorkStepMetrics::new(WorkRole::Screening);
                 let pending = PendingRequest::AuditScreening(&request);
+                metrics.preparation_duration_ms = Some(preparing.elapsed().as_millis() as u64);
                 let response = self
                     .request_result(&pending, &native, &schema, &mut metrics, Ok)
                     .await;
@@ -9503,7 +9554,18 @@ mod native {
             let focused = self
                 .probe_target(crate::commands::work::host::ProbeScope::Audit)
                 .is_some();
-            let mut plan = match self.admit_audit().await {
+            let started = Instant::now();
+            let acquisition_before = self.result.mutation_access.duration_ms;
+            let admission = self.admit_audit().await;
+            let acquisition = self.result.mutation_access.duration_ms - acquisition_before;
+            *self
+                .result
+                .audit_planning
+                .get_or_insert_with(Default::default)
+                .admission_duration_ms
+                .get_or_insert(0) +=
+                (started.elapsed().as_millis() as u64).saturating_sub(acquisition);
+            let mut plan = match admission {
                 Ok(Some(plan)) => plan,
                 Ok(None) => return false,
                 Err(_) if self.result.is_halted() || self.result.cancelled => return false,

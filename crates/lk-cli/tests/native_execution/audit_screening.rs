@@ -256,6 +256,15 @@ fn native_audit_screening_continues_its_packets_and_assessment_in_one_run() {
             "{report}"
         );
         assert_eq!(report["audit"][0]["assessed_path"], SUBJECT, "{report}");
+        assert_eq!(report["screening_preparation_io"]["captures"], 2);
+        assert!(report["audit_planning"]["admission_duration_ms"].is_u64());
+        assert!(report["audit_planning"]["selected_planning_duration_ms"].is_u64());
+        assert!(report["audit_planning"]["screened_subject_reload_duration_ms"].is_u64());
+        for step in report["work_steps"].as_array().unwrap() {
+            if step["role"] == "screening" {
+                assert!(step["preparation_duration_ms"].is_u64(), "{step}");
+            }
+        }
         let complete = packet(&fixture);
         assert_eq!(complete["progress"]["not_selected"], 21);
         assert_eq!(complete["progress"]["unknown"], 0);
