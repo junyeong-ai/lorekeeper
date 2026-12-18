@@ -1,8 +1,10 @@
 //! One YAML input policy for configuration, page frontmatter and extraction manifests.
 //!
 //! Keep YAML 1.2 booleans and ordinary `<<` keys rather than silently enabling
-//! YAML 1.1 coercion or merge expansion during a parser upgrade. Reject ambiguous
-//! duplicate keys. Parser budgets remain enabled and includes are not compiled in.
+//! YAML 1.1 coercion or merge expansion during a parser upgrade. A quoted scalar is a
+//! string, so a numeric or boolean field refuses `'256'` or `'true'`, as untyped values
+//! such as source params already read it. Reject ambiguous duplicate keys. Parser
+//! budgets remain enabled and includes are not compiled in.
 
 use serde::Deserialize;
 
@@ -57,5 +59,21 @@ mod tests {
         }
         assert!(from_str::<Flag>("enabled: on").is_err());
         assert!(from_str::<Flag>("enabled: true").is_ok());
+    }
+
+    #[test]
+    fn quoted_scalars_stay_strings_for_typed_fields() {
+        #[derive(Deserialize)]
+        struct Typed {
+            count: Option<u32>,
+            enabled: Option<bool>,
+            code: Option<String>,
+        }
+        assert!(from_str::<Typed>("count: '256'").is_err());
+        assert!(from_str::<Typed>("enabled: 'true'").is_err());
+        let plain = from_str::<Typed>("count: 256\nenabled: true\ncode: '0052'").unwrap();
+        assert_eq!(plain.count, Some(256));
+        assert_eq!(plain.enabled, Some(true));
+        assert_eq!(plain.code.as_deref(), Some("0052"));
     }
 }

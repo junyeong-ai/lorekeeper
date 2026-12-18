@@ -37,7 +37,7 @@ serde = { version = "1", features = ["derive", "rc"] }
 # Stored records digest the JSON values they keep and check that digest when read back, so
 # a float must parse to the value it was written from.
 serde_json = { version = "1", features = ["float_roundtrip"] }
-serde-saphyr = { version = "2.2.0", default-features = false, features = [
+serde-saphyr = { version = "3.1.0", default-features = false, features = [
   "deserialize",
 ] }
 strum = { version = "0.28", features = ["derive"] }

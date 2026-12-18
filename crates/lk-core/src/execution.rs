@@ -622,12 +622,6 @@ mod tests {
         let unlimited = policy.replace("max_calls_per_day: 256", "max_calls_per_day: null");
         let config: ExecutionConfig = crate::yaml::from_str(&unlimited).unwrap();
         assert!(config.automation.unwrap().max_calls_per_day.is_none());
-        let quoted = policy.replace("max_calls_per_day: 256", "max_calls_per_day: '256'");
-        let config: ExecutionConfig = crate::yaml::from_str(&quoted).unwrap();
-        assert_eq!(
-            config.automation.unwrap().max_calls_per_day.unwrap().get(),
-            256
-        );
         let separate_wait = policy.replace(
             "max_run_seconds: 900",
             "max_run_seconds: 900, max_wait_seconds: 120",
