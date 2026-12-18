@@ -51,7 +51,7 @@ gate shell
 bash -n scripts/*.sh
 shellcheck --severity=warning scripts/*.sh
 actionlint
-zizmor .github/workflows/
+zizmor .
 
 gate doc
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --all-features

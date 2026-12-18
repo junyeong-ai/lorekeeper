@@ -262,11 +262,13 @@ jobs:
       - run: actionlint
       # `actionlint` answers whether a workflow is well formed; `zizmor` answers whether it is
       # safe — an input expanded into a `run:` block, a token left in a clone, a permission
-      # wider than the job needs.
+      # wider than the job needs, a dependency update proposed the hour it was published. Its
+      # input is the repository: zizmor collects every file it audits from there (workflows,
+      # composite actions, Dependabot config), and a narrower path leaves the rest unaudited.
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: zizmor@1.33.1
-      - run: zizmor .github/workflows/
+      - run: zizmor .
 
   doc:
     name: doc
