@@ -52,7 +52,7 @@ blake3 = "1"
 semver = "1"
 tar = "0.4"
 flate2 = "1"
-htmd = "0.7"
+htmd = "0.8"
 # One HTML parser family: htmd parses with html5ever, and search, remote text and
 # table serialization read or write the same HTML directly. Upgrade them together
 # when htmd's html5ever requirement changes.
