@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # The same real external-tool contract test runs locally and in CI. Runtime admits
 # >=0.69 without an upper bound; the gate pins the newest 0.69 release, whose command
-# grammar and envelope schema nodex's contract gate holds byte-identical to the floor's,
-# and the floor's nearest predecessor.
+# grammar and envelope schema nodex's contract gate finds neither breaking nor extending
+# against the floor's, and the floor's nearest predecessor.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
@@ -22,19 +22,19 @@ else
         Darwin-*)
             target=universal-apple-darwin
             extension=tar.gz
-            supported_sha=b25f907205914f95d6bc9a36d9417212211e9bc9de69d81cfc013c2d761184ae
+            supported_sha=5d8356aa16b019413187766e7be29f66ae8ca8326c885907df77bfca20a2c67c
             unsupported_sha=cb50a1ac25625e0cf5c97f3728dc693d740ffc172d58f89a3c34fe22b2c1364f
             ;;
         Linux-x86_64)
             target=x86_64-unknown-linux-musl
             extension=tar.gz
-            supported_sha=af94e79186f68cd842344716933eeea4cefffc63c6a1a5bff1de011d697dc968
+            supported_sha=7a03f96594fd85a83083bbfac7577906137572e822d4499f7802154f045dccce
             unsupported_sha=191f5d4cb89e9b02c7cddfa4d2d2dfa5a7db90e8bd7e065b820ff018faf60677
             ;;
         MINGW*-x86_64|MSYS*-x86_64)
             target=x86_64-pc-windows-msvc
             extension=zip
-            supported_sha=e553ae260a946e07e3bc1df9b657c57f7372602bf448be6b6d7f4210b5ca3a37
+            supported_sha=ce33e12602f7118a9adc699b5172d058c34edec8aeb22af983ccc8b2ec8972d0
             unsupported_sha=44530846fe657307ee7542bd4a5c14ded9019a5814b16088793b31ec328c8f2e
             ;;
         *)
@@ -43,7 +43,7 @@ else
             ;;
     esac
     stage="$(mktemp -d)"
-    for version in 0.68.0 0.69.1; do
+    for version in 0.68.0 0.69.3; do
         directory="$stage/$version"
         mkdir "$directory"
         archive="$directory/nodex.$extension"
@@ -66,7 +66,7 @@ else
             tar -xzOf "$archive" nodex > "$binary"
             chmod 700 "$binary"
         fi
-        if [ "$version" = 0.69.1 ]; then supported="$binary"; else unsupported="$binary"; fi
+        if [ "$version" = 0.69.3 ]; then supported="$binary"; else unsupported="$binary"; fi
     done
 fi
 
