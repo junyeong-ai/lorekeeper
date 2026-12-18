@@ -133,7 +133,7 @@ const PARSER_IDENTITIES: &[(&str, &str)] = &[
     ("serde-saphyr", "2.2.0"),
     ("serde_json", "1.0.157"),
     ("unicode-normalization", "0.1.26"),
-    ("unicode-segmentation", "1.13.3"),
+    ("unicode-segmentation", "1.14.0"),
     ("url", "2.5.9"),
 ];
 
