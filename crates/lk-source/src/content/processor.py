@@ -19,7 +19,7 @@ import zipfile
 
 POLICY = "document-projection-v4"
 PACKAGES = {
-    "xberg": "1.3.9", "pypdfium2": "5.15.2", "openpyxl": "3.1.5",
+    "xberg": "1.5.5", "pypdfium2": "5.15.2", "openpyxl": "3.1.5",
     "defusedxml": "0.7.1", "et-xmlfile": "2.0.0", "pillow": "13.0.0",
 }
 MIMES = {
@@ -339,7 +339,10 @@ async def extraction(data, options):
     def ocr_config():
         language = ocr["languages"]
         psm = {"auto": 3, "single-block": 6, "sparse-text": 11}[ocr["layout"]]
+        # The PaddleOCR re-read of sparse photos would replace literal Tesseract text with another
+        # recognizer's, while the projection records only Tesseract model digests.
         return k.OcrConfig(backend="tesseract", language=language, tessdata_path=ocr["tessdata_dir"], numeric_repair=False,
+                           image_paddle_fallback=False,
                            tesseract_config=k.TesseractConfig(language=language, psm=psm, use_cache=False,
                                                            output_format="text", enable_table_detection=False))
     def enable_ocr():

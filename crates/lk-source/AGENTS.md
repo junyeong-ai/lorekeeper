@@ -281,8 +281,8 @@ Use parser/token-state behavior, not regex replacement of arbitrary markup.
   PDF OCR to an API that may substitute native text after recognition fails.
   Decoder upgrades verify published platform wheels and pass native/OCR
   page/frame, resource-bound, invalid-model and private-diagnostic contracts.
-  The pinned Xberg Python release has no Windows wheel; optional native-runtime
-  installation there refuses rather than building from source or changing versions.
+  Where the lock has no wheel (macOS before 15, Windows ARM64), optional native-runtime
+  installation refuses rather than building from source or changing versions.
   An OCR label or complete page inventory does not establish recognition success;
   never infer it by parsing diagnostic prose.
 - Decode image frames through Pillow, preserving ordinals, EXIF orientation and

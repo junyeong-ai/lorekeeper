@@ -323,16 +323,17 @@ replacing its existing `ingest.schedule`. Missing platform wheels fail explicitl
 the installer does not build native dependencies from source. A failed installation
 retains its incomplete directory for inspection and never overwrites existing data.
 
-The native runtime uses pinned Xberg for DOCX/PDF and openpyxl for XLSX. The pinned
-Xberg release provides macOS and Linux wheels only, so the native runtime does not
-install on Windows. Literal PDF OCR renders each physical page through pypdfium2
+The native runtime uses pinned Xberg for DOCX/PDF and openpyxl for XLSX. Its locked
+wheels cover macOS 15+ (Apple Silicon and Intel), Linux x86_64/ARM64 with glibc 2.28+
+or musl 1.2+, and Windows x86_64; on earlier macOS and on Windows ARM64 installation
+fails because no wheel exists. Literal PDF OCR renders each physical page through pypdfium2
 before image recognition; native text stays separate from failed OCR results.
 After a CLI upgrade, run `lore input check`. If dependency versions differ,
 install into a new directory and update `ingest.documents.python` from its printed
 configuration, then check again. Dependency identity invalidates derived cache
 reuse; preserved originals and document identities remain valid.
 
-For visual PDF and image recognition on Apple Silicon macOS 14+, also run
+For visual PDF and image recognition on Apple Silicon macOS 15+, also run
 `lore input install-vision VISION_DIRECTORY --python python3.12`. This explicitly
 installs separate hash-locked Paddle layout and MLX recognition environments and
 verified PaddleOCR-VL 1.6 model artifacts. Merge its printed `vision` block into
