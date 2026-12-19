@@ -84,6 +84,8 @@ insta = "1.49.0"
 assert_cmd = "2"
 proptest = "1"
 unicode-width = "0.2"
+# lk-source's build script reads Cargo.lock with it.
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
 # Integration tests run the built `lore` thousands of times.
 [profile.dev]

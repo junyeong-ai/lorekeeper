@@ -39,6 +39,9 @@ blake3 = { workspace = true }
 emojis = "0.9"
 tempfile = { workspace = true }
 
+[build-dependencies]
+toml_edit = { workspace = true }
+
 [dev-dependencies]
 lk-core = { workspace = true, features = ["test-util"] }
 flate2 = { workspace = true }

@@ -103,39 +103,11 @@ fn rust_artifacts(format: InputFormat) -> String {
     hash.finalize().to_hex().to_string()
 }
 
-// Dependency updates must advance their meaning identity; the owner test binds
-// this list to the resolved lock without hashing workspace release stamps.
-const PARSER_IDENTITIES: &[(&str, &str)] = &[
-    ("cssparser", "0.38.0"),
-    ("dom_query", "0.30.0"),
-    ("dom_smoothie", "0.20.0"),
-    ("encoding_rs", "0.8.44"),
-    ("htmd", "0.8.0"),
-    ("html-escape", "0.2.15"),
-    ("html5ever", "0.40.1"),
-    ("icu_collections", "2.4.0"),
-    ("icu_locale_core", "2.4.0"),
-    ("icu_normalizer", "2.4.0"),
-    ("icu_normalizer_data", "2.4.0"),
-    ("icu_properties", "2.4.0"),
-    ("icu_properties_data", "2.4.0"),
-    ("icu_provider", "2.4.0"),
-    ("idna", "1.1.0"),
-    ("idna_adapter", "1.2.2"),
-    ("markup5ever", "0.40.0"),
-    ("markup5ever_rcdom", "0.40.1+unofficial"),
-    ("minijinja", "3.1.0"),
-    ("percent-encoding", "2.3.2"),
-    ("pulldown-cmark", "0.13.6"),
-    ("pulldown-cmark-to-cmark", "23.0.3"),
-    ("selectors", "0.41.0"),
-    ("serde", "1.0.230"),
-    ("serde-saphyr", "3.1.0"),
-    ("serde_json", "1.0.157"),
-    ("unicode-normalization", "0.1.26"),
-    ("unicode-segmentation", "1.14.0"),
-    ("url", "2.5.9"),
-];
+// Every package the projection crates resolve to in Cargo.lock, by name and version, as
+// build.rs generates it. Workspace release stamps never enter: no external package depends
+// on a workspace member.
+const PARSER_IDENTITIES: &[(&str, &str)] =
+    include!(concat!(env!("OUT_DIR"), "/parser_identities.rs"));
 
 #[derive(Serialize)]
 #[serde(tag = "mode", content = "policy", rename_all = "kebab-case")]
@@ -229,33 +201,6 @@ pub async fn processing_recipe(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn parser_identities_match_resolved_external_packages_without_workspace_stamps() {
-        let packages = include_str!("../../../../Cargo.lock")
-            .split("[[package]]")
-            .skip(1)
-            .map(|package| {
-                let field = |key| package.lines().find_map(|line| line.strip_prefix(key));
-                (field("name = ").unwrap(), field("version = ").unwrap())
-            })
-            .collect::<Vec<_>>();
-        for (name, version) in PARSER_IDENTITIES {
-            let quoted_name = format!("{name:?}");
-            let quoted_version = format!("{version:?}");
-            assert!(packages.contains(&(quoted_name.as_str(), quoted_version.as_str())));
-        }
-        for (name, version) in packages {
-            if PARSER_IDENTITIES
-                .iter()
-                .any(|(known, _)| name == format!("{known:?}"))
-            {
-                assert!(PARSER_IDENTITIES.iter().any(|(known, resolved)| {
-                    name == format!("{known:?}") && version == format!("{resolved:?}")
-                }));
-            }
-        }
-    }
 
     fn configuration() -> InputProcessingConfig {
         serde_json::from_value(serde_json::json!({"python":"/missing/runtime"})).unwrap()
