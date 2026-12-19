@@ -1,7 +1,7 @@
 """Official Paddle page layout with bounded requests to an owned recognition worker."""
 
 PACKAGES = {
-    "paddleocr": "3.7.0", "paddlex": "3.7.2", "paddlepaddle": "3.3.1",
+    "paddleocr": "3.8.0", "paddlex": "3.8.0", "paddlepaddle": "3.3.1",
     "pypdfium2": "5.15.2", "pillow": "13.0.0", "opencv-contrib-python": "4.10.0.84",
 }
 
