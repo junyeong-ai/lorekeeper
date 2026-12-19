@@ -51,7 +51,14 @@ gate shell
 bash -n scripts/*.sh
 shellcheck --severity=warning scripts/*.sh
 actionlint
-zizmor .
+# zizmor's online audits need a GitHub token, as CI passes its own: the environment's, else
+# gh's. With neither, zizmor says it ran offline.
+if [ -z "${GH_TOKEN:-}${GITHUB_TOKEN:-}${ZIZMOR_GITHUB_TOKEN:-}" ] &&
+  token=$(gh auth token 2>/dev/null) && [ -n "$token" ]; then
+  GH_TOKEN=$token zizmor .
+else
+  zizmor .
+fi
 
 gate doc
 RUSTDOCFLAGS="-D warnings" cargo doc --locked --workspace --no-deps --all-features
