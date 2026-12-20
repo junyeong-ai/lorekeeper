@@ -22,19 +22,19 @@ else
         Darwin-*)
             target=universal-apple-darwin
             extension=tar.gz
-            supported_sha=5d8356aa16b019413187766e7be29f66ae8ca8326c885907df77bfca20a2c67c
+            supported_sha=db7fb2fbefe584386536aeaf4878f674862904072639adde40c9dc0b345ffc29
             unsupported_sha=cb50a1ac25625e0cf5c97f3728dc693d740ffc172d58f89a3c34fe22b2c1364f
             ;;
         Linux-x86_64)
             target=x86_64-unknown-linux-musl
             extension=tar.gz
-            supported_sha=7a03f96594fd85a83083bbfac7577906137572e822d4499f7802154f045dccce
+            supported_sha=fa35989d75126eb01e84f3229e1752ef07f28ea8928c65432e808012881cfcdc
             unsupported_sha=191f5d4cb89e9b02c7cddfa4d2d2dfa5a7db90e8bd7e065b820ff018faf60677
             ;;
         MINGW*-x86_64|MSYS*-x86_64)
             target=x86_64-pc-windows-msvc
             extension=zip
-            supported_sha=ce33e12602f7118a9adc699b5172d058c34edec8aeb22af983ccc8b2ec8972d0
+            supported_sha=8b46add7283668ff76a7267a52d0f5b14a90e7533ec85ed8c88bbaff1c69d412
             unsupported_sha=44530846fe657307ee7542bd4a5c14ded9019a5814b16088793b31ec328c8f2e
             ;;
         *)
@@ -43,7 +43,7 @@ else
             ;;
     esac
     stage="$(mktemp -d)"
-    for version in 0.68.0 0.69.3; do
+    for version in 0.68.0 0.69.4; do
         directory="$stage/$version"
         mkdir "$directory"
         archive="$directory/nodex.$extension"
@@ -66,7 +66,7 @@ else
             tar -xzOf "$archive" nodex > "$binary"
             chmod 700 "$binary"
         fi
-        if [ "$version" = 0.69.3 ]; then supported="$binary"; else unsupported="$binary"; fi
+        if [ "$version" = 0.69.4 ]; then supported="$binary"; else unsupported="$binary"; fi
     done
 fi
 
