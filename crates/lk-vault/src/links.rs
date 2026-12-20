@@ -56,7 +56,7 @@ pub fn inspect_links(
     }
     let mut resolver = if let Some(target) = options.target {
         let full = page_path(root, target)?;
-        match std::fs::metadata(full) {
+        match lk_core::fs::metadata(full) {
             Ok(_) => Some(ExistingPageResolver::new(root, [target.to_path_buf()])?),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),

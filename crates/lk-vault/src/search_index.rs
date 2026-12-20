@@ -124,7 +124,7 @@ pub(super) fn read_snapshot(connection: &Connection) -> Result<SearchSnapshot, V
 fn context(root: &Path, dirs: &VaultDirs) -> Result<String, VaultError> {
     Ok(format!(
         "{}\n{}",
-        root.canonicalize()?.display(),
+        lk_core::fs::canonicalize(root)?.display(),
         serde_json::to_string(dirs)
             .map_err(|error| VaultError::Serialization(error.to_string()))?
     ))

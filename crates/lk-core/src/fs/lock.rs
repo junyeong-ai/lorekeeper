@@ -52,11 +52,13 @@ fn open_file(path: &Path, access: LockFileAccess, create_mode: Option<u32>) -> i
                 Err(error) => return Err(error.into()),
             }
         }
-        File::from(open(
-            path,
-            access | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-            Mode::empty(),
-        )?)
+        File::from(rustix::io::retry_on_intr(|| {
+            open(
+                path,
+                access | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+                Mode::empty(),
+            )
+        })?)
     };
     #[cfg(not(unix))]
     let file = {
@@ -79,7 +81,7 @@ fn open_file(path: &Path, access: LockFileAccess, create_mode: Option<u32>) -> i
                 Err(error) => return Err(error),
             }
         }
-        if !std::fs::symlink_metadata(path)?.file_type().is_file() {
+        if !super::symlink_metadata(path)?.file_type().is_file() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "file is not a regular file",
@@ -87,7 +89,7 @@ fn open_file(path: &Path, access: LockFileAccess, create_mode: Option<u32>) -> i
         }
         options.open(path)?
     };
-    if !file.metadata()?.is_file() {
+    if !super::file_metadata(&file)?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "file is not a regular file",

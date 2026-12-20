@@ -283,7 +283,7 @@ fn read_artifact<T: serde::de::DeserializeOwned>(
 ) -> Result<(Arc<String>, T), GraphError> {
     read.check().map_err(GraphError::from)?;
     let full = lk_vault::page_path(root, path).map_err(error)?;
-    let metadata = std::fs::symlink_metadata(&full).map_err(error)?;
+    let metadata = lk_core::fs::symlink_metadata(&full).map_err(error)?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         return Err(error(
             "audit selection artifacts must be direct regular files",
@@ -310,7 +310,7 @@ fn publish_artifact<T: Serialize>(
         .join(directory)
         .join(format!("{revision}.json"));
     let full = lk_vault::page_path(root, &path).map_err(error)?;
-    match std::fs::symlink_metadata(&full) {
+    match lk_core::fs::symlink_metadata(&full) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
             let before = std::fs::read_to_string(full).map_err(error)?;
             if before != raw {

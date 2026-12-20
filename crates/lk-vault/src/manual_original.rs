@@ -48,7 +48,9 @@ fn publish_member(
     match std::fs::hard_link(&source, &destination) {
         Ok(()) => {}
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            if !destination.symlink_metadata()?.file_type().is_file()
+            if !lk_core::fs::symlink_metadata(&destination)?
+                .file_type()
+                .is_file()
                 || lk_core::captured_file::hash_reader(
                     lk_core::fs::open_regular_file(&destination)?.take(bytes.byte_len() as u64 + 1),
                 )? != (bytes.byte_len(), digest.clone())
@@ -143,7 +145,7 @@ fn load_member(
         .0;
     let full = original_path(root, Path::new(&format!("{base}/files/{member}")), false)?;
     let mut file = lk_core::fs::open_regular_file(&full)?;
-    if file.metadata()?.len() != recorded.bytes as u64 {
+    if lk_core::fs::file_metadata(&file)?.len() != recorded.bytes as u64 {
         return Err(error("original member digest/length mismatch"));
     }
     let (bytes, digest) =

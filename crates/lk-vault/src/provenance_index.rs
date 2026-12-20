@@ -34,7 +34,7 @@ pub(super) fn capture(
     {
         by_path.insert(page.rel_path.clone(), page);
         by_canonical.insert(
-            crate::page_path(root, &page.rel_path)?.canonicalize()?,
+            lk_core::fs::canonicalize(crate::page_path(root, &page.rel_path)?)?,
             page,
         );
     }

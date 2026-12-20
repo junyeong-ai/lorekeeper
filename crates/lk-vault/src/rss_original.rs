@@ -159,7 +159,7 @@ pub(crate) fn read_capture_controlled<T>(
     verify: impl FnOnce(Vec<u8>) -> Result<T, String>,
 ) -> Result<T, VaultError> {
     let captured = path(root, relative, false)
-        .and_then(|path| match std::fs::symlink_metadata(&path) {
+        .and_then(|path| match lk_core::fs::symlink_metadata(&path) {
             Ok(metadata) if !metadata.is_file() => Err(err("capture is not a regular file")),
             _ => read_bytes_controlled(&path, limit, read),
         })

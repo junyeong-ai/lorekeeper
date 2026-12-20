@@ -29,7 +29,7 @@ pub fn load_markdown_inventory_controlled(
 ) -> Result<MarkdownInventory, VaultError> {
     read.check()?;
     let full = crate::page_path(root, rel_dir)?;
-    match std::fs::metadata(&full) {
+    match lk_core::fs::metadata(&full) {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => {
             return Err(std::io::Error::other("vault collection is not a directory").into());
@@ -51,12 +51,12 @@ pub fn load_markdown_inventory_controlled(
         read.check()?;
         let entry = entry.map_err(|error| std::io::Error::other(error.to_string()))?;
         if entry.depth() == 0 || entry.file_type().is_dir() {
-            directories.insert(entry.path().canonicalize()?);
+            directories.insert(lk_core::fs::canonicalize(entry.path())?);
             continue;
         }
         if entry.depth() > 0
             && entry.file_type().is_symlink()
-            && std::fs::metadata(entry.path())?.is_dir()
+            && lk_core::fs::metadata(entry.path())?.is_dir()
         {
             let relative = entry
                 .path()
@@ -77,7 +77,7 @@ pub fn load_markdown_inventory_controlled(
             .strip_prefix(root)
             .map_err(std::io::Error::other)?;
         let canonical = vault.destination(relative)?;
-        if !std::fs::metadata(&canonical)?.is_file() {
+        if !lk_core::fs::metadata(&canonical)?.is_file() {
             return Err(
                 std::io::Error::other("Markdown collection entry is not a regular file").into(),
             );

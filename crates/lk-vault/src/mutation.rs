@@ -122,7 +122,7 @@ impl MutationPlan {
     /// Check publication address ownership without publishing or recovering a plan.
     /// Missing names are tested in disposable directory-only probes on their target filesystem.
     pub fn validate_addresses(&self, root: &Path) -> Result<(), VaultError> {
-        validate_addresses(&root.canonicalize()?, self)
+        validate_addresses(&lk_core::fs::canonicalize(root)?, self)
     }
 
     /// Append a validated publication/dependency group, preserving its step order.
@@ -258,13 +258,13 @@ impl MutationClaim {
     }
 
     fn acquire_with_wait(root: &Path, wait: bool) -> Result<Self, VaultError> {
-        let root = root.canonicalize()?;
+        let root = lk_core::fs::canonicalize(root)?;
         let state = root.join(".lorekeeper/mutation");
         if !lk_core::fs::canonical_prefix(&state).starts_with(&root) {
             return Err(io::Error::other("mutation state escapes vault").into());
         }
         create_directories(&state, &root)?;
-        let state = state.canonicalize()?;
+        let state = lk_core::fs::canonicalize(state)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -407,7 +407,8 @@ impl MutationSession {
     }
 
     fn same_entry(&self, from: &Path, to: &Path) -> Result<bool, VaultError> {
-        Ok(self.path(from)?.canonicalize()? == self.path(to)?.canonicalize()?)
+        Ok(lk_core::fs::canonicalize(self.path(from)?)?
+            == lk_core::fs::canonicalize(self.path(to)?)?)
     }
 
     fn conflict(path: &Path) -> VaultError {
@@ -742,7 +743,7 @@ impl PlannedEntries {
 
     /// Entries planned around `plan`'s steps.
     pub(crate) fn around(root: &Path, plan: &MutationPlan) -> Result<Self, VaultError> {
-        let mut entries = Self::new(&root.canonicalize()?);
+        let mut entries = Self::new(&lk_core::fs::canonicalize(root)?);
         match plan.steps.iter().try_for_each(|step| entries.add(step)) {
             Ok(()) => Ok(entries),
             Err(error) => {

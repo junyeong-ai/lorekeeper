@@ -1210,7 +1210,7 @@ impl ReviewInventory {
         read: &crate::ReadControl,
     ) -> Result<Self, VaultError> {
         read.check()?;
-        let root = root.canonicalize()?;
+        let root = lk_core::fs::canonicalize(root)?;
         let inventory = crate::store::load_markdown_inventory_controlled(
             &root,
             &lk_core::vault_path::explorations_dir(dirs),
@@ -1238,7 +1238,7 @@ impl ReviewInventory {
     }
 
     pub fn validate_root(&self, root: &Path) -> Result<(), VaultError> {
-        if root.canonicalize()? != self.root {
+        if lk_core::fs::canonicalize(root)? != self.root {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "review inventory belongs to another vault",

@@ -122,9 +122,7 @@ pub fn apply_in_session(
     .map_err(|error| GraphError::Io(error.to_string()))?;
     for rename in renames {
         destinations.insert(rename.old_path.clone(), &rename.new_path);
-        let absolute = root
-            .join(&rename.old_path)
-            .canonicalize()
+        let absolute = lk_core::fs::canonicalize(root.join(&rename.old_path))
             .map_err(|e| GraphError::Io(e.to_string()))?;
         destinations.insert(absolute, &rename.new_path);
         let before = match review_updates.get(&rename.old_path) {
@@ -214,7 +212,7 @@ fn repoint_renamed_links(
         let target = if let Some(target) = path_map.get(&resolved) {
             Some(target)
         } else {
-            match root.join(&resolved).canonicalize() {
+            match lk_core::fs::canonicalize(root.join(&resolved)) {
                 Ok(path) => path_map.get(&path),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => {

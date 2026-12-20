@@ -15,12 +15,12 @@ pub(crate) fn store_path(
     if !relative.starts_with(namespace) {
         return Err(error("outside original store"));
     }
-    let mut full = root.canonicalize()?;
+    let mut full = lk_core::fs::canonicalize(root)?;
     let components: Vec<_> = relative.components().collect();
     for (index, c) in components.iter().enumerate() {
         full.push(c.as_os_str());
         let last = index + 1 == components.len();
-        match full.symlink_metadata() {
+        match lk_core::fs::symlink_metadata(&full) {
             Ok(m) if m.file_type().is_symlink() => return Err(error("symlink in original store")),
             Ok(m) if !last && !m.is_dir() => {
                 return Err(error("original store parent is not a directory"));

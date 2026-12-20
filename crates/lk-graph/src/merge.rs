@@ -176,7 +176,7 @@ fn plan_merge(
     let (from, from_rel) = resolve_concept(vault_root, &concepts_dir, request.from, &mut resolver)?;
     let (into, into_rel) = resolve_concept(vault_root, &concepts_dir, request.into, &mut resolver)?;
     let canonical = |path: &Path| {
-        std::fs::canonicalize(vault_root.join(path))
+        lk_core::fs::canonicalize(vault_root.join(path))
             .map_err(|error| GraphError::Io(error.to_string()))
     };
     if from_rel == into_rel || canonical(&from_rel)? == canonical(&into_rel)? {

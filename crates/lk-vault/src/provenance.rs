@@ -200,7 +200,7 @@ pub(super) fn collect_documents(
     let mut revisions = Vec::new();
     for relative in inventory.addresses {
         let checked = page_path(root, &relative)?;
-        let canonical = checked.canonicalize()?;
+        let canonical = lk_core::fs::canonicalize(&checked)?;
         let Some(document) = load(&relative, &checked, &canonical)? else {
             continue;
         };
@@ -211,7 +211,7 @@ pub(super) fn collect_documents(
             document.metadata["file_revision"].clone(),
             canonical.clone(),
         ));
-        let alias = std::fs::symlink_metadata(&checked)?
+        let alias = lk_core::fs::symlink_metadata(&checked)?
             .file_type()
             .is_symlink();
         match owners.entry(canonical) {
@@ -264,10 +264,12 @@ pub fn inspect_provenance(
         read_document(relative, checked)
     })?;
     let documents = collection.documents;
-    let center_canonical = std::fs::canonicalize(center_full)?;
+    let center_canonical = lk_core::fs::canonicalize(center_full)?;
     let center = documents
         .iter()
-        .find(|d| std::fs::canonicalize(root.join(&d.path)).is_ok_and(|p| p == center_canonical))
+        .find(|d| {
+            lk_core::fs::canonicalize(root.join(&d.path)).is_ok_and(|p| p == center_canonical)
+        })
         .ok_or_else(|| {
             invalid("provenance requires a document in the configured documents collection")
         })?;

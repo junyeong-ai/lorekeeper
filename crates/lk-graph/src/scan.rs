@@ -719,14 +719,13 @@ impl VaultExistence {
         let mut guide_files = HashSet::new();
         for name in lk_core::vault_path::RESERVED_WIKI_FILES {
             let relative = Path::new(&dirs.wiki).join(name);
-            let full = lk_vault::page_path(root, &relative)
-                .map_err(|error| GraphError::Io(error.to_string()))?;
-            match full.canonicalize() {
+            let full = lk_vault::page_path(root, &relative).map_err(lk_vault::VaultError::from)?;
+            match lk_core::fs::canonicalize(&full) {
                 Ok(actual) => {
                     guide_files.insert(actual);
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(GraphError::Io(error.to_string())),
+                Err(error) => return Err(lk_vault::VaultError::from(error).into()),
             }
         }
         if !guide_files.is_empty() {
@@ -752,18 +751,13 @@ impl VaultExistence {
             if existence.exact_ids.contains_key(dest) {
                 continue;
             }
-            if lk_vault::is_archived_evidence(root, Path::new(dest))
-                .map_err(|error| GraphError::Io(error.to_string()))?
-                || lk_vault::is_manual_original(root, Path::new(dest))
-                    .map_err(|error| GraphError::Io(error.to_string()))?
+            if lk_vault::is_archived_evidence(root, Path::new(dest))?
+                || lk_vault::is_manual_original(root, Path::new(dest))?
             {
                 existence.archives.insert(dest.to_string());
                 continue;
             }
-            if let Some(actual) = resolver
-                .resolve(Path::new(dest))
-                .map_err(|error| GraphError::Io(error.to_string()))?
-            {
+            if let Some(actual) = resolver.resolve(Path::new(dest))? {
                 existence.aliases.insert(dest.to_string(), address(&actual));
             }
         }
@@ -1118,7 +1112,10 @@ mod tests {
         assert!(broken.iter().all(|link| link.target != archive));
 
         std::fs::write(root.path().join(&archive), "# Tampered\n").unwrap();
-        assert!(VaultExistence::build_at(root.path(), &pages, &dirs).is_err());
+        assert!(matches!(
+            VaultExistence::build_at(root.path(), &pages, &dirs),
+            Err(GraphError::Vault(lk_vault::VaultError::Frontmatter(_)))
+        ));
         std::fs::remove_file(root.path().join(&archive)).unwrap();
         let existence = VaultExistence::build_at(root.path(), &pages, &dirs).unwrap();
         assert!(!existence.is_resolvable(&archive));

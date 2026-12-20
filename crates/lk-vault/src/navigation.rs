@@ -68,7 +68,7 @@ impl ReservedNavigationPaths {
         let wiki = crate::page_path(root, Path::new(&dirs.wiki))?;
         let mut files = BTreeSet::new();
         for name in lk_core::vault_path::RESERVED_WIKI_FILES {
-            match wiki.join(name).canonicalize() {
+            match lk_core::fs::canonicalize(wiki.join(name)) {
                 Ok(path) => {
                     files.insert(path);
                 }
@@ -80,7 +80,7 @@ impl ReservedNavigationPaths {
     }
 
     pub(crate) fn contains(&self, path: &Path) -> Result<bool, VaultError> {
-        Ok(self.files.contains(&path.canonicalize()?))
+        Ok(self.files.contains(&lk_core::fs::canonicalize(path)?))
     }
 }
 

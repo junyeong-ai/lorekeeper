@@ -31,7 +31,7 @@ impl CapturedFile {
         let mut bytes = 0usize;
         let mut buffer = [0; 65536];
         loop {
-            let count = reader.read(&mut buffer)?;
+            let count = crate::fs::retry_interrupted(|| reader.read(&mut buffer))?;
             if count == 0 {
                 break;
             }
@@ -71,7 +71,8 @@ impl CapturedFile {
 
     pub fn open(&self) -> io::Result<File> {
         let file = File::open(self.path())?;
-        if !file.metadata()?.is_file() || file.metadata()?.len() != self.bytes as u64 {
+        let metadata = crate::fs::file_metadata(&file)?;
+        if !metadata.is_file() || metadata.len() != self.bytes as u64 {
             return Err(io::Error::other(
                 "captured input length or file type changed",
             ));
@@ -155,7 +156,7 @@ pub fn hash_reader(mut reader: impl Read) -> io::Result<(usize, OriginalDigest)>
     let mut bytes = 0usize;
     let mut buffer = [0; 65536];
     loop {
-        let count = reader.read(&mut buffer)?;
+        let count = crate::fs::retry_interrupted(|| reader.read(&mut buffer))?;
         if count == 0 {
             break;
         }

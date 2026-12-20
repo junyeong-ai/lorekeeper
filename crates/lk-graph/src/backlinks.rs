@@ -209,7 +209,7 @@ fn citation_context(
             if link.id.is_none() {
                 return Ok(CitationTarget::Outside(link.dest.clone()));
             }
-            match root.join(&link.dest).canonicalize() {
+            match lk_core::fs::canonicalize(root.join(&link.dest)) {
                 Ok(target) => {
                     if !target.starts_with(canonical_root) {
                         return Err(GraphError::Io(format!(
@@ -242,9 +242,8 @@ fn citation_sources<'a>(
     dirs: &VaultDirs,
     existence: &VaultExistence,
 ) -> Result<Vec<CitationSource<'a>>, GraphError> {
-    let canonical_root = root
-        .canonicalize()
-        .map_err(|e| GraphError::Io(e.to_string()))?;
+    let canonical_root =
+        lk_core::fs::canonicalize(root).map_err(|e| GraphError::Io(e.to_string()))?;
     let owner = |page: &ScannedPage| {
         existence
             .owner(&page.id)
@@ -905,9 +904,8 @@ pub fn capture_concept_citations_controlled(
     follow_links: bool,
     read: &lk_vault::ReadControl,
 ) -> Result<CapturedConceptCitations, GraphError> {
-    let root = root
-        .canonicalize()
-        .map_err(|error| GraphError::Io(error.to_string()))?;
+    let root =
+        lk_core::fs::canonicalize(root).map_err(|error| GraphError::Io(error.to_string()))?;
     let mut scan = crate::scan::GraphScan::default();
     let inputs = CitationInputs::capture(&root, dirs, follow_links, read, &mut scan)?;
     capture_from_scan(&root, dirs, follow_links, read, inputs, scan)
@@ -963,7 +961,7 @@ fn capture_resolutions(
         .map(|path| {
             let full = lk_vault::page_path(root, &path)
                 .map_err(|error| GraphError::Io(error.to_string()))?;
-            let canonical = match full.canonicalize() {
+            let canonical = match lk_core::fs::canonicalize(&full) {
                 Ok(canonical) => Some(canonical),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => return Err(GraphError::Io(error.to_string())),
@@ -1193,9 +1191,8 @@ fn plan_concept_backlinks_inner(
     read: &lk_vault::ReadControl,
 ) -> Result<(MutationPlan, BacklinksSyncResult), GraphError> {
     let evidence = CitationGraph::build_controlled(pages, vault_root, dirs, read)?;
-    let canonical_root = vault_root
-        .canonicalize()
-        .map_err(|error| GraphError::Io(error.to_string()))?;
+    let canonical_root =
+        lk_core::fs::canonicalize(vault_root).map_err(|error| GraphError::Io(error.to_string()))?;
     let mut targets = BTreeMap::<PathBuf, (String, String)>::new();
     let mut report = BacklinksSyncResult::default();
 

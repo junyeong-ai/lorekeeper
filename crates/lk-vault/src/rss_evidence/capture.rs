@@ -33,7 +33,7 @@ pub(super) struct Originals {
 impl Originals {
     pub(super) fn build(root: &Path, read: &crate::ReadControl) -> Result<Self, VaultError> {
         read.check()?;
-        let root = root.canonicalize()?;
+        let root = lk_core::fs::canonicalize(root)?;
         read.check()?;
         Ok(Self {
             root,

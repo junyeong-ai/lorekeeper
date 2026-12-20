@@ -525,11 +525,11 @@ struct FileStamp {
 
 impl FileStamp {
     fn of(path: &Path) -> Option<Self> {
-        Self::from_metadata(&std::fs::metadata(path).ok()?)
+        Self::from_metadata(&lk_core::fs::metadata(path).ok()?)
     }
 
     fn of_file(file: &std::fs::File) -> Option<Self> {
-        Self::from_metadata(&file.metadata().ok()?)
+        Self::from_metadata(&lk_core::fs::file_metadata(file).ok()?)
     }
 
     #[cfg(unix)]

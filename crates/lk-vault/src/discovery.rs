@@ -534,8 +534,7 @@ fn merge_capture_matches(
     page: &search::Page,
     matches: CaptureMatches,
 ) -> Result<(), VaultError> {
-    let owner_path = crate::page_path(root, &page.rel_path)?
-        .canonicalize()?
+    let owner_path = lk_core::fs::canonicalize(crate::page_path(root, &page.rel_path)?)?
         .strip_prefix(root)
         .map_err(std::io::Error::other)?
         .to_path_buf();
@@ -600,7 +599,7 @@ fn capture_discovery_batch_inner(
     read: &crate::ReadControl,
 ) -> Result<Vec<DiscoveryCapture>, VaultError> {
     read.check()?;
-    let root = root.canonicalize()?;
+    let root = lk_core::fs::canonicalize(root)?;
     for query in recipes.iter().flat_map(|recipe| recipe.queries.iter()) {
         query.validate().map_err(std::io::Error::other)?;
     }

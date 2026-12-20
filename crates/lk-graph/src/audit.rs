@@ -1298,7 +1298,7 @@ impl InputResources {
         self.read.check().map_err(GraphError::from)?;
         let absolute = lk_vault::page_path(root, Path::new(path)).map_err(error)?;
         let changed = || GraphError::AuditInputChanged(path.to_owned());
-        let canonical = match absolute.canonicalize() {
+        let canonical = match lk_core::fs::canonicalize(&absolute) {
             Ok(canonical) => canonical,
             Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => {
                 return Err(changed());
@@ -1352,8 +1352,7 @@ impl InputResources {
             .expect("RSS capture initialized")
             .load_citation(Path::new(concept), citation)
             .map_err(|failure| rss_citation_failure(failure, citation))?;
-        let owner = root
-            .canonicalize()
+        let owner = lk_core::fs::canonicalize(root)
             .map_err(error)?
             .join(&input.origin_owner);
         let revision = file_revision(&input.origin);
@@ -4490,11 +4489,10 @@ fn pinned_page_input(
     if current.file_revision != input.file_revision {
         return Err(GraphError::AuditInputChanged(input.path.clone()));
     }
-    let canonical_root = root.canonicalize().map_err(error)?;
-    let canonical = match lk_vault::page_path(root, Path::new(&input.path))
-        .map_err(error)?
-        .canonicalize()
-    {
+    let canonical_root = lk_core::fs::canonicalize(root).map_err(error)?;
+    let canonical = match lk_core::fs::canonicalize(
+        lk_vault::page_path(root, Path::new(&input.path)).map_err(error)?,
+    ) {
         Ok(canonical) => canonical,
         Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => {
             return Err(GraphError::AuditInputChanged(input.path.clone()));
@@ -4711,7 +4709,7 @@ fn discards_subject_state(
     let Ok(full) = lk_vault::page_path(root, Path::new(path)) else {
         return Ok(false);
     };
-    match full.symlink_metadata() {
+    match lk_core::fs::symlink_metadata(&full) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
         Ok(entry) if entry.file_type().is_file() => {}
         _ => return Ok(false),

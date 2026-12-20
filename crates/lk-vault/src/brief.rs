@@ -205,7 +205,7 @@ fn pages_of(
             let rel = Path::new(&dirs.daily)
                 .join(source.file_name())
                 .join(format!("{date}.md"));
-            match std::fs::metadata(vault_root.join(&rel)) {
+            match lk_core::fs::metadata(vault_root.join(&rel)) {
                 Ok(metadata) if metadata.is_file() => pages.push(rel),
                 Ok(_) => {
                     return Err(std::io::Error::other(format!(

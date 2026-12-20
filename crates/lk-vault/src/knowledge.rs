@@ -801,7 +801,7 @@ fn vacancy(
     root: &Path,
     path: &Path,
 ) -> Result<Vacancy, VaultError> {
-    match std::fs::symlink_metadata(root.join(path)) {
+    match lk_core::fs::symlink_metadata(root.join(path)) {
         Ok(_) => Ok(Vacancy::Taken),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             Ok(if entries.admit_new_file(path)? {
@@ -981,7 +981,7 @@ fn is_collection_directory(
     let mut current = explorations.to_path_buf();
     for component in below.components() {
         current.push(component);
-        match std::fs::symlink_metadata(root.join(&current)) {
+        match lk_core::fs::symlink_metadata(root.join(&current)) {
             Ok(metadata) if metadata.is_dir() => {}
             Ok(_) => return Ok(false),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(true),
@@ -999,14 +999,14 @@ fn reaches(root: &Path, linked: &Path, concepts: &Path) -> Result<bool, VaultErr
     if linked.starts_with(concepts) {
         return Ok(true);
     }
-    let collection = match std::fs::canonicalize(root.join(concepts)) {
+    let collection = match lk_core::fs::canonicalize(root.join(concepts)) {
         Ok(collection) => collection,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     };
     let mut probe = root.join(linked);
     loop {
-        match std::fs::canonicalize(&probe) {
+        match lk_core::fs::canonicalize(&probe) {
             Ok(resolved) => return Ok(resolved.starts_with(&collection)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if !probe.pop() || !probe.starts_with(root) {

@@ -16,6 +16,33 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod lock;
 pub use lock::{LockFileAccess, open_lock_file, open_regular_file};
 
+/// Repeat a filesystem read whose system call was interrupted. Other errors
+/// retain their original kind and diagnostics.
+pub(crate) fn retry_interrupted<T>(mut read: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    loop {
+        match read() {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result,
+        }
+    }
+}
+
+pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
+    retry_interrupted(|| std::fs::canonicalize(&path))
+}
+
+pub fn metadata(path: impl AsRef<Path>) -> io::Result<std::fs::Metadata> {
+    retry_interrupted(|| std::fs::metadata(&path))
+}
+
+pub fn symlink_metadata(path: impl AsRef<Path>) -> io::Result<std::fs::Metadata> {
+    retry_interrupted(|| std::fs::symlink_metadata(&path))
+}
+
+pub fn file_metadata(file: &std::fs::File) -> io::Result<std::fs::Metadata> {
+    retry_interrupted(|| file.metadata())
+}
+
 /// Makes `file`'s written contents durable. On Apple platforms `sync_all` asks the drive to
 /// flush its cache (`F_FULLFSYNC`), several milliseconds a call. Nothing a test observes
 /// depends on the device cache, so a test build returns before the flush: this crate's own
@@ -198,7 +225,7 @@ fn create_temporary_file(
 // from opening: on Unix a hard link can preserve the symlink itself, while other
 // platforms may follow it. Neither case may cause us to read its target bytes.
 fn compare_existing(path: &Path, contents: &Path) -> io::Result<Option<bool>> {
-    let regular = |path: &Path| match std::fs::symlink_metadata(path) {
+    let regular = |path: &Path| match symlink_metadata(path) {
         Ok(metadata) => Ok(Some(metadata.file_type().is_file())),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -225,15 +252,15 @@ fn compare_existing(path: &Path, contents: &Path) -> io::Result<Option<bool>> {
     // The private pin cannot be redirected by a rename of the public candidate.
     let mut file = std::fs::File::open(&pin.0)?;
     let mut contents = std::fs::File::open(contents)?;
-    if file.metadata()?.len() != contents.metadata()?.len() {
+    if file_metadata(&file)?.len() != file_metadata(&contents)?.len() {
         return Ok(Some(false));
     }
     let mut buffer = [0; 65536];
     let mut expected = [0; 65536];
     loop {
-        let count = contents.read(&mut expected)?;
+        let count = retry_interrupted(|| contents.read(&mut expected))?;
         if count == 0 {
-            if file.read(&mut buffer[..1])? != 0 {
+            if retry_interrupted(|| file.read(&mut buffer[..1]))? != 0 {
                 return Ok(Some(false));
             }
             break;
@@ -261,8 +288,8 @@ fn same_publication_file(path: &Path, pin: &Path) -> io::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let public = std::fs::symlink_metadata(path)?;
-        let pinned = std::fs::symlink_metadata(pin)?;
+        let public = symlink_metadata(path)?;
+        let pinned = symlink_metadata(pin)?;
         Ok(public.file_type().is_file()
             && pinned.file_type().is_file()
             && (public.dev(), public.ino()) == (pinned.dev(), pinned.ino()))
@@ -291,7 +318,7 @@ pub fn resolve_resource(path: &Path) -> std::io::Result<PathBuf> {
     let mut ancestor = selected.as_path();
     let mut missing = Vec::new();
     loop {
-        match ancestor.canonicalize() {
+        match canonicalize(ancestor) {
             Ok(mut resolved) => {
                 for component in missing.into_iter().rev() {
                     if component == ".." {
@@ -303,7 +330,7 @@ pub fn resolve_resource(path: &Path) -> std::io::Result<PathBuf> {
                 return Ok(resolved);
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                match std::fs::symlink_metadata(ancestor) {
+                match symlink_metadata(ancestor) {
                     Ok(_) => {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
@@ -337,7 +364,7 @@ pub fn canonical_prefix(path: &Path) -> std::path::PathBuf {
     let mut ancestor = path.to_path_buf();
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     loop {
-        if let Ok(canon) = ancestor.canonicalize() {
+        if let Ok(canon) = canonicalize(&ancestor) {
             let mut resolved = canon;
             for segment in tail.iter().rev() {
                 resolved.push(segment);
@@ -381,6 +408,34 @@ pub fn names_fold_together(a: &str, b: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_reads_repeat_and_other_errors_refuse() {
+        let mut remaining = 2;
+        let value = retry_interrupted(|| {
+            if remaining == 0 {
+                Ok(42)
+            } else {
+                remaining -= 1;
+                Err(io::ErrorKind::Interrupted.into())
+            }
+        });
+        assert_eq!(value.unwrap(), 42);
+        for kind in [
+            io::ErrorKind::NotFound,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::Other,
+        ] {
+            let mut attempts = 0;
+            let error = retry_interrupted(|| -> io::Result<()> {
+                attempts += 1;
+                Err(kind.into())
+            })
+            .unwrap_err();
+            assert_eq!(error.kind(), kind);
+            assert_eq!(attempts, 1);
+        }
+    }
 
     #[test]
     fn streaming_publication_reuses_exact_bytes_and_refuses_incomplete_or_corrupt_input() {

@@ -10,7 +10,7 @@ pub struct PruneReport {
 
 pub fn present(root: &Path) -> Result<bool, GraphError> {
     let path = lk_vault::page_path(root, Path::new(DIRECTORY)).map_err(error)?;
-    match std::fs::symlink_metadata(path) {
+    match lk_core::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(true),
         Ok(_) => Err(error("audit selection store must be a direct directory")),
         Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -145,7 +145,7 @@ pub(super) fn plan_prune(
     mut guards: MutationPlan,
     cutoff: i64,
 ) -> Result<PreparedPrune, GraphError> {
-    match std::fs::symlink_metadata(root.join(".lorekeeper/mutation/pending.json")) {
+    match lk_core::fs::symlink_metadata(root.join(".lorekeeper/mutation/pending.json")) {
         Ok(_) => {
             return Err(error(
                 "pending mutation journal prevents audit selection retention",
@@ -250,7 +250,7 @@ pub fn prune(
     guards: MutationPlan,
     cutoff: i64,
 ) -> Result<PruneReport, GraphError> {
-    let root = root.canonicalize().map_err(error)?;
+    let root = lk_core::fs::canonicalize(root).map_err(error)?;
     if session.is_some_and(|session| session.root() != root) {
         return Err(error(
             "audit selection retention session belongs to another vault",

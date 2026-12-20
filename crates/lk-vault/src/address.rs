@@ -60,8 +60,8 @@ pub fn is_dangling(root: &Path, relative: &Path) -> bool {
         .filter(|prefix| !prefix.as_os_str().is_empty())
         .any(|prefix| {
             let path = root.join(prefix);
-            std::fs::symlink_metadata(&path).is_ok_and(|entry| entry.file_type().is_symlink())
-                && std::fs::metadata(&path)
+            lk_core::fs::symlink_metadata(&path).is_ok_and(|entry| entry.file_type().is_symlink())
+                && lk_core::fs::metadata(&path)
                     .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
         })
 }
@@ -85,12 +85,10 @@ pub fn page_read_failure(
 
 /// The file an existing page's address reaches.
 pub fn canonical_page(root: &Path, relative: &Path) -> Result<PathBuf, VaultError> {
-    page_path(root, relative)?
-        .canonicalize()
-        .map_err(|failure| {
-            let named = format!("{}: {failure}", relative.display());
-            page_read_failure(root, relative, std::io::Error::new(failure.kind(), named))
-        })
+    lk_core::fs::canonicalize(page_path(root, relative)?).map_err(|failure| {
+        let named = format!("{}: {failure}", relative.display());
+        page_read_failure(root, relative, std::io::Error::new(failure.kind(), named))
+    })
 }
 
 /// The canonical root and the address's destination beneath it.
@@ -103,7 +101,7 @@ fn page_destination(root: &Path, relative: &Path) -> std::io::Result<(PathBuf, P
 /// Page publication must not replace a symlink with a different directory entry.
 pub fn writable_page_path(root: &Path, relative: &Path) -> std::io::Result<PathBuf> {
     let full = page_path(root, relative)?;
-    match std::fs::symlink_metadata(&full) {
+    match lk_core::fs::symlink_metadata(&full) {
         Ok(metadata) if metadata.file_type().is_symlink() => Err(std::io::Error::other(
             "page publication requires a direct file address",
         )),
@@ -145,7 +143,7 @@ impl ExistingEntryResolver {
         if let Some(entry) = self.entries.get(path) {
             return Ok(entry.clone());
         }
-        let entry = match page_path(&self.root, path)?.canonicalize() {
+        let entry = match lk_core::fs::canonicalize(page_path(&self.root, path)?) {
             Ok(entry) => Some(entry),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
@@ -167,13 +165,13 @@ pub fn resolve_page_owner(root: &Path, path: &Path) -> Result<PathBuf, VaultErro
 
 /// Find an existing page's owner; missing or dangling entries establish no owner.
 pub fn find_page_owner(root: &Path, path: &Path) -> Result<Option<PathBuf>, VaultError> {
-    let owner = match page_path(root, path).and_then(|full| full.canonicalize()) {
+    let owner = match page_path(root, path).and_then(lk_core::fs::canonicalize) {
         Ok(owner) => owner,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     owner
-        .strip_prefix(root.canonicalize()?)
+        .strip_prefix(lk_core::fs::canonicalize(root)?)
         .map(|path| Some(path.to_path_buf()))
         .map_err(|error| VaultError::Io(std::io::Error::other(error.to_string())))
 }
@@ -191,9 +189,9 @@ fn split_destination(path: &Path) -> std::io::Result<(PathBuf, Vec<std::ffi::OsS
     let mut ancestor = absolute.as_path();
     let mut missing = Vec::new();
     loop {
-        match std::fs::symlink_metadata(ancestor) {
+        match lk_core::fs::symlink_metadata(ancestor) {
             Ok(_) => {
-                return Ok((ancestor.canonicalize()?, missing));
+                return Ok((lk_core::fs::canonicalize(ancestor)?, missing));
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let Some(name) = ancestor.file_name() else {
@@ -230,11 +228,11 @@ fn probe_identity(path: &Path) -> std::io::Result<ProbeIdentity> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let metadata = std::fs::metadata(path)?;
+        let metadata = lk_core::fs::metadata(path)?;
         Ok((metadata.dev(), metadata.ino()))
     }
     #[cfg(not(unix))]
-    path.canonicalize()
+    lk_core::fs::canonicalize(path)
 }
 
 impl PlannedAddressResolver {
@@ -294,7 +292,7 @@ impl ExistingPageResolver {
     pub fn new(root: &Path, paths: impl IntoIterator<Item = PathBuf>) -> Result<Self, VaultError> {
         let mut resolver = Self {
             root: root.to_path_buf(),
-            canonical_root: std::fs::canonicalize(root)?,
+            canonical_root: lk_core::fs::canonicalize(root)?,
             entries: BTreeMap::new(),
             canonical: BTreeMap::new(),
             cached: BTreeMap::new(),
@@ -302,7 +300,7 @@ impl ExistingPageResolver {
         for path in paths {
             // A page disappearing after enumeration invalidates this scan. Do
             // not retain its exact address while silently omitting its identity.
-            let canonical = std::fs::canonicalize(root.join(&path))
+            let canonical = lk_core::fs::canonicalize(root.join(&path))
                 .map_err(|failure| page_read_failure(root, &path, failure))?;
             resolver.insert(path, canonical);
         }
@@ -345,7 +343,7 @@ impl ExistingPageResolver {
         if let Some(result) = self.cached.get(path) {
             return Ok(result.clone());
         }
-        let canonical = match std::fs::canonicalize(self.root.join(path)) {
+        let canonical = match lk_core::fs::canonicalize(self.root.join(path)) {
             Ok(canonical) => Some(canonical),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
