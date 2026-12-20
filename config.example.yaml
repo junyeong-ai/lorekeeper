@@ -7,7 +7,14 @@
 # Location (auto-discovered in this order):
 #   1. --config / LORE_CONFIG
 #   2. ./config.yaml                       (running from a repo checkout)
-#   3. ~/.config/lorekeeper/config.yaml     (binary-only install)
+#   3. ${XDG_CONFIG_HOME:-~/.config}/lorekeeper/config.yaml (binary-only install)
+#
+# Unfinished saved work is bound to the values in this file. Changing a value, a source included,
+# plans that work again and pays for its agent calls again. These can change freely:
+# execution.automation, each execution profile's timeout_seconds, the max_calls, max_parallel,
+# max_consecutive_calls, max_screening_batches and max_query_candidates work limits, and the
+# schedule, batch_size, subjects and min_sources of graph.audit. Make other changes after the queue is drained
+# (`lore queue check`). Any edit, comments included, stops a workflow that is running.
 
 # ─── Vault paths ──────────────────────────────────────────
 vault:
@@ -124,8 +131,8 @@ sources:
     type: slack-channel
     enabled: false
     params:
-      # a single `channel`, or channels: ["C0123…", "#name"] (multiple, ids and names mixed)
-      channels: ["#aix-team-digest"]
+      # a single `channel`, or several channels. Prefer the ID: a name stops matching after a rename.
+      channels: ["C0123456789"]
       lookback_hours: 24
       include_threads: true     # include thread replies as context
       exclude_bots: true        # drop bot/integration messages (default true)
@@ -155,6 +162,8 @@ sources:
         ORDER BY updated DESC
       # max_issues: 200           # (optional) per-run cap; the fetch paginates the whole
                                   # JQL result and warns if this cap actually drops issues
+      # start_date_field: customfield_10015 # (optional) the site's start-date field; its ID differs
+                                  # between sites, so confirm the field's name before using one
     labels: [personal]
     concept_policy: existing-only
 
@@ -222,12 +231,15 @@ sources:
     # classify:
     #   - category: knowledge_sharing
     #     keywords: ["FYI", "공유드립니다"]
+    #     performance_category: team-contribution # (optional) also counts a match in reviews; one of
+    #                                             # personal.performance_categories
     # highlights:
     #   - { category: knowledge_sharing, label: "지식 공유" }
     labels: [personal, team-ops]
     concept_policy: supported-new
 
   # ── Trends (trend analysis) ──
+  # Slack's search API needs a user token (xoxp-); a bot token cannot search.
   slack-trends:
     type: slack-search
     enabled: false
@@ -358,6 +370,7 @@ sources:
       # date-window alternative is reconcile: false + lookback_hours: 24, but it admits
       # only author-dated changes, not every changed body or lifecycle attribute.
       # Exact IDs within selected kinds and, unless reconciling, the date window.
+      # For a one-off selection: remove it afterwards, or later documents are never collected.
       # document_ids: [exact-document-id]
       # The prefix a document's repo-relative path is appended to, so a citation links back
       # to the real record. Omit it for a repo with no remote — a local path is provenance
@@ -505,7 +518,7 @@ concepts:
 # Fully optional — omit the entire block to use defaults.
 # graph:
 #   audit:
-#     schedule: "0 7 * * 0"         # weekly semantic maintenance, independent of synthesis
+#     schedule: "0 7 * * 0"         # weekly semantic maintenance, independent of synthesis; every run calls the paid agent
 #     batch_size: 5                # changed and first-time subjects rotate; each class plans by typed risk (1..100)
 #     subjects: [concept]          # kinds automatic plans and coverage include; add document for source documents
 #     min_sources: 0               # coverage requires concepts cited by this many distinct pages; the rest are assessed after them
@@ -588,3 +601,13 @@ execution:
     #     max_calls: 32
   # operations:
   #   knowledge: reviewer
+  # Profile per stage; a stage not listed uses the operation's profile, which also keeps the limits.
+  # stages:
+  #   discovery: primary         # choose the searches that find related concepts
+  #   screening: primary         # decide which candidate pages are worth reading
+  #   inspect: primary           # read one part of a large input
+  #   reduce: primary            # combine the parts' observations
+  #   section: primary           # write summaries, themes and refined events
+  #   extraction: reviewer       # decide which concepts a page establishes
+  #   synthesis: reviewer        # write a concept page from its sources
+  #   audit: reviewer            # judge a concept against its sources
