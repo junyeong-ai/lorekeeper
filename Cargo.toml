@@ -14,6 +14,11 @@ license = "MIT"
 # there is no unsafe line anywhere in it. Needing one is a decision to take in this file.
 unsafe_code = "forbid"
 
+[workspace.lints.clippy]
+# The methods `clippy.toml` bans concern shipped code, so each crate root warns about them outside
+# its tests. Test and build targets use the standard library freely.
+disallowed_methods = "allow"
+
 [workspace.dependencies]
 lk-core = { path = "crates/lk-core" }
 lk-vault = { path = "crates/lk-vault" }

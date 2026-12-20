@@ -630,7 +630,7 @@ fn entries(
     damaged: &mut DamagedRecords,
 ) -> miette::Result<Vec<(PathBuf, String, Receipt)>> {
     let absolute = lk_vault::page_path(root, Path::new(directory)).into_diagnostic()?;
-    match std::fs::symlink_metadata(&absolute) {
+    match lk_core::fs::symlink_metadata(&absolute) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
         Ok(_) => {
             return Err(miette::miette!(
@@ -680,7 +680,7 @@ pub(in crate::commands) fn plan_prune_queue(
 
 pub(in crate::commands) fn audit_present(root: &Path) -> miette::Result<bool> {
     let absolute = lk_vault::page_path(root, Path::new(AUDIT_DIRECTORY)).into_diagnostic()?;
-    match std::fs::symlink_metadata(absolute) {
+    match lk_core::fs::symlink_metadata(absolute) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(true),
         Ok(_) => Err(miette::miette!(
             "audit preparation store must be a direct directory"
@@ -699,7 +699,7 @@ pub(in crate::commands) fn prune_absent_audits(
     let mut removed = 0;
     for (path, raw, receipt) in entries(root, AUDIT_DIRECTORY, damaged)? {
         let subject = lk_vault::page_path(root, Path::new(&receipt.subject)).into_diagnostic()?;
-        match std::fs::symlink_metadata(subject) {
+        match lk_core::fs::symlink_metadata(subject) {
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 plan.require_absent(Path::new(&receipt.subject));

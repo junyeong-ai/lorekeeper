@@ -51,7 +51,7 @@ impl Installation {
             std::env::current_exe().map_err(|e| DistError::io("locating the running binary", e))?;
         // Follows a shim: a version manager puts one on `PATH` and the real file is what a
         // replacement has to land on.
-        let binary = binary.canonicalize().unwrap_or(binary);
+        let binary = lk_core::fs::canonicalize(&binary).unwrap_or(binary);
         let project = std::env::current_dir()
             .map_err(|e| DistError::io("locating the installation project directory", e))?;
         let home = home_dir().map(|path| absolute_path(&path)).transpose()?;
@@ -164,7 +164,7 @@ impl Installation {
 
     pub(crate) fn has_deployment_record(&self) -> bool {
         !matches!(
-            std::fs::symlink_metadata(self.config_dir.join(DATA_DIR_RECORD)),
+            lk_core::fs::symlink_metadata(self.config_dir.join(DATA_DIR_RECORD)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound
         )
     }
@@ -197,16 +197,16 @@ impl Installation {
                 };
                 let deployed = skill_names().iter().any(|name| {
                     let skill = dir.join(name);
-                    match std::fs::symlink_metadata(&skill) {
+                    match lk_core::fs::symlink_metadata(&skill) {
                         Ok(metadata) if !metadata.is_dir() => true,
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
                         Err(_) => true,
-                        Ok(_) => !matches!(std::fs::symlink_metadata(skill.join("SKILL.md")), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
+                        Ok(_) => !matches!(lk_core::fs::symlink_metadata(skill.join("SKILL.md")), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
                     }
                 });
                 // Run from the home directory, both levels name the same place. Counting it
                 // twice reported one drifted file as two and deployed the same tree twice.
-                deployed && seen.insert(dir.canonicalize().unwrap_or(dir))
+                deployed && seen.insert(lk_core::fs::canonicalize(&dir).unwrap_or(dir))
             })
             .collect()
     }
@@ -224,7 +224,7 @@ impl Installation {
                 continue;
             }
             let path = root.join(name);
-            match std::fs::symlink_metadata(path.join("SKILL.md")) {
+            match lk_core::fs::symlink_metadata(path.join("SKILL.md")) {
                 Ok(_) => retired.push(path),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
@@ -559,7 +559,7 @@ fn write_tree_with(
 #[cfg(unix)]
 pub(crate) fn identity(path: &Path) -> std::io::Result<FileIdentity> {
     use std::os::unix::fs::MetadataExt;
-    let metadata = std::fs::symlink_metadata(path)?;
+    let metadata = lk_core::fs::symlink_metadata(path)?;
     Ok(FileIdentity(metadata.dev(), metadata.ino()))
 }
 

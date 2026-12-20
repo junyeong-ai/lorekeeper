@@ -236,7 +236,7 @@ pub(crate) fn scan_file_paths(
     read: &lk_vault::ReadControl,
 ) -> Result<Vec<PathBuf>, GraphError> {
     read.check().map_err(GraphError::from)?;
-    if !root.exists() {
+    if !lk_core::fs::exists(root) {
         return Err(GraphError::ScanDirNotFound(root.to_path_buf()));
     }
 
@@ -276,7 +276,7 @@ pub(crate) fn scan_file_paths(
         // `is_file` FOLLOWS the link, so a symlinked page is a page: it is readable at exactly
         // this address, and a link to it resolves in every editor. `follow_links` decides
         // whether the walk descends symlinked directories, which is a separate question.
-        if path.is_file() && path.extension().is_some_and(|ext| ext == "md") {
+        if lk_core::fs::is_file(path) && path.extension().is_some_and(|ext| ext == "md") {
             if path.strip_prefix(root).unwrap_or(path).to_str().is_none() {
                 return Err(GraphError::Io(format!(
                     "page address is not UTF-8 and cannot be represented losslessly: {}",
@@ -496,7 +496,7 @@ fn resolve_dir(root: &Path, dir: &Path) -> Result<PathBuf, GraphError> {
         // look inside — remove the whole `daily/` tree from the checked set, and `graph broken`
         // report 0 on a vault with dead links.
         let exact = at.join(&*name);
-        if exact.is_dir() {
+        if lk_core::fs::is_dir(&exact) {
             at = exact;
             continue;
         }
@@ -507,7 +507,7 @@ fn resolve_dir(root: &Path, dir: &Path) -> Result<PathBuf, GraphError> {
             .into_iter()
             .flatten()
             .flatten()
-            .filter(|entry| entry.path().is_dir())
+            .filter(|entry| lk_core::fs::is_dir(entry.path()))
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .collect();
         return match match_segment(&siblings, &name) {

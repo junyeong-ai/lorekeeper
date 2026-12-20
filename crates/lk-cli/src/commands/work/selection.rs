@@ -124,7 +124,7 @@ fn is_revision(value: &str) -> bool {
 
 fn read_optional(root: &Path, path: &Path) -> miette::Result<Option<String>> {
     let full = lk_vault::page_path(root, path).into_diagnostic()?;
-    match std::fs::symlink_metadata(&full) {
+    match lk_core::fs::symlink_metadata(&full) {
         Ok(metadata) if !metadata.is_file() || metadata.file_type().is_symlink() => {
             return Err(fail("screening artifacts must be direct regular files"));
         }
@@ -145,7 +145,7 @@ fn read_hold(root: &Path, path: &Path) -> miette::Result<Option<String>> {
 }
 
 fn require_settled(root: &Path) -> miette::Result<()> {
-    match std::fs::symlink_metadata(root.join(".lorekeeper/mutation/pending.json")) {
+    match lk_core::fs::symlink_metadata(root.join(".lorekeeper/mutation/pending.json")) {
         Ok(_) => Err(fail(
             "pending publication; screening reads never recover journals",
         )),

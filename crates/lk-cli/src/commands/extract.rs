@@ -407,7 +407,7 @@ fn build_facts(manifest: Manifest, today: jiff::civil::Date) -> Facts {
 /// says nothing about the ones it was meant to name, which is a wrong answer rather than a
 /// refusal. `:(glob)` is the magic that gives `*` and `**` the meaning a scan means by them.
 fn repo_state(repo: &Path, baseline: Option<&str>, declared: &[String]) -> RepoState {
-    if !repo.is_dir() {
+    if !lk_core::fs::is_dir(repo) {
         return RepoState::Missing(repo.display().to_string());
     }
     // Asked before anything about git: a manifest naming no source has nothing to measure,

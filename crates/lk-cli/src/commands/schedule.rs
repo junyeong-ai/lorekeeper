@@ -162,10 +162,9 @@ fn resolve_existing_dir(
         return Err(miette::miette!("{name} must name an existing directory"));
     }
     let path = std::path::Path::new(value);
-    let absolute = path
-        .canonicalize()
+    let absolute = lk_core::fs::canonicalize(path)
         .map_err(|e| miette::miette!("resolve {name} {}: {e}", path.display()))?;
-    if !absolute.is_dir() || absolute.to_str().is_none() {
+    if !lk_core::fs::is_dir(&absolute) || absolute.to_str().is_none() {
         return Err(miette::miette!(
             "{name} must name a directory with a UTF-8 path: {}",
             path.display()

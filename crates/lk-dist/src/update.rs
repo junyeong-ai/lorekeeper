@@ -163,7 +163,7 @@ fn publish(bytes: &[u8], dest: &Path, mode: Option<u32>) -> Result<(), DistError
 fn executable_mode(dest: &Path) -> Option<u32> {
     use std::os::unix::fs::PermissionsExt;
     Some(
-        std::fs::metadata(dest)
+        lk_core::fs::metadata(dest)
             .map(|m| m.permissions().mode() & 0o7777)
             .unwrap_or(0o755),
     )

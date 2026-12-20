@@ -1031,10 +1031,7 @@ pub fn recorded_packet_status(
     let subject = expected.subject.as_str();
     // As a scan reads it: no regular file there, or frontmatter that does not parse, holds no
     // subject, while a present file that cannot be read stays an error.
-    if !lk_vault::page_path(root, Path::new(subject))
-        .map_err(error)?
-        .is_file()
-    {
+    if !lk_core::fs::is_file(&lk_vault::page_path(root, Path::new(subject)).map_err(error)?) {
         return Ok(PacketStatus::Changed);
     }
     let raw = match super::read_subject(root, subject, read) {
@@ -1114,7 +1111,7 @@ fn holds_card_bytes(
     let Ok(path) = lk_vault::page_path(root, Path::new(&candidate.owner)) else {
         return Ok(false);
     };
-    if !path.is_file() {
+    if !lk_core::fs::is_file(&path) {
         return Ok(false);
     }
     match read.read_to_string(&path) {

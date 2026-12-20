@@ -164,7 +164,7 @@ fn inventory_controlled(root: &Path, read: &lk_vault::ReadControl) -> miette::Re
     };
     read.check().into_diagnostic()?;
     let directory = lk_vault::page_path(root, Path::new(DIRECTORY)).into_diagnostic()?;
-    let metadata = std::fs::symlink_metadata(&directory);
+    let metadata = lk_core::fs::symlink_metadata(&directory);
     read.check().into_diagnostic()?;
     let metadata = match metadata {
         Ok(metadata) => metadata,
@@ -207,7 +207,7 @@ fn inventory_controlled(root: &Path, read: &lk_vault::ReadControl) -> miette::Re
 /// plans anything a receipt's retirement would join.
 pub(super) fn require_store(root: &Path) -> miette::Result<()> {
     let directory = lk_vault::page_path(root, Path::new(DIRECTORY)).into_diagnostic()?;
-    match std::fs::symlink_metadata(directory) {
+    match lk_core::fs::symlink_metadata(directory) {
         Ok(metadata) if metadata.is_dir() => Ok(()),
         Ok(_) => Err(miette::miette!(
             "rejection store must be a direct directory"
@@ -243,7 +243,7 @@ fn observe_scope_controlled(
     read: &lk_vault::ReadControl,
 ) -> miette::Result<(RejectionScope, BTreeMap<PathBuf, lk_vault::Pinned>)> {
     read.check().into_diagnostic()?;
-    let canonical_root = root.canonicalize().into_diagnostic()?;
+    let canonical_root = lk_core::fs::canonicalize(root).into_diagnostic()?;
     let root = canonical_root.as_path();
     let mut recipes = BTreeMap::new();
     let mut destinations = BTreeSet::new();
@@ -330,9 +330,9 @@ fn observe_scope_controlled(
             continue;
         };
         let full = lk_vault::page_path(root, &path).into_diagnostic()?;
-        let state = match std::fs::metadata(&full) {
+        let state = match lk_core::fs::metadata(&full) {
             Ok(metadata) => {
-                let owner = full.canonicalize().into_diagnostic()?;
+                let owner = lk_core::fs::canonicalize(&full).into_diagnostic()?;
                 let owner = owner.strip_prefix(root).into_diagnostic()?.to_path_buf();
                 if metadata.is_file() {
                     owners.insert(
@@ -437,7 +437,7 @@ pub(super) fn plan_prune(
     mutation: &mut lk_vault::MutationPlan,
     damaged: &mut DamagedRecords,
 ) -> miette::Result<usize> {
-    let root = root.canonicalize().into_diagnostic()?;
+    let root = lk_core::fs::canonicalize(root).into_diagnostic()?;
     let Inventory {
         receipts,
         damaged: kept,
@@ -459,7 +459,7 @@ pub(super) fn plan_prune(
     for path in super::pending_queue_files(&processed)? {
         let relative = path.strip_prefix(&root).into_diagnostic()?;
         let full = lk_vault::page_path(&root, relative).into_diagnostic()?;
-        let metadata = std::fs::symlink_metadata(&path).into_diagnostic()?;
+        let metadata = lk_core::fs::symlink_metadata(&path).into_diagnostic()?;
         if !metadata.is_file() || metadata.file_type().is_symlink() {
             return Err(miette::miette!(
                 "retained queue identity requires direct regular files"
@@ -563,7 +563,7 @@ pub(in crate::commands) fn blocked_tasks_controlled(
     read: &lk_vault::ReadControl,
 ) -> miette::Result<BTreeMap<(String, String), BlockedTask>> {
     read.check().into_diagnostic()?;
-    let root = root.canonicalize().into_diagnostic()?;
+    let root = lk_core::fs::canonicalize(root).into_diagnostic()?;
     let pending = super::read_pending_tasks_controlled(&root.join(".lorekeeper/queue"), read)?;
     if pending.unparseable != 0 {
         return Err(miette::miette!(
@@ -744,7 +744,7 @@ fn load_proposals_controlled(
         if path.extension().is_none_or(|extension| extension != "json") {
             continue;
         }
-        let metadata = std::fs::symlink_metadata(&path);
+        let metadata = lk_core::fs::symlink_metadata(&path);
         read.check().into_diagnostic()?;
         let metadata = metadata.into_diagnostic()?;
         if !metadata.is_file() || metadata.file_type().is_symlink() {

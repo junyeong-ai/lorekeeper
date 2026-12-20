@@ -107,7 +107,7 @@ pub(in crate::commands) fn read_record(
         .filter(|store| !store.as_os_str().is_empty())
         .ok_or_else(|| miette::miette!("hold record {} has no store", relative.display()))?;
     let directory = lk_vault::page_path(root, store).into_diagnostic()?;
-    match std::fs::symlink_metadata(&directory) {
+    match lk_core::fs::symlink_metadata(&directory) {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => {
             return Err(miette::miette!(
@@ -119,7 +119,7 @@ pub(in crate::commands) fn read_record(
         Err(error) => return Err(error).into_diagnostic(),
     }
     let absolute = root.join(relative);
-    match std::fs::symlink_metadata(&absolute) {
+    match lk_core::fs::symlink_metadata(&absolute) {
         Ok(metadata) if metadata.is_file() => {}
         Ok(_) => {
             return Err(DamagedHold::report(
@@ -534,7 +534,7 @@ impl PendingHold {
 impl HostAnswers {
     pub(in crate::commands) fn load(root: &Path) -> miette::Result<Self> {
         let path = lk_vault::page_path(root, Path::new(PATH)).into_diagnostic()?;
-        let raw = match std::fs::symlink_metadata(&path) {
+        let raw = match lk_core::fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
                 std::fs::read(&path).into_diagnostic()?
             }
@@ -794,7 +794,7 @@ pub(in crate::commands) fn store_entries(
 ) -> miette::Result<Vec<std::path::PathBuf>> {
     let absolute = lk_vault::page_path(root, directory).into_diagnostic()?;
     let gone = |error: &std::io::Error| error.kind() == std::io::ErrorKind::NotFound;
-    match std::fs::symlink_metadata(&absolute) {
+    match lk_core::fs::symlink_metadata(&absolute) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
         Ok(_) => {
             return Err(miette::miette!(

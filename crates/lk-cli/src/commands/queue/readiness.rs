@@ -185,7 +185,7 @@ impl InputReadiness {
             let Ok(full) = lk_vault::page_path(root, &target) else {
                 continue;
             };
-            let owner = match full.canonicalize() {
+            let owner = match lk_core::fs::canonicalize(&full) {
                 Ok(owner) => owner,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => {
@@ -222,7 +222,7 @@ impl InputReadiness {
                 "{path} was removed after the inputs naming it were derived"
             )))
         };
-        let owner = match full.canonicalize() {
+        let owner = match lk_core::fs::canonicalize(&full) {
             Ok(owner) => owner,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(removed()),
             Err(error) => return Err(miette::miette!("{path}: {error}")),
@@ -263,7 +263,7 @@ impl InputReadiness {
                 &mut |relative| {
                     let absolute = lk_vault::page_path(root, relative)?;
                     if relative == target {
-                        if absolute.canonicalize()? != owner {
+                        if lk_core::fs::canonicalize(&absolute)? != owner {
                             return Err(std::io::Error::other(
                                 "readiness task target owner changed",
                             )
@@ -314,9 +314,7 @@ impl InputReadiness {
 
     pub fn guard(&self, root: &Path, plan: &mut lk_vault::MutationPlan) -> miette::Result<()> {
         self.read.check().into_diagnostic()?;
-        let root = root
-            .canonicalize()
-            .map_err(|error| miette::miette!("{error}"))?;
+        let root = lk_core::fs::canonicalize(root).map_err(|error| miette::miette!("{error}"))?;
         for (owner, approved) in &self.pages {
             self.read.check().into_diagnostic()?;
             if !approved.reasons.is_empty() {

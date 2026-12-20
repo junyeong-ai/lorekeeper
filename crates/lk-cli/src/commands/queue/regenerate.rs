@@ -21,9 +21,7 @@ pub(super) fn run(
         .map(|session| session.root().to_path_buf())
         .unwrap_or(root);
     if dry_run
-        && root
-            .join(".lorekeeper/mutation/pending.json")
-            .try_exists()
+        && lk_core::fs::try_exists(root.join(".lorekeeper/mutation/pending.json"))
             .map_err(|e| miette::miette!("{e}"))?
     {
         return Err(miette::miette!(

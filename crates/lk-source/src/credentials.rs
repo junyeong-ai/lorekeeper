@@ -240,10 +240,13 @@ impl CredentialStore {
         };
         // Follow an existing final symlink so atomic replacement updates its target,
         // rather than replacing the alias and splitting the rotation chain.
-        let path = match std::fs::symlink_metadata(&absolute) {
+        let path = match lk_core::fs::symlink_metadata(&absolute) {
             Ok(_) => {
-                let canonical = absolute.canonicalize().map_err(auth_io)?;
-                if !std::fs::metadata(&canonical).map_err(auth_io)?.is_file() {
+                let canonical = lk_core::fs::canonicalize(&absolute).map_err(auth_io)?;
+                if !lk_core::fs::metadata(&canonical)
+                    .map_err(auth_io)?
+                    .is_file()
+                {
                     return Err(SourceError::Auth(
                         "credential store must be a regular file".into(),
                     ));
@@ -255,7 +258,7 @@ impl CredentialStore {
             }
             Err(e) => return Err(auth_io(e)),
         };
-        if path.file_name().is_none() || path.is_dir() {
+        if path.file_name().is_none() || lk_core::fs::is_dir(&path) {
             return Err(SourceError::Auth(
                 "credential store must name a file".into(),
             ));
@@ -279,7 +282,7 @@ impl CredentialStore {
             }
             Err(e) => return Err(auth_io(e)),
         };
-        let metadata = file.metadata().map_err(auth_io)?;
+        let metadata = lk_core::fs::file_metadata(&file).map_err(auth_io)?;
         if !metadata.is_file() {
             return Err(SourceError::Auth(
                 "credential store must be a regular file".into(),
@@ -320,7 +323,7 @@ impl CredentialStore {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        if let Ok(meta) = std::fs::symlink_metadata(&lock_path)
+        if let Ok(meta) = lk_core::fs::symlink_metadata(&lock_path)
             && !meta.file_type().is_file()
         {
             return Err(SourceError::Auth(
@@ -328,8 +331,8 @@ impl CredentialStore {
             ));
         }
         let file = options.open(&lock_path).map_err(auth_io)?;
-        let named = std::fs::symlink_metadata(&lock_path).map_err(auth_io)?;
-        let opened = file.metadata().map_err(auth_io)?;
+        let named = lk_core::fs::symlink_metadata(&lock_path).map_err(auth_io)?;
+        let opened = lk_core::fs::file_metadata(&file).map_err(auth_io)?;
         if !named.file_type().is_file() || !opened.is_file() {
             return Err(SourceError::Auth(
                 "credential lock must be a regular file".into(),

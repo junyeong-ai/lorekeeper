@@ -758,10 +758,13 @@ fn holds(repo: &Path, rel: &str) -> bool {
     if lk_core::link::resolve_dest(Path::new(""), rel).is_none() {
         return false;
     }
-    let (Ok(real), Ok(root)) = (repo.join(rel).canonicalize(), repo.canonicalize()) else {
+    let (Ok(real), Ok(root)) = (
+        lk_core::fs::canonicalize(repo.join(rel)),
+        lk_core::fs::canonicalize(repo),
+    ) else {
         return false;
     };
-    real.is_file() && real == root.join(rel)
+    lk_core::fs::is_file(&real) && real == root.join(rel)
 }
 
 /// A repository-relative path with `.` and `..` resolved, or `None` where it leaves the

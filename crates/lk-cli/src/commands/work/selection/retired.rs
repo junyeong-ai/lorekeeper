@@ -20,7 +20,7 @@ pub(in crate::commands) struct RetiredStore {
 
 pub(in crate::commands) fn present(root: &Path) -> miette::Result<bool> {
     let store = lk_vault::page_path(root, Path::new(STORE)).into_diagnostic()?;
-    match std::fs::symlink_metadata(store) {
+    match lk_core::fs::symlink_metadata(store) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(true),
         Ok(_) => Err(fail(
             "it must be a direct directory; inspect and remove it by hand",
@@ -38,7 +38,7 @@ fn inventory(root: &Path) -> miette::Result<(Vec<PathBuf>, Vec<PathBuf>, u64)> {
     let mut bytes = 0u64;
     let mut pending = vec![lk_vault::page_path(root, Path::new(STORE)).into_diagnostic()?];
     while let Some(path) = pending.pop() {
-        let metadata = std::fs::symlink_metadata(&path).into_diagnostic()?;
+        let metadata = lk_core::fs::symlink_metadata(&path).into_diagnostic()?;
         if metadata.is_dir() {
             for entry in std::fs::read_dir(&path).into_diagnostic()? {
                 pending.push(entry.into_diagnostic()?.path());

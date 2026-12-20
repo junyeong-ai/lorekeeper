@@ -533,7 +533,7 @@ fn validate_links(root: &Path, target: &Path, body: &str) -> miette::Result<()> 
         }
         let full = lk_vault::page_path(root, &path)
             .map_err(|error| miette::miette!("invalid section link {destination}: {error}"))?;
-        let metadata = match std::fs::metadata(full) {
+        let metadata = match lk_core::fs::metadata(full) {
             Ok(metadata) => Some(metadata),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {

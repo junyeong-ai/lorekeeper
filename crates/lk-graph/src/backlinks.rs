@@ -1464,7 +1464,7 @@ fn plan_concept_backlinks_inner(
         // Preserve the publication rule that leaf symlinks cannot be edited. Directory
         // aliases share one direct owner; distinct hard-link entries remain distinct.
         let full = lk_vault::writable_page_path(vault_root, &page.path)
-            .and_then(std::fs::canonicalize)
+            .and_then(lk_core::fs::canonicalize)
             .map_err(|error| GraphError::Io(error.to_string()))?;
         let owner = full
             .strip_prefix(&canonical_root)

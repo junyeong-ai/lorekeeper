@@ -63,7 +63,7 @@ fn prepare(
     let before = concept(&config.root, origin, revision)?;
     let target = concept(&config.root, to, to_revision)?;
     let missing = lk_vault::page_path(&config.root, from).map_err(|error| error.to_string())?;
-    match std::fs::symlink_metadata(missing) {
+    match lk_core::fs::symlink_metadata(missing) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.to_string()),
         Ok(_) => return Err(
@@ -110,10 +110,7 @@ pub(super) fn request(
     session: Option<&MutationSession>,
 ) -> Result<serde_json::Value, String> {
     if dry_run
-        && config
-            .root
-            .join(".lorekeeper/mutation/pending.json")
-            .try_exists()
+        && lk_core::fs::try_exists(config.root.join(".lorekeeper/mutation/pending.json"))
             .map_err(|error| error.to_string())?
     {
         return Err("pending mutation must be recovered before link repair preview".into());

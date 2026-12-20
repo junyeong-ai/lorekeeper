@@ -28,7 +28,7 @@ pub fn archive_verified_manual_originals(
         return Ok(());
     }
     let inbox = super::resolve_inbox_dir(&params.inbox_dir, &ctx.vault_root, &ctx.vault_dirs)?;
-    let root = inbox.canonicalize().map_err(error)?;
+    let root = lk_core::fs::canonicalize(&inbox).map_err(error)?;
     if !inventory.is_for_root(&root) {
         return Err(error("dependency inventory belongs to another inbox"));
     }

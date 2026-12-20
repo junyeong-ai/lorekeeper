@@ -27,8 +27,8 @@ pub(super) fn open_read_only(path: &Path) -> Result<Connection, VaultError> {
         Err(rusqlite::Error::SqliteFailure(failure, _))
             if (failure.extended_code.get() == rusqlite::ffi::SQLITE_READONLY_DIRECTORY
                 || failure.code == rusqlite::ErrorCode::CannotOpen)
-                && !sidecar(path, "-wal").try_exists()?
-                && !sidecar(path, "-journal").try_exists()? =>
+                && !lk_core::fs::try_exists(sidecar(path, "-wal"))?
+                && !lk_core::fs::try_exists(sidecar(path, "-journal"))? =>
         {
             drop(connection);
             Ok(Connection::open_with_flags(

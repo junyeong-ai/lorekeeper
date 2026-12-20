@@ -261,7 +261,7 @@ pub async fn run(opts: &super::GlobalOptions, command: IdentityCommand) -> miett
         .as_ref()
         .map(|session| session.root().to_path_buf())
         .map_or_else(
-            || config.vault.root_path().canonicalize().map_err(failure),
+            || lk_core::fs::canonicalize(config.vault.root_path()).map_err(failure),
             Ok,
         )?;
     let expected: Option<Manifest> = if matches!(command, IdentityCommand::Plan { .. }) {
@@ -438,12 +438,11 @@ async fn observe(
     params["reconcile"] = true.into();
     // Migration observes the complete declared collection rather than a time-window selection.
     params["document_ids"] = serde_json::json!([]);
-    let repo = PathBuf::from(
+    let repo = lk_core::fs::canonicalize(PathBuf::from(
         params["repo"]
             .as_str()
             .ok_or_else(|| failure("missing repo"))?,
-    )
-    .canonicalize()
+    ))
     .map_err(failure)?;
     let timezone = config.vault.timezone();
     let ctx = lk_source::ExtractContext {
@@ -514,7 +513,7 @@ fn build_manifest(
             .as_str()
             .ok_or_else(|| failure("source omitted source_file"))?
             .to_owned();
-        let canonical = Path::new(&location).canonicalize().map_err(failure)?;
+        let canonical = lk_core::fs::canonicalize(Path::new(&location)).map_err(failure)?;
         if !canonical.starts_with(repo) || canonical != Path::new(&location) {
             return Err(failure("source path is not canonical and contained"));
         }

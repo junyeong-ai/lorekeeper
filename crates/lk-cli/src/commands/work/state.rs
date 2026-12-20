@@ -843,7 +843,7 @@ fn output_path(work: &str, node: &str) -> miette::Result<PathBuf> {
 
 pub(super) fn read_optional(root: &Path, path: &Path) -> miette::Result<Option<String>> {
     let full = lk_vault::page_path(root, path).map_err(fail)?;
-    match std::fs::symlink_metadata(&full) {
+    match lk_core::fs::symlink_metadata(&full) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
             return Err(fail("work artifact must be a direct regular file"));
         }
@@ -869,7 +869,7 @@ pub(super) fn load_result(root: &Path, path: &Path) -> miette::Result<Option<(St
 }
 
 fn require_settled(root: &Path) -> miette::Result<()> {
-    match std::fs::symlink_metadata(root.join(".lorekeeper/mutation/pending.json")) {
+    match lk_core::fs::symlink_metadata(root.join(".lorekeeper/mutation/pending.json")) {
         Ok(_) => Err(fail(
             "pending mutation journal; read-only work inspection never recovers",
         )),

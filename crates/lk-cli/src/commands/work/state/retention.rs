@@ -129,7 +129,7 @@ impl QueueReferences {
     }
 
     fn require_file(path: &Path) -> miette::Result<()> {
-        let metadata = std::fs::symlink_metadata(path).map_err(fail)?;
+        let metadata = lk_core::fs::symlink_metadata(path).map_err(fail)?;
         if metadata.file_type().is_symlink() || !metadata.is_file() {
             return Err(fail("work retention requires direct regular queue files"));
         }
@@ -411,7 +411,7 @@ pub(crate) fn prune_published(
 ) -> miette::Result<WorkRetention> {
     require_settled(root)?;
     let directory = lk_vault::page_path(root, Path::new(".lorekeeper/work")).map_err(fail)?;
-    let metadata = match std::fs::symlink_metadata(&directory) {
+    let metadata = match lk_core::fs::symlink_metadata(&directory) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(WorkRetention::default());
@@ -421,7 +421,7 @@ pub(crate) fn prune_published(
     if !metadata.is_dir() || metadata.file_type().is_symlink() {
         return Err(fail("work store must be a direct directory"));
     }
-    let root_owned = root.canonicalize().map_err(fail)?;
+    let root_owned = lk_core::fs::canonicalize(root).map_err(fail)?;
     let root = root_owned.as_path();
     if session.is_some_and(|session| session.root() != root) {
         return Err(fail("retention session belongs to another vault"));

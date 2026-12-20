@@ -1109,7 +1109,7 @@ async fn run_with_identity(
 
 async fn sweep_stale_tmps(vault_root: &std::path::Path) -> miette::Result<()> {
     let dir = vault_root.join(".lorekeeper").join("queue");
-    if !dir.exists() {
+    if !lk_core::fs::exists(&dir) {
         return Ok(());
     }
     const STALE_AFTER_SECS: i64 = 3600;
@@ -1151,7 +1151,7 @@ async fn sweep_stale_tmps(vault_root: &std::path::Path) -> miette::Result<()> {
 
 fn pending_queue_count(vault_root: &std::path::Path) -> miette::Result<usize> {
     let dir = vault_root.join(".lorekeeper").join("queue");
-    if !dir.exists() {
+    if !lk_core::fs::exists(&dir) {
         return Ok(0);
     }
     let entries = std::fs::read_dir(&dir).map_err(|e| miette::miette!("read queue dir: {e}"))?;
@@ -1159,7 +1159,7 @@ fn pending_queue_count(vault_root: &std::path::Path) -> miette::Result<usize> {
     for entry in entries {
         let entry = entry.map_err(|e| miette::miette!("queue entry: {e}"))?;
         let path = entry.path();
-        if path.is_file() && path.extension().is_some_and(|ext| ext == "jsonl") {
+        if lk_core::fs::is_file(&path) && path.extension().is_some_and(|ext| ext == "jsonl") {
             n += 1;
         }
     }

@@ -21,7 +21,7 @@ impl DirectoryIdentity {
     fn load(path: &Path) -> miette::Result<Self> {
         use std::os::unix::fs::MetadataExt;
 
-        let metadata = std::fs::metadata(path)
+        let metadata = lk_core::fs::metadata(path)
             .map_err(|error| miette::miette!("inspect workflow vault: {error}"))?;
         if !metadata.is_dir() {
             return Err(miette::miette!("workflow vault must be a directory"));
@@ -48,8 +48,7 @@ fn changed() -> miette::Report {
 
 impl VaultRootPin {
     pub(in crate::commands) fn capture(selected: &Path, expected: &Path) -> miette::Result<Self> {
-        let root = expected
-            .canonicalize()
+        let root = lk_core::fs::canonicalize(expected)
             .map_err(|error| miette::miette!("resolve workflow vault: {error}"))?;
         let pin = Self {
             selected: selected.to_path_buf(),
@@ -95,7 +94,7 @@ impl VaultRootPin {
         if !self.selected.is_absolute() || !self.root.is_absolute() {
             return Err(miette::miette!("invalid workflow vault paths"));
         }
-        let selected = self.selected.canonicalize().map_err(|_| changed())?;
+        let selected = lk_core::fs::canonicalize(&self.selected).map_err(|_| changed())?;
         if DirectoryIdentity::load(&selected)? != self.identity
             || (selected != self.root && DirectoryIdentity::load(&self.root)? != self.identity)
         {
@@ -107,7 +106,7 @@ impl VaultRootPin {
     pub(in crate::commands) fn validate_target(&self, target: &Path) -> miette::Result<()> {
         self.validate()?;
         if target != self.root {
-            let target = target.canonicalize().map_err(|_| changed())?;
+            let target = lk_core::fs::canonicalize(target).map_err(|_| changed())?;
             if target != self.root && DirectoryIdentity::load(&target)? != self.identity {
                 return Err(changed());
             }

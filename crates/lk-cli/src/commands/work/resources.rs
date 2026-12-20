@@ -633,7 +633,7 @@ impl<'a> Capture<'a> {
         let removed =
             || miette::Report::new(SourceChanged(format!("semantic source removed: {path}")));
         let absolute = lk_vault::page_path(self.root, Path::new(path)).into_diagnostic()?;
-        let canonical = match absolute.canonicalize() {
+        let canonical = match lk_core::fs::canonicalize(&absolute) {
             Ok(canonical) => canonical,
             Err(error) if removal_is_drift && error.kind() == std::io::ErrorKind::NotFound => {
                 return Err(removed());
@@ -1137,10 +1137,9 @@ fn review_subjects(
 /// Whether a screened owner is still the page at its address: present, and not an alias
 /// retargeted to another owner.
 pub(super) fn is_present_owner(root: &Path, owner: &str) -> miette::Result<bool> {
-    let exists = lk_vault::page_path(root, Path::new(owner))
-        .into_diagnostic()?
-        .try_exists()
-        .into_diagnostic()?;
+    let exists =
+        lk_core::fs::try_exists(&lk_vault::page_path(root, Path::new(owner)).into_diagnostic()?)
+            .into_diagnostic()?;
     Ok(exists
         && lk_vault::resolve_page_owner(root, Path::new(owner)).into_diagnostic()?
             == Path::new(owner))
@@ -1269,16 +1268,16 @@ pub(super) fn with_discovery_controlled(
         _ => return Err(miette::miette!("discovery requires a queue subject")),
     }
     .clone();
-    let target = lk_vault::page_path(root, Path::new(&target_address))
-        .into_diagnostic()?
-        .canonicalize()
-        .into_diagnostic()?;
+    let target = lk_core::fs::canonicalize(
+        &lk_vault::page_path(root, Path::new(&target_address)).into_diagnostic()?,
+    )
+    .into_diagnostic()?;
     let mut selected = Vec::new();
     for citation in matches.into_values().flatten() {
-        if lk_vault::page_path(root, Path::new(&citation.path))
-            .into_diagnostic()?
-            .canonicalize()
-            .into_diagnostic()?
+        if lk_core::fs::canonicalize(
+            &lk_vault::page_path(root, Path::new(&citation.path)).into_diagnostic()?,
+        )
+        .into_diagnostic()?
             != target
         {
             selected.push(citation);

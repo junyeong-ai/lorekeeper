@@ -72,7 +72,7 @@ pub(super) async fn plan(
 
 fn read(root: &Path, path: &Path) -> Result<Option<String>, SourceError> {
     let full = lk_vault::page_path(root, path).map_err(error)?;
-    match std::fs::symlink_metadata(&full) {
+    match lk_core::fs::symlink_metadata(&full) {
         Ok(metadata) if !metadata.file_type().is_file() => {
             return Err(error("state must be a direct regular file"));
         }
@@ -497,7 +497,7 @@ pub(super) async fn acquire(
     let (path, marker_path, marker) = state_paths(id, &inbox);
     let before = read(root, &path)?;
     let known = read(root, &marker_path)?;
-    match inbox.symlink_metadata() {
+    match lk_core::fs::symlink_metadata(&inbox) {
         Err(cause) => return Err(error(cause)),
         Ok(metadata) if !metadata.is_dir() => return Err(error("inbox must be a directory")),
         Ok(_) => {}

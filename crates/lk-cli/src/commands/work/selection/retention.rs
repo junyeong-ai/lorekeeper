@@ -213,7 +213,7 @@ pub(in crate::commands::work) fn plan_prune(
         Err(error) => return Err(error).into_diagnostic(),
     };
     require_settled(root)?;
-    if std::fs::symlink_metadata(&full)
+    if lk_core::fs::symlink_metadata(&full)
         .into_diagnostic()?
         .file_type()
         .is_symlink()

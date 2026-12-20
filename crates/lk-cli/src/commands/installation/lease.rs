@@ -182,8 +182,8 @@ impl Lease {
         }
         let mut claims = Vec::with_capacity(files.len());
         for (file, request) in files.into_iter().zip(&requests) {
-            let expected = open_lock(&request.path, false)?.metadata()?;
-            let actual = file.metadata()?;
+            let expected = lk_core::fs::file_metadata(&open_lock(&request.path, false)?)?;
+            let actual = lk_core::fs::file_metadata(&file)?;
             if !actual.is_file() || (actual.dev(), actual.ino()) != (expected.dev(), expected.ino())
             {
                 return Err(invalid("installation handoff names a different lock file"));

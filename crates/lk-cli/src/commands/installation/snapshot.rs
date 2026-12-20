@@ -38,7 +38,7 @@ pub(super) fn run(
         let (mutation, queue) = protection
             .claim_publication()?
             .ok_or_else(|| miette::miette!("snapshot has no publication exclusion"))?;
-        match std::fs::symlink_metadata(root.join(".lorekeeper/mutation/pending.json")) {
+        match lk_core::fs::symlink_metadata(root.join(".lorekeeper/mutation/pending.json")) {
             Ok(_) => {
                 return Err(miette::miette!(
                     "pending mutation journal; snapshot does not recover unfinished writes"

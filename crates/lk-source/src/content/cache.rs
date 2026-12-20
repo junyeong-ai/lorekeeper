@@ -233,7 +233,7 @@ fn prune_cache(
             } else {
                 continue;
             };
-            let metadata = entry.path().symlink_metadata()?;
+            let metadata = lk_core::fs::symlink_metadata(entry.path())?;
             if !metadata.file_type().is_file() {
                 return Err(CacheError::InvalidEntry);
             }
@@ -454,7 +454,7 @@ impl CacheClaim {
 }
 
 fn directory(path: &Path, create: bool) -> Result<bool, CacheError> {
-    match path.symlink_metadata() {
+    match lk_core::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_dir() => Ok(true),
         Ok(_) => Err(CacheError::InvalidEntry),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && !create => Ok(false),
@@ -491,7 +491,7 @@ fn directory(path: &Path, create: bool) -> Result<bool, CacheError> {
 }
 
 fn require_regular_if_present(path: &Path) -> Result<bool, CacheError> {
-    match path.symlink_metadata() {
+    match lk_core::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_file() => Ok(true),
         Ok(_) => Err(CacheError::InvalidEntry),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -500,8 +500,8 @@ fn require_regular_if_present(path: &Path) -> Result<bool, CacheError> {
 }
 
 fn verify_opened(path: &Path, file: &File) -> Result<Metadata, CacheError> {
-    let named = path.symlink_metadata()?;
-    let opened = file.metadata()?;
+    let named = lk_core::fs::symlink_metadata(path)?;
+    let opened = lk_core::fs::file_metadata(file)?;
     if !named.file_type().is_file() || !opened.is_file() {
         return Err(CacheError::InvalidEntry);
     }

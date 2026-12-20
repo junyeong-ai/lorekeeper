@@ -125,7 +125,7 @@ impl Store {
     ) -> miette::Result<usize> {
         let directory = Path::new(self.directory);
         let absolute = lk_vault::page_path(root, directory).into_diagnostic()?;
-        match std::fs::symlink_metadata(&absolute) {
+        match lk_core::fs::symlink_metadata(&absolute) {
             Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
             Ok(_) => {
                 return Err(miette::miette!(

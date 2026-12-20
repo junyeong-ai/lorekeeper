@@ -273,7 +273,7 @@ impl TemplateEngine {
         let Some(dir) = &self.user_dir else {
             return Ok(false);
         };
-        if !dir.join(name).is_file() {
+        if !lk_core::fs::is_file(dir.join(name)) {
             return Ok(false);
         }
         // Present as a user file — surface a parse error rather than silently ignoring it.

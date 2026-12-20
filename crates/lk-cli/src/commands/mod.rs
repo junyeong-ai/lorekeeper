@@ -67,8 +67,7 @@ impl ConfigurationPin {
         let Self::Loaded { path, revision } = self else {
             return Ok(());
         };
-        let selected = path
-            .canonicalize()
+        let selected = lk_core::fs::canonicalize(path)
             .map_err(|error| miette::miette!("selected configuration is unavailable: {error}"))?;
         if selected != *path {
             return Err(miette::miette!("selected configuration path changed"));
@@ -109,7 +108,7 @@ pub(crate) fn find_optional_config(opts: &GlobalOptions) -> miette::Result<Optio
     // config file's parent dir; an absolute parent makes the vault root — and every path
     // derived from it, in every crate — independent of the process CWD by construction,
     // so no downstream consumer has to reason about CWD. lk-core stays pure (no `current_dir`).
-    path.canonicalize()
+    lk_core::fs::canonicalize(&path)
         .map(Some)
         .map_err(|e| miette::miette!("resolve config path {}: {e}", path.display()))
 }
@@ -124,7 +123,7 @@ fn locate_config(opts: &GlobalOptions) -> miette::Result<Option<PathBuf>> {
     // Binary-only install (no repo): the standard XDG config location. A vault-relative
     // path can't be auto-discovered — the vault path itself lives inside the config.
     for path in std::iter::once(PathBuf::from("config.yaml")).chain(xdg_config_path()) {
-        match std::fs::symlink_metadata(&path) {
+        match lk_core::fs::symlink_metadata(&path) {
             Ok(_) => return Ok(Some(path)),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {

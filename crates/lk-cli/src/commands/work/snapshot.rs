@@ -268,7 +268,7 @@ fn path(task_id: &str, cache_hash: &str) -> PathBuf {
 
 fn read_optional(root: &Path, path: &Path) -> miette::Result<Option<String>> {
     let full = lk_vault::page_path(root, path).into_diagnostic()?;
-    match std::fs::symlink_metadata(&full) {
+    match lk_core::fs::symlink_metadata(&full) {
         Ok(metadata) if !metadata.is_file() || metadata.file_type().is_symlink() => {
             return Err(miette::miette!(
                 "context snapshots must be direct regular files: {}",

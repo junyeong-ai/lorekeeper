@@ -46,7 +46,7 @@ impl ManualDependencyInventory {
             return Err(error("text limit must be positive"));
         }
         let root_address = root.to_path_buf();
-        let root = root.canonicalize().map_err(error)?;
+        let root = lk_core::fs::canonicalize(root).map_err(error)?;
         let membership = list(&root)?;
         let mut texts = BTreeMap::new();
         let mut members = BTreeSet::new();
@@ -154,7 +154,7 @@ impl ManualDependencyInventory {
         if !self.diagnostics.is_empty() {
             return Ok(false);
         }
-        match self.root_address.canonicalize() {
+        match lk_core::fs::canonicalize(&self.root_address) {
             Ok(root) if root == self.root => {}
             Ok(_) => return Ok(false),
             Err(failure) if failure.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -174,7 +174,7 @@ impl ManualDependencyInventory {
                 Err(_) => return Ok(false),
             };
             let file = std::fs::File::open(path).map_err(error)?;
-            let metadata = file.metadata().map_err(error)?;
+            let metadata = lk_core::fs::file_metadata(&file).map_err(error)?;
             if !metadata.is_file() || metadata.len() != expected.bytes as u64 {
                 return Ok(false);
             }
@@ -223,7 +223,7 @@ fn opaque_dependencies(path: &Path) -> bool {
 
 fn read_text(path: &Path, limit: usize) -> Result<(String, TextRevision), SourceError> {
     let mut file = std::fs::File::open(path).map_err(error)?;
-    if !file.metadata().map_err(error)?.is_file() {
+    if !lk_core::fs::file_metadata(&file).map_err(error)?.is_file() {
         return Err(error("not a regular markup member"));
     }
     let mut bytes = Vec::new();

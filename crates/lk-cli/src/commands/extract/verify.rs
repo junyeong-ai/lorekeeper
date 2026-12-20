@@ -217,7 +217,7 @@ pub(super) fn run(
         let relative = Path::new(".lorekeeper/extracts")
             .join(&name)
             .join("manifest.yaml");
-        match std::fs::symlink_metadata(vault.join(&relative)) {
+        match lk_core::fs::symlink_metadata(vault.join(&relative)) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             _ => {}
         }

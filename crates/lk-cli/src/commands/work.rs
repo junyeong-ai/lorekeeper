@@ -415,7 +415,7 @@ fn expected_partitioned(
             .join("plan.json"),
     )
     .into_diagnostic()?;
-    match std::fs::symlink_metadata(path) {
+    match lk_core::fs::symlink_metadata(path) {
         Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             refuse_lost_manifest(root, &legacy_id)?;
@@ -470,7 +470,7 @@ fn persist_expected(
 /// Whether a Work directory exists and holds artifacts, judged as retention judges an empty one
 /// (`state::is_empty_work_directory`).
 fn holds_work_artifacts(directory: &Path) -> miette::Result<bool> {
-    match std::fs::symlink_metadata(directory) {
+    match lk_core::fs::symlink_metadata(directory) {
         Ok(_) => Ok(!state::is_empty_work_directory(directory)?),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error).into_diagnostic(),
@@ -489,7 +489,7 @@ fn guard_prepared(
         .join(".lorekeeper/work")
         .join(&expected.plan.id)
         .join("plan.json");
-    match std::fs::symlink_metadata(&manifest) {
+    match lk_core::fs::symlink_metadata(&manifest) {
         Err(error)
             if error.kind() == std::io::ErrorKind::NotFound && expected.plan.parts.len() == 1 =>
         {
@@ -712,7 +712,7 @@ fn prepare_queue_publication_controlled(
     sealing: Option<&selection::RosterSeal>,
     read: &lk_vault::ReadControl,
 ) -> miette::Result<QueuePublicationGuard> {
-    let root = root.canonicalize().into_diagnostic()?;
+    let root = lk_core::fs::canonicalize(root).into_diagnostic()?;
     let mut prepared = resources::task_for_publication_controlled(&root, config, task_id, read)?;
     let mut selection_guards = lk_vault::MutationPlan::default();
     let mut owned_pages = std::collections::BTreeSet::new();
@@ -753,7 +753,7 @@ fn prepare_queue_publication_controlled(
         for concept in &typed.concepts {
             if let lk_queue::ConceptAdmission::Reuse { owner } = &concept.admission {
                 let canonical = match lk_vault::page_path(&root, Path::new(&owner.path))
-                    .and_then(|path| path.canonicalize())
+                    .and_then(|path| lk_core::fs::canonicalize(&path))
                 {
                     Ok(path) => path,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -850,10 +850,10 @@ fn prepare_queue_publication_controlled(
         source_work.plan_consumption(&mut selection_guards, &root, &source.resources, &typed)?;
     }
     if let Subject::Queue { target, .. } = &prepared.subject {
-        let target = lk_vault::page_path(&root, Path::new(target))
-            .into_diagnostic()?
-            .canonicalize()
-            .into_diagnostic()?;
+        let target = lk_core::fs::canonicalize(
+            &lk_vault::page_path(&root, Path::new(target)).into_diagnostic()?,
+        )
+        .into_diagnostic()?;
         owned_pages.insert(target.strip_prefix(&root).into_diagnostic()?.to_path_buf());
     }
     let pages = std::mem::take(&mut prepared.pages);
@@ -980,7 +980,7 @@ pub(super) fn task_context(
     discovery: Option<&[lk_core::discovery::DiscoveryQuery]>,
     discovery_file: Option<&Path>,
 ) -> miette::Result<Value> {
-    let root = root.canonicalize().into_diagnostic()?;
+    let root = lk_core::fs::canonicalize(root).into_diagnostic()?;
     let task = work_task_controlled(&root, task_id, &lk_vault::ReadControl::default())?;
     let mut prepared = if task.kind == lk_queue::TaskKind::ExtractConcepts
         && is_progressive(config)?
@@ -1057,7 +1057,8 @@ pub(super) fn task_context(
         if let Some(path) = discovery_file {
             command.push(json!("--discovery-file"));
             command.push(
-                serde_json::to_value(path.canonicalize().into_diagnostic()?).into_diagnostic()?,
+                serde_json::to_value(lk_core::fs::canonicalize(path).into_diagnostic()?)
+                    .into_diagnostic()?,
             );
         }
         Value::Array(command)
@@ -2131,7 +2132,7 @@ pub(super) fn guard_audit_controlled(
     mutation: &mut lk_vault::MutationPlan,
     read: &lk_vault::ReadControl,
 ) -> miette::Result<bool> {
-    let root = root.canonicalize().into_diagnostic()?;
+    let root = lk_core::fs::canonicalize(root).into_diagnostic()?;
     let mut prepared = resources::audit_controlled(&root, config, &assessment.path, read)?;
     let work = expected(&root, &mut prepared, config, config_revision)?;
     if work.plan.parts.len() == 1
@@ -2814,7 +2815,7 @@ fn prepare_task_in_session(
         .join(".lorekeeper/work")
         .join(&work.plan.id)
         .join("plan.json");
-    let planned = match std::fs::symlink_metadata(stored) {
+    let planned = match lk_core::fs::symlink_metadata(stored) {
         Ok(_) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
         Err(error) => return Err(miette::miette!("inspect work plan: {error}")),
@@ -4511,10 +4512,10 @@ fn refinement_events(
     prepared: &Prepared,
     task: &lk_queue::QueueTask,
 ) -> miette::Result<Value> {
-    let owner = lk_vault::page_path(root, Path::new(&task.target.vault_path))
-        .into_diagnostic()?
-        .canonicalize()
-        .into_diagnostic()?;
+    let owner = lk_core::fs::canonicalize(
+        &lk_vault::page_path(root, Path::new(&task.target.vault_path)).into_diagnostic()?,
+    )
+    .into_diagnostic()?;
     let owner = owner.strip_prefix(root).into_diagnostic()?;
     let raw = prepared
         .pages
@@ -5775,7 +5776,7 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
     let config_path = find_config(opts)?;
     let (config, config_revision) = load_config_with_revision(&config_path)?;
     let pin = super::ConfigurationPin::from_loaded(config_path, config_revision.clone());
-    let root = config.vault.root_path().canonicalize().into_diagnostic()?;
+    let root = lk_core::fs::canonicalize(config.vault.root_path()).into_diagnostic()?;
     let output = match command {
         #[cfg(unix)]
         WorkCommand::RetryGeneration {

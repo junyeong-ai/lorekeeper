@@ -113,13 +113,13 @@ fn file_location(declared: &str) -> Result<String, PipelineError> {
             "resolve document source_file '{declared}': {error}"
         ))
     };
-    let canonical = match path.canonicalize() {
+    let canonical = match lk_core::fs::canonicalize(path) {
         Ok(canonical) => canonical,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
                 return Ok(declared.into());
             };
-            match parent.canonicalize() {
+            match lk_core::fs::canonicalize(parent) {
                 // Manual retirement removes the entry but leaves its inbox. Only
                 // that verified parent can establish the archived leaf's location.
                 Ok(parent) => parent.join(name),

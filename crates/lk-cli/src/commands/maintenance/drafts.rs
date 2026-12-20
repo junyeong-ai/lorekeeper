@@ -24,7 +24,7 @@ pub(super) struct DraftsReport {
 
 pub(super) fn present(root: &Path) -> miette::Result<bool> {
     let store = lk_vault::page_path(root, Path::new(STORE)).into_diagnostic()?;
-    match std::fs::symlink_metadata(store) {
+    match lk_core::fs::symlink_metadata(store) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(true),
         Ok(_) => Err(fail(
             "it must be a direct directory; inspect and remove it by hand",
@@ -52,7 +52,7 @@ fn inventory(entry: PathBuf) -> miette::Result<Option<Draft>> {
     };
     let mut pending = vec![entry];
     while let Some(path) = pending.pop() {
-        let metadata = std::fs::symlink_metadata(&path).into_diagnostic()?;
+        let metadata = lk_core::fs::symlink_metadata(&path).into_diagnostic()?;
         if metadata.is_dir() {
             for child in std::fs::read_dir(&path).into_diagnostic()? {
                 pending.push(child.into_diagnostic()?.path());

@@ -462,10 +462,9 @@ pub(super) fn build(
             config_directory, ..
         } => {
             if let Some(path) = config_directory {
-                let path = path
-                    .canonicalize()
+                let path = lk_core::fs::canonicalize(path)
                     .map_err(|error| miette::miette!("Claude config directory: {error}"))?;
-                if !path.is_dir() {
+                if !lk_core::fs::is_dir(&path) {
                     return Err(miette::miette!(
                         "Claude config_directory is not a directory"
                     ));

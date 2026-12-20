@@ -32,14 +32,13 @@ pub(crate) fn direct_member(root: &Path, relative: &Path) -> Result<PathBuf, Sou
             return Err(error("member must remain inside bundle root"));
         };
         full.push(name);
-        let metadata = full
-            .symlink_metadata()
+        let metadata = lk_core::fs::symlink_metadata(&full)
             .map_err(|e| error(format!("{}: {e}", full.display())))?;
         if metadata.file_type().is_symlink() {
             return Err(error(format!("symlink member: {}", full.display())));
         }
     }
-    if !full.metadata().map_err(error)?.is_file() {
+    if !lk_core::fs::metadata(&full).map_err(error)?.is_file() {
         return Err(error(format!("not a regular member: {}", full.display())));
     }
     Ok(full)
@@ -495,7 +494,7 @@ pub(crate) fn unchanged(root: &Path, capture: &ManualBundleCapture) -> bool {
         direct_member(root, Path::new(&member.path))
             .and_then(|path| {
                 let file = std::fs::File::open(path).map_err(error)?;
-                if file.metadata().map_err(error)?.len() != member.bytes as u64 {
+                if lk_core::fs::file_metadata(&file).map_err(error)?.len() != member.bytes as u64 {
                     return Err(error("original size changed"));
                 }
                 lk_core::captured_file::hash_reader(file.take(member.bytes as u64 + 1))

@@ -505,8 +505,7 @@ async fn read_captured_item(
             "manual derived Markdown exceeds the configured projection limit".into(),
         ));
     }
-    let Some(mtime) = path
-        .metadata()
+    let Some(mtime) = lk_core::fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
@@ -721,8 +720,7 @@ fn archive_consumed_with_captures(
     }
     let inbox = resolve_inbox_dir(&p.inbox_dir, &ctx.vault_root, &ctx.vault_dirs)?;
     let archive_dir = inbox.join("archived").join(ctx.target_date.to_string());
-    let inbox_real = inbox
-        .canonicalize()
+    let inbox_real = lk_core::fs::canonicalize(&inbox)
         .map_err(|e| SourceError::Parse(format!("resolve inbox: {e}")))?;
     let archive_real = lk_core::fs::canonical_prefix(&archive_dir);
     if archive_real == inbox_real || !archive_real.starts_with(&inbox_real) {
@@ -739,16 +737,13 @@ fn archive_consumed_with_captures(
         let src = std::path::PathBuf::from(src_str);
         if src
             .parent()
-            .and_then(|parent| parent.canonicalize().ok())
+            .and_then(|parent| lk_core::fs::canonicalize(parent).ok())
             .as_ref()
             != Some(&inbox_real)
         {
             continue;
         }
-        if !src
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_file())
-        {
+        if !lk_core::fs::symlink_metadata(&src).is_ok_and(|m| m.file_type().is_file()) {
             continue;
         }
         // Re-read and re-hash: only archive the EXACT bytes we extracted. If the file is gone,
@@ -817,7 +812,7 @@ fn archive_consumed_with_captures(
 
 fn original_unchanged(path: &Path, captured: &lk_core::captured_file::CapturedFile) -> bool {
     use std::io::Read;
-    path.symlink_metadata().is_ok_and(|metadata| {
+    lk_core::fs::symlink_metadata(path).is_ok_and(|metadata| {
         metadata.file_type().is_file() && metadata.len() == captured.byte_len() as u64
     }) && std::fs::File::open(path)
         .and_then(|file| {
@@ -956,10 +951,9 @@ impl ManualExtraction {
                     .and_then(|source_file| originals.get(source_file))
                     .ok_or_else(|| SourceError::Parse("manual entry has no captured original".into()))?;
                 let path = Path::new(&capture.source_file);
-                let root = path
+                let root = lk_core::fs::canonicalize(path
                     .parent()
-                    .ok_or_else(|| SourceError::Parse("manual parent".into()))?
-                    .canonicalize()
+                    .ok_or_else(|| SourceError::Parse("manual parent".into()))?)
                     .map_err(|e| SourceError::Parse(e.to_string()))?;
                 let entry = root.join(
                     path.file_name()
@@ -1083,9 +1077,8 @@ pub async fn capture_manual_batch(
     effective.documents = params.build_processing_config(ctx.documents.as_ref())?;
     let ctx = &effective;
     let inbox = resolve_inbox_dir(&params.inbox_dir, &ctx.vault_root, &ctx.vault_dirs)?;
-    let root = inbox
-        .canonicalize()
-        .map_err(|error| SourceError::Parse(error.to_string()))?;
+    let root =
+        lk_core::fs::canonicalize(&inbox).map_err(|error| SourceError::Parse(error.to_string()))?;
     let available = inventory_entries(&params, ctx, &inbox)?.eligible;
     if entries.iter().any(|name| !available.contains(name)) {
         return Err(SourceError::InvalidParams(
@@ -1153,7 +1146,7 @@ fn current_member(root: &Path, relative: &Path) -> Result<Option<PathBuf>, Sourc
             let mut path = root.to_path_buf();
             for component in relative.components() {
                 path.push(component);
-                match path.symlink_metadata() {
+                match lk_core::fs::symlink_metadata(&path) {
                     Ok(metadata)
                         if metadata.file_type().is_symlink()
                             || (!metadata.is_file() && !metadata.is_dir()) =>
@@ -1172,8 +1165,7 @@ fn current_member(root: &Path, relative: &Path) -> Result<Option<PathBuf>, Sourc
                     Err(error) => return Err(SourceError::Parse(error.to_string())),
                 }
             }
-            if !path
-                .metadata()
+            if !lk_core::fs::metadata(&path)
                 .map_err(|error| SourceError::Parse(error.to_string()))?
                 .is_file()
             {
@@ -1193,7 +1185,7 @@ pub fn original_current(
     use std::io::Read;
 
     manifest.validate().map_err(SourceError::Parse)?;
-    let root = match inbox.canonicalize() {
+    let root = match lk_core::fs::canonicalize(inbox) {
         Ok(root) => root,
         Err(error)
             if matches!(
@@ -1205,8 +1197,7 @@ pub fn original_current(
         }
         Err(error) => return Err(SourceError::Parse(error.to_string())),
     };
-    if !root
-        .metadata()
+    if !lk_core::fs::metadata(&root)
         .map_err(|error| SourceError::Parse(error.to_string()))?
         .is_dir()
     {
@@ -1229,8 +1220,7 @@ pub fn original_current(
             }
             Err(error) => return Err(SourceError::Parse(error.to_string())),
         };
-        let metadata = file
-            .metadata()
+        let metadata = lk_core::fs::file_metadata(&file)
             .map_err(|error| SourceError::Parse(error.to_string()))?;
         if !metadata.is_file() || metadata.len() != member.bytes as u64 {
             return Ok(false);
@@ -1257,8 +1247,7 @@ pub async fn capture_manual(
     effective_context.documents = p.build_processing_config(ctx.documents.as_ref())?;
     let ctx = &effective_context;
     let inbox = resolve_inbox_dir(&p.inbox_dir, &ctx.vault_root, &ctx.vault_dirs)?;
-    let root = inbox
-        .canonicalize()
+    let root = lk_core::fs::canonicalize(&inbox)
         .map_err(|e| SourceError::Parse(format!("read inbox: {e}")))?;
     let mut result = ManualExtraction::new(ctx);
     let mut total = 0usize;
@@ -1273,8 +1262,7 @@ pub async fn capture_manual(
     entries.sort_by_key(std::fs::DirEntry::file_name);
     for entry in entries {
         let path = entry.path();
-        let kind = path
-            .symlink_metadata()
+        let kind = lk_core::fs::symlink_metadata(&path)
             .map_err(|e| SourceError::Parse(e.to_string()))?
             .file_type();
         if !kind.is_file() {
@@ -1367,7 +1355,7 @@ pub fn archive_manual_originals(
             let Some(parent) = Path::new(path).parent() else {
                 return false;
             };
-            let Ok(root) = parent.canonicalize() else {
+            let Ok(root) = lk_core::fs::canonicalize(parent) else {
                 return false;
             };
             if !crate::manual_bundle::unchanged(&root, capture) {

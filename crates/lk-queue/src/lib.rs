@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
 #[cfg(feature = "test-util")]
 pub mod mock;
 mod noop;

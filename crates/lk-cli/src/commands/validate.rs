@@ -91,7 +91,7 @@ pub async fn run(opts: &super::GlobalOptions) -> miette::Result<()> {
 /// shortest unique path instead, and a key it has not written holds that default.
 fn obsidian_link_warnings(vault_root: &std::path::Path) -> Vec<String> {
     let config_dir = vault_root.join(".obsidian");
-    if !config_dir.is_dir() {
+    if !lk_core::fs::is_dir(&config_dir) {
         return Vec::new();
     }
     let app = config_dir.join("app.json");
@@ -219,8 +219,8 @@ async fn inspect_vault_dirs(
                 continue;
             };
             let child = parent.join(segment);
-            let finding = if !child.is_dir() {
-                if std::fs::symlink_metadata(&child).is_ok() {
+            let finding = if !lk_core::fs::is_dir(&child) {
+                if lk_core::fs::symlink_metadata(&child).is_ok() {
                     // An entry that is not a directory: a file, a socket, a dangling symlink.
                     // `lore ingest` fails on it, and it fails at the write rather than here.
                     Some(RootFinding::NotADirectory)

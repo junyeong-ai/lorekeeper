@@ -5,6 +5,8 @@
 //! `lk-core`; this crate owns only the graph structure and I/O (walkdir/rayon vault scan,
 //! file rename).
 
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
+
 pub mod audit;
 pub mod backlinks;
 pub mod cluster;

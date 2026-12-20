@@ -109,7 +109,7 @@ pub(in crate::commands) fn publication_scope_controlled(
     read: &lk_vault::ReadControl,
 ) -> miette::Result<PublicationScope> {
     read.check().into_diagnostic()?;
-    let root = root.canonicalize().into_diagnostic()?;
+    let root = lk_core::fs::canonicalize(root).into_diagnostic()?;
     let task = super::work_task_controlled(&root, task_id, read)?;
     let supplied = discovery::validate_queries(queries)?;
     let extraction = task.kind == lk_queue::TaskKind::ExtractConcepts;

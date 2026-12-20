@@ -69,7 +69,7 @@ fn path(content_revision: &str) -> miette::Result<PathBuf> {
 
 fn is_file(root: &Path, path: &Path) -> miette::Result<bool> {
     let full = lk_vault::page_path(root, path).map_err(fail)?;
-    match std::fs::symlink_metadata(full) {
+    match lk_core::fs::symlink_metadata(full) {
         Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
             Err(fail("work artifact must be a direct regular file"))
         }

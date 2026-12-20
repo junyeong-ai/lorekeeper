@@ -150,11 +150,11 @@ impl TaskIdentity {
             .map_err(|error| miette::miette!("{error}"))?;
         task.generation_policy()
             .map_err(|error| miette::miette!("{error}"))?;
-        let root = root.canonicalize().into_diagnostic()?;
+        let root = lk_core::fs::canonicalize(root).into_diagnostic()?;
         let path = super::resolve_target_path(&task.target.vault_path)
             .ok_or_else(|| miette::miette!("invalid retained task target"))?;
         let full = lk_vault::writable_page_path(&root, &path).into_diagnostic()?;
-        let owner = full.canonicalize().into_diagnostic()?;
+        let owner = lk_core::fs::canonicalize(&full).into_diagnostic()?;
         let owner = owner.strip_prefix(root).into_diagnostic()?;
         Ok(Self {
             task_id: task.task_id.clone(),
@@ -206,15 +206,15 @@ pub(super) struct ProposalSnapshot {
 }
 
 pub(super) fn proposal_snapshot(root: &Path, path: &Path) -> miette::Result<ProposalSnapshot> {
-    let root = root.canonicalize().into_diagnostic()?;
+    let root = lk_core::fs::canonicalize(root).into_diagnostic()?;
     let full = std::path::absolute(path).into_diagnostic()?;
-    let metadata = std::fs::symlink_metadata(&full).into_diagnostic()?;
+    let metadata = lk_core::fs::symlink_metadata(&full).into_diagnostic()?;
     if !metadata.is_file() || metadata.file_type().is_symlink() {
         return Err(miette::miette!(
             "staged proposals must be direct regular files"
         ));
     }
-    let canonical = full.canonicalize().into_diagnostic()?;
+    let canonical = lk_core::fs::canonicalize(&full).into_diagnostic()?;
     let relative = canonical.strip_prefix(&root).into_diagnostic()?;
     lk_vault::page_path(&root, relative).into_diagnostic()?;
     let bytes = std::fs::read(full).into_diagnostic()?;

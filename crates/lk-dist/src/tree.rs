@@ -103,7 +103,7 @@ fn append_directories(
 }
 
 fn validate_directory(path: &Path) -> Result<(), DistError> {
-    match std::fs::symlink_metadata(path) {
+    match lk_core::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => Ok(()),
         Ok(_) => Err(DistError::Unsupported(format!(
             "deployment directory must be a real directory, not a link or another file type: {}",

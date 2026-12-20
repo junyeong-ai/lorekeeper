@@ -114,7 +114,7 @@ pub(super) fn run(
 }
 
 fn require_settled(root: &Path) -> miette::Result<()> {
-    match std::fs::symlink_metadata(root.join(".lorekeeper/mutation/pending.json")) {
+    match lk_core::fs::symlink_metadata(root.join(".lorekeeper/mutation/pending.json")) {
         Ok(_) => Err(miette::miette!(
             "pending vault mutation journal: finish recovery with a cooperating writer before exporting a packet; packet export never recovers it"
         )),
@@ -181,9 +181,7 @@ fn selected_tasks(root: &Path, ids: &BTreeSet<String>) -> miette::Result<Vec<Que
 }
 
 fn build(root: &Path, task_ids: &[String], include_content: bool) -> miette::Result<Packet> {
-    let root = root
-        .canonicalize()
-        .map_err(|e| miette::miette!("vault root: {e}"))?;
+    let root = lk_core::fs::canonicalize(root).map_err(|e| miette::miette!("vault root: {e}"))?;
     require_settled(&root)?;
     let ids: BTreeSet<_> = task_ids.iter().cloned().collect();
     if ids.is_empty() {

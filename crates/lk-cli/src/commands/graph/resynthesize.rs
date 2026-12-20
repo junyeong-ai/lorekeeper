@@ -37,10 +37,7 @@ pub(super) fn request_for(
         return Err("resynthesis requires llm.provider: queue".into());
     }
     if dry_run
-        && config
-            .root
-            .join(".lorekeeper/mutation/pending.json")
-            .try_exists()
+        && lk_core::fs::try_exists(config.root.join(".lorekeeper/mutation/pending.json"))
             .map_err(|e| e.to_string())?
     {
         return Err("pending mutation must be recovered before resynthesis preview".into());

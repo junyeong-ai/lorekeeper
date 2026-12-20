@@ -93,7 +93,7 @@ pub async fn run(opts: &super::GlobalOptions) -> miette::Result<()> {
         // config question, not the vault contradicting itself.
         let missing: Vec<String> = managed_roots(&vault_root, &config.vault.dirs)
             .iter()
-            .filter(|root| !root.is_dir())
+            .filter(|root| !lk_core::fs::is_dir(root))
             .map(|root| rel(root, &vault_root).into_owned())
             .collect();
         eprintln!("\nNo pages found under the configured vault.dirs.");
@@ -220,7 +220,7 @@ pub(crate) fn managed_roots(vault_root: &Path, dirs: &VaultDirs) -> Vec<PathBuf>
     let mut seen: Vec<PathBuf> = Vec::with_capacity(4);
     for dir in [&dirs.daily, &dirs.personal, &dirs.synthesis, &dirs.wiki] {
         let path = vault_root.join(dir);
-        let identity = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let identity = lk_core::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         if !seen.contains(&identity) {
             seen.push(identity);
             roots.push(path);
@@ -294,7 +294,7 @@ pub(crate) fn audit(
     let mut pages = Vec::new();
 
     for root in roots {
-        if !root.exists() {
+        if !lk_core::fs::exists(root) {
             continue;
         }
         for entry in WalkDir::new(root).follow_links(false).sort_by_file_name() {

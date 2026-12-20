@@ -1,4 +1,4 @@
-#![cfg_attr(test, allow(clippy::disallowed_methods))]
+#![cfg_attr(not(test), warn(clippy::disallowed_methods))]
 pub mod captured_file;
 pub mod concept;
 pub mod concept_sources;

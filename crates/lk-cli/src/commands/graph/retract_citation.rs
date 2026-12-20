@@ -51,10 +51,7 @@ pub(super) fn request_selected(
         }
     }
     if dry_run
-        && config
-            .root
-            .join(".lorekeeper/mutation/pending.json")
-            .try_exists()
+        && lk_core::fs::try_exists(config.root.join(".lorekeeper/mutation/pending.json"))
             .map_err(|e| e.to_string())?
     {
         return Err("pending mutation must be recovered before citation retraction preview".into());

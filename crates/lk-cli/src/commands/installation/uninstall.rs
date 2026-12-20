@@ -18,7 +18,7 @@ fn identity(path: &Path) -> io::Result<Identity> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        let metadata = std::fs::metadata(path)?;
+        let metadata = lk_core::fs::metadata(path)?;
         Ok(Identity(metadata.dev(), metadata.ino()))
     }
     #[cfg(not(unix))]
@@ -49,7 +49,7 @@ struct Vault {
 impl Vault {
     fn capture(paths: Vec<PathBuf>) -> miette::Result<Self> {
         let root = resolve_resource(&paths[0]).map_err(io_error)?;
-        let directory = match std::fs::metadata(&root) {
+        let directory = match lk_core::fs::metadata(&root) {
             Ok(metadata) if metadata.is_dir() => {
                 Some(same_file::Handle::from_path(&root).map_err(io_error)?)
             }
@@ -84,7 +84,7 @@ impl Vault {
     }
 
     fn validate_root(&self) -> miette::Result<()> {
-        match (&self.directory, std::fs::metadata(&self.root)) {
+        match (&self.directory, lk_core::fs::metadata(&self.root)) {
             (Some(expected), Ok(metadata)) if metadata.is_dir() => {
                 if resolve_resource(&self.root).map_err(io_error)? != self.root
                     || same_file::Handle::from_path(&self.root).map_err(io_error)? != *expected
@@ -277,7 +277,7 @@ impl Removal {
                 self.path.display()
             ));
         }
-        let metadata = std::fs::symlink_metadata(&self.path).map_err(io_error)?;
+        let metadata = lk_core::fs::symlink_metadata(&self.path).map_err(io_error)?;
         match self.kind {
             RemovalKind::Tree | RemovalKind::ConfigurationDirectory
                 if !metadata.is_dir() && !metadata.file_type().is_symlink() =>

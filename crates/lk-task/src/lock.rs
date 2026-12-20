@@ -142,7 +142,7 @@ fn open(vault_root: &Path, create: bool) -> Result<std::fs::File, Unholdable> {
             .truncate(false)
             .write(true)
             .open(&path)?;
-        if !file.metadata()?.is_file() {
+        if !lk_core::fs::file_metadata(&file)?.is_file() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "lock is not a regular file",

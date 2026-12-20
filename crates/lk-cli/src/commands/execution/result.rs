@@ -30,7 +30,7 @@ impl Output {
         let bytes = match self.engine {
             AgentEngine::ClaudeCode => stdout.to_vec(),
             AgentEngine::Codex => {
-                let directory = std::fs::symlink_metadata(self._directory.path())
+                let directory = lk_core::fs::symlink_metadata(self._directory.path())
                     .into_diagnostic()
                     .map_err(ResponseError::Local)?;
                 if !directory.is_dir() || directory.file_type().is_symlink() {
@@ -38,7 +38,7 @@ impl Output {
                         "native result directory must remain a direct directory"
                     )));
                 }
-                let metadata = match std::fs::symlink_metadata(&self.result_path) {
+                let metadata = match lk_core::fs::symlink_metadata(&self.result_path) {
                     Ok(metadata) => metadata,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                         return Err(ResponseError::Remote {

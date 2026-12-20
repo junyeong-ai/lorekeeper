@@ -105,7 +105,10 @@ impl Usage {
             Err(error) => return Err(error).into_diagnostic(),
         };
         let file = std::fs::File::from(descriptor);
-        if !file.metadata().into_diagnostic()?.is_file() {
+        if !lk_core::fs::file_metadata(&file)
+            .into_diagnostic()?
+            .is_file()
+        {
             return Err(miette::miette!(
                 "automation usage must be a direct regular file"
             ));
@@ -270,7 +273,7 @@ impl Control {
     }
 
     pub fn preflight(&mut self, root: &Path) -> miette::Result<bool> {
-        if self.resume || !root.try_exists().into_diagnostic()? {
+        if self.resume || !lk_core::fs::try_exists(root).into_diagnostic()? {
             return Ok(true);
         }
         let pin = crate::commands::workflow::VaultRootPin::capture(root, root)?;

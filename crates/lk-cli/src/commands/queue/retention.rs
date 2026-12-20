@@ -18,10 +18,7 @@ pub(super) struct PreparedPrune {
 impl PreparedPrune {
     pub fn preview(self) -> miette::Result<PruneSummary> {
         if self.plan.has_changes()
-            && self
-                .root
-                .join(".lorekeeper/mutation/pending.json")
-                .try_exists()
+            && lk_core::fs::try_exists(self.root.join(".lorekeeper/mutation/pending.json"))
                 .into_diagnostic()?
         {
             return Err(miette::miette!(
@@ -109,7 +106,7 @@ fn prepare_with_classifier(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error).into_diagnostic(),
         };
-        let metadata = match std::fs::symlink_metadata(&file) {
+        let metadata = match lk_core::fs::symlink_metadata(&file) {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error).into_diagnostic(),
@@ -121,7 +118,7 @@ fn prepare_with_classifier(
         }
         let (raw, read) = match lk_queue::read_tasks_snapshot(&full) {
             Ok(snapshot) => snapshot,
-            Err(error) => match std::fs::metadata(&file) {
+            Err(error) => match lk_core::fs::metadata(&file) {
                 Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => continue,
                 _ => return Err(error).into_diagnostic(),
             },
@@ -353,7 +350,7 @@ fn prepare_with_classifier(
     Ok(PreparedPrune {
         summary,
         plan,
-        root: root.canonicalize().into_diagnostic()?,
+        root: lk_core::fs::canonicalize(root).into_diagnostic()?,
         screening_directories,
         removed,
     })

@@ -400,7 +400,7 @@ pub(in crate::commands::work) fn pending_holds(root: &Path) -> miette::Result<Ve
 
 fn entries(root: &Path) -> miette::Result<Vec<PathBuf>> {
     let absolute = lk_vault::page_path(root, Path::new(DIRECTORY)).into_diagnostic()?;
-    match std::fs::symlink_metadata(&absolute) {
+    match lk_core::fs::symlink_metadata(&absolute) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
         Ok(_) => {
             return Err(miette::miette!(

@@ -76,7 +76,7 @@ fn inspect_using(root: &Path, read: &lk_vault::ReadControl) -> miette::Result<Qu
     }
     read.check().into_diagnostic()?;
     staged.sort();
-    let pending = std::fs::symlink_metadata(root.join(".lorekeeper/mutation/pending.json"));
+    let pending = lk_core::fs::symlink_metadata(root.join(".lorekeeper/mutation/pending.json"));
     read.check().into_diagnostic()?;
     let pending_mutation = match pending {
         Ok(_) => true,

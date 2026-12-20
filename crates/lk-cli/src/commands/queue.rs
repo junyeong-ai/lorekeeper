@@ -1685,13 +1685,11 @@ fn register_publication_owner(
     path: &Path,
     original: &str,
 ) -> miette::Result<()> {
-    let root = root
-        .canonicalize()
-        .map_err(|error| miette::miette!("{error}"))?;
-    let absolute = lk_vault::page_path(&root, path)
-        .map_err(|error| miette::miette!("{error}"))?
-        .canonicalize()
-        .map_err(|error| miette::miette!("{error}"))?;
+    let root = lk_core::fs::canonicalize(root).map_err(|error| miette::miette!("{error}"))?;
+    let absolute = lk_core::fs::canonicalize(
+        &lk_vault::page_path(&root, path).map_err(|error| miette::miette!("{error}"))?,
+    )
+    .map_err(|error| miette::miette!("{error}"))?;
     let relative = absolute
         .strip_prefix(&root)
         .map_err(|error| miette::miette!("{error}"))?
@@ -1789,7 +1787,7 @@ fn quarantine_store(root: &Path, store: &Path) -> miette::Result<()> {
     let mut path = root.to_path_buf();
     for component in store.components() {
         path.push(component);
-        match std::fs::symlink_metadata(&path) {
+        match lk_core::fs::symlink_metadata(&path) {
             Ok(metadata) if metadata.is_dir() => {}
             Ok(_) => {
                 return Err(miette::miette!(
@@ -1819,7 +1817,7 @@ fn quarantine_names(
         .map(|e| format!(".{}", e.to_string_lossy()))
         .unwrap_or_default();
     let occupied = |path: &PathBuf, taken: &std::collections::BTreeSet<PathBuf>| {
-        taken.contains(path) || std::fs::symlink_metadata(path).is_ok()
+        taken.contains(path) || lk_core::fs::symlink_metadata(path).is_ok()
     };
     let (destination, reason) = std::iter::once(dir.join(name))
         .chain((1u32..).map(|n| dir.join(format!("{stem}.{n}{ext}"))))
@@ -1901,7 +1899,7 @@ fn free_path_avoiding(
 ) -> PathBuf {
     let name = source.file_name().unwrap_or(source.as_os_str());
     let candidate = dir.join(name);
-    if !candidate.exists() && !reserved.contains(&candidate) {
+    if !lk_core::fs::exists(&candidate) && !reserved.contains(&candidate) {
         return candidate;
     }
     let stem = source.file_stem().unwrap_or(name).to_string_lossy();
@@ -1911,7 +1909,7 @@ fn free_path_avoiding(
         .unwrap_or_default();
     (1u32..)
         .map(|n| dir.join(format!("{stem}.{n}{ext}")))
-        .find(|p| !p.exists() && !reserved.contains(p))
+        .find(|p| !lk_core::fs::exists(p) && !reserved.contains(p))
         .expect("an unused suffix always exists")
 }
 

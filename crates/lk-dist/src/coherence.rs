@@ -246,7 +246,7 @@ impl InstallationReport {
                             &root.join(name),
                             &skill_files_for(engine, name),
                             installation.has_deployment_record()
-                                || !matches!(root.try_exists(), Ok(false)),
+                                || !matches!(lk_core::fs::try_exists(&root), Ok(false)),
                         ),
                     )
                 })
@@ -354,7 +354,7 @@ fn group_required(
 ) -> DeployedGroup {
     let tree = ArtifactTree::build(root, dir, files);
     if tree.is_ok() && !required && !files.iter().any(|file| {
-        !matches!(std::fs::symlink_metadata(dir.join(file.relative)), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        !matches!(lk_core::fs::symlink_metadata(dir.join(file.relative)), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
     }) {
         return DeployedGroup::absent(dir.to_path_buf());
     }
@@ -391,7 +391,7 @@ fn tree_error_state(error: &crate::DistError) -> ArtifactState {
 /// than reading it, so a copy that lost its executable bit fails every night while a check that
 /// compared only bytes reports the installation healthy and never names the repair.
 fn compare_file(path: &Path, file: &EmbeddedFile) -> ArtifactState {
-    match std::fs::symlink_metadata(path) {
+    match lk_core::fs::symlink_metadata(path) {
         Ok(metadata) if !metadata.is_file() => return ArtifactState::Modified,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return ArtifactState::Absent,
         Err(_) => return ArtifactState::Unavailable,
@@ -400,7 +400,7 @@ fn compare_file(path: &Path, file: &EmbeddedFile) -> ArtifactState {
     let Ok(mut opened) = lk_core::fs::open_regular_file(path) else {
         return ArtifactState::Unavailable;
     };
-    let Ok(metadata) = opened.metadata() else {
+    let Ok(metadata) = lk_core::fs::file_metadata(&opened) else {
         return ArtifactState::Unavailable;
     };
     if metadata.len() != file.contents.len() as u64 || !mode_matches(&metadata, file.mode) {
@@ -455,7 +455,7 @@ fn compare_tree(root: &Path, dir: &Path, files: &[EmbeddedFile], prune: Prune) -
         Err(error) => return tree_error_state(&error),
     };
     let dir = tree.directory();
-    match std::fs::symlink_metadata(dir) {
+    match lk_core::fs::symlink_metadata(dir) {
         Ok(metadata) if !metadata.is_dir() => return ArtifactState::Modified,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return ArtifactState::Absent,
         Err(_) => return ArtifactState::Unavailable,

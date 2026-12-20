@@ -1,9 +1,24 @@
 # Processes start through `lk_core::process::command`, which keeps variables addressed to one
 # process (a native run's child failure report) out of every process Lore starts. Durable syncs
-# go through `lk_core::fs::sync_file` and `sync_directory`, the one place test builds skip.
+# go through `lk_core::fs::sync_file` and `sync_directory`, the one place test builds skip. Path
+# lookups go through `lk_core::fs`: the standard library returns a call a signal interrupted as an
+# error, or as absence, where it retries opens and reads itself.
 disallowed-methods = [
   { path = "std::process::Command::new", reason = "start processes with lk_core::process::command" },
   { path = "tokio::process::Command::new", reason = "convert lk_core::process::command into a tokio command" },
   { path = "std::fs::File::sync_all", reason = "make writes durable with lk_core::fs::sync_file or sync_directory" },
   { path = "std::fs::File::sync_data", reason = "make writes durable with lk_core::fs::sync_file or sync_directory" },
+  { path = "std::fs::canonicalize", reason = "a signal can interrupt it; use the lk_core::fs function of the same name" },
+  { path = "std::fs::metadata", reason = "a signal can interrupt it; use the lk_core::fs function of the same name" },
+  { path = "std::fs::symlink_metadata", reason = "a signal can interrupt it; use the lk_core::fs function of the same name" },
+  { path = "std::fs::exists", reason = "a signal can interrupt it; use the lk_core::fs function of the same name" },
+  { path = "std::path::Path::canonicalize", reason = "a signal can interrupt it; use the lk_core::fs function of the same name" },
+  { path = "std::path::Path::metadata", reason = "a signal can interrupt it; use the lk_core::fs function of the same name" },
+  { path = "std::path::Path::symlink_metadata", reason = "a signal can interrupt it; use the lk_core::fs function of the same name" },
+  { path = "std::path::Path::exists", reason = "a signal can interrupt it; use the lk_core::fs function of the same name" },
+  { path = "std::path::Path::try_exists", reason = "a signal can interrupt it; use the lk_core::fs function of the same name" },
+  { path = "std::path::Path::is_file", reason = "a signal can interrupt it; use the lk_core::fs function of the same name" },
+  { path = "std::path::Path::is_dir", reason = "a signal can interrupt it; use the lk_core::fs function of the same name" },
+  { path = "std::path::Path::is_symlink", reason = "a signal can interrupt it; use the lk_core::fs function of the same name" },
+  { path = "std::fs::File::metadata", reason = "a signal can interrupt it; use lk_core::fs::file_metadata" },
 ]

@@ -57,7 +57,7 @@ fn path(subject: &str) -> PathBuf {
 
 pub(in crate::commands) fn present(root: &Path) -> miette::Result<bool> {
     let directory = lk_vault::page_path(root, Path::new(DIRECTORY)).into_diagnostic()?;
-    match std::fs::symlink_metadata(directory) {
+    match lk_core::fs::symlink_metadata(directory) {
         Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(true),
         Ok(_) => Err(miette::miette!(
             "audit action store must be a direct directory"
@@ -238,7 +238,7 @@ pub(in crate::commands) fn prune(
             continue;
         }
         let target = lk_vault::page_path(root, Path::new(subject)).into_diagnostic()?;
-        match std::fs::symlink_metadata(target) {
+        match lk_core::fs::symlink_metadata(target) {
             Ok(_) => continue,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error).into_diagnostic(),

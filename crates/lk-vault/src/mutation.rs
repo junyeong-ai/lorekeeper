@@ -377,7 +377,7 @@ impl MutationSession {
     }
 
     pub fn apply(&self, plan: MutationPlan) -> Result<(), VaultError> {
-        if self.journal.try_exists()? {
+        if lk_core::fs::try_exists(&self.journal)? {
             return Err(io::Error::other(
                 "a mutation is pending; recover it before starting another plan",
             )
@@ -706,7 +706,7 @@ fn mutation_path(root: &Path, relative: &Path) -> Result<PathBuf, VaultError> {
         ))
         .into());
     }
-    if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+    if lk_core::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err(io::Error::other(format!(
             "mutation requires a direct file address: {}",
             relative.display()

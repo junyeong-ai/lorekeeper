@@ -147,8 +147,7 @@ pub async fn run(opts: &GlobalOptions, command: InputCommand) -> miette::Result<
 
 fn read_input(path: &Path, limit: usize) -> miette::Result<lk_core::captured_file::CapturedFile> {
     let file = std::fs::File::open(path).map_err(|error| miette::miette!("open input: {error}"))?;
-    if !file
-        .metadata()
+    if !lk_core::fs::file_metadata(&file)
         .map_err(|error| miette::miette!("input metadata: {error}"))?
         .is_file()
     {

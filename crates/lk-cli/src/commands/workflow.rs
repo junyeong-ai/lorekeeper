@@ -106,8 +106,7 @@ impl WorkflowLease {
         }
         std::fs::create_dir_all(&state)
             .map_err(|e| miette::miette!("create workflow state: {e}"))?;
-        let state = state
-            .canonicalize()
+        let state = lk_core::fs::canonicalize(&state)
             .map_err(|e| miette::miette!("resolve workflow state: {e}"))?;
         if !state.starts_with(root.root()) {
             return Err(miette::miette!("workflow state escapes vault"));
@@ -127,8 +126,7 @@ impl WorkflowLease {
             )
             .map(std::fs::File::from)
             .map_err(|error| miette::miette!("open workflow lock {name}: {error}"))?;
-            if !file
-                .metadata()
+            if !lk_core::fs::file_metadata(&file)
                 .map_err(|error| miette::miette!("inspect workflow lock {name}: {error}"))?
                 .is_file()
             {
@@ -147,7 +145,7 @@ impl WorkflowLease {
         let template = opts
             .template_dir
             .as_ref()
-            .map(|path| path.canonicalize())
+            .map(lk_core::fs::canonicalize)
             .transpose()
             .map_err(|e| miette::miette!("resolve workflow template directory: {e}"))?;
         let mut identity = [0; 16];

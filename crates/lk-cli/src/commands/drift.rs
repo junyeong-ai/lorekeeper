@@ -124,7 +124,7 @@ fn open_report(path: &std::path::Path) -> std::io::Result<std::fs::File> {
         OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::empty(),
     )?);
-    if !report.metadata()?.is_file() {
+    if !lk_core::fs::file_metadata(&report)?.is_file() {
         return Err(std::io::Error::other(
             "child failure report is not a regular file",
         ));

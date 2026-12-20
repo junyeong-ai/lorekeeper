@@ -61,9 +61,7 @@ pub async fn run(
     let config_path = find_config(opts)?;
     let (config, config_revision) = super::load_config_with_revision(&config_path)?;
     let vault_root = lk_core::fs::canonical_prefix(&config.vault.root_path());
-    let work_present = vault_root
-        .join(".lorekeeper/work")
-        .try_exists()
+    let work_present = lk_core::fs::try_exists(vault_root.join(".lorekeeper/work"))
         .map_err(|error| miette::miette!("inspect work store: {error}"))?;
     let audit_actions_present = super::audit::action::present(&vault_root)?;
     let audit_preparation_present = super::work::preparation::audit_present(&vault_root)?;
@@ -252,7 +250,7 @@ pub async fn run(
     }
 
     // 1. Prune ingest log
-    if log_path.exists() {
+    if lk_core::fs::exists(&log_path) {
         let content = tokio::fs::read_to_string(&log_path)
             .await
             .map_err(|e| miette::miette!("read log: {e}"))?;
@@ -291,10 +289,10 @@ pub async fn run(
     // they represent unfinished semantic work that `/lore-process` must drain.
     let queue_dir = vault_root.join(".lorekeeper").join("queue");
     let processed_dir = queue_dir.join(lk_queue::PROCESSED_SUBDIR);
-    if processed_dir.exists() {
+    if lk_core::fs::exists(&processed_dir) {
         // Retention deletes only history this vault holds: a linked directory or entry may
         // lead anywhere, so it is refused or skipped rather than followed.
-        let directory = std::fs::symlink_metadata(&processed_dir)
+        let directory = lk_core::fs::symlink_metadata(&processed_dir)
             .map_err(|e| miette::miette!("inspect queue/processed: {e}"))?;
         if !directory.is_dir() {
             return Err(miette::miette!(

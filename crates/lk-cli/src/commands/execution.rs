@@ -1042,7 +1042,7 @@ fn result_invocation(
     for name in std::iter::once(skill).chain(dependencies.iter().copied()) {
         for file in lk_dist::skill_files_for(engine, name) {
             let path = root.join(name).join(file.relative);
-            let regular = std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file());
+            let regular = lk_core::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file());
             if !regular || std::fs::read(&path).ok().as_deref() != Some(file.contents.as_bytes()) {
                 return Err(miette::miette!(
                     "agent skill missing or modified at {}; run `lore self deploy`",
@@ -1079,10 +1079,9 @@ fn result_invocation(
             config_directory, ..
         } => {
             if let Some(path) = config_directory {
-                let path = path
-                    .canonicalize()
+                let path = lk_core::fs::canonicalize(path)
                     .map_err(|e| miette::miette!("Claude config directory: {e}"))?;
-                if !path.is_dir() {
+                if !lk_core::fs::is_dir(&path) {
                     return Err(miette::miette!(
                         "Claude config_directory is not a directory"
                     ));
@@ -1303,7 +1302,7 @@ pub(super) fn preflight_hosts(
                 continue;
             }
         };
-        if !std::fs::metadata(&executable)
+        if !lk_core::fs::metadata(&executable)
             .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
         {
             unavailable.insert(
@@ -1328,7 +1327,7 @@ pub(super) fn preflight_hosts(
             }
         };
         if let Some((key, value)) = directory
-            && (value.is_empty() || !Path::new(&value).is_dir())
+            && (value.is_empty() || !lk_core::fs::is_dir(Path::new(&value)))
         {
             unavailable.insert(
                 name.to_owned(),
@@ -1352,7 +1351,7 @@ pub(super) fn executable_path(path: &Path) -> miette::Result<PathBuf> {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                std::fs::metadata(candidate)
+                lk_core::fs::metadata(candidate)
                     .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
             }
             #[cfg(not(unix))]

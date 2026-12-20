@@ -486,7 +486,8 @@ pub fn read_results(queue_dir: &Path) -> std::io::Result<ResultBatch> {
 /// Whether another command retired the listed queue file `path`, so that its failed read is no
 /// failure. A link whose destination is missing is an entry still there.
 pub fn is_retired(path: &Path) -> bool {
-    std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    lk_core::fs::symlink_metadata(path)
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
 }
 
 /// `EnumIter` exists for the skill-contract tests — see [`crate::TargetKind`].

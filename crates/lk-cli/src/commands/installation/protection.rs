@@ -62,7 +62,7 @@ impl Configuration {
 
     fn validate(&self) -> miette::Result<()> {
         crate::commands::workflow::validate_root(&self.root)?;
-        let selected = self.path.canonicalize().map_err(|error| {
+        let selected = lk_core::fs::canonicalize(&self.path).map_err(|error| {
             miette::miette!("selected installation configuration is unavailable: {error}")
         })?;
         let body = std::fs::read_to_string(&selected).map_err(|error| {
@@ -185,9 +185,7 @@ impl Protection {
             ));
         }
         let config = Configuration::load(opts)?;
-        config
-            .root
-            .canonicalize()
+        lk_core::fs::canonicalize(&config.root)
             .map_err(|error| miette::miette!("snapshot vault is unavailable: {error}"))?;
         let mut protection = Self {
             installation,
@@ -248,8 +246,7 @@ impl Protection {
         opts: &GlobalOptions,
         root: &Path,
     ) -> miette::Result<Self> {
-        let root = root
-            .canonicalize()
+        let root = lk_core::fs::canonicalize(root)
             .map_err(|error| miette::miette!("resolve native project: {error}"))?;
         let mut protection = Self {
             installation: installation.clone().with_project(root),
@@ -316,7 +313,7 @@ impl Protection {
         )?;
         #[cfg(unix)]
         if let Some(config) = &protection.config {
-            match std::fs::symlink_metadata(&config.root) {
+            match lk_core::fs::symlink_metadata(&config.root) {
                 Ok(_) if protection.root_pin.is_none() => {
                     return Err(miette::miette!(
                         "uninstall cannot protect the selected vault"
@@ -637,7 +634,7 @@ impl Protection {
                             .map_err(|error| miette::miette!("resolve skill resource: {error}"))?,
                         mode,
                     });
-                    if std::fs::symlink_metadata(&path).is_ok() {
+                    if lk_core::fs::symlink_metadata(&path).is_ok() {
                         resources.push((path, mode));
                     }
                 }
@@ -650,7 +647,7 @@ impl Protection {
         }
         let resources = resources
             .into_iter()
-            .filter(|(path, _)| mode == Mode::Exclusive || path.exists())
+            .filter(|(path, _)| mode == Mode::Exclusive || lk_core::fs::exists(path))
             .map(|(path, mode)| destination_request(&path, mode))
             .collect::<miette::Result<Vec<_>>>()?;
         let mut resources = resources;
@@ -660,9 +657,7 @@ impl Protection {
             if let Some(config) = &self.config {
                 match schema_state(&config.root) {
                     Ok(state) => {
-                        let root = config
-                            .root
-                            .canonicalize()
+                        let root = lk_core::fs::canonicalize(&config.root)
                             .map_err(|error| miette::miette!("resolve vault root: {error}"))?;
                         let pin = match crate::commands::workflow::VaultRootPin::inherited()? {
                             Some(pin) => {
@@ -698,7 +693,7 @@ impl Protection {
 
 #[cfg(unix)]
 fn schema_state(root: &Path) -> std::io::Result<PathBuf> {
-    let root = root.canonicalize()?;
+    let root = lk_core::fs::canonicalize(root)?;
     let state = resolve_resource(&root.join(".lorekeeper"))?;
     if !state.starts_with(&root) {
         return Err(std::io::Error::other(

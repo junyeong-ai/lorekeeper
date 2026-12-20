@@ -27,20 +27,43 @@ pub(crate) fn retry_interrupted<T>(mut read: impl FnMut() -> io::Result<T>) -> i
     }
 }
 
+#[allow(clippy::disallowed_methods)]
 pub fn canonicalize(path: impl AsRef<Path>) -> io::Result<PathBuf> {
     retry_interrupted(|| std::fs::canonicalize(&path))
 }
 
+#[allow(clippy::disallowed_methods)]
 pub fn metadata(path: impl AsRef<Path>) -> io::Result<std::fs::Metadata> {
     retry_interrupted(|| std::fs::metadata(&path))
 }
 
+#[allow(clippy::disallowed_methods)]
 pub fn symlink_metadata(path: impl AsRef<Path>) -> io::Result<std::fs::Metadata> {
     retry_interrupted(|| std::fs::symlink_metadata(&path))
 }
 
+#[allow(clippy::disallowed_methods)]
 pub fn file_metadata(file: &std::fs::File) -> io::Result<std::fs::Metadata> {
     retry_interrupted(|| file.metadata())
+}
+
+#[allow(clippy::disallowed_methods)]
+pub fn try_exists(path: impl AsRef<Path>) -> io::Result<bool> {
+    retry_interrupted(|| std::fs::exists(&path))
+}
+
+/// Whether `path` resolves to an entry. Like [`is_file`] and [`is_dir`], an entry that cannot be
+/// inspected answers false; use [`try_exists`] or [`metadata`] where that must not read as absence.
+pub fn exists(path: impl AsRef<Path>) -> bool {
+    try_exists(path).unwrap_or(false)
+}
+
+pub fn is_file(path: impl AsRef<Path>) -> bool {
+    metadata(path).is_ok_and(|metadata| metadata.is_file())
+}
+
+pub fn is_dir(path: impl AsRef<Path>) -> bool {
+    metadata(path).is_ok_and(|metadata| metadata.is_dir())
 }
 
 /// Makes `file`'s written contents durable. On Apple platforms `sync_all` asks the drive to
