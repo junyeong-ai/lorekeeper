@@ -8,32 +8,38 @@
 
 **Turn scattered work records into reusable knowledge with traceable sources.**
 
-Collect mail, conversations, documents and notes into a connected Markdown wiki.
-Claude Code or Codex interprets summaries, concepts and relationships; the Rust CLI checks input and evidence changes before publication.
-Read it in Obsidian, ask an agent for supporting evidence, or use the Markdown files directly.
+A Rust CLI that collects mail, chat, documents and notes into a connected Markdown wiki.
+Claude Code or Codex writes the summaries and concepts; Lore checks the evidence before it publishes them.
 
-[Quick start](#quick-start) · [Using knowledge](#find-and-use-knowledge) · [Sources](#sources) · [Execution](#agents-and-execution-settings) · [Operations](#operations-and-completion)
+[Quick start](#quick-start) · [Use the knowledge](#use-the-knowledge) · [Sources](#sources) · [Execution](#execution-settings) · [Operations](#operations) · [Troubleshooting](#when-something-goes-wrong)
 
 ```mermaid
 flowchart LR
-    S["Mail · conversations · documents · notes"] --> I["Collect"]
-    I --> Q["Pending work queue"]
-    Q --> A["Read evidence · summarize · synthesize"]
-    A --> V{"Validate inputs and evidence"}
-    V -->|Publish| W["Markdown wiki"]
-    A -->|Cannot complete| H["Defer · preserve prior results"]
-    H -. "Resume after checking recovery conditions" .-> Q
-    W --> U["Search · check sources · reuse"]
+    S["<b>Sources</b><br/>mail · chat<br/>documents · feeds"] -->|Collect| Q["<b>Work queue</b><br/>record pages and<br/>pending work"]
+    Q --> A["<b>Agent</b><br/>summaries<br/>concepts · synthesis"]
+    A --> V["<b>Lore checks</b><br/>input and evidence<br/>unchanged?"]
+    V -->|Yes| W[("<b>Wiki</b><br/>search · questions<br/>Obsidian")]
+    V -.->|Changed: again| Q
+    A -.->|No answer:<br/>hold, then retry| A
 ```
 
-Collection, publication and semantic review are different completion states. Passing structural checks does not establish factual truth or complete corpus review.
-Markdown is authoritative; SQLite is a rebuildable search index.
+- **Evidence you can follow.** For every concept you can look up the pages it cites.
+- **Finished work is not repeated.** Each agent result is saved as it returns, so an interrupted run continues where it stopped.
+- **Files are the source of truth.** Knowledge is plain Markdown; SQLite is a search index that can be rebuilt.
+
+> Passing the checks means that the structure and the evidence links are sound. It does not mean that every claim is true.
 
 ## Quick start
 
-Start with one local note. No external source credentials are needed.
-Use macOS Apple Silicon or Linux x86_64/ARM64 with an authenticated **Claude Code** (`>=2.1.303,<3`) **or Codex** (`>=0.163.0,<1`) CLI.
-Obsidian is optional. A Windows CLI is available, but native agent jobs and `workflow` require Unix.
+Start with one note. No external service needs to be connected.
+
+| You need | Requirement |
+|---|---|
+| Operating system | macOS (Apple Silicon) or Linux (x86_64, ARM64) |
+| Agent CLI, logged in | Claude Code `>=2.1.303,<3` or Codex `>=0.163.0,<1` |
+| Obsidian | Optional |
+
+Lore also installs on Windows, but `lore run` and `lore workflow`, which run agents, are not available there.
 
 ### 1. Install
 
@@ -41,10 +47,9 @@ Obsidian is optional. A Windows CLI is available, but native agent jobs and `wor
 curl -fsSL https://raw.githubusercontent.com/junyeong-ai/lorekeeper/main/scripts/install.sh | bash
 ```
 
-This installs the binary, templates and skills. Existing users should use `lore self update`.
-See [installation](skills/lore-ingest/references/installation.md) for Windows, custom paths and repair.
+If it is already installed, use `lore self update`. For Windows and custom paths see [installation](skills/lore-ingest/references/installation.md).
 
-### 2. Choose the vault and agent
+### 2. Configure
 
 ```bash
 LORE_CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/lorekeeper"
@@ -52,176 +57,198 @@ cp -n "$LORE_CONFIG_DIR/config.starter.yaml" "$LORE_CONFIG_DIR/config.yaml"
 ${EDITOR:-vi} "$LORE_CONFIG_DIR/config.yaml"
 ```
 
-Existing configuration is preserved. Set `vault.root`, `vault.timezone`, `vault.locale` (`ko` or `en`; the starter uses `ko`),
-`identity` and `execution.profiles.primary.engine` (`claude-code` or `codex`).
-Lore reads `./config.yaml` in the working directory before this file; select another with `--config` or `LORE_CONFIG`.
+| Set | To |
+|---|---|
+| `vault.root` | The folder for your wiki |
+| `vault.timezone`, `vault.locale` | For example `America/New_York`, and `ko` or `en` |
+| `identity` | Your name and email |
+| `execution.profiles.primary.engine` | `claude-code` or `codex` |
 
 ```bash
-lore validate
-lore schema
+lore validate                                # check the configuration
+lore schema                                  # write the page rules to wiki/AGENTS.md
 mkdir -p "$(lore config vault-root)/inbox"
 ```
 
-`validate` checks local configuration; `schema` writes the vault's page rules to `wiki/AGENTS.md`.
-Follow [writing the configuration](skills/lore-setup/SKILL.md#write-the-configuration) for configuration and authentication details.
+A `config.yaml` in the current folder is read first. Choose another file with `--config` or `LORE_CONFIG`.
 
-### 3. Add a note and run
+### 3. Run
 
-Put one Markdown note in the vault's `inbox/`, then run:
-
-```bash
-lore ingest --dry-run   # Check inputs without writing pages
-lore run daily         # Collect → interpret → publish and run final checks
-```
-
-After publication the starter's inbox moves the note to `inbox/archived/`.
-Use `lore ingest` for collection alone or `lore run process` for pending work on collected records.
-Each `lore run` performs one batch unless `--batches N` allows more, so large tasks may span several runs.
-
-### 4. Check results and evidence
+Put one Markdown note in `inbox/`, then run:
 
 ```bash
-lore queue check
-lore wiki reviews --check
-lore wiki search "your note's main topic"
+lore ingest --dry-run   # see what would be read
+lore run daily          # collect → summarize and extract concepts → publish → check
 ```
 
-Read the returned pages together with their linked sources. Default locations are
-`daily/`, `wiki/documents/`, `wiki/concepts/` and `wiki/explorations/`; `vault.dirs` can rename the `daily/` and `wiki/` roots.
-In Obsidian, open Settings → Files and links, turn off Use [[Wikilinks]] and set New link format to Relative path to file.
-`lore validate` warns when the vault's Obsidian settings differ.
+### 4. Check
 
-## Find and use knowledge
+```bash
+lore status                          # overall state and the next command to run
+lore wiki search "your note's topic" # find what was created
+```
 
-In Claude Code, ask `/lore-wiki query What evidence led to the retry policy?`; in Codex, select `$lore-wiki` and ask your question.
-Start a session that will write to the vault (capture, add, extract, process) with `lore workflow -- claude` or `lore workflow -- codex`;
-the skills ask you to restart a session started otherwise.
+```text
+<vault>/
+├── inbox/               files to process; moved to inbox/archived/ once published
+├── daily/               daily records per source
+└── wiki/
+    ├── documents/       one page per document
+    ├── concepts/        concept pages
+    └── explorations/    answers to questions, and reviews
+```
+
+To read the vault in Obsidian, open Settings → Files and links, turn off **Use [[Wikilinks]]** and set **New link format** to **Relative path to file**.
+
+## Use the knowledge
+
+Call a skill as `/lore-wiki` in Claude Code and as `$lore-wiki` in Codex.
 
 | Goal | Skill |
 |---|---|
-| Find evidence, add sources, capture learning from current work, audit relationships | `lore-wiki` (`query`, `add`, `capture`, `audit`) |
-| Extract knowledge from repository documents and code | `lore-extract` (`scan → run → audit`) |
-| Configure sources / collect and schedule / process pending semantic work | `lore-setup` / `lore-ingest` / `lore-process` |
-| Daily tasks, knowledge brief and completion notes | `lore-day` — the personal board is optional |
+| Answer a question from evidence | `lore-wiki query What led to the retry policy?` |
+| Add a file or URL | `lore-wiki add <file or URL>` |
+| Save what you learned in the current work | `lore-wiki capture` |
+| Find missing links and contradictions | `lore-wiki audit` |
+| Extract knowledge from a repository's documents and code | `lore-extract scan`, then `run` |
+| Today's tasks and knowledge brief | `lore-day` |
+| Configure sources · collect and schedule · process pending work | `lore-setup` · `lore-ingest` · `lore-process` |
 
-`lore wiki search --body` matches the literal Markdown lines of pages.
-Replace the example path with an actual search result.
+**Do work that writes to the vault in a session opened with `lore workflow -- claude` (or `codex`).** It keeps scheduled jobs from editing the same pages at the same time.
+
+You can also search from the terminal.
 
 ```bash
-lore wiki search "retry"
-lore wiki read wiki/concepts/retry-policy.md
+lore wiki search "retry"                           # find pages
+lore wiki search "max_retries" --body              # find an exact string in page text
+lore wiki read wiki/concepts/retry-policy.md       # read the outline and text
 ```
-
-See [querying](skills/lore-wiki/references/query.md) for relationships, citations and originals.
-Similar names alone do not justify merging concepts. Source conditions, attribution and open questions remain distinct.
-An empty concept result is valid when nothing should be extracted.
 
 ## Sources
 
-| Type | Records | Authentication or preparation |
+| Type | Collects | Authentication or preparation |
 |---|---|---|
 | `gmail` | Selected mail | Google OAuth |
+| `google-calendar` | Events and linked meeting notes | Google OAuth |
+| `google-drive` | Documents in selected folders | Google OAuth |
 | `slack-channel` | Channel messages and threads | Slack token |
 | `slack-search` | Messages matching a search | Slack user token |
 | `jira` | Issues selected by JQL | Jira API authentication |
 | `confluence` | Pages selected by CQL | Atlassian OAuth or API token |
-| `google-calendar` | Events and supported Drive meeting notes | Google OAuth |
-| `google-drive` | Documents in selected folders | Google OAuth |
-| `rss` | Feeds and optional article bodies | No authentication |
-| `nodex` | Repository decisions and learning | `nodex.toml`, nodex `>=0.69` |
-| `manual` | Local text and supported binary documents | Basic input needs no authentication |
-| `tasks` | Completed tasks and notes | No authentication |
+| `rss` | Feeds and article text | None |
+| `nodex` | Decisions and learnings in a repository | `nodex.toml`, nodex `>=0.69` |
+| `manual` | Files you put in `inbox/` | None |
+| `tasks` | Completed tasks | None |
 
-Copy and enable only the sources you need from the installed `config.example.yaml` in `$LORE_CONFIG_DIR`, which matches your binary
-([repository copy](config.example.yaml)). Multiple sources can share a type.
-Use `lore init credentials` for authentication and `lore ingest --dry-run SOURCE_ID` to check access.
-Credentials are stored in `<vault>/.lorekeeper/credentials.json` unless `credentials.file` names another path; keep `.lorekeeper/` out of Git and shared sync.
-To read DOCX, XLSX, PDF and images, install the decoder with `lore input install DIRECTORY` and merge the configuration it prints.
-Concept extraction is enabled by the source's `concept_policy`; omission disables it.
+To add a source:
 
-## Agents and execution settings
+1. Copy its block from the installed `config.example.yaml` ([repository copy](config.example.yaml)) and set `enabled: true`.
+2. Authenticate with `lore init credentials`.
+3. Check access with `lore ingest --dry-run SOURCE_ID`.
 
-Agents work in two ways. Skills run inside the Claude Code or Codex sessions you start, for questions, capture and extraction.
-`lore run` and scheduled jobs launch the configured `claude` or `codex` CLI themselves, as `execution.profiles` selects;
-those calls use that CLI account's allowance and are budgeted as agent calls, not tokens.
+| `concept_policy` | Concept extraction |
+|---|---|
+| `disabled` (default) | None |
+| `existing-only` | Links only to concepts that already exist |
+| `supported-new` | Also creates a concept the source supports |
 
-Use the [starter](config.starter.yaml) for minimal configuration. Profile precedence is
-`--profile` → operation-specific `execution.operations` → `execution.default_profile`.
-Stage profiles (`execution.stages`) are optional: map only the stages you need,
-and omitted stages inherit the selected base profile. Failure never selects another host automatically.
+- **Credentials** are stored in `<vault>/.lorekeeper/credentials.json` by default. Keep `.lorekeeper/` out of Git and shared folders.
+- **DOCX, XLSX, PDF and images** need a decoder: run `lore input install DIRECTORY` and merge the configuration it prints. On macOS it needs version 15 or later.
 
-Default per-batch budgets are **64 calls, concurrency 1, input 262144B and result 32768B**.
-Configure `execution.work` with optional per-profile overrides; stages share the originating job's budgets.
-These are not token, billing or quality guarantees. The [example configuration](config.example.yaml) explains each limit.
+## Execution settings
 
-Large inputs are read in bounded pieces, and each completed call's result is saved as it returns,
-so a run that stops at its budget resumes without repeating finished calls; see [bounded work](skills/lore-process/references/bounded-work.md).
-Concept extraction compares each source with at most `execution.work.max_query_candidates` (default 50) best-ranked
-existing pages per query, plus every exact title or alias match. Concept synthesis reads every citing page and
-directly linked concept, and of its discovery matches the best 50 per query plus exact title or alias matches; see [discovery](skills/lore-process/references/discovery.md).
+| Way | Who runs it | Used for |
+|---|---|---|
+| Skills | The Claude Code or Codex session you open | Questions, capture, extraction |
+| `lore run`, scheduled jobs | Lore, which starts the `claude` or `codex` CLI | Collection, processing, audits |
 
-Automatic audits plan only the kinds in `graph.audit.subjects` (concepts by default). They alternate between changed and
-never-assessed subjects and take each group in order of scoped review obligations, a recorded follow-up, citing pages and
-discovery already started. The `audit` row of `lore status` shows the share of subjects with a current assessment;
-lower-risk subjects can wait, and full coverage is not promised.
-With `graph.audit.min_sources`, only concepts cited by at least that many distinct pages count as required. The others are
-counted separately as `below_min_sources` and assessed after every required subject is planned.
+Both use the allowance of the CLI account you are logged in to. **The limits below cap the number and size of calls, not tokens or cost.**
 
-## Operations and completion
+| Setting | Default | Meaning |
+|---|---|---|
+| `execution.profiles` | — | Which CLI, model and effort to use |
+| `execution.operations`, `execution.stages` | Default profile | A different profile per operation or stage |
+| `execution.work.max_calls` | 64 | Calls in one batch of a run; `--batches N` allows more batches |
+| `execution.work.max_parallel` | 1 | Calls at the same time |
+| `execution.work.max_input_bytes`, `max_result_bytes` | 262144, 32768 | Size of a request and of a result |
+| `execution.automation` | Off | Daily call limit and run time of scheduled jobs |
+| `graph.audit` | Concepts only | What automatic audits cover |
+
+- The profile comes from `--profile`, then `execution.operations`, then `execution.default_profile`. A failure never switches to another CLI.
+- Large inputs are read in parts and combined. See [bounded work](skills/lore-process/references/bounded-work.md).
+- Changing the configuration while work is unfinished can make that work start over and be called again. The top of the [example configuration](config.example.yaml) lists the values you can change at any time.
+
+## Operations
 
 | Goal | Command |
 |---|---|
-| Overall state, paused operations and the next command | `lore status` |
-| Collect, process and publish | `lore run daily` |
-| Process the queue for collected records | `lore run process` |
-| Audit one ready knowledge batch, then process dependent queue work | `lore run knowledge` |
-| Check pending work, staged results and interrupted publication | `lore queue status --json`, `lore queue check` |
-| Check links / review reassessment / audit readiness | `lore graph lint`, `lore wiki reviews --check`, `lore wiki audit-plan --ready` |
-| Distinguish last collection success from recent partial reach or failure | `lore health --json` |
-| Check discovery changes / verify retained extraction inputs | `lore extract status --json`, `lore extract verify --json` |
+| Overall state and the next command to run | `lore status` |
+| Everything from collection to publication | `lore run daily` |
+| Collection only | `lore ingest` |
+| Pending work | `lore run process` |
+| Knowledge audit | `lore run knowledge` |
+| Check the queue and publication | `lore queue check` |
+| Check links and reviews that need another look | `lore graph lint`, `lore wiki reviews --check` |
+| Last collection per source | `lore health` |
 
-A job can publish some results and still end incomplete. Check `lore status` and the job's report before running it again.
+### Scheduled runs
 
-Generate schedule definitions with `lore schedule`, then register them with the OS using the [scheduling procedure](skills/lore-ingest/references/scheduling.md).
-launchd jobs write to `~/Library/Logs/lorekeeper` (create it before loading them); cron output follows your crontab's mail or redirection.
-With `execution.automation`, queue processing gets its own schedule and every scheduled job shares one UTC-day call allowance
-and per-run duration limit. It requires `process_schedule`, `max_run_seconds` and `max_calls_per_day` (`null` for no daily cap).
+1. Print launchd or cron job definitions with `lore schedule`.
+2. For launchd, create the `~/Library/Logs/lorekeeper` folder first.
+3. Register them as described in [schedules](skills/lore-ingest/references/scheduling.md).
 
-When a failure needs someone to repair it, such as a damaged stored record, an unreadable page or invalid configuration,
-scheduled runs of that operation pause. `lore status` names the stage that stopped it, and `lore status --json`
-adds its recorded detail when there is one; fix that cause and continue only that operation with
-`lore run OPERATION --scheduled --resume`. An upgrade clears no pause: a stage name alone cannot tell a host failure
-from an integrity failure.
-An agent call that ends without an answer, by a timeout, an error exit or an outside signal, holds only that input:
-completed results stay saved and independent work continues. The held input is called again automatically once its host answers
-again. One that fails on an answering host is called again after a day, then at intervals of 2, 4 and 7 days. Release it to call it at once.
-Likewise, a concept page the backlink sweep cannot update and a `lore graph lint` violation name the pages to fix:
-the job stays incomplete while other work continues. A page that cannot be read still pauses the operation.
-A page or task you edit or delete while a run reads it does not pause the operation: the run replans or defers only the work that read it, and when it cannot confine the change it ends early and the next scheduled run plans from your change.
-Three scheduled runs in a row that end early this way without progress pause the operation as `repeated input drift`.
-Ask `/lore-process` to diagnose and release it, or follow [holds and retries](skills/lore-process/references/bounded-work.md#native-holds-and-retries)
-for the exact `lore work retry` commands, each previewable with `--dry-run`.
+With `execution.automation`, all scheduled jobs share one daily call limit. A day is a UTC day.
 
-Use `lore self update` to update and `lore self status` to check installation coherence. Updates refuse while queue work
-or interrupted publication is outstanding; [installation](skills/lore-ingest/references/installation.md#update-and-repair) explains `--force`.
-On macOS, launchd jobs may need registering again after an update; follow [a job that fails](skills/lore-ingest/references/scheduling.md#a-job-that-fails).
-Back up the entire vault, including hidden state, and your `config.yaml`. Agent results, queues and review history are not caches.
-Protect the backup: it contains your credentials.
-On Unix, `lore self snapshot -- BACKUP_COMMAND ARGS...` excludes cooperating writers during backup.
-Do not invoke Lore inside the backup command. Stop external editors and verify the backup contents too.
-See [installation, backup and restore](skills/lore-ingest/references/installation.md), [queue recovery](skills/lore-process/references/recovery.md)
-and [semantic maintenance](skills/lore-wiki/references/maintenance.md) for state-specific procedures.
+### When something goes wrong
 
-## Further reading and development
+```mermaid
+flowchart TD
+    F["A problem during a run"] --> K{"What kind?"}
+    K -->|"A call ended without an answer,<br/>or the agent could not decide"| H["Only that request is held<br/>the rest continues"]
+    H --> R["Retried automatically"]
+    K -->|"A page changed during the run"| D["Planned again<br/>from the new content"]
+    D -->|"Three times in a row<br/>without progress"| P
+    K -->|"Damaged record · unreadable page<br/>invalid configuration"| P["That scheduled job is paused"]
+    P --> X["Fix the cause, then resume it"]
+```
 
-Use `lore --help` and `lore COMMAND --help` for commands, the [configuration example](config.example.yaml) for all options,
-and [AGENTS.md](AGENTS.md) for code ownership and contribution rules.
-The project uses Rust 2024 edition and build toolchain/MSRV **1.100.1**.
+| You see | Do this |
+|---|---|
+| A held request | Wait. It is retried when the CLI answers again, or after 1, 2, 4 and 7 days. To retry now see [holds and retries](skills/lore-process/references/bounded-work.md#native-holds-and-retries) |
+| `paused` | Find the cause in `lore status --json`, fix it, then run `lore run OPERATION --scheduled --resume` |
+| `repeated input drift` | Find and stop the program that keeps editing the vault, then resume |
+| A `lore graph lint` violation, or a review that needs reassessment | Fix the page it names. Other work continues |
+
+If the cause is unclear, ask the `lore-process` skill to diagnose it. An update does not clear a pause.
+
+### Update and back up
+
+| Task | Command | Note |
+|---|---|---|
+| Update | `lore self update` | Refuses while work is queued |
+| Check the installation | `lore self status` | On macOS you may need to [register scheduled jobs again](skills/lore-ingest/references/scheduling.md#a-job-that-fails) |
+| Check the decoder | `lore input check` | If versions differ, install it again in a new folder |
+| Back up | `lore self snapshot -- BACKUP_COMMAND` | Close your editors. Keep the whole vault, hidden folders included, together with `config.yaml` |
+
+A backup contains your credentials, so keep it somewhere safe. `.lorekeeper/` is not a cache: do not delete it.
+
+## Learn more
+
+| Looking for | Go to |
+|---|---|
+| Commands and options | `lore --help`, `lore COMMAND --help` |
+| Every setting | [config.example.yaml](config.example.yaml) |
+| Installation, backup, restore | [Installation](skills/lore-ingest/references/installation.md) |
+| Searching and checking evidence | [Query](skills/lore-wiki/references/query.md) |
+| Recovering the queue, withdrawing a wrong citation | [Recovery](skills/lore-process/references/recovery.md) |
+| Auditing and maintaining knowledge | [Maintenance](skills/lore-wiki/references/maintenance.md) |
+| Code structure and contribution rules | [AGENTS.md](AGENTS.md) |
+
+Building from source needs Rust **1.100.1** or later.
 
 ```bash
 cargo build --release --locked
-./target/release/lore --help
-./scripts/check.sh                 # Full CI gate; start changes with focused checks
+./scripts/check.sh      # the same checks as CI
 ```
 
-Inspired by the [LLM Wiki concept](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f). License: [MIT](LICENSE).
+Inspired by the [LLM Wiki concept](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f). License: [MIT](LICENSE)
