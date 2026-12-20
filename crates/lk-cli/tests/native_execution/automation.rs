@@ -1188,9 +1188,10 @@ fn a_scheduled_run_defers_a_profile_whose_host_cannot_start_at_its_first_call() 
         let broken = if broken.is_empty() {
             let script = String::from_utf8(saved.clone()).unwrap();
             let (shebang, rest) = script.split_once('\n').unwrap();
-            // The second of the two server listings, which run at once, takes it away.
+            // The second of the two server listings, which run at once, takes it away. The shell
+            // itself decides which is second: uutils `mkdir` can succeed for both.
             format!(
-                "{shebang}\ncase \"$*\" in *'mcp list --json') mkdir \"$0.listed\" 2>/dev/null || chmod -x \"$0\" ;; esac\n{rest}"
+                "{shebang}\ncase \"$*\" in *'mcp list --json') (set -C; : > \"$0.listed\") 2>/dev/null || chmod -x \"$0\" ;; esac\n{rest}"
             )
         } else {
             broken
