@@ -7,7 +7,7 @@ description: Guides initial Lorekeeper setup or edits its configuration using wo
   or repository source in config.yaml, or its execution profiles, automation, task board,
   synthesis or audit settings.
 metadata:
-  version: 0.189.0
+  version: 0.190.0
 ---
 
 # Lorekeeper setup
