@@ -389,7 +389,8 @@ fn alias_rule(language: &str) -> String {
     format!(
         "**This vault is written in {language}.** Add the material's {language} form to `aliases` \
          when no other page owns it. An alias is only a name the material WRITES for the same \
-         subject in the same scope. A method, component, broader category, narrower application \
+         subject in the same scope: an acronym and its expansion, a plural and a team's shorthand \
+         are names of one subject. A method, component, broader category, narrower application \
          or version is a relationship, not another name, and occurring together does not make two \
          names one. Leave an uncertain alias out. Keep a declared alias the sources you read do not \
          mention: it is a lookup key. Remove one only through reviewed curation, when read \
@@ -412,9 +413,13 @@ fn convergence_body(language: &str, strings: &Strings) -> Vec<String> {
         String::new(),
         "One concept = one page. Follow this whenever you name or create a concept.".to_string(),
         String::new(),
+        "### Concept names".to_string(),
+        String::new(),
         TITLE_RULE.to_string(),
         String::new(),
         alias_rule(language),
+        String::new(),
+        "### Finding the owner of a name".to_string(),
         String::new(),
         "1. **Ask which page owns the name.** `lore resolve` answers by the rule ingestion uses: \
          exit 0 names the owner, 1 means that no page answers to the name, 2 that several do. Ask \
@@ -426,8 +431,7 @@ fn convergence_body(language: &str, strings: &Strings) -> Vec<String> {
          `--json`, never a filename of your own."
             .to_string(),
         "2. **Judge the names `lore resolve` cannot.** No owner for a name does not mean that the \
-         vault lacks the concept: an acronym and its expansion, a plural and a team's shorthand \
-         are different names for one thing. Ask `lore wiki search` for the distinguishing terms \
+         vault lacks the concept: it may answer to another of its names. Ask `lore wiki search` for the distinguishing terms \
          of each form. Every term must appear on a page, so split a long query, and ask for other \
          inflections: `guardrails` does not find `guardrail`. A broader page may take a citation \
          it faithfully covers, but the narrower subject does not become its alias."
@@ -485,9 +489,16 @@ review:
   resolution: null # the evidence and reasoning, required when resolved
 ```
 
+### What a review states
+
 - State the competing claims with their scope, effective time and source links, and what evidence would \
 settle the question. Separate what should apply (a policy or decision) from what was observed to run. A \
 later date alone does not show that one replaced the other.
+- Equal source addresses are one provenance, and different ones do not prove independence. `source_count` \
+counts citing pages, not confidence.
+
+### Recording a review
+
 - Name a concept in `subjects`, and never link it in the body or list it in `evidence`: the link would make \
 the review one of that concept's own citations.
 - Cite an RSS article as `lore wiki citations` reports it, with its `rss_event` and payload `revision`. Cite \
@@ -496,8 +507,6 @@ one origin page either as a page or by its articles, not both.
 and publish the whole review through `lore wiki curate`, which keeps the prior one.
 - Leave the digests of a review Lore published (`publication_digest`, `judged_*`) as they are: they tell its \
 own review from an edited one.
-- Equal source addresses are one provenance, and different ones do not prove independence. `source_count` \
-counts citing pages, not confidence.
 ";
 
 const KNOWLEDGE_LIFECYCLE: &str = "\

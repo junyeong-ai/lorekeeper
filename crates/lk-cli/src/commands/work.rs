@@ -174,9 +174,9 @@ pub enum WorkCommand {
         /// Half-open Unicode scalar start, also the starting position for literal find
         #[arg(long, default_value = "0")]
         offset: usize,
-        /// Maximum Unicode scalars to return (1..80000); a page ends earlier, with its continuation, where its complete JSON would exceed 16 KiB or the Work input bound
-        #[arg(long, default_value = "4000")]
-        limit: usize,
+        /// Maximum Unicode scalars to return (1..80000; default 4000 with --find, otherwise a full page); a page ends where its complete JSON would exceed 16 KiB or the Work input bound, with its continuation
+        #[arg(long)]
+        limit: Option<usize>,
         /// Seek the first exact literal match at or after offset; matches are not event identities
         #[arg(long)]
         find: Option<String>,
@@ -4955,7 +4955,7 @@ pub(super) fn finish_result(
     let completed = completed.result().clone();
     let (outcome, refused_review) = match &prepared.subject {
         Subject::Audit { .. } => (
-            audit::assemble(root, config, &prepared, &completed, reply.clone())?,
+            audit::assemble(root, config, &prepared, reply.clone())?,
             None,
         ),
         Subject::Queue { task_id, .. } => generation::assemble_prepared(

@@ -438,7 +438,9 @@ mod tests {
         lk_core::config::Config::load_with_revision(&config_path).unwrap()
     }
 
-    /// A pending summary of a 150-line document, and the size of its complete whole request.
+    /// A pending summary of a 150-line document, and the size of its complete whole request. Its
+    /// source type has rules long enough that the whole request outgrows the one inspection that
+    /// would read the same input.
     #[cfg(unix)]
     fn summary_fixture(root: &Path) -> (lk_queue::QueueTask, usize) {
         let queue = root.join(".lorekeeper/queue");
@@ -449,7 +451,7 @@ mod tests {
             "fixture",
             lk_queue::TaskKind::Summarize,
             serde_json::from_value::<lk_queue::SummarizeRequest>(json!({"text":"A proposed decision, not a verified deployment.\n".repeat(150),"max_sentences":3,
-                "locale":"en","source_type":"manual","target":{"vault_path":target,"anchor":"## Summary","kind":"document-summary"}})).unwrap(),
+                "locale":"en","source_type":"nodex","target":{"vault_path":target,"anchor":"## Summary","kind":"document-summary"}})).unwrap(),
         );
         std::fs::write(root.join(target), format!("---\ntype: document\ntitle: Source\nllm_inputs:\n  summary: {}\n---\n# Source\n\n## Summary\n\n## Content\n{}",task.cache_hash, "A proposed decision, not a verified deployment.\n".repeat(150))).unwrap();
         lk_queue::write_tasks_atomic(&queue.join("tasks.jsonl"), std::slice::from_ref(&task))

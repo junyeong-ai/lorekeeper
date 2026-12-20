@@ -101,8 +101,8 @@ Return exactly one `results` entry per supplied `subject_ref`, copied verbatim, 
 
 - `complete` with `reviewed`: support holds, after any repair you completed.
 - `complete` with `follow-up`: a finding remains, on a current open review naming this subject or on the one you propose.
-- `needs-action` with null disposition: a judgment this request cannot make (evidence it could not read) or a finding its
-  review cannot cite. It names and resolves nothing.
+- `needs-action` with null disposition: evidence the judgment cannot do without that neither this request nor its
+  `source_read` gives, or a finding its review cannot cite. It names and resolves nothing.
 
 Compare definitions, conditions, effective time, modality and attribution with the supplied evidence. Judge aliases and
 relationships by actual scope, never wording, co-citation, source count or degree. A document is its own subject and needs
@@ -125,7 +125,10 @@ write it with a tool. `body` is its Markdown judgment and links no concept. `evi
 `review_evidence`; without one the result is `needs-action`. `distinct_from` states how it differs from each open review of
 its kind naming this subject. Otherwise `review` is null.
 
-Read the guarded evidence when observations may omit a detail a judgment needs. Repair only what the evidence supports,
-through the lore-wiki curation reference, and read the changed inputs again. When you cannot open that reference, repair
-nothing and record the defect as a `follow-up`. Collecting sources, restarting inspections and
-other subjects are outside this request.
+Each subject carries the complete reading of its evidence, as `resources` in full or as the observations in `work`. A
+question the sources leave open is a finding to judge, not a reading still to do.
+
+Repair only what the evidence supports, through the lore-wiki curation reference, and read the changed inputs again. The
+reads its plan takes, such as the revisions `lore wiki read` returns, are part of the repair. When you cannot open that
+reference, repair nothing and record the defect as a `follow-up`. Collecting sources, restarting inspections and other
+subjects are outside this request.

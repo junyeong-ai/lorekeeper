@@ -42,13 +42,10 @@ assert mode!='forbid', 'capacity admission must not invoke a screening host'
 subject=Path(request['subject']['path']).read_bytes()
 if '--sandbox' in sys.argv:
     assert sys.argv[sys.argv.index('--sandbox')+1]=='read-only'
-    assert 'Use read-only shell commands to read' in prompt
 else:
     assert '--safe-mode' in sys.argv
     assert sys.argv[sys.argv.index('--tools')+1]=='Read'
     assert 'Bash(' not in ' '.join(sys.argv)
-    assert 'Use the Read tool only' in prompt
-assert 'Do not run CLI commands' not in prompt
 with (root/'screen-calls.jsonl').open('a') as stream:
     stream.write(json.dumps({'request':hashlib.sha256(json.dumps(request,sort_keys=True).encode()).hexdigest(),
         'subject_text':subject.decode('utf-8'),
@@ -770,16 +767,16 @@ fn native_audit_screening_indivisible_capacity_without_batch_cap_advances_ready_
     // that smallest request room for the assessment contract's text to change.
     let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
         "max_input_bytes: 65536, max_result_bytes: 16384",
-        "max_input_bytes: 8064, max_result_bytes: 1024",
+        "max_input_bytes: 9600, max_result_bytes: 1024",
     );
     std::fs::write(&fixture.config, config).unwrap();
     let peer_page = fixture.root().join("vault/wiki/documents/candidate-00.md");
     let mut text = std::fs::read_to_string(&peer_page).unwrap();
-    text.push_str(&"The bounded peer evidence continues. ".repeat(60));
+    text.push_str(&"The bounded peer evidence continues. ".repeat(110));
     std::fs::write(&peer_page, text).unwrap();
     let subject = format!(
         "---\ntype: concept\ntitle: {}\n---\n## Synthesis\nA scoped claim.\n\n## Sources\n",
-        "Bounded subject scope ".repeat(256),
+        "Bounded subject scope ".repeat(400),
     );
     std::fs::write(fixture.root().join("vault").join(SUBJECT), &subject).unwrap();
     discover(&fixture, SUBJECT, &QUERIES);

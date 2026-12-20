@@ -33,15 +33,12 @@ with (root/'calls.jsonl').open('a') as f:
 if kind in ['finalize-section','whole-section']:
     if (root/'measure-planning').exists(): print('FINALIZER_ADMISSION_HOST',file=sys.stderr,flush=True)
     assert all(key in request for key in ['instructions','max_response_bytes','events'])
-    assert ('No tools' in request['instructions']) == (kind=='whole-section')
+    assert ('source_read' in request) == (kind=='finalize-section')
     assert tool_result == (kind=='finalize-section')
     assert work['context']['purpose']['parameters']['locale']=='ko'
     if kind=='finalize-section': assert not work['output']['unresolved']
     else:
         assert work['resources'] and 'output' not in work
-        assert 'Generate directly from those resources' in request['instructions']
-        assert 'from the supplied completed guarded observations' not in request['instructions']
-        assert 'parameters, completed observations and their evidence mapping' not in request['instructions']
     (root/'last-finalization.json').write_text(json.dumps(request))
     mode=(root/'mode').read_text()
     if mode=='exit': raise SystemExit(23)
@@ -80,10 +77,10 @@ if kind in ['finalize-section','whole-section']:
             texts=[body for e in events]
             if mode=='missing-event': texts=texts[:-1]
         if mode=='targeted-source':
-            assert kind=='finalize-section' and request['source_read']['work_id']==work_id
+            assert request['source_read']['command'][1:]==['work','source',work_id]
             assert not work['output']['findings']
             assert 'Another observation.' not in json.dumps(work['output'])
-            source=json.loads(subprocess.check_output([os.environ['LORE_BIN'],'work','source',work_id,'--find','### Second event','--limit','4000']))
+            source=json.loads(subprocess.check_output([os.environ['LORE_BIN'],'work','source',work_id,'--find','### Second event']))
             assert source['status']=='page' and source['guard']['authority']=='retained-input'
             assert 'Another observation.' in source['text']
             (root/'targeted-source.json').write_text(json.dumps(source))

@@ -711,8 +711,6 @@ fn knowledge_queue_consumer_receives_bounded_maintenance_context() {
     assert_eq!(result["ok"], false);
     let prompt = std::fs::read_to_string(fixture.root().join("interactive-request.txt")).unwrap();
     assert!(prompt.contains("native-selected-results-v4"));
-    assert!(prompt.contains("## Knowledge reviews"));
-    assert!(prompt.contains("native controller owns final reconciliation"));
     assert!(
         result["stages"]
             .as_array()
@@ -1071,10 +1069,10 @@ fn a_bounded_follow_up_publishes_its_review_with_the_assessment_it_records() {
     assert_eq!(plan["follow_up_current"], 1, "{plan}");
 }
 
-/// A bounded finalizer sees only the `review_evidence` its observations cite, so a review it
-/// proposes on any other resource, even one the audit read, is refused and holds its subject.
+/// A review rests only on its subject's `review_evidence`, so one a bounded finalizer proposes on
+/// anything else is refused and holds the subject.
 #[test]
-fn a_bounded_follow_up_citing_evidence_its_request_did_not_show_holds_its_subject() {
+fn a_bounded_follow_up_citing_evidence_outside_its_review_evidence_holds_its_subject() {
     let fixture = Fixture::new("codex", 30, RECORD_BOUNDED_AUDIT);
     let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
         "  default_profile: primary\n",
@@ -1092,7 +1090,7 @@ fn a_bounded_follow_up_citing_evidence_its_request_did_not_show_holds_its_subjec
     .unwrap();
     record_discovery(&fixture, subject);
     std::fs::write(fixture.root().join("audit-review"), "").unwrap();
-    std::fs::write(fixture.root().join("review-unshown"), "").unwrap();
+    std::fs::write(fixture.root().join("review-outside-evidence"), "").unwrap();
     let (output, result) = fixture.run("knowledge");
     assert!(
         result["audit"].as_array().is_some_and(Vec::is_empty),
@@ -1842,7 +1840,7 @@ def respond(value):
         reply.setdefault('review', None)
         if (root/'audit-review').exists() and reply['status']=='complete':
             reply['disposition']='follow-up'
-            reply['review']={'kind':'evidence-gap','title':'Bounded evidence gap','body':'No source supports the scoped claim this subject states.','evidence':[0] if (root/'review-unshown').exists() else prepared_input['subjects'][0]['review_evidence'],'distinct_from':[]}
+            reply['review']={'kind':'evidence-gap','title':'Bounded evidence gap','body':'No source supports the scoped claim this subject states.','evidence':[len(prepared_input['subjects'][0]['inspected_resources'])] if (root/'review-outside-evidence').exists() else prepared_input['subjects'][0]['review_evidence'],'distinct_from':[]}
         settle(reply, prepared_input['subjects'][0])
     if '--output-last-message' in sys.argv:
         Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(value))
@@ -1854,6 +1852,7 @@ if audit_final:
     assert all(item['body'] for item in prepared_input['contracts'])
     request=prepared_input['subjects'][0]['work']
     action,work_id,node_id='finish',request['work_id'],None
+    assert prepared_input['subjects'][0]['source_read']['command'][1:]==['work','source',work_id]
 elif native:
     request=json.loads((root/('native-request-'+str(os.getpid())+'.txt')).read_text().split('\nNative request:\n',1)[1])
     action,work_id,node_id='inspect',request['work_id'],request['node_id']
@@ -1883,10 +1882,6 @@ if action=='inspect':
     output={'work_id':work_id, 'node_id':node_id, 'input_revision':request['input_revision'],
             'summary':'Fixture observation of this exact request; structural coverage is not factual verification.',
             'findings':[], 'source_questions':[], 'unresolved':unresolved, 'resolutions':[]}
-    # A follow-up's review rests on what the observations cite.
-    if (root/'audit-review').exists() and not (root/'review-unshown').exists():
-        cited=[request['input']['ranges'][0]['range']] if request['kind']=='inspect' else [finding['evidence'] for child in request['children'] for finding in child['output']['findings']][0]
-        output['findings']=[{'statement':'Fixture finding read from this exact range.','scope':None,'effective_time':None,'attribution':None,'evidence':cited}]
     # Observations near their allowance, so their whole frontier no longer fits one assessment.
     padding=root/'observation-padding'
     if padding.exists():
@@ -1924,7 +1919,7 @@ BOUNDED
 const BOUNDED_INPUT_BYTES: u64 = 11008;
 
 /// The Work input bound that forces reduction before any assessment reads the inspections.
-const BELOW_INSPECTION_FRONTIER_BYTES: u64 = 8960;
+const BELOW_INSPECTION_FRONTIER_BYTES: u64 = 9600;
 
 fn bounded_audit_fixture(engine: &str, max_calls: usize, behavior: &str) -> Fixture {
     let fixture = Fixture::new(engine, 30, behavior);

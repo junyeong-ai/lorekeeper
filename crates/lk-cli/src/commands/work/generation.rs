@@ -422,7 +422,7 @@ pub(super) fn response_limit(
 }
 
 /// Appended to a finalizer's instructions when its request discloses a candidate roster.
-pub(super) const ROSTER_INSTRUCTION: &str = "discovery lists each recorded query with the pages it matched and how many of them the ranked candidate roster carried. Pages beyond that roster were never examined: neither the roster nor the owners list is the complete related knowledge, and needs-discovery remains the way to widen the search.";
+pub(super) const ROSTER_INSTRUCTION: &str = "`discovery` lists each recorded query with the pages whose name, alias or text matched it, and how many of them the candidate roster carried. The search covers every page, so a name that matched none has no owner. Matches beyond the roster were not examined: that calls for another search only when a candidate's own subject may be among them.";
 
 pub(super) fn minimum_reply(
     task: &QueueTask,
@@ -449,25 +449,26 @@ pub(super) fn minimum_reply(
     Ok(json!({"status":"complete","value":value,"reason":null}))
 }
 
-/// The extraction-only reply that asks for new lexical discovery.
-const DISCOVERY_REPLY: &str = "Extraction alone may return {status: needs-discovery, value: {queries: [{query: explicit_query, phrase: boolean, spacing: boolean}]}, reason: nonblank} when new lexical discovery is needed. Supply 1..16 explicit queries, never paths, task IDs or revisions. These queries replace the entire current discovery query list; they are not appended. Supply the complete intended search scope, including current queries still needed for this extraction. Omitted queries will not be carried forward. Rust validates the resulting scope afresh; changed queries alone do not establish that the missing semantic evidence has been obtained. This records an incomplete recovery request; it grants no semantic approval or completion.";
+/// When a finalizer may hold its task.
+const NEEDS_ACTION: &str = "needs-action is only for evidence the answer cannot do without that neither this request nor its commands can give, or for material content that cannot fit max_response_bytes: name it. A resource you did not reread and a name you did not look up are yours to read or look up, not reasons to hold.";
 
-/// The synthesis-only reply that proposes the durable review its contract requires.
-const REVIEW_REPLY: &str = "Synthesis alone may return {status: needs-review, value: {kind: conflict|evidence-gap, title: string, body: string, evidence: [resource_index], distinct_from: [{review: path, difference: string}], synthesis: synthesis_value}, reason: nonblank} when its contract requires a durable review for a material disagreement or evidence gap that no review in open_reviews already records; when one records the same issue, complete the synthesis and list it in review_refs instead. distinct_from states, for each open review of the proposal's kind naming this concept, how this question differs; Rust refuses a list that omits one, and any review while the only inputs changed since a synthesis of this concept published an open review are such unedited reviews. synthesis is the complete value you would return without the review, referencing only existing reviews: Rust publishes it if it refuses the proposal. body is the review's Markdown judgment under the Knowledge reviews contract and never links a concept page; evidence indexes inspected_resources (a selected task's resources) it rests on. Rust publishes an admitted review and replans; the next finalization drafts the synthesis against it. Dropping a prior claim the citations do not support completes the synthesis, never needs-action.";
+/// The extraction-only reply contract.
+const EXTRACTION_REPLY: &str = "An extraction's value is {concepts}, each with name, category, aliases, synthesis, rss_evidence and admission: {decision: new}, or {decision: reuse, owner_ref} naming one of the task's `owners` whose subject and scope the evidence shows to be the same. Rust refuses a new concept whose name or alias a page owns, so look up the names that no unmatched `discovery` query settles, all in one `lore resolve NAME... --json`. Leave out a candidate whose identity stays uncertain and return the others; an empty list is valid when nothing qualifies. When a candidate's owner may lie beyond the search, return {status: needs-discovery, value: {queries: [{query, phrase: boolean, spacing: boolean}]}, reason} with 1 to 16 queries: they replace the recorded ones, so repeat those still needed.";
 
-const REVIEW_REFS_REPLY: &str = "When context.purpose.parameters.open_reviews names open reviews of this concept, a complete synthesis lists in review_refs, by exact path, each one whose question it leaves open, and states that question's status in its prose; an empty list answers that the citations now settle every one. A review recorded with citations_changed: false was judged against these exact citations, so it stays listed. For each listed evidence-gap review, return the defining claims it names that the citations still do not support, one line each, in gap_claims; otherwise gap_claims is null. Rust appends the callouts referencing every listed review and records them, so never write those callouts in synthesis. Without open_reviews, review_refs and gap_claims are null.";
+/// The synthesis-only reply contract.
+const SYNTHESIS_REPLY: &str = "A synthesis's value is {synthesis, related, review_refs, gap_claims}. Dropping a prior claim the citations do not support completes the synthesis, never needs-action. When context.purpose.parameters.open_reviews names open reviews of this concept, review_refs lists by exact path each one whose question the synthesis leaves open, and the prose states where that question stands; an empty list answers that the citations now settle every one. A review recorded with citations_changed: false was judged against these exact citations, so it stays listed. For each listed evidence-gap review, gap_claims gives the defining claims it names that the citations still do not support, one line each; otherwise gap_claims is null. Rust writes the callouts for every listed review, so never write one in synthesis. Without open_reviews, review_refs and gap_claims are null. When the synthesis contract requires a durable review that no open review already records, return {status: needs-review, value: {kind: conflict|evidence-gap, title, body, evidence: [resource_index], distinct_from: [{review: path, difference}], synthesis}, reason}. body is the review's Markdown judgment and never links a concept page; evidence indexes the resources it rests on. distinct_from states how its question differs from each open review of its kind naming this concept, omitting none. synthesis is the complete value you would return without the review, referencing only existing reviews: Rust publishes it when it refuses the proposal, as it does when the only inputs changed since a synthesis published an open review are such unedited reviews. An admitted review is published first, and the next finalization writes the synthesis against it.";
 
 pub(super) fn instruction(kinds: impl IntoIterator<Item = TaskKind>) -> String {
     let kinds = kinds.into_iter().collect::<Vec<_>>();
     let mut instruction = format!(
-        "Return one results entry for each supplied task, in exact supplied order (one entry for a completed Work). Each entry is {{status: complete, value: semantic_object, reason: null}}, or {{status: needs-action, value: null, reason: nonblank}}. Extraction semantic_object contains concepts with semantic name/category/aliases/synthesis/rss_evidence fields and admission {{decision: new}} or {{decision: reuse, owner_ref: exact_reference}}. Each task or completed Work supplies its own owners roster. Reuse only a reference from that exact roster after the required identity comparison. Never return owner paths or revisions; Rust expands the selected reference into the unchanged canonical ReportedConcept owner. An empty owners roster permits no reuse; synthesis contains only synthesis, related, review_refs and gap_claims. Rust supplies all TaskResult/SynthesisResult task/cache/target/context/date/discovery/selection metadata and owns result-file serialization, finish, seals, staging and publication. Never return metadata, source_questions fields or extra keys. {} After completing the required reads and admission judgments, an empty extraction is valid when no concept satisfies the admission policy, even when the evidence leaves source questions open. Never invent a concept to carry unrelated questions. An inspection roster establishes read coverage, not semantic support or approval to reuse an owner. Evidence mappings identify cited resources, not every inspected resource. If a required identity judgment or supporting evidence is absent from the observations, perform the permitted targeted read or return needs-action; neither roster membership nor omission from the citation mapping settles that judgment. Read the supplied scope/contracts completely. Exact owner/name/alias checks, targeted missing reads and review/repair capabilities remain available when necessary. Do not repeat setup/queue enumeration or reconstruct guards. Native revisions are opaque and domain-specific: compare only the same named field from native output, never a raw checksum or another revision field. Rust validates captured revisions. Other scope changes require needs-action for fresh readiness; never attach new hashes to an old answer. Unknown semantic support is not approval. Processing blockers, missing required reads or actions require needs-action. Honor max_response_bytes, which reserves the native result envelope inside max_result_bytes. Do not drop task-relevant evidence or uncertainty to fit; return needs-action instead. Native guards revalidate the complete current scope after the host and again at publication.",
+        "Return one results entry for each supplied task, in order (one for a completed Work): {{status: complete, value, reason: null}} or {{status: needs-action, value: null, reason}}. {NEEDS_ACTION} {}",
         crate::commands::execution::finalization::publication_rules()
     );
     if kinds.contains(&TaskKind::ExtractConcepts) {
-        instruction = format!("{instruction} {DISCOVERY_REPLY}");
+        instruction = format!("{instruction} {EXTRACTION_REPLY}");
     }
     if kinds.contains(&TaskKind::SynthesizeConcept) {
-        instruction = format!("{instruction} {REVIEW_REPLY} {REVIEW_REFS_REPLY}");
+        instruction = format!("{instruction} {SYNTHESIS_REPLY}");
     }
     instruction
 }
@@ -833,19 +834,6 @@ pub(in crate::commands) fn finish_selected_controlled(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn removing_an_unsupported_claim_outranks_needs_action_only_for_synthesis() {
-        let precedence = "Dropping a prior claim the citations do not support completes the synthesis, never needs-action.";
-        let synthesis = instruction([TaskKind::SynthesizeConcept]);
-        let needs_action = synthesis.find("require needs-action").unwrap();
-        let removal = synthesis.find(precedence).unwrap();
-        assert!(
-            needs_action < removal,
-            "the precedence follows the rules it outranks"
-        );
-        assert!(!instruction([TaskKind::ExtractConcepts]).contains(precedence));
-    }
 
     #[test]
     fn native_semantic_body_guards_preserve_bounds_and_valid_markdown() {

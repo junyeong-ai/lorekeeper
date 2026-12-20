@@ -54,7 +54,6 @@ if request.get('kind') in ['whole-section','finalize-section']:
 if request.get('schema') in ['native-selected-results-v4','native-finalize-results-v5','native-finalize-frontier-v5']:
     assert '--safe-mode' not in sys.argv
     assert '--output-schema' in sys.argv or '--json-schema' in sys.argv
-    assert 'Do not write result files' in raw or 'do not write result files' in raw
     if engine=='claude-code':
         assert '--allowedTools' in sys.argv and '--verbose' not in sys.argv
         assert sys.argv[sys.argv.index('--output-format')+1]=='json'
@@ -67,11 +66,10 @@ if request.get('schema') in ['native-selected-results-v4','native-finalize-resul
         cited=completed['evidence_resources']
         assert len(set(cited))==len(cited)
         assert all(type(index) is int and 0<=index<len(roster) for index in cited)
-        assert 'evidence' not in completed
+        assert 'evidence' not in completed and 'text_digest' not in json.dumps(roster)
+        assert request['source_read']['command'][1:3]==['work','source']
     if mode=='publication-scope':
         assert completed is not None
-        assert 'independently of published prose' in request['instructions']
-        assert 'roster membership nor omission' in request['instructions']
         outputs=[completed['output']] if 'output' in completed else [child['output'] for child in completed['observations']]
         assert any(output['source_questions'] for output in outputs)
         roster=request['inspected_resources']

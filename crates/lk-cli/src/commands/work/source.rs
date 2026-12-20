@@ -14,16 +14,24 @@ fn max_page_bytes(work: &Work) -> usize {
     work.max_input_bytes.min(MAX_PAGE_BYTES)
 }
 
-/// How a finalizer rereads this Work's planned resources: any of them through `--resource` and
-/// its index in the inspected roster, by default the retained task source when the Work has one.
+/// What a page read by `--find` carries from its match on, unless the caller asks for more: the
+/// passage, not the rest of the resource.
+const PASSAGE_CHARACTERS: usize = 4000;
+
+/// The read a finalizer completes its observations with. Every finalizer that reasons from
+/// observations carries it: one without it opens the vault's files instead, which are not always
+/// the text that was observed.
 #[cfg(unix)]
 pub(super) fn descriptor(work: &Work) -> miette::Result<Value> {
     let default = retained_source(&work.plan.resources, |guard| guard.authority)?;
-    Ok(json!({"work_id":work.plan.id,"default_resource":default,
-        "command":["lore","work","source",work.plan.id],
-        "offset_unit":"unicode-scalars","max_page_characters":lk_core::semantic::INSPECTION_CHARACTERS.get(),
-        "max_page_bytes":max_page_bytes(work)}))
+    Ok(
+        json!({"command":["lore","work","source",work.plan.id],"default_resource":default,
+        "use":READING}),
+    )
 }
+
+#[cfg(unix)]
+const READING: &str = "The observations are the complete reading of every inspected resource, reviews included: none needs rereading to confirm it. Use this command only for a detail your answer turns on that they leave out. --resource INDEX picks an inspected resource, default_resource otherwise, and --find 'literal text' starts the page at a passage. next_offset means that the resource goes on: continue with --offset while you still need what follows. Take evidence from this command, not from vault files: only it serves exactly the text that was observed.";
 
 /// The index of the Work's single retained task source, if it has one.
 fn retained_source<T>(
@@ -66,9 +74,13 @@ pub(super) fn read(
     index: usize,
     source: &SemanticResource,
     offset: usize,
-    limit: usize,
+    limit: Option<usize>,
     find: Option<&str>,
 ) -> miette::Result<Value> {
+    let limit = limit.unwrap_or(match find {
+        Some(_) => PASSAGE_CHARACTERS,
+        None => lk_core::semantic::INSPECTION_CHARACTERS.get(),
+    });
     if limit == 0 || limit > lk_core::semantic::INSPECTION_CHARACTERS.get() {
         return Err(miette::miette!(
             "source limit must be between 1 and {} Unicode scalars",
@@ -173,7 +185,7 @@ mod tests {
         find: Option<&str>,
     ) -> miette::Result<Value> {
         let index = resource_index(work, resource)?;
-        super::read(work, index, &resources[index], offset, limit, find)
+        super::read(work, index, &resources[index], offset, Some(limit), find)
     }
 
     fn fixture(text: &str, max_input_bytes: usize) -> (Work, Vec<SemanticResource>) {
@@ -202,6 +214,15 @@ mod tests {
         for (max_input_bytes, bound) in [(2048, 2048), (262_144, MAX_PAGE_BYTES)] {
             let (work, resources) = fixture(&text, max_input_bytes);
             roundtrip(&work, &resources, &text, bound);
+            let unlimited = |find| super::read(&work, 0, &resources[0], 0, None, find).unwrap();
+            assert_eq!(
+                unlimited(None),
+                read(&work, &resources, None, 0, 80000, None).unwrap()
+            );
+            assert_eq!(
+                unlimited(Some("한")),
+                read(&work, &resources, None, 0, PASSAGE_CHARACTERS, None).unwrap()
+            );
         }
     }
 

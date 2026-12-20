@@ -106,12 +106,17 @@ review:
   resolution: null # the evidence and reasoning, required when resolved
 ```
 
+### What a review states
+
 - State the competing claims with their scope, effective time and source links, and what evidence would settle the question. Separate what should apply (a policy or decision) from what was observed to run. A later date alone does not show that one replaced the other.
+- Equal source addresses are one provenance, and different ones do not prove independence. `source_count` counts citing pages, not confidence.
+
+### Recording a review
+
 - Name a concept in `subjects`, and never link it in the body or list it in `evidence`: the link would make the review one of that concept's own citations.
 - Cite an RSS article as `lore wiki citations` reports it, with its `rss_event` and payload `revision`. Cite one origin page either as a page or by its articles, not both.
 - Never replace a recorded revision to match current content. When a source changed, read it, judge again and publish the whole review through `lore wiki curate`, which keeps the prior one.
 - Leave the digests of a review Lore published (`publication_digest`, `judged_*`) as they are: they tell its own review from an edited one.
-- Equal source addresses are one provenance, and different ones do not prove independence. `source_count` counts citing pages, not confidence.
 
 ## Knowledge lifecycle
 
@@ -121,12 +126,16 @@ review:
 
 One concept = one page. Follow this whenever you name or create a concept.
 
+### Concept names
+
 **A concept's title names one subject.** Its base name is COPIED from the material, in its spelling and language: do not translate it or add a gloss. When the name already belongs to a different subject, qualify it with a scope the source establishes, such as `Lease — property contracts` beside a `Lease` about distributed coordination, and explain that scope in the synthesis. Never make the bare ambiguous name an alias of the qualified subject.
 
-**This vault is written in Korean.** Add the material's Korean form to `aliases` when no other page owns it. An alias is only a name the material WRITES for the same subject in the same scope. A method, component, broader category, narrower application or version is a relationship, not another name, and occurring together does not make two names one. Leave an uncertain alias out. Keep a declared alias the sources you read do not mention: it is a lookup key. Remove one only through reviewed curation, when read evidence shows that it names something else.
+**This vault is written in Korean.** Add the material's Korean form to `aliases` when no other page owns it. An alias is only a name the material WRITES for the same subject in the same scope: an acronym and its expansion, a plural and a team's shorthand are names of one subject. A method, component, broader category, narrower application or version is a relationship, not another name, and occurring together does not make two names one. Leave an uncertain alias out. Keep a declared alias the sources you read do not mention: it is a lookup key. Remove one only through reviewed curation, when read evidence shows that it names something else.
+
+### Finding the owner of a name
 
 1. **Ask which page owns the name.** `lore resolve` answers by the rule ingestion uses: exit 0 names the owner, 1 means that no page answers to the name, 2 that several do. Ask it for EVERY form the material writes, never the title alone: a page written from a source in another language may answer only to the other form. Read the owner and verify the same subject and scope before you reuse its exact address and title. A name another page owns cannot be claimed: use that owner, or a qualified name for a distinct subject. Settle an ambiguous name before writing. For an absent name use the `proposed_path` of `--json`, never a filename of your own.
-2. **Judge the names `lore resolve` cannot.** No owner for a name does not mean that the vault lacks the concept: an acronym and its expansion, a plural and a team's shorthand are different names for one thing. Ask `lore wiki search` for the distinguishing terms of each form. Every term must appear on a page, so split a long query, and ask for other inflections: `guardrails` does not find `guardrail`. A broader page may take a citation it faithfully covers, but the narrower subject does not become its alias.
+2. **Judge the names `lore resolve` cannot.** No owner for a name does not mean that the vault lacks the concept: it may answer to another of its names. Ask `lore wiki search` for the distinguishing terms of each form. Every term must appear on a page, so split a long query, and ask for other inflections: `guardrails` does not find `guardrail`. A broader page may take a citation it faithfully covers, but the narrower subject does not become its alias.
 3. **Keep a created-this-run set** of proposed subjects and names, in a file rather than in memory. Two proposals with one title are never merged for you: compare their scopes. Publish a new owner before another result reuses it.
 
 Never write a concept's evidence by hand: a NEW page starts with an empty `## 출처` and `source_count: 0`, and an existing page keeps both. Record a citation as a link to the concept in the ORIGIN page's `## 관련 개념` section, then run `lore graph backlinks-sync` and `lore wiki refresh`. Reconciliation keeps prose a person wrote and records its current citations as read. That does not show that the prose covers them: read the sources before you claim it, and request a rewrite with `lore graph resynthesize CONCEPT.md`.

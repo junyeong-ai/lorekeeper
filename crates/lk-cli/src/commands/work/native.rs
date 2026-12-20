@@ -200,14 +200,16 @@ fn disclose_roster(
     Ok(())
 }
 
-struct FinalizationView {
-    observation: Value,
-    resources: Vec<Value>,
+/// A Work's completed observation as its finalizer reads it, with the resources it may reread.
+/// Evidence guards become indices into those resources.
+pub(super) struct FinalizationView {
+    pub observation: Value,
+    pub resources: Vec<Value>,
 }
 
 impl FinalizationView {
-    fn build(work: &Work, observation: &Value) -> miette::Result<Self> {
-        let resources = work.inspection_guards()?;
+    pub fn build(work: &Work, observation: &Value) -> miette::Result<Self> {
+        let guards = work.inspection_guards()?;
         let object = observation
             .as_object()
             .filter(|object| !object.contains_key("evidence_resources"))
@@ -223,7 +225,7 @@ impl FinalizationView {
                 .as_u64()
                 .and_then(|value| usize::try_from(value).ok())
                 .ok_or_else(|| miette::miette!("invalid canonical evidence resource index"))?;
-            if resources.get(index) != Some(reference) || !seen.insert(index) {
+            if guards.get(index) != Some(reference) || !seen.insert(index) {
                 return Err(miette::miette!(
                     "canonical evidence differs from the complete inspected roster"
                 ));
@@ -238,7 +240,7 @@ impl FinalizationView {
         observation.insert("evidence_resources".into(), json!(indices));
         Ok(Self {
             observation: observation.into(),
-            resources,
+            resources: work.inspected_resources(),
         })
     }
 }
@@ -612,15 +614,16 @@ impl BoundedRoute {
 
     fn instructions(self) -> &'static str {
         match self {
-            Self::Root => {
-                "Finalize only this exact Work from its complete guarded root observation. inspected_resources is the complete planned read roster with every native resource index and full guard. completed.evidence_resources lists the exact cited subset by resource index into that roster; use it with this Work's finding/question/resolution ranges. Captured context retains its own mappings. No guard or observation content was dropped. input_revision identifies the canonical native observation, not a hash to reconstruct from this model view. The roster is not source content or a semantic identity judgment. rss_evidence_bindings supplies exact retained-manifest event_id/revision selectors and their inspected resource indices; copy selectors only for articles that support the reported concept. Do not reconstruct IDs from URLs, titles or payload filenames, infer support from roster membership, or upgrade legacy page-only evidence. The supplied completed object replaces work result/status setup reads. Use source_read for a necessary targeted reread of an inspected resource, with --resource INDEX (default: the retained task source). Its literal matches are text positions, never event identities or semantic support. Preserve page continuation and resource guards. Ordinary setup and paid inspections must not restart; targeted owner comparison remains permitted, and an extraction's required change of discovery scope uses the typed needs-discovery response with a complete explicit replacement query list."
-            }
+            Self::Root => "`completed` holds this Work's observations, reduced to one.",
             Self::Frontier => {
-                "Finalize only this exact Work from the supplied complete current frontier. Its observations cover every planned inspection exactly once; no combined reduction or joint verdict has been recorded. Read every observation and evidence mapping. inspected_resources is the complete planned read roster with every native resource index and full guard. frontier.evidence_resources lists the exact cited subset by resource index into that roster; use it with this Work's finding/question/resolution ranges. Captured context retains its own mappings. No guard or observation content was dropped. input_revision identifies the canonical native frontier, not a hash to reconstruct from this model view. The roster is not source content or a semantic identity judgment. rss_evidence_bindings supplies exact retained-manifest event_id/revision selectors and their inspected resource indices; copy selectors only for articles that support the reported concept. Do not reconstruct IDs from URLs, titles or payload filenames, infer support from roster membership, or upgrade legacy page-only evidence. Compare claims only under their declared scope and effective time; an inherited resolution is not authority to resolve another open question. Processing concerns cannot be relabeled as source uncertainty. The frontier replaces work result/status setup reads; use source_read for a necessary targeted reread of an inspected resource, with --resource INDEX (default: the retained task source), following its page continuation and resource guards. Literal matches are positions, never event identities. Targeted owner comparison remains permitted; an extraction's required change of discovery scope uses the typed needs-discovery response with a complete explicit replacement query list. Do not restart paid inspections or write a reduction output. Rust owns its distinct guarded completion proof and final publication."
+                "`frontier` holds this Work's observations, not yet compared with each other. Compare claims under their own scope and effective time; a resolution one observation inherited settles only its own question."
             }
         }
     }
 }
+
+/// What every bounded finalizer is told about its request, after its route's own words.
+const OBSERVED: &str = "`inspected_resources` lists every resource they cover, `evidence_resources` those a finding cites, and `source_read` how to read a detail they leave out. A resource supports a claim only through what was observed or read in it, not by being listed. `rss_evidence_bindings` gives each article's event_id and revision with its resource index: copy the pair of an article that supports the concept, and build none yourself.";
 
 /// The request `route` sends for `work` around `view`, as every bounded finalizer builds it.
 #[allow(clippy::too_many_arguments)]
@@ -650,7 +653,7 @@ fn bounded_request(
         "max_input_bytes":work.max_input_bytes, "max_result_bytes":work.plan.max_result_bytes,
         "max_response_bytes":super::generation::response_limit(task, &subject, &binding, context_revision, owners, work.plan.max_result_bytes)?,
         "response_schema":super::generation::schema(),
-        "instructions":format!("{} {}", route.instructions(), super::generation::instruction([kind])),
+        "instructions":format!("{} {OBSERVED} {}", route.instructions(), super::generation::instruction([kind])),
     });
     request[route.observation()] = view.observation;
     Ok(request)
@@ -809,7 +812,8 @@ mod tests {
         lk_core::yaml::from_str(include_str!("../../../../../config.starter.yaml")).unwrap()
     }
 
-    fn canonical_observation(request: &Value, field: &str) -> Value {
+    fn canonical_observation(work: &Work, request: &Value, field: &str) -> Value {
+        let guards = work.inspection_guards().unwrap();
         let mut observation = request[field].clone();
         let indices = observation
             .as_object_mut()
@@ -820,7 +824,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .map(|index| request["inspected_resources"][index.as_u64().unwrap() as usize].clone())
+            .map(|index| guards[index.as_u64().unwrap() as usize].clone())
             .collect::<Vec<_>>()
             .into();
         observation
@@ -1062,12 +1066,6 @@ mod tests {
         let count = selected["contracts"].as_array().unwrap().len();
         let request = selected_request(&config, &[selected.clone(), selected.clone()]).unwrap();
         assert_eq!(request["contracts"].as_array().unwrap().len(), count);
-        assert!(
-            request["instructions"]
-                .as_str()
-                .unwrap()
-                .contains("replace the entire current discovery query list")
-        );
         assert_eq!(
             request["tasks"][0]["contract_indices"],
             request["tasks"][1]["contract_indices"]
@@ -1111,20 +1109,14 @@ mod tests {
             &completed,
         )
         .unwrap();
-        assert_eq!(canonical_observation(&request, "completed"), completed);
+        assert_eq!(
+            canonical_observation(&work, &request, "completed"),
+            completed
+        );
         assert_eq!(
             request["inspected_resources"],
-            json!(work.inspection_guards().unwrap())
-        );
-        assert_eq!(
-            request["inspected_resources"][0]["guard"],
-            json!(work.plan.resources[0])
-        );
-        assert!(
-            request["instructions"]
-                .as_str()
-                .unwrap()
-                .contains("replace the entire current discovery query list")
+            json!([{"resource":0,"address":work.plan.resources[0].address,
+                "authority":"retained-input","characters":work.plan.resources[0].characters}])
         );
         assert_eq!(request["context_revision"], "scope");
         assert_eq!(request["completed"]["input_revision"], "root-input");
@@ -1237,9 +1229,9 @@ mod tests {
             floor < serde_json::to_vec(&observed).unwrap().len(),
             "even a one-sentence observation's request lies above the floor"
         );
-        assert_eq!(canonical_observation(&root, "completed"), completed);
+        assert_eq!(canonical_observation(&work, &root, "completed"), completed);
         assert_eq!(
-            canonical_observation(&frontier_request, "frontier"),
+            canonical_observation(&work, &frontier_request, "frontier"),
             frontier
         );
         let mut changed = task.clone();
@@ -1343,7 +1335,7 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(view.resources, roster);
+        assert_eq!(view.resources, work.inspected_resources());
         assert_eq!(canonical["input_revision"], "canonical-domain");
     }
 
@@ -1439,7 +1431,7 @@ mod tests {
             "canonical {canonical_bytes} bytes fits; native finalizer {request_bytes} exceeds {}",
             work.max_input_bytes
         );
-        assert_eq!(canonical_observation(&request, "frontier"), before);
+        assert_eq!(canonical_observation(&work, &request, "frontier"), before);
         assert_eq!(
             request["inspected_resources"].as_array().unwrap().len(),
             resources.len()

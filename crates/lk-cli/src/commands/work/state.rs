@@ -1715,6 +1715,21 @@ impl Work {
         self.resource_guards(0..self.plan.resources.len())
     }
 
+    /// The planned resources as a finalizer is shown them. Their digests and byte counts stay out:
+    /// Rust checks them, and a model given one compares it with a checksum of its own, which never
+    /// matches, and holds sound work.
+    pub(super) fn inspected_resources(&self) -> Vec<Value> {
+        self.plan
+            .resources
+            .iter()
+            .enumerate()
+            .map(|(index, guard)| {
+                json!({"resource":index, "address":guard.address, "authority":guard.authority,
+                    "characters":guard.characters})
+            })
+            .collect()
+    }
+
     fn resource_guards(
         &self,
         indices: impl IntoIterator<Item = usize>,

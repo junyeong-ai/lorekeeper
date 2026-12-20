@@ -69,10 +69,10 @@ a blank line and its description.
 ## `kind: synthesize-concept`
 
 Rewrite one concept page's synthesis and relations from the pages that currently cite it.
-`input.citations` lists each source's `path` and `revision`; read exactly those. The concept's
-previous synthesis is not a source. For an RSS event citation the selected immutable article is
-the evidence, and the daily that cites it is an interpretation: where the request does not supply
-the article, read it with `lore wiki original ORIGIN --evidence-concept CONCEPT`, then
+`input.citations` lists each source's `path` and `revision`: exactly those are the evidence. The
+concept's previous synthesis is not a source. For an RSS event citation the selected immutable
+article is the evidence, and the daily that cites it is an interpretation: where the request does
+not supply the article, read it with `lore wiki original ORIGIN --evidence-concept CONCEPT`, then
 `--event EVENT_ID --revision REVISION`, following `next_offset`.
 
 The `synthesis` body, for `target.anchor`:
@@ -99,10 +99,11 @@ The `synthesis` body, for `target.anchor`:
 
 Reviews:
 
-- One durable review per concept holds each material disagreement (`kind: conflict`) or evidence gap
-  (`kind: evidence-gap`). AGENTS.md § Knowledge reviews governs its metadata. Look for an existing one
-  with `lore wiki reviews` first. State the claims, their scope and time, the direct sources and what
-  would settle the question. Cite direct evidence, never another review, a summary or a concept.
+- One durable review per concept holds each material disagreement (`kind: conflict`) or evidence
+  gap (`kind: evidence-gap`). AGENTS.md § Knowledge reviews governs its metadata. Look for an
+  existing one first, in the request's `open_reviews` or, in a session, with `lore wiki reviews`.
+  State the claims, their scope and time, the direct sources and what would settle the question.
+  Cite direct evidence, never another review, a summary or a concept.
 - Do not open one for a difference in wording or a scope the pages already explain.
 - A native reply proposes the review as `needs-review`. A standalone session publishes it through
   `lore wiki curate` and captures the context again before drafting. A parallel worker returns the
@@ -145,18 +146,18 @@ Names and owners:
 
 - `name` is what the page is CALLED, `synthesis` is what it SAYS. A finding written as a name
   addresses the wrong subject, and later extractions will not find it.
-- Follow § Concept convergence of the vault's AGENTS.md: resolve every form the source writes, use the
-  resolved canonical title as `name`, and keep the source's equivalent spelling in `aliases`. A name
-  shared with a different subject is qualified as that section describes.
+- § Concept convergence of the vault's AGENTS.md says what a name and an alias are, and how a session
+  finds a name's owner. Use an owner's canonical title as `name` and keep the source's equivalent
+  spelling in `aliases`.
 - `input.concept_policy` controls admission. `existing-only` permits only subjects a concept already
   owns: omit the rest instead of naming a broader substitute. `supported-new` also permits a new
   durable subject with direct support.
 - A new concept needs a one- or two-sentence `synthesis` grounded in the source, and no owner for its
   name or aliases, other proposals of the same batch included.
-- Reuse an owner only after reading its complete scope: a lexical match is a candidate, not proof.
+- Reuse an owner only when its scope covers the evidence: a lexical match is a candidate, not proof.
   Reuse keeps the owner's accumulated prose, so your `synthesis` does not replace it.
-- Leave an uncertain identity out, with a review when a conflict warrants one. Never mint an owner to
-  get past an ambiguity.
+- Leave an uncertain identity out and return the other concepts. Never mint an owner to get past an
+  ambiguity.
 - `category` is exactly one ID of `input.categories`. Omit it when none fits or the list is absent: an
   invented one is published, and only `lore graph lint` reports it later.
 

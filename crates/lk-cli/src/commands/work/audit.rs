@@ -164,10 +164,12 @@ fn evidence_request(work: &Work, prepared: &Prepared, completed: &Value) -> miet
             "audit finalizer differs from completed Work"
         ));
     }
+    let view = super::native::FinalizationView::build(work, completed)?;
     let mut request = json!({
         "schema":"native-audit-results-v1",
-        "subjects":[{"subject_ref":"s0", "work":completed,
-            "review_evidence":shown_review_evidence(prepared, completed)}],
+        "subjects":[{"subject_ref":"s0", "work":view.observation,
+            "inspected_resources":view.resources, "source_read":super::source::descriptor(work)?,
+            "review_evidence":prepared.audit_review_evidence}],
         "max_input_bytes":work.max_input_bytes,
         "max_result_bytes":work.plan.max_result_bytes,
         "max_response_bytes":audit::response_limit(&[minimum_assessment(prepared)?], work.plan.max_result_bytes)?,
@@ -178,23 +180,6 @@ fn evidence_request(work: &Work, prepared: &Prepared, completed: &Value) -> miet
     });
     disclose_open_reviews(&mut request, 0, prepared)?;
     Ok(request)
-}
-
-/// The subject's `review_evidence` a bounded assessment can cite: the resources among it that
-/// its completion's evidence table shows, since the finalizer reads only those.
-fn shown_review_evidence(prepared: &Prepared, completed: &Value) -> Vec<usize> {
-    let shown = completed["evidence"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|guard| guard["resource"].as_u64())
-        .collect::<std::collections::BTreeSet<_>>();
-    prepared
-        .audit_review_evidence
-        .iter()
-        .copied()
-        .filter(|index| shown.contains(&(*index as u64)))
-        .collect()
 }
 
 /// The reply schema of an assessment request for `subjects`, admitting the open reviews naming
@@ -236,13 +221,11 @@ pub(super) fn request(
     Ok(request)
 }
 
-/// The bounded finalizer's judgment of its subject from `completed`, carrying the review its
-/// follow-up publishes.
+/// The bounded finalizer's judgment of its subject, carrying the review its follow-up publishes.
 pub(super) fn assemble(
     root: &std::path::Path,
     config: &lk_core::config::Config,
     prepared: &Prepared,
-    completed: &Value,
     reply: Value,
 ) -> miette::Result<super::generation::Outcome> {
     // The one reply answers this subject, so a reply that breaks the contract is its rejection.
@@ -266,7 +249,7 @@ pub(super) fn assemble(
             root,
             config,
             prepared,
-            &shown_review_evidence(prepared, completed),
+            &prepared.audit_review_evidence,
             Settlement {
                 disposition,
                 reason,
@@ -693,7 +676,9 @@ pub(in crate::commands) fn whole_request(
         "schema":"native-audit-results-v1",
         "subjects":subjects.iter().enumerate().map(|(index, subject)| json!({
             "subject_ref":format!("s{index}"), "context":subject.prepared.context,
-            "resources":subject.prepared.resources,
+            "resources":subject.prepared.resources.iter().map(|resource| json!({
+                "address":resource.address, "authority":resource.authority, "text":resource.text,
+            })).collect::<Vec<_>>(),
             "review_evidence":subject.prepared.audit_review_evidence,
         })).collect::<Vec<_>>(),
         "max_input_bytes":bounds.max_input_bytes,
