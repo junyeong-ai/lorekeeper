@@ -1,7 +1,7 @@
 """Bounded MLX recognition for requests routed by the owning Rust process."""
 
 PACKAGES = {
-    "mlx-vlm": "0.8.5", "mlx": "0.32.5", "transformers": "5.27.1",
+    "mlx-vlm": "0.8.5", "mlx": "0.33.0", "transformers": "5.27.1",
     "pillow": "13.0.0", "opencv-python": "5.1.0.95",
 }
 

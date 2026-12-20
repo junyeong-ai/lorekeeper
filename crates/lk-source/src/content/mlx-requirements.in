@@ -1,7 +1,7 @@
 # Optional Apple Silicon recognition runtime; separate from Paddle layout.
-# Compile with MACOSX_DEPLOYMENT_TARGET=14.0, the vision runtime's macOS floor.
+# Compile with MACOSX_DEPLOYMENT_TARGET=15.0, the vision runtime's macOS floor.
 mlx-vlm==0.8.5
-mlx==0.32.5
+mlx==0.33.0
 transformers==5.27.1
 pillow==13.0.0
 opencv-python==5.1.0.95

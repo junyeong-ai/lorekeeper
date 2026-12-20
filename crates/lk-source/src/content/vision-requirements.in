@@ -1,5 +1,5 @@
 # Optional Apple Silicon page-layout runtime; separate from MLX recognition.
-# Compile with MACOSX_DEPLOYMENT_TARGET=14.0, the vision runtime's macOS floor.
+# Compile with MACOSX_DEPLOYMENT_TARGET=15.0, the vision runtime's macOS floor.
 paddleocr[doc-parser]==3.8.0
 paddlex==3.8.0
 paddlepaddle==3.3.1
