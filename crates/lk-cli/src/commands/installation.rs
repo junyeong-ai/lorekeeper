@@ -611,6 +611,8 @@ async fn update(
     Ok(())
 }
 
+/// Verifies the downloaded bytes themselves: they are staged in a private directory, so no other
+/// user can replace what the verifier reads.
 fn verify_attestation_of(archive: &[u8], archive_name: &str) -> miette::Result<()> {
     let directory = super::private_directory::temporary("lore-verify-")
         .map_err(|error| miette::miette!("prepare attestation workspace: {error}"))?;

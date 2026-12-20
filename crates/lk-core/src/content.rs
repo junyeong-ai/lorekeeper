@@ -103,6 +103,8 @@ pub struct InputProcessingConfig {
     pub pdf: Option<PdfProjectionPolicy>,
 }
 
+/// Which physical PDF pages are read visually. The operator chooses the scope: it is never derived
+/// from text length or quality, and a page's native text is never reported as its recognition.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(tag = "mode", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum PdfProjectionPolicy {

@@ -16,6 +16,9 @@ const POLICY: &str = "audit-applicability-v1";
 const STATE_SCHEMA: &str = "audit-selection-state-v1";
 const PACKET_SCHEMA: &str = "audit-selection-packet-v1";
 const MAX_REASON_JSON_BYTES: usize = 256;
+/// Stored packets are compared with this text (`validate_packet`), so rewording it makes every
+/// recorded packet, and the paid decisions in it, unreadable. New wording needs a new `POLICY`
+/// that still reads the old one.
 const INSTRUCTIONS: &str = "Judge each candidate independently for this audit subject. Cards are bounded discovery previews, not full evidence. Inspect a potentially applicable or uncertain candidate. Use not-selected only when its declared scope is inapplicable. Defer only when an explicit unresolved prerequisite prevents deciding; later unknown candidates still require decisions. Every assigned key needs exactly one reasoned decision. Mandatory evidence and direct links remain required regardless of this selection.";
 
 mod retention;

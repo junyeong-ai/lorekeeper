@@ -1,3 +1,8 @@
+//! Runs an external backup command under exclusive claims on the installation and the vault.
+//!
+//! It refuses a busy claim or a pending journal instead of waiting or recovering, and the command must
+//! not call Lore while it holds them. Editors and installations that take no claim stay outside.
+
 use std::ffi::OsString;
 use std::path::PathBuf;
 

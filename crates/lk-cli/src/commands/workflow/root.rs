@@ -1,3 +1,9 @@
+//! The vault directory a workflow and its children are bound to.
+//!
+//! The pin keeps the selector as configured, the working path and the directory's identity. Another
+//! alias of the same directory stays valid, while a replaced directory or an incomplete inherited
+//! context refuses. It validates scope and says nothing about who holds the lease.
+
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};

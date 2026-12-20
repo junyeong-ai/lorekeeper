@@ -1,3 +1,10 @@
+//! Files of one Drive folder, as documents.
+//!
+//! Selection is the folder's direct children modified in the target day's window; `lookback_days: 0`
+//! is that day alone. Identity is the provider's file id, so a renamed or moved file stays one
+//! document. A file that changed while its text was captured stays unobserved, and gaps report
+//! partial reach. Exports carry text only: no embedded media, comments or revision history.
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

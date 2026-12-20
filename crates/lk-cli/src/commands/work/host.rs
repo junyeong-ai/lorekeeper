@@ -381,7 +381,8 @@ impl Standing {
 /// How long a hold whose last `probe_failures` consecutive probes ended without an answer
 /// waits before it may be probed again: five minutes, doubling per further failed probe, at
 /// most a day. A request whose wrapper always fails after the provider served it would
-/// otherwise spend one call every scheduled run, indefinitely.
+/// otherwise spend one call every scheduled run, indefinitely. There is no terminal cutoff: an
+/// outage of several days must not exhaust holds that only await their host.
 pub(in crate::commands) fn probe_backoff(probe_failures: u32) -> jiff::SignedDuration {
     const FIRST_MINUTES: i64 = 5;
     const MAX_MINUTES: i64 = 24 * 60;

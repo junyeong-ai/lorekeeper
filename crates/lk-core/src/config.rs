@@ -564,6 +564,9 @@ impl Config {
     }
 }
 
+/// The configuration identity saved Work binds: every key the file sets except those that only
+/// pace or select work. Setting or changing any other key abandons unfinished paid work, so strip
+/// a new operational key here.
 fn work_policy_revision(content: &str) -> Result<String, ConfigError> {
     fn strip_work(parent: &mut serde_json::Map<String, serde_json::Value>) {
         if parent.get("work").is_some_and(serde_json::Value::is_null) {

@@ -1,3 +1,9 @@
+//! Checkpoints of verified projections, reused before a document is published.
+//!
+//! A partial checkpoint is reusable work, never a finished source. Read-only inspection and dry runs
+//! neither create entries nor renew them. One namespace lock serializes opening a claim and removing an
+//! empty namespace: a claim unlinked outside it would let two processes hold the same lock.
+
 use std::fs::{File, Metadata, OpenOptions, TryLockError};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};

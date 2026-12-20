@@ -662,6 +662,8 @@ impl MutationSession {
                 .map_err(|e| VaultError::Serialization(e.to_string()))?;
             lk_core::fs::write_atomic(&progress_path, &bytes, Some(0o600))?;
         }
+        // The plan goes first: progress without its plan is discarded, while a plan without its
+        // progress would replay early steps over the state later ones left.
         fs::remove_file(&self.journal)?;
         sync_parent(&self.journal)?;
         self.clear_progress()?;

@@ -31,6 +31,9 @@ mod batch;
 pub(super) use batch::{BatchMatcher, MatchScratch};
 
 pub(super) const REVIEW_PREVIEW_LIMIT: usize = 3;
+/// Names the visible-text projection a query matches. `query_revision` binds it, so a changed
+/// projection needs a new name: under the old one, recorded (paid) screening decisions would
+/// answer for text nobody judged.
 pub(super) const KNOWLEDGE_TEXT_POLICY: &str = "knowledge-text-v1";
 
 /// Where a query matched a page, from the strongest claim to the weakest. The derived

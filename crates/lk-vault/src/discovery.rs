@@ -13,6 +13,8 @@ pub use lk_core::discovery::DiscoveryQuery;
 use crate::search::QueryPlan;
 use crate::{SearchOptions, VaultError, search};
 
+/// Names how candidate cards are captured. `query_revision` binds it, so a changed capture needs a
+/// new name, as a changed text projection does (`KNOWLEDGE_TEXT_POLICY`).
 pub const DISCOVERY_CAPTURE_POLICY: &str = "discovery-candidates-v1";
 /// The bound covers the serialized card, excluding exact candidate identities.
 pub const DISCOVERY_CARD_MAX_BYTES: usize = 2048;

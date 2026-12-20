@@ -31,6 +31,8 @@ pub struct PageRevision {
     pub revision: String,
 }
 
+/// Changes to one concept's metadata. An omitted field keeps its value, `aliases` and `tags`
+/// replace the whole list, and an explicit null `category` clears it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ConceptCuration {

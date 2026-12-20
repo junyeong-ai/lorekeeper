@@ -10,8 +10,8 @@ use super::{
     output_path, read_hold, read_optional, require_id, require_settled, revision, work_path,
 };
 
-/// The sidecars that hold a Work's requests (cli-native-holds.md). One that does not read as
-/// its store writes it keeps its Work for an operator, while the other Works are judged.
+/// The sidecars that hold a Work's requests. One that does not read as its store writes it keeps
+/// its Work for an operator, while the other Works are judged.
 const HOLDS: [&str; 6] = [
     "finalization-action.json",
     "finalization-action-history.json",

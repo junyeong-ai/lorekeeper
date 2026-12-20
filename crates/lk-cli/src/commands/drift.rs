@@ -95,7 +95,8 @@ pub(crate) struct ChildFailure {
 
 /// Writes `error`'s classification into the report a parent named in `CHILD_FAILURE_ENV`. The
 /// parent created that file and reads it back through its own descriptor, so a missing,
-/// replaced or unwritable report reads as a fault there and can only make it stricter.
+/// replaced or unwritable report reads as a fault there and can only make it stricter. Processes
+/// of the same user are trusted: they could rewrite the file, as they could any vault page.
 pub(crate) fn report_child_failure(error: &miette::Report) {
     if let Some(path) = std::env::var_os(CHILD_FAILURE_ENV) {
         write_child_failure(std::path::Path::new(&path), error);

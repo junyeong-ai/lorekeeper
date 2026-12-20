@@ -32,6 +32,8 @@ pub struct Cli {
     command: Command,
 }
 
+// Deferred, so a command builds only its own arguments. Build the whole tree before inspecting
+// nested commands or arguments; names alone are available without it.
 #[derive(clap::Subcommand)]
 #[command(defer = true)]
 pub enum Command {

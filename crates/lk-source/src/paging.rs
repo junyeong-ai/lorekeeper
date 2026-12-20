@@ -28,9 +28,9 @@ pub(crate) enum PageStep {
     Continue,
     /// The listing finished or the cap was reached. `dropped` is set iff items
     /// were lost to the cap — an overshoot within the final page, or a
-    /// continuation token still pending. The caller truncates to the cap and
-    /// warns iff this is set, so an exact-cap fetch with nothing pending stays
-    /// silent (never a false alarm).
+    /// continuation token still pending. The caller truncates to the cap, and iff
+    /// this is set warns and reports a partial observation, so an exact-cap fetch
+    /// with nothing pending stays silent (never a false alarm).
     Stop { dropped: bool },
     /// The page budget tripped before the listing completed. The caller warns
     /// that results are incomplete and stops — loud, never silent.
