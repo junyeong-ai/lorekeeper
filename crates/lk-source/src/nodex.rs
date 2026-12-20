@@ -34,7 +34,8 @@ struct NodexParams {
     /// scheduled run starts in no particular directory, and a relative path would read a
     /// different repository — or none — depending on who launched it.
     repo: PathBuf,
-    /// Explicit compatible binary; omitted uses `nodex` on PATH. Never a shell command.
+    /// Explicit compatible binary; omitted uses `nodex` on PATH, as found from inside `repo`.
+    /// Never a shell command.
     #[serde(default)]
     executable: Option<PathBuf>,
     /// Reconcile current inventory independently of author-declared dates.
@@ -257,21 +258,10 @@ impl Source for NodexSource {
             .as_deref()
             .unwrap_or_else(|| Path::new("nodex"));
 
-        // Asked per FIELD rather than through nodex's `any`, which also matches a review
-        // stamp. A review is not an edit: the document is unchanged, so re-admitting it on the
-        // day it was re-read would put a second copy of knowledge the vault already holds onto
-        // a later page and run the extraction over it again. Two queries rather than one
-        // answer plus a guess at which field nodex reports when several match.
-        // `check` builds in memory and exposes scope-declaration warnings that current
-        // query envelopes do not carry. Its unrelated rule findings do not govern ingestion.
-        run_nodex::<serde_json::Value>(
-            executable,
-            &p.repo,
-            last_day,
-            &["check", "--severity", "error"],
-            false,
-        )
-        .await?;
+        // A graph answers only for the exact documents and nodex version it was built from, and
+        // nothing rebuilds it when the checkout moves, so every collection builds its own. The
+        // build also reports scope declarations that match nothing, which query answers omit.
+        run_nodex::<serde_json::Value>(executable, &p.repo, last_day, &["build"], false).await?;
         let lens: serde_json::Value =
             run_nodex(executable, &p.repo, last_day, &["export", "config"], false).await?;
         let mut inventory = None;
@@ -302,6 +292,11 @@ impl Source for NodexSource {
                 );
             }
         } else {
+            // Asked per FIELD rather than through nodex's `any`, which also matches a review
+            // stamp. A review is not an edit: the document is unchanged, so re-admitting it on
+            // the day it was re-read would put a second copy of knowledge the vault already
+            // holds onto a later page and run the extraction over it again. Two queries rather
+            // than one answer plus a guess at which field nodex reports when several match.
             for field in ["created", "updated"] {
                 items.extend(query_window(executable, &p.repo, field, first_day, last_day).await?);
             }
@@ -564,7 +559,7 @@ fn decode_envelope<T: serde::de::DeserializeOwned>(
         });
         let remedy = if e.code == "VERSION_MISMATCH" {
             format!(
-                "; select a supported nodex {NODEX_COMPATIBILITY} executable with params.executable; the repository must permit that version and already have a current compatible index"
+                "; select a supported nodex {NODEX_COMPATIBILITY} executable with params.executable; the repository must permit that version"
             )
         } else {
             String::new()
@@ -604,6 +599,9 @@ fn decode_envelope<T: serde::de::DeserializeOwned>(
         .ok_or_else(|| SourceError::Parse("nodex success omitted data".into()))
 }
 
+/// Ask `repo`'s own graph. The process starts inside the repository because a graph belongs to
+/// the exact version that built it: a version manager on PATH then picks the version the
+/// repository pins, and the repository's own tools keep reading the graph this one builds.
 async fn run_nodex<T: serde::de::DeserializeOwned>(
     executable: &Path,
     repo: &Path,
@@ -613,8 +611,7 @@ async fn run_nodex<T: serde::de::DeserializeOwned>(
 ) -> Result<T, SourceError> {
     let output = tokio::process::Command::from(lk_core::process::command(executable))
         .kill_on_drop(true)
-        .arg("-C")
-        .arg(repo)
+        .current_dir(repo)
         .arg("--check-version")
         .arg(NODEX_COMPATIBILITY)
         .arg("--today")
@@ -624,17 +621,24 @@ async fn run_nodex<T: serde::de::DeserializeOwned>(
         .output()
         .await
         .map_err(|e| SourceError::Parse(format!(
-            "running nodex executable {} (requires {NODEX_COMPATIBILITY}): {e}; set params.executable to an absolute compatible binary path; no other executable was tried",
-            executable.display()
+            "running nodex executable {} (requires {NODEX_COMPATIBILITY}) in {}: {e}; set params.executable to an absolute compatible binary path; no other executable was tried",
+            executable.display(),
+            repo.display()
         )))?;
-    // check's exit 1 is a rule verdict, not a failure to observe the graph.
-    decode_envelope(
-        &output.stdout,
-        output.status.success()
-            || (args.first() == Some(&"check") && output.status.code() == Some(1)),
-        query,
-    )
-    .map_err(|error| SourceError::Parse(format!(
+    let answer = if output.stdout.is_empty() {
+        // nodex always answers in its envelope, so this is whatever stands in for it on PATH,
+        // such as a version manager refusing the repository's configuration.
+        let reason = String::from_utf8_lossy(&output.stderr);
+        let reason = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+        Err(SourceError::Parse(format!(
+            "no answer ({}): {}",
+            output.status,
+            reason.chars().take(400).collect::<String>()
+        )))
+    } else {
+        decode_envelope(&output.stdout, output.status.success(), query)
+    };
+    answer.map_err(|error| SourceError::Parse(format!(
         "nodex executable {} (requires {NODEX_COMPATIBILITY}): {error}; no other executable was tried",
         executable.display()
     )))
@@ -986,7 +990,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let executable = root.path().join("노덱스 binary");
         std::fs::write(&executable, r#"#!/bin/sh
-printf '%s\n' "$@" > "$0.args"
+{ pwd -P; printf '%s\n' "$@"; } > "$0.args"
 printf '%s' '{"ok":true,"data":{"items":[]},"snapshot":{"verification":"content","unbuildable":0,"unfollowed":0}}'
 "#).unwrap();
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1002,8 +1006,7 @@ printf '%s' '{"ok":true,"data":{"items":[]},"snapshot":{"verification":"content"
         assert_eq!(
             args.lines().collect::<Vec<_>>(),
             vec![
-                "-C",
-                root.path().to_str().unwrap(),
+                root.path().canonicalize().unwrap().to_str().unwrap(),
                 "--check-version",
                 ">=0.69",
                 "--today",
@@ -1018,10 +1021,22 @@ printf '%s' '{"ok":true,"data":{"items":[]},"snapshot":{"verification":"content"
                 "500"
             ]
         );
+        // What stands in for nodex on PATH can refuse without nodex's envelope.
+        std::fs::write(
+            &executable,
+            "#!/bin/sh\necho 'configuration is not trusted' >&2\nexit 1\n",
+        )
+        .unwrap();
+        let error =
+            run_nodex::<serde_json::Value>(&executable, root.path(), day, &["build"], false)
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(error.contains("configuration is not trusted"), "{error}");
         // An absolute executable's launch failure must be returned, never retried on PATH.
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o600)).unwrap();
         let error =
-            run_nodex::<serde_json::Value>(&executable, root.path(), day, &["check"], false)
+            run_nodex::<serde_json::Value>(&executable, root.path(), day, &["build"], false)
                 .await
                 .unwrap_err()
                 .to_string();
@@ -1029,7 +1044,7 @@ printf '%s' '{"ok":true,"data":{"items":[]},"snapshot":{"verification":"content"
         assert!(error.contains("no other executable was tried"));
         std::fs::remove_file(&executable).unwrap();
         assert!(
-            run_nodex::<serde_json::Value>(&executable, root.path(), day, &["check"], false)
+            run_nodex::<serde_json::Value>(&executable, root.path(), day, &["build"], false)
                 .await
                 .is_err()
         );
@@ -1073,17 +1088,6 @@ template = "{kind}-{path_slug}"
             "---\nid: b\ntitle: Beta\nkind: generic\nstatus: active\n---\n# Beta\n",
         )
         .unwrap();
-        let built = std::process::Command::new(&supported)
-            .arg("-C")
-            .arg(root.path())
-            .arg("build")
-            .output()
-            .unwrap();
-        assert!(
-            built.status.success(),
-            "{}",
-            String::from_utf8_lossy(&built.stdout)
-        );
         let ctx = ExtractContext {
             target_date: "2026-10-17".parse().unwrap(),
             timezone: jiff::tz::TimeZone::UTC,
@@ -1161,17 +1165,6 @@ template = "{kind}-{path_slug}"
             "[scope]\nexclude = [{{ glob = \"docs/optional/**\", may_be_empty = true }}]\n{scope}"
         );
         std::fs::write(&config_path, &optional_exclude).unwrap();
-        let rebuilt = std::process::Command::new(&supported)
-            .arg("-C")
-            .arg(root.path())
-            .arg("build")
-            .output()
-            .unwrap();
-        assert!(
-            rebuilt.status.success(),
-            "{}",
-            String::from_utf8_lossy(&rebuilt.stdout)
-        );
         let optional = NodexSource.extract(&selected, &ctx).await.unwrap();
         assert_eq!(optional.len(), 1);
         assert_eq!(optional[0].body, raw[0].body);
@@ -1211,26 +1204,12 @@ template = "{kind}-{path_slug}"
             .to_string();
         assert!(error.contains("VERSION_MISMATCH"), "{error}");
         assert!(error.contains("params.executable") && error.contains(NODEX_COMPATIBILITY));
-        // Same canonical body, different exact raw revision must still be refused.
         std::fs::write(&path, original.replace("\r\n", "\n")).unwrap();
-        let error = NodexSource
-            .extract(&selected, &ctx)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("GRAPH_OUTDATED"), "{error}");
-        let rebuilt = std::process::Command::new(&supported)
-            .arg("-C")
-            .arg(root.path())
-            .arg("build")
-            .output()
-            .unwrap();
-        assert!(rebuilt.status.success());
         let canonical = NodexSource.extract(&selected, &ctx).await.unwrap();
         assert_eq!(
             raw[0].metadata["source_record"]["observation_revision"],
             canonical[0].metadata["source_record"]["observation_revision"],
-            "rebuilt formatting-only changes are the same public observation, never a claim of equal raw bytes"
+            "formatting-only changes are the same public observation, never a claim of equal raw bytes"
         );
         let config: serde_json::Value = run_nodex(
             &supported,
@@ -1250,56 +1229,73 @@ template = "{kind}-{path_slug}"
         foreign_graph["schema_version"] =
             serde_json::json!(foreign_graph["schema_version"].as_u64().unwrap() - 1);
         foreign_graph["edges"] = serde_json::json!([{"source":"a","reference":null}]);
-        let foreign_bytes = serde_json::to_vec(&foreign_graph).unwrap();
-        std::fs::write(&graph_path, &foreign_bytes).unwrap();
-        let error = NodexSource
-            .extract(&selected, &ctx)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("GRAPH_OUTDATED"), "{error}");
-        assert!(error.contains("nodex build --full"), "{error}");
-        assert_eq!(std::fs::read(&graph_path).unwrap(), foreign_bytes);
-        std::fs::write(&graph_path, &current_graph).unwrap();
-        // A rebuilding writer can change body without changing inventory fields.
-        // Exercise the entire first-read/final-requery loop, not only its comparison helper.
+        std::fs::write(&graph_path, serde_json::to_vec(&foreign_graph).unwrap()).unwrap();
+        NodexSource.extract(&selected, &ctx).await.unwrap();
+        assert_eq!(
+            std::fs::read(&graph_path).unwrap(),
+            current_graph,
+            "a graph another version built is replaced, not read"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let wrapper = root.path().join("changing-nodex");
-            let script = format!(
-                r#"#!/bin/sh
-{binary:?} "$@" > "$0.output"
+            let selected_through = |name: &str, script: String| {
+                let wrapper = root.path().join(name);
+                std::fs::write(&wrapper, script).unwrap();
+                std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+                let mut params = selected.clone();
+                params["executable"] = serde_json::json!(wrapper);
+                params
+            };
+            // A version manager on PATH picks the repository's pin only inside the repository.
+            let pinned = selected_through(
+                "pinned-nodex",
+                format!(
+                    "#!/bin/sh\n[ \"$(pwd -P)\" = {:?} ] && exec {supported:?} \"$@\"\nexec {unsupported:?} \"$@\"\n",
+                    root.path().canonicalize().unwrap()
+                ),
+            );
+            assert_eq!(NodexSource.extract(&pinned, &ctx).await.unwrap().len(), 1);
+            // A writer can change a body without changing inventory fields, whether or not it
+            // rebuilds. Exercise the entire first-read/final-requery loop, not only its
+            // comparison helper.
+            let unchanged = std::fs::read(&path).unwrap();
+            for (name, rebuild, refusal) in [
+                (
+                    "rebuilding-nodex",
+                    format!("{supported:?} build >/dev/null || exit 2"),
+                    "changed during nodex observation",
+                ),
+                ("changing-nodex", String::new(), "GRAPH_OUTDATED"),
+            ] {
+                let changing = selected_through(
+                    name,
+                    format!(
+                        r#"#!/bin/sh
+{supported:?} "$@" > "$0.output"
 rc=$?
 case "$*" in
   *"query node a --with-body"*)
     if [ ! -f "$0.changed" ]; then
       touch "$0.changed"
       printf '\nChanged between selected reads.\n' >> {path:?}
-      {binary:?} -C {repo:?} build >/dev/null || exit 2
+      {rebuild}
     fi
     ;;
 esac
 cat "$0.output"
 exit "$rc"
-"#,
-                binary = supported,
-                path = path,
-                repo = root.path()
-            );
-            std::fs::write(&wrapper, script).unwrap();
-            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
-            let mut changing = selected.clone();
-            changing["executable"] = serde_json::json!(wrapper);
-            let error = NodexSource
-                .extract(&changing, &ctx)
-                .await
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains("changed during nodex observation"),
-                "{error}"
-            );
+"#
+                    ),
+                );
+                let error = NodexSource
+                    .extract(&changing, &ctx)
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains(refusal), "{name}: {error}");
+                std::fs::write(&path, &unchanged).unwrap();
+            }
         }
         std::fs::write(&path, original).unwrap();
         std::fs::write(&config_path, original_config).unwrap();
@@ -1380,17 +1376,6 @@ exit "$rc"
                 .unwrap()
                 .contains("title: Beta")
         );
-        let rebuilt = std::process::Command::new(&supported)
-            .arg("-C")
-            .arg(root.path())
-            .arg("build")
-            .output()
-            .unwrap();
-        assert!(
-            rebuilt.status.success(),
-            "{}",
-            String::from_utf8_lossy(&rebuilt.stdout)
-        );
         let current = NodexSource.extract(&selected, &ctx).await.unwrap();
         assert_eq!(current.len(), 1);
         assert_eq!(current[0].metadata["source_record"]["id"], "a");
@@ -1444,17 +1429,6 @@ exit "$rc"
         .await
         .unwrap();
         assert_eq!(retired["total"], 0);
-        let built = std::process::Command::new(&supported)
-            .arg("-C")
-            .arg(root.path())
-            .arg("build")
-            .output()
-            .unwrap();
-        assert!(
-            built.status.success(),
-            "{}",
-            String::from_utf8_lossy(&built.stdout)
-        );
         let current = NodexSource.extract(&missing, &ctx).await.unwrap();
         assert_eq!(current.len(), 1);
         assert_eq!(current[0].title, "Restored Beta");
@@ -1465,41 +1439,21 @@ exit "$rc"
             "{history_policy}\n[[statuses.flow]]\n[statuses.flow.transitions]\ndraft = [\"active\"]\nactive = []\n"
         );
         std::fs::write(&config_path, &maintained_policy).unwrap();
-        let built = std::process::Command::new(&supported)
-            .arg("-C")
-            .arg(root.path())
-            .arg("build")
-            .output()
-            .unwrap();
-        assert!(
-            built.status.success(),
-            "{}",
-            String::from_utf8_lossy(&built.stdout)
-        );
-        let maintained_graph = std::fs::read(&graph_path).unwrap();
         let maintained = NodexSource.extract(&missing, &ctx).await.unwrap();
         assert_eq!(maintained.len(), 1);
         assert_eq!(maintained[0].metadata["source_record"]["status"], "active");
         assert_eq!(maintained[0].body, current[0].body);
-        assert_eq!(std::fs::read(&graph_path).unwrap(), maintained_graph);
 
+        // The repository's own validators judge its documents, not their collection.
         let external_policy = format!(
             "{maintained_policy}\n[[rules.external]]\nname = \"fixture-protocol\"\ncommand = [{}, \"--version\"]\nkinds = [\"generic\"]\nseverity = \"error\"\n",
             serde_json::to_string(&supported).unwrap(),
         );
         std::fs::write(&config_path, &external_policy).unwrap();
-        let error = NodexSource
-            .extract(&missing, &ctx)
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("CONFIG_ERROR"), "{error}");
-        assert!(error.contains("external/fixture-protocol"), "{error}");
-        assert_eq!(std::fs::read(&graph_path).unwrap(), maintained_graph);
-        std::fs::write(&config_path, &history_policy).unwrap();
+        assert_eq!(NodexSource.extract(&missing, &ctx).await.unwrap().len(), 1);
         assert_eq!(
             std::fs::read_to_string(&config_path).unwrap(),
-            history_policy
+            external_policy
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
         assert!(!ctx.vault_root.exists());
@@ -1530,16 +1484,6 @@ exit "$rc"
                     .is_err()
             );
         }
-        // An unrelated check rule finding carries ok:true and exit 1, not an I/O error.
-        let verdict = serde_json::json!({"ok":true,"data":{"has_errors":true,"violations":[]}});
-        assert!(
-            decode_envelope::<serde_json::Value>(
-                &serde_json::to_vec(&verdict).unwrap(),
-                true,
-                false
-            )
-            .is_ok()
-        );
         let mut missing = clean.clone();
         missing.as_object_mut().unwrap().remove("snapshot");
         assert!(

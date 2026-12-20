@@ -346,15 +346,16 @@ sources:
 
   # Optional repository adapter. nodex supplies declared document identity and lifecycle;
   # Lorekeeper keeps an evidence copy and synthesizes cross-project concepts.
-  # Requires nodex >=0.69 and a current index compatible with that binary.
-  # Collection runs nodex check; trust the selected binary and repository validators.
+  # Requires nodex >=0.69. Each collection first runs `nodex build` in the repository, which
+  # rewrites the graph in its nodex output directory; keep that directory out of Git.
   # Repositories without nodex can use /lore-extract's explicit extraction manifest.
   platform-docs:
     type: nodex
     enabled: false
     params:
       repo: /absolute/path/to/your/repo   # absolute: a scheduled run starts nowhere in particular
-      # Optional side-by-side binary; omitted uses nodex on PATH. No shell/tilde expansion.
+      # Optional side-by-side binary; omitted uses nodex on PATH, run inside the repository so
+      # a version manager picks the version it pins. No shell/tilde expansion.
       # executable: /absolute/path/to/tools/nodex
       # Stable namespace, independent of checkout location; never reuse for another repository.
       repository_id: github.com/org/repo
@@ -362,7 +363,8 @@ sources:
       # `decision` or `adr`. This list is an example, not a shared kind vocabulary.
       kinds: [learning, decision]
       # Reconcile current inventory, including undated lessons and lifecycle-only edits.
-      # This reads the local checkout, never pulls Git or deletes retired vault evidence.
+      # This reads the local checkout: it never pulls Git, edits documents or deletes retired
+      # vault evidence.
       reconcile: true
       # Refuse the whole selection above this cap; never silently truncate.
       max_documents: 200
