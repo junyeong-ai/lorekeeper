@@ -111,7 +111,7 @@ mod native {
         CONFIG_REVISION_ENV, EXECUTION_PROFILE_ENV, GlobalOptions, execution, typed_error, workflow,
     };
     use lk_core::config::Config;
-    use lk_core::execution::{ExecutionProfile, ExecutionStage};
+    use lk_core::execution::{AgentEngine, ExecutionProfile, ExecutionStage};
     use std::path::{Path, PathBuf};
     use std::time::{Duration, Instant};
 
@@ -653,6 +653,8 @@ mod native {
     /// the run continues; a repeat points at a fault shared by every request, which further
     /// calls would only spend.
     const HOST_FAILURE_LIMIT: usize = 2;
+    /// Room for the complete `codex mcp list --json`, which repeats every server's environment.
+    const MCP_LISTING_BYTES: usize = 1024 * 1024;
 
     const FINALIZATION_CHANGED_AGAIN: &str =
         "finalizer inputs changed again after fresh replanning; retained for a later run";
@@ -988,6 +990,10 @@ mod native {
     struct PreparedAgent {
         profile: ExecutionProfile,
         execution: RequestedExecution,
+        /// The MCP servers a read-only call would start in the vault.
+        vault_servers: execution::McpServers,
+        /// The MCP servers an observation would start in its private directory.
+        scratch_servers: execution::McpServers,
     }
 
     #[derive(Default, Serialize)]
@@ -2897,59 +2903,55 @@ mod native {
             profile.set_executable(executable.clone());
             let mut command = tokio::process::Command::from(lk_core::process::command(executable));
             command.arg("--version");
-            let version = match self
+            let timeout = Duration::from_secs(10).min(profile.timeout());
+            let engine = profile.engine();
+            let version = self
                 .supervisor
-                .run(
-                    command,
-                    Some(Duration::from_secs(10).min(profile.timeout())),
-                    true,
-                    self.host_output,
-                )
-                .await
-            {
-                Ok(version) => version,
-                Err(error)
-                    if error
-                        .downcast_ref::<execution::ChildStartFailure>()
-                        .is_some() =>
+                .run(command, Some(timeout), true, self.host_output)
+                .await;
+            let version = self.preflight_answer(
+                &name,
+                engine,
+                execution::diagnostic::Phase::VersionPreflight,
+                version,
+                metrics,
+                |answer| execution::verify_version(engine, answer),
+            )?;
+            let [vault_servers, scratch_servers] = if engine == AgentEngine::Codex {
+                let listings = [self.root.clone(), std::env::temp_dir()]
+                    .iter()
+                    .map(|directory| execution::ChildRequest {
+                        command: execution::McpServers::listing(&profile, directory),
+                        timeout: Some(timeout),
+                        capture_limit: Some(MCP_LISTING_BYTES),
+                        input: None,
+                    })
+                    .collect();
+                let mut servers = Vec::new();
+                for attempt in self
+                    .supervisor
+                    .run_requests(listings, self.host_output)
+                    .await
                 {
-                    return Err(self.unstartable_host(&name, error));
+                    servers.push(self.preflight_answer(
+                        &name,
+                        engine,
+                        execution::diagnostic::Phase::McpListing,
+                        attempt.result,
+                        metrics,
+                        execution::McpServers::parse,
+                    )?);
                 }
-                Err(error) => return Err(error),
+                servers
+                    .try_into()
+                    .unwrap_or_else(|_| unreachable!("one attempt answers each listing"))
+            } else {
+                Default::default()
             };
-            if version.cancelled {
-                self.result.cancelled = true;
-            }
-            if !version.success {
-                let error = miette::miette!(
-                    "agent preflight failed: {}",
-                    version.detail.as_deref().unwrap_or("version unavailable")
-                );
-                if version.cancelled {
-                    return Err(error);
-                }
-                metrics.host_failure = Some(execution::diagnostic::HostFailure::from_child(
-                    profile.engine(),
-                    execution::diagnostic::Phase::VersionPreflight,
-                    &version,
-                ));
-                return Err(self.unstartable_host(&name, error));
-            }
-            if let Err(error) = execution::verify_version(profile.engine(), &version.stdout) {
-                metrics.host_failure = Some(execution::diagnostic::HostFailure::from_child(
-                    profile.engine(),
-                    execution::diagnostic::Phase::VersionPreflight,
-                    &version,
-                ));
-                return Err(self.unstartable_host(&name, error));
-            }
             let host = RequestedExecution {
                 profile: name,
-                engine: profile.engine(),
-                version: String::from_utf8(version.stdout)
-                    .map_err(typed_error)?
-                    .trim()
-                    .into(),
+                engine,
+                version,
                 requested_model: profile.model().map(str::to_owned),
                 requested_effort: profile.requested_effort().map(str::to_owned),
             };
@@ -2975,18 +2977,67 @@ mod native {
                 PreparedAgent {
                     profile,
                     execution: host,
+                    vault_servers,
+                    scratch_servers,
                 },
             );
             Ok(())
         }
 
-        fn agent_profile(&self, metrics: &WorkStepMetrics) -> &ExecutionProfile {
+        /// What a host answered one preflight command, read by `read`. A host that cannot answer
+        /// cannot run its calls either (`unstartable_host`).
+        fn preflight_answer<T>(
+            &mut self,
+            name: &str,
+            engine: AgentEngine,
+            phase: execution::diagnostic::Phase,
+            answer: miette::Result<execution::ChildResult>,
+            metrics: &mut WorkStepMetrics,
+            read: impl FnOnce(&[u8]) -> miette::Result<T>,
+        ) -> miette::Result<T> {
+            let answer = match answer {
+                Ok(answer) => answer,
+                Err(error)
+                    if error
+                        .downcast_ref::<execution::ChildStartFailure>()
+                        .is_some() =>
+                {
+                    return Err(self.unstartable_host(name, error));
+                }
+                Err(error) => return Err(error),
+            };
+            let read = if answer.success {
+                read(&answer.stdout)
+            } else {
+                Err(miette::miette!(
+                    "agent preflight failed: {}",
+                    answer.detail.as_deref().unwrap_or("no answer")
+                ))
+            };
+            if answer.cancelled {
+                self.result.cancelled = true;
+                if !answer.success {
+                    return read;
+                }
+            }
+            read.map_err(|error| {
+                metrics.host_failure = Some(execution::diagnostic::HostFailure::from_child(
+                    engine, phase, &answer,
+                ));
+                self.unstartable_host(name, error)
+            })
+        }
+
+        fn prepared_agent(&self, metrics: &WorkStepMetrics) -> &PreparedAgent {
             &self.agents[&metrics
                 .execution
                 .as_ref()
                 .expect("prepared execution")
                 .profile]
-                .profile
+        }
+
+        fn agent_profile(&self, metrics: &WorkStepMetrics) -> &ExecutionProfile {
+            &self.prepared_agent(metrics).profile
         }
 
         fn agent_preflight_failure(&mut self, name: &str, error: miette::Report) -> bool {
@@ -3029,6 +3080,9 @@ mod native {
                 }
             }?;
             self.configure_child(&mut invocation.command);
+            self.prepared_agent(metrics)
+                .scratch_servers
+                .turn_off(&mut invocation.command);
             let limit = budget
                 .max_result_bytes
                 .checked_mul(3)
@@ -4608,6 +4662,7 @@ mod native {
         ) -> miette::Result<(execution::ChildRequest, execution::result::Output)> {
             let profile = self.agent_profile(metrics);
             let timeout = profile.timeout();
+            let access = result_access(metrics.role);
             let invocation = execution::result::build(
                 profile,
                 if metrics.stages == [ExecutionStage::Audit] {
@@ -4621,12 +4676,17 @@ mod native {
                 execution::result::Contract {
                     schema,
                     max_result_bytes,
-                    access: result_access(metrics.role),
+                    access,
                 },
             )?;
             let execution::result::Invocation { mut agent, output } = invocation;
             self.configure_child(&mut agent.command);
             agent.command.current_dir(&self.root);
+            if matches!(access, execution::AgentAccess::ReadOnly) {
+                self.prepared_agent(metrics)
+                    .vault_servers
+                    .turn_off(&mut agent.command);
+            }
             let sent = execution::ChildRequest {
                 command: agent.command,
                 timeout: Some(timeout),

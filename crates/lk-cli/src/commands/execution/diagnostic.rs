@@ -8,6 +8,7 @@ use super::{ChildResult, ChildTermination, StdoutCapture};
 #[serde(rename_all = "kebab-case")]
 pub(in crate::commands) enum Phase {
     VersionPreflight,
+    McpListing,
     Invocation,
     Response,
 }

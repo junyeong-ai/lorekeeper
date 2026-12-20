@@ -500,10 +500,8 @@ pub(super) fn build(
                     "--output-schema",
                 ])
                 .arg(path);
-            for feature in ["shell_tool", "apps", "plugins", "hooks", "multi_agent"] {
-                command.args(["--disable", feature]);
-            }
-            command.args(["-c", "approval_policy=\"never\"", "-c", "mcp_servers={}"]);
+            super::isolate_codex(&mut command);
+            command.args(["--disable", "shell_tool", "-c", "approval_policy=\"never\""]);
             if let Some(profile) = profile {
                 command.arg(format!("--profile={profile}"));
             }

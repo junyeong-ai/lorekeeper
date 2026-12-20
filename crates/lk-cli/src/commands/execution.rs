@@ -1146,10 +1146,8 @@ fn result_invocation(
                 command.arg(format!("--profile={profile}"));
             }
             if read_only {
-                for feature in ["apps", "plugins", "hooks", "multi_agent"] {
-                    command.args(["--disable", feature]);
-                }
-                command.args(["-c", "approval_policy=\"never\"", "-c", "mcp_servers={}"]);
+                isolate_codex(&mut command);
+                command.args(["-c", "approval_policy=\"never\""]);
             }
             command.arg("-");
         }
@@ -1158,6 +1156,78 @@ fn result_invocation(
     apply_profile_options(&mut command, profile);
     let input = format!("{instruction}\n\nNative request:\n{request}").into_bytes();
     Ok(AgentInvocation { command, input })
+}
+
+/// Starts a Codex command without the user's apps, plugins, hooks and agents, as every read-only
+/// call runs. Its MCP servers have no such switch: `McpServers` turns them off.
+fn isolate_codex(command: &mut tokio::process::Command) {
+    for feature in ["apps", "plugins", "hooks", "multi_agent"] {
+        command.args(["--disable", feature]);
+    }
+}
+
+/// The MCP servers that a read-only Codex call from one directory would start. Each is turned off
+/// by its name: Codex merges an empty `mcp_servers` override into the user's configuration, and
+/// ignoring that configuration would also lose its model provider and the selected profile.
+#[cfg(unix)]
+#[derive(Default)]
+pub(super) struct McpServers(Vec<String>);
+
+#[cfg(unix)]
+impl McpServers {
+    /// The command that lists them, run where the calls will run: a trusted project adds its own.
+    pub fn listing(profile: &ExecutionProfile, directory: &Path) -> tokio::process::Command {
+        let mut command =
+            tokio::process::Command::from(lk_core::process::command(profile.executable()));
+        if let ExecutionProfile::Codex {
+            profile: Some(profile),
+            ..
+        } = profile
+        {
+            command.arg(format!("--profile={profile}"));
+        }
+        isolate_codex(&mut command);
+        command
+            .args(["mcp", "list", "--json"])
+            .current_dir(directory);
+        command
+    }
+
+    /// Reads the listing. It also holds the servers' environments, so an error never quotes it.
+    pub fn parse(listing: &[u8]) -> miette::Result<Self> {
+        #[derive(serde::Deserialize)]
+        struct Server {
+            name: String,
+            enabled: bool,
+        }
+        let servers: Vec<Server> = serde_json::from_slice(listing)
+            .map_err(|_| miette::miette!("Codex did not list its MCP servers as JSON"))?;
+        Ok(Self(
+            servers
+                .into_iter()
+                .filter(|server| server.enabled)
+                .map(|server| server.name)
+                .collect(),
+        ))
+    }
+
+    pub fn turn_off(&self, command: &mut tokio::process::Command) {
+        if self.0.is_empty() {
+            return;
+        }
+        let servers = self
+            .0
+            .iter()
+            .map(|name| {
+                format!(
+                    "{}={{enabled=false}}",
+                    serde_json::Value::from(name.as_str())
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        command.args(["-c", &format!("mcp_servers={{{servers}}}")]);
+    }
 }
 
 fn apply_profile_options(command: &mut tokio::process::Command, profile: &ExecutionProfile) {
@@ -1234,7 +1304,8 @@ pub(super) fn claude_tools(skill: &str, dependencies: &[&str]) -> miette::Result
     Ok(tools.into_iter().collect())
 }
 
-pub(super) fn verify_version(engine: AgentEngine, bytes: &[u8]) -> miette::Result<()> {
+/// The version a host reports, when Lore supports it.
+pub(super) fn verify_version(engine: AgentEngine, bytes: &[u8]) -> miette::Result<String> {
     let text = std::str::from_utf8(bytes)
         .map_err(|e| miette::miette!("agent version is not UTF-8: {e}"))?
         .trim();
@@ -1242,19 +1313,19 @@ pub(super) fn verify_version(engine: AgentEngine, bytes: &[u8]) -> miette::Resul
         AgentEngine::ClaudeCode => (text.strip_suffix(" (Claude Code)"), ">=2.1.303, <3.0.0"),
         AgentEngine::Codex => (text.strip_prefix("codex-cli "), ">=0.163.0, <1.0.0"),
     };
-    let version = version
+    let parsed = version
         .and_then(|value| semver::Version::parse(value).ok())
         .ok_or_else(|| miette::miette!("unrecognized {} version response", engine.as_str()))?;
     if !semver::VersionReq::parse(requirement)
         .expect("static version requirement")
-        .matches(&version)
+        .matches(&parsed)
     {
         return Err(miette::miette!(
-            "{} {version} does not satisfy supported CLI contract {requirement}",
+            "{} {parsed} does not satisfy supported CLI contract {requirement}",
             engine.as_str()
         ));
     }
-    Ok(())
+    Ok(text.to_owned())
 }
 
 pub(super) fn lore_command(

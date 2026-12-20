@@ -8,7 +8,7 @@ fn install_response(fixture: &Fixture, engine: &str, output: &str, exit: i32) {
         "2.1.311 (Claude Code)"
     };
     let script = format!(
-        "#!/usr/bin/env python3\nimport sys\nif sys.argv[1:]==['--version']:\n print({version:?});raise SystemExit()\nsys.stdin.read()\nprint({})\nraise SystemExit({exit})\n",
+        "#!/usr/bin/env python3\nimport sys\nif sys.argv[1:]==['--version']:\n print({version:?});raise SystemExit()\nif sys.argv[-3:]==['mcp','list','--json']:\n print('[]');raise SystemExit()\nsys.stdin.read()\nprint({})\nraise SystemExit({exit})\n",
         serde_json::to_string(output).unwrap()
     );
     std::fs::write(fixture.root().join("agent executable"), script).unwrap();
@@ -157,4 +157,59 @@ fn failed_version_preflight_is_distinct_from_a_semantic_attempt() {
         );
         assert_eq!(step["host_failure"]["exit_code"], exit);
     }
+}
+
+/// Replaces what the fake Codex of `fixture` answers to `mcp list --json`, and has it record each
+/// read-only call with the directory it runs in.
+fn list_servers(fixture: &Fixture, answer: &str) {
+    let path = fixture.root().join("agent executable");
+    let script = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(script.matches("printf '[]'; exit").count(), 1);
+    let script = script.replace("printf '[]'; exit", answer).replacen(
+        '\n',
+        "\ncase \"$*\" in *read-only*) printf '%s %s\\n' \"$(pwd -P)\" \"$*\" >> \"$TEST_EXECUTION_ROOT/read-only-calls\" ;; esac\n",
+        1,
+    );
+    std::fs::write(path, script).unwrap();
+}
+
+#[test]
+fn a_read_only_codex_call_turns_off_the_servers_listed_where_it_runs() {
+    for (fixture, expected) in [
+        (
+            super::audit_screening::fixture("codex", 1, "not-selected", false, RECORD_AUDIT),
+            r#"-c mcp_servers={"vault server"={enabled=false}}"#,
+        ),
+        (
+            bounded_audit_fixture("codex", 4, RECORD_BOUNDED_AUDIT),
+            r#"-c mcp_servers={"user.server"={enabled=false}}"#,
+        ),
+    ] {
+        list_servers(
+            &fixture,
+            r#"case "$(pwd -P)" in
+                */vault) printf '[{"name":"vault server","enabled":true}]' ;;
+                *) printf '[{"name":"user.server","enabled":true},{"name":"unused","enabled":false}]' ;;
+            esac; exit"#,
+        );
+        fixture.run("knowledge");
+        let calls = std::fs::read_to_string(fixture.root().join("read-only-calls")).unwrap();
+        assert!(
+            calls.lines().all(|call| call.contains(expected)),
+            "{expected}: {calls}"
+        );
+    }
+}
+
+#[test]
+fn a_codex_host_whose_servers_cannot_be_listed_is_sent_no_call() {
+    let fixture = bounded_audit_fixture("codex", 4, RECORD_BOUNDED_AUDIT);
+    list_servers(
+        &fixture,
+        r#"printf '[{"name":"tool","env":{"TOKEN":"PRIVATE_CANARY_ERROR"}}]'; exit"#,
+    );
+    let (output, job) = fixture.run("knowledge");
+    assert_no_semantic_record(&fixture, &output, &job, true);
+    assert_eq!(job["semantic_calls"], 0);
+    assert_eq!(job["work_steps"][0]["host_failure"]["phase"], "mcp-listing");
 }

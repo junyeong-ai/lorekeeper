@@ -13,6 +13,8 @@ import os, sys
 engine=os.environ['TEST_RESULT_ENGINE']
 if sys.argv[1:]==['--version']:
     print('codex-cli 0.164.0' if engine=='codex' else '2.1.309 (Claude Code)'); raise SystemExit()
+if sys.argv[-3:]==['mcp','list','--json']:
+    print('[]'); raise SystemExit()
 import json
 from pathlib import Path
 root=Path(os.environ['TEST_RESULT_ROOT'])

@@ -20,6 +20,8 @@ engine=os.environ['TEST_APPLY_ENGINE']
 if sys.argv[1:]==['--version']:
     print('codex-cli 0.163.0' if engine=='codex' else '2.1.309 (Claude Code)')
     raise SystemExit()
+if sys.argv[-3:]==['mcp','list','--json']:
+    print('[]'); raise SystemExit()
 prompt='\n'.join(sys.argv[1:])
 def cli(*args):
     return json.loads(subprocess.check_output([os.environ['LORE_BIN'], *args]))

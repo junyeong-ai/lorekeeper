@@ -1163,7 +1163,7 @@ fn discovery_and_selected_requests_whose_host_cannot_start_are_recorded_as_unsen
 #[test]
 fn a_scheduled_run_defers_a_profile_whose_host_cannot_start_at_its_first_call() {
     // Each passes the preflight's metadata check, which only finds the executable; the last
-    // also answers `--version`, then cannot start for its first semantic call.
+    // also answers the whole preflight, then cannot start for its first semantic call.
     for (form, broken) in [
         (
             "unsupported version",
@@ -1173,7 +1173,7 @@ fn a_scheduled_run_defers_a_profile_whose_host_cannot_start_at_its_first_call() 
             "missing interpreter",
             "#!/nonexistent/lorekeeper-test-interpreter\n".to_owned(),
         ),
-        ("lost after its version", String::new()),
+        ("lost after its preflight", String::new()),
     ] {
         let fixture = reducing_audit_fixture("codex", 64, RECORD_BOUNDED_AUDIT);
         super::stage_profiles::route_profiles(
@@ -1188,7 +1188,10 @@ fn a_scheduled_run_defers_a_profile_whose_host_cannot_start_at_its_first_call() 
         let broken = if broken.is_empty() {
             let script = String::from_utf8(saved.clone()).unwrap();
             let (shebang, rest) = script.split_once('\n').unwrap();
-            format!("{shebang}\n[ \"$1\" = --version ] && chmod -x \"$0\"\n{rest}")
+            // The second of the two server listings, which run at once, takes it away.
+            format!(
+                "{shebang}\ncase \"$*\" in *'mcp list --json') mkdir \"$0.listed\" 2>/dev/null || chmod -x \"$0\" ;; esac\n{rest}"
+            )
         } else {
             broken
         };
