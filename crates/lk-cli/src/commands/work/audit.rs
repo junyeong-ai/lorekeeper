@@ -171,7 +171,7 @@ fn evidence_request(work: &Work, prepared: &Prepared, completed: &Value) -> miet
         "max_input_bytes":work.max_input_bytes,
         "max_result_bytes":work.plan.max_result_bytes,
         "max_response_bytes":audit::response_limit(&[minimum_assessment(prepared)?], work.plan.max_result_bytes)?,
-        "response_schema":audit::schema(),
+        "response_schema":response_schema([prepared])?,
         "instructions":audit::instructions(),
         "contracts":audit::contracts()?,
         "contract_revision":contract_revision()?,
@@ -195,6 +195,19 @@ fn shown_review_evidence(prepared: &Prepared, completed: &Value) -> Vec<usize> {
         .copied()
         .filter(|index| shown.contains(&(*index as u64)))
         .collect()
+}
+
+/// The reply schema of an assessment request for `subjects`, admitting the open reviews naming
+/// them.
+fn response_schema<'a>(subjects: impl IntoIterator<Item = &'a Prepared>) -> miette::Result<Value> {
+    let mut open = std::collections::BTreeSet::new();
+    for prepared in subjects {
+        open.extend(
+            super::review::audit_settlement_reviews(prepared.scoped_audit_reviews()?)?
+                .map(|review| review.path.as_str()),
+        );
+    }
+    Ok(audit::schema(&open))
 }
 
 /// The smallest assessment request `work` can send for its subject: either route's request
@@ -450,7 +463,7 @@ pub(super) fn assessment_binding(
         context_revision,
         completion,
         request,
-        &audit::schema(),
+        &audit::schema(&Default::default()),
     )
 }
 
@@ -617,7 +630,7 @@ fn contract_revision() -> miette::Result<String> {
 fn hash_contracts(supplied: &[Value], repair_procedures: &[Value]) -> miette::Result<String> {
     Ok(lk_core::rss_original::digest(
         &serde_json::to_vec(&(
-            audit::schema(),
+            audit::schema(&Default::default()),
             audit::instructions(),
             supplied,
             repair_procedures,
@@ -686,7 +699,8 @@ pub(in crate::commands) fn whole_request(
         "max_input_bytes":bounds.max_input_bytes,
         "max_result_bytes":bounds.max_result_bytes,
         "max_response_bytes":response_limit,
-        "response_schema":audit::schema(), "instructions":audit::instructions(),
+        "response_schema":response_schema(subjects.iter().map(|subject| &subject.prepared))?,
+        "instructions":audit::instructions(),
         "contracts":audit::contracts()?,
         "contract_revision":contract_revision()?,
     });

@@ -32,9 +32,26 @@ struct Response {
     review: Option<Value>,
 }
 
-pub(in crate::commands) fn schema() -> Value {
+/// The reply schema of an assessment whose subjects the reviews at `open` name. It admits no other
+/// review address, so a reply cannot rest on another subject's review or misspell its own.
+pub(in crate::commands) fn schema(open: &std::collections::BTreeSet<&str>) -> Value {
+    let address = if open.is_empty() {
+        json!({"type":"string"})
+    } else {
+        json!({"type":"string","enum":open})
+    };
+    let reviews = |items: Value| {
+        let mut list = json!({"type":"array","items":items});
+        if open.is_empty() {
+            list["maxItems"] = 0.into();
+        }
+        list
+    };
+    let mut proposal = proposal_properties();
+    proposal["distinct_from"]["items"]["properties"]["review"] = address.clone();
+    proposal["distinct_from"] = reviews(proposal["distinct_from"]["items"].take());
     let review = json!({"anyOf":[{"type":"null"},{"type":"object","additionalProperties":false,
-        "properties":proposal_properties(),"required":PROPOSAL_FIELDS}]});
+        "properties":proposal,"required":PROPOSAL_FIELDS}]});
     json!({"type":"object","additionalProperties":false,
         "properties":{"results":{"type":"array","items":{
             "type":"object","additionalProperties":false,"properties":{
@@ -42,11 +59,10 @@ pub(in crate::commands) fn schema() -> Value {
                 "status":{"type":"string","enum":["complete","needs-action"]},
                 "disposition":{"anyOf":[{"type":"null"},{"type":"string","enum":["reviewed","follow-up"]}]},
                 "reason":{"type":"string","minLength":1},
-                "review_refs":{"type":"array","items":{"type":"string","minLength":1}},
-                "resolutions":{"type":"array","items":{"type":"object","additionalProperties":false,
-                    "properties":{"review":{"type":"string","minLength":1},
-                        "resolution":{"type":"string","minLength":1}},
-                    "required":["review","resolution"]}},
+                "review_refs":reviews(address.clone()),
+                "resolutions":reviews(json!({"type":"object","additionalProperties":false,
+                    "properties":{"review":address,"resolution":{"type":"string","minLength":1}},
+                    "required":["review","resolution"]})),
                 "review":review},
             "required":["subject_ref","status","disposition","reason","review_refs","resolutions","review"]}}},"required":["results"]})
 }
@@ -340,6 +356,31 @@ mod tests {
         json!({"subject_ref":"s0","status":status,"disposition":disposition,
             "reason":"Read the supplied scope.","review_refs":refs,"resolutions":resolutions,
             "review":review})
+    }
+
+    #[test]
+    fn a_reply_can_name_only_the_open_reviews_its_request_lists() {
+        let lists = |open: &[&str]| {
+            let reply = &schema(&open.iter().copied().collect())["properties"]["results"]["items"]
+                ["properties"];
+            let proposal = &reply["review"]["anyOf"][1]["properties"];
+            [
+                (&reply["review_refs"], "/items"),
+                (&reply["resolutions"], "/items/properties/review"),
+                (&proposal["distinct_from"], "/items/properties/review"),
+            ]
+            .map(|(list, address)| (list.clone(), list.pointer(address).unwrap().clone()))
+        };
+        for (list, address) in lists(&["wiki/explorations/a.md", "wiki/explorations/b.md"]) {
+            assert_eq!(
+                address["enum"],
+                json!(["wiki/explorations/a.md", "wiki/explorations/b.md"])
+            );
+            assert!(list["maxItems"].is_null());
+        }
+        for (list, _) in lists(&[]) {
+            assert_eq!(list["maxItems"], 0);
+        }
     }
 
     #[test]

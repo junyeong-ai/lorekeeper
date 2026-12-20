@@ -4747,11 +4747,6 @@ mod native {
             result: crate::commands::work::ResultFinalization,
             metrics: &mut WorkStepMetrics,
         ) -> WorkStep {
-            let schema = if metrics.stages == [ExecutionStage::Audit] {
-                execution::audit::schema()
-            } else {
-                crate::commands::work::generation::schema()
-            };
             let pending = PendingRequest::Result {
                 id,
                 result: &result,
@@ -4761,7 +4756,13 @@ mod native {
                     .map(|mut replies| replies.remove(0))
             };
             let reply = match self
-                .request_result(&pending, &result.request, &schema, metrics, decode)
+                .request_result(
+                    &pending,
+                    &result.request,
+                    &result.request["response_schema"],
+                    metrics,
+                    decode,
+                )
                 .await
             {
                 Some(ResultReply::Complete(reply)) => reply,
@@ -5132,7 +5133,7 @@ mod native {
                 .request_result(
                     &PendingRequest::Selected(inputs),
                     &request,
-                    &crate::commands::work::generation::schema(),
+                    &request["response_schema"],
                     &mut metrics,
                     |value| crate::commands::work::generation::replies(value, inputs.len()),
                 )

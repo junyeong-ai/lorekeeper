@@ -569,7 +569,7 @@ impl Runner<'_> {
                         subjects: &subjects,
                     },
                     &request,
-                    &execution::audit::schema(),
+                    &request["response_schema"],
                     &mut metrics,
                     |response| execution::audit::decode_batch(response, &scoped),
                 )
