@@ -143,11 +143,11 @@ fn queue_format_documents_every_completion_marker() {
 /// silently finds nothing.
 #[test]
 fn skill_documents_the_result_protocol_it_must_produce() {
-    let processing = read_skill_file("references/processing-kinds.md");
+    let format = read_skill_file("references/queue-format.md");
     let expected_path = format!("{}/{{task_id}}.json", lk_queue::RESULTS_SUBDIR);
     assert!(
-        processing.contains(&expected_path),
-        "processing-kinds.md must name the result path `{expected_path}`"
+        format.contains(&expected_path),
+        "queue-format.md must name the result path `{expected_path}`"
     );
 
     // Field names as serde writes them, taken from a real value so the test cannot drift.
@@ -172,8 +172,8 @@ fn skill_documents_the_result_protocol_it_must_produce() {
     };
     for field in fields.keys() {
         assert!(
-            processing.contains(&format!("\"{field}\"")),
-            "processing-kinds.md must document the `{field}` result field"
+            format.contains(&format!("\"{field}\"")),
+            "queue-format.md must document the `{field}` result field"
         );
     }
 }

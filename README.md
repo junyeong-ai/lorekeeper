@@ -63,7 +63,7 @@ mkdir -p "$(lore config vault-root)/inbox"
 ```
 
 `validate`는 로컬 설정을 확인하고, `schema`는 볼트의 페이지 작성 규칙을 `wiki/AGENTS.md`에 씁니다.
-설정·인증의 상세 절차는 [초기 설정](skills/lore-setup/references/config.md#initial-setup)을 따르세요.
+설정·인증의 상세 절차는 [설정 작성](skills/lore-setup/SKILL.md#write-the-configuration)을 따르세요.
 
 ### 3. 메모를 넣고 실행
 
@@ -136,7 +136,7 @@ lore wiki read wiki/concepts/retry-policy.md
 ([저장소 사본](config.example.yaml)). 같은 타입을 여러 개 둘 수 있습니다.
 인증은 `lore init credentials`, 소스 접근 확인은 `lore ingest --dry-run SOURCE_ID`를 사용합니다.
 자격증명은 `credentials.file`로 다른 경로를 지정하지 않으면 `<vault>/.lorekeeper/credentials.json`에 저장됩니다. `.lorekeeper/`는 Git과 공유 동기화에서 제외하세요.
-DOCX·XLSX·PDF·이미지는 [전처리 설정](skills/lore-setup/references/config.md#document-preprocessing)이 필요할 수 있습니다.
+DOCX·XLSX·PDF·이미지를 읽으려면 `lore input install DIRECTORY`로 디코더를 설치하고 출력된 설정을 합치세요.
 개념 추출은 소스의 `concept_policy`로 켜며, 생략하면 꺼집니다.
 
 ## 에이전트와 실행 설정
@@ -147,12 +147,12 @@ DOCX·XLSX·PDF·이미지는 [전처리 설정](skills/lore-setup/references/co
 
 최소 설정은 [스타터](config.starter.yaml)를 사용하세요. 프로필 선택 순서는
 `--profile` → 작업별 `execution.operations` → `execution.default_profile`입니다.
-[단계별 프로필](skills/lore-setup/references/config.md#optional-stage-profiles)은 필요한 단계만 설정할 수 있고,
+단계별 프로필(`execution.stages`)은 필요한 단계만 설정할 수 있고,
 생략한 단계는 선택된 기본 프로필을 그대로 사용합니다. 실패 시 호스트를 자동 전환하지 않습니다.
 
 기본 배치 예산은 **64회 호출·동시 실행 1개·입력 262144B·결과 32768B**입니다.
 `execution.work`와 프로필별 선택적 덮어쓰기로 조정하며, 단계가 바뀌어도 예산은 공유합니다.
-이는 토큰·요금 상한이나 품질 보장이 아닙니다. [실행 설정](skills/lore-setup/references/config.md#execution-profiles)을 참고하세요.
+이는 토큰·요금 상한이나 품질 보장이 아닙니다. 각 한도의 뜻은 [예제 설정](config.example.yaml)에 있습니다.
 
 큰 입력은 제한된 크기로 나누어 읽고, 끝난 호출의 결과는 돌아오는 즉시 저장합니다.
 그래서 예산에 걸려 멈춘 실행도 이미 끝난 호출을 반복하지 않고 이어서 진행합니다. [대용량 작업](skills/lore-process/references/bounded-work.md)을 참고하세요.
@@ -199,7 +199,7 @@ launchd 작업은 `~/Library/Logs/lorekeeper`에 기록하므로 등록하기 �
 
 업데이트는 `lore self update`, 설치 상태 확인은 `lore self status`를 사용합니다. 큐 작업이나 중단된 게시가 남아 있으면 업데이트를 거부하며,
 `--force`를 쓸 조건은 [설치 안내](skills/lore-ingest/references/installation.md#update-and-repair)에 있습니다.
-macOS에서는 업데이트 뒤 launchd 작업을 다시 등록해야 실행될 수 있습니다. [등록과 확인](skills/lore-ingest/references/scheduling.md#registration-and-verification) 절차를 따르세요.
+macOS에서는 업데이트 뒤 launchd 작업을 다시 등록해야 실행될 수 있습니다. [작업이 실패할 때](skills/lore-ingest/references/scheduling.md#a-job-that-fails)의 절차를 따르세요.
 백업은 숨김 상태를 포함한 전체 볼트와 `config.yaml`을 함께 보존해야 합니다. 에이전트 호출 결과·큐·검토 이력은 캐시가 아닙니다.
 백업에는 자격증명이 들어 있으므로 백업 자체를 보호하세요.
 Unix의 `lore self snapshot -- 백업명령 인수...`는 백업 동안 협력 쓰기를 차단합니다.

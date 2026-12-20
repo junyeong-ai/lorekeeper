@@ -1,75 +1,55 @@
 ---
 name: lore-setup
-description: Guides initial Lorekeeper setup or edits source configuration using workspace
+description: Guides initial Lorekeeper setup or edits its configuration using workspace
   metadata. Discovers requested source IDs, preserves existing selections, and distinguishes
-  config validation, native authentication, first processing and optional scheduling. Use
-  when adding or changing a Slack, Jira, Confluence, Gmail, Google Drive, Google Calendar,
-  RSS, inbox or repository source in config.yaml.
+  config validation, native authentication, first processing and optional scheduling. Use when
+  adding or changing a Slack, Jira, Confluence, Gmail, Google Drive, Google Calendar, RSS, inbox
+  or repository source in config.yaml, or its execution profiles, automation, task board,
+  synthesis or audit settings.
 metadata:
   version: 0.188.0
 ---
 
-# lore-setup — Interactive config builder
+# Lorekeeper setup
 
-Inspects the user's workspace to discover concrete IDs and conditions,
-then writes a validated `config.yaml`. For a new installation, read
-[initial setup](references/config.md#initial-setup) to separate configuration,
-authentication, first processing and optional automation. An added source does not
-reconfigure the rest of an existing vault.
+`config.example.yaml` in the installed config directory is the catalog: every key, its default and its
+limits. It matches the installed binary, so copy from it, not from another version.
 
-## Workflow
+## Write the configuration
 
-1. **Source selection** — use the supported source types in `config.example.yaml`
-   to select the sources matching the user's request. If unclear, explain the relevant
-   choices briefly. Preserve source selections the user already made.
-2. **Discovery** — read the reference file for each selected source
-   and use available discovery CLIs to find IDs/conditions. Helper CLI login and
-   Lore adapter credentials are separate; report missing prerequisites:
-   - Slack → [Slack discovery](references/slack.md)
-   - Jira → [Jira discovery](references/jira.md)
-   - Google (Calendar/Gmail) → [Google discovery](references/google.md)
-   - Confluence → [Initial setup](references/config.md#initial-setup) and the Confluence example
-   - Project repositories (`nodex`) → [Nodex binary selection](references/config.md#nodex-binary-selection)
-   - Other supported sources → `config.example.yaml` for their parameters
-   - Local DOCX/XLSX/PDF/images → [Document preprocessing](references/config.md#document-preprocessing)
-3. **Write config** — start a new config from `config.starter.yaml` and add only the
-   requested blocks from `config.example.yaml`. The catalog's sources are disabled;
-   enable selected sources after filling their real scope. Use `references/config.md`
-   for surrounding modules; omit personal tracking unless requested. Ask only for
-   missing choices that change that scope. Location:
-   `./config.yaml` (repo) or `${XDG_CONFIG_HOME:-$HOME/.config}/lorekeeper/config.yaml`
-   (binary install). If a file already exists, merge the source block
-   only — never overwrite.
-4. **Validate** — run `lore validate` for local config/params checks. For a config-only
-   request, report outstanding schema/auth/runtime checks without performing them.
-   When source access verification is requested, run `lore ingest --dry-run <source-id>`
-   for the selected sources. For complete onboarding, generate a missing/outdated
-   schema with `lore schema`. This replaces `<wiki>/AGENTS.md` wholesale; preserve any
-   hand-written additions separately before replacing an existing file.
+1. Existing file: merge the requested block. Never overwrite the file or change a selection the request did not
+   name. New file: start from `config.starter.yaml` at `${XDG_CONFIG_HOME:-$HOME/.config}/lorekeeper/config.yaml`.
+   A `config.yaml` in the current directory wins over that one for every command run there.
+2. Copy only the requested source blocks and set `enabled: true`. `lore validate` passes without it and skips the
+   source. Fill in the real vault path, timezone, locale and identity: the sample identity validates, and then no
+   work is recognized as the user's own.
+3. Leave `personal:` out unless requested. Its presence alone turns on work logs and reviews.
+4. Run `lore validate`, then `lore schema` if it reports a missing or outdated page guide. `lore schema` replaces
+   `wiki/AGENTS.md`, so save additions made by hand first.
 
-5. **Finish the requested setup** — a configuration-only change reports remaining
-   auth/runtime checks. For complete onboarding, continue with the authorized first
-   run and retrieval checks in `references/config.md`; `lore run daily` coordinates
-   collection and semantic publication through the configured execution profile.
-   Do not report those stages complete after configuration. For requested automation,
-   read the [scheduling procedure](../lore-ingest/references/scheduling.md).
+Discover IDs with the CLI the user has (`slack-cli`, `atlassian-cli`, `gws`) and confirm them with the user. That CLI's
+login is separate from Lorekeeper's, so a lookup that works there proves nothing here.
 
-## Design principles
+- Slack: use the channel ID; a name stops matching after a rename. `slack-search` needs a user token (`xoxp`).
+- Jira: filter by `updated`. A start or due date skips issues touched that day. Set `start_date_field` only to a custom
+  field whose name you confirmed.
+- Gmail: prefer sender and recipient filters. A read-state filter makes a past day depend on what was opened since.
+- Google Drive: `folder_id` comes from the folder's URL.
+- Repository with nodex: set a `repository_id` that stays with the repository. A document missing from the repository is no
+  reason to delete its vault page.
+- DOCX, XLSX, PDF and images: `lore input install DIRECTORY` prints the block to merge.
 
-- **Preserve source language** — `vault.locale: ko|en` sets generated prose and headings; source content and declared concept names retain their original language.
-- **Jira uses `updated` field** — daily snapshot of touched issues.
-  Start/due dates are display-only (`start_date_field` is instance-specific
-  custom-field ID). Filter collection by `updated`, not start/due dates.
-- **Slack = full channel** for team awareness. Personal messages auto-split
-  to work-log when the source is in `personal.tracked_sources` (+ `identity.slack_id`).
-  Use `watch_users` only to narrow to specific people.
-- **Gmail scope follows the user's needs.** `category:primary` is an optional filter,
-  not a definition of work mail; updates and notifications can contain useful evidence.
-- Credentials via `lore init credentials` — this skill only fills IDs/conditions.
+## Credentials
 
-## When NOT to invoke
+`lore init credentials` in the user's own terminal stores them. Never write a token into `config.yaml` or the
+conversation. Vaults that share an account share one credential file (`credentials.file`): a copied OAuth refresh token
+stops working after the other copy's first refresh. Give another application its own OAuth app.
 
-- Credentials (tokens/secrets) → `lore init credentials`
-- Collection or operations without configuration work → `/lore-ingest`
-- Semantic processing without setup work → `/lore-process`
-- Search/audit vault → `/lore-wiki`
+## Report what is proven
+
+`lore validate` contacts no provider. `lore ingest --dry-run SOURCE` proves access: run it when access was asked for, and
+otherwise say that it is untested. An empty result can be right, so do not widen a query until something returns.
+
+For complete onboarding continue with `lore run daily`, then ask the vault a question one of the sources should answer. For
+automation follow [scheduling](../lore-ingest/references/scheduling.md), and tell the user which schedules call a paid agent.
+Jobs already registered keep their old flags and times until they are replaced, so after such an edit offer that too.

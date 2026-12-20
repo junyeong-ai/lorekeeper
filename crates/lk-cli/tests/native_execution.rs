@@ -713,7 +713,7 @@ fn knowledge_queue_consumer_receives_bounded_maintenance_context() {
     assert_eq!(result["ok"], false);
     let prompt = std::fs::read_to_string(fixture.root().join("interactive-request.txt")).unwrap();
     assert!(prompt.contains("native-selected-results-v4"));
-    assert!(prompt.contains("scoped"));
+    assert!(prompt.contains("## Knowledge reviews"));
     assert!(prompt.contains("native controller owns final reconciliation"));
     assert!(
         result["stages"]
@@ -1926,7 +1926,7 @@ BOUNDED
 const BOUNDED_INPUT_BYTES: u64 = 11008;
 
 /// The Work input bound that forces reduction before any assessment reads the inspections.
-const BELOW_INSPECTION_FRONTIER_BYTES: u64 = 9472;
+const BELOW_INSPECTION_FRONTIER_BYTES: u64 = 8960;
 
 fn bounded_audit_fixture(engine: &str, max_calls: usize, behavior: &str) -> Fixture {
     let fixture = Fixture::new(engine, 30, behavior);
@@ -3947,31 +3947,32 @@ fn extraction_fixture(names: &[&str], source: &str, behavior: &str) -> (Fixture,
     (fixture, root)
 }
 
-fn floor_deferral(report: &serde_json::Value, phrase: &str) -> bool {
-    report["stages"].as_array().unwrap().iter().any(|stage| {
-        stage["detail"]
-            .as_str()
-            .is_some_and(|detail| detail.contains(phrase))
-    })
+fn floor_deferral<'a>(report: &'a serde_json::Value, phrase: &str) -> Option<&'a str> {
+    report["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|stage| Some(stage["detail"].as_str()?.split_once(phrase)?.1))
+}
+
+const TASK_FLOOR: &str = "every finalizer request of this task carries at least ";
+
+fn bound_extraction_input(fixture: &Fixture, from: usize, to: usize) {
+    let config = std::fs::read_to_string(&fixture.config).unwrap();
+    let before = format!("max_input_bytes: {from},");
+    assert!(config.contains(&before));
+    let after = format!("max_input_bytes: {to},");
+    std::fs::write(&fixture.config, config.replace(&before, &after)).unwrap();
 }
 
 #[test]
 fn an_extraction_whose_finalizer_floor_reaches_the_input_bound_spends_no_call() {
     let (fixture, root) = oversized_extraction_fixture(&["source"]);
-    let config = std::fs::read_to_string(&fixture.config)
-        .unwrap()
-        .replace("max_input_bytes: 65536", "max_input_bytes: 40000");
-    std::fs::write(&fixture.config, config).unwrap();
+    bound_extraction_input(&fixture, 65536, 4096);
     let (_, report) = fixture.run("process");
     assert_eq!(report["halted"], false, "{report}");
     assert_eq!(report["semantic_calls"], 0, "{report}");
-    assert!(
-        floor_deferral(
-            &report,
-            "every finalizer request of this task carries at least"
-        ),
-        "{report}"
-    );
+    assert!(floor_deferral(&report, TASK_FLOOR).is_some(), "{report}");
     assert!(!fixture.root().join("discovery-called").exists());
     assert!(
         !std::fs::read_to_string(root.join("wiki/documents/source.md"))
@@ -3983,14 +3984,20 @@ fn an_extraction_whose_finalizer_floor_reaches_the_input_bound_spends_no_call() 
 #[test]
 fn a_work_whose_smallest_finalizer_request_reaches_the_input_bound_pays_no_inspection() {
     let (fixture, _) = oversized_extraction_fixture(&["source"]);
-    let config = std::fs::read_to_string(&fixture.config)
-        .unwrap()
-        .replace("max_input_bytes: 65536", "max_input_bytes: 44000");
-    std::fs::write(&fixture.config, config).unwrap();
+    bound_extraction_input(&fixture, 65536, 4096);
+    let (_, refused) = fixture.run("process");
+    let floor = floor_deferral(&refused, TASK_FLOOR)
+        .and_then(|rest| rest.split_once(' '))
+        .unwrap_or_else(|| panic!("{refused}"))
+        .0
+        .parse::<usize>()
+        .unwrap();
+    // Just past what every request of the task carries, so only this Work's own request refuses.
+    bound_extraction_input(&fixture, 4096, floor + 1);
     let (_, report) = fixture.run("process");
     assert_eq!(report["halted"], false, "{report}");
     assert!(
-        floor_deferral(&report, "the smallest finalizer request this Work can send"),
+        floor_deferral(&report, "the smallest finalizer request this Work can send").is_some(),
         "{report}"
     );
     assert!(

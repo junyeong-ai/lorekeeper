@@ -63,7 +63,7 @@ mkdir -p "$(lore config vault-root)/inbox"
 ```
 
 `validate` checks local configuration; `schema` writes the vault's page rules to `wiki/AGENTS.md`.
-Follow [initial setup](skills/lore-setup/references/config.md#initial-setup) for configuration and authentication details.
+Follow [writing the configuration](skills/lore-setup/SKILL.md#write-the-configuration) for configuration and authentication details.
 
 ### 3. Add a note and run
 
@@ -136,7 +136,7 @@ Copy and enable only the sources you need from the installed `config.example.yam
 ([repository copy](config.example.yaml)). Multiple sources can share a type.
 Use `lore init credentials` for authentication and `lore ingest --dry-run SOURCE_ID` to check access.
 Credentials are stored in `<vault>/.lorekeeper/credentials.json` unless `credentials.file` names another path; keep `.lorekeeper/` out of Git and shared sync.
-DOCX, XLSX, PDF and images may require [preprocessing configuration](skills/lore-setup/references/config.md#document-preprocessing).
+To read DOCX, XLSX, PDF and images, install the decoder with `lore input install DIRECTORY` and merge the configuration it prints.
 Concept extraction is enabled by the source's `concept_policy`; omission disables it.
 
 ## Agents and execution settings
@@ -147,12 +147,12 @@ those calls use that CLI account's allowance and are budgeted as agent calls, no
 
 Use the [starter](config.starter.yaml) for minimal configuration. Profile precedence is
 `--profile` → operation-specific `execution.operations` → `execution.default_profile`.
-[Stage profiles](skills/lore-setup/references/config.md#optional-stage-profiles) are optional: map only the stages you need,
+Stage profiles (`execution.stages`) are optional: map only the stages you need,
 and omitted stages inherit the selected base profile. Failure never selects another host automatically.
 
 Default per-batch budgets are **64 calls, concurrency 1, input 262144B and result 32768B**.
 Configure `execution.work` with optional per-profile overrides; stages share the originating job's budgets.
-These are not token, billing or quality guarantees. See [execution profiles](skills/lore-setup/references/config.md#execution-profiles).
+These are not token, billing or quality guarantees. The [example configuration](config.example.yaml) explains each limit.
 
 Large inputs are read in bounded pieces, and each completed call's result is saved as it returns,
 so a run that stops at its budget resumes without repeating finished calls; see [bounded work](skills/lore-process/references/bounded-work.md).
@@ -204,7 +204,7 @@ for the exact `lore work retry` commands, each previewable with `--dry-run`.
 
 Use `lore self update` to update and `lore self status` to check installation coherence. Updates refuse while queue work
 or interrupted publication is outstanding; [installation](skills/lore-ingest/references/installation.md#update-and-repair) explains `--force`.
-On macOS, launchd jobs may need registering again after an update; follow [registration and verification](skills/lore-ingest/references/scheduling.md#registration-and-verification).
+On macOS, launchd jobs may need registering again after an update; follow [a job that fails](skills/lore-ingest/references/scheduling.md#a-job-that-fails).
 Back up the entire vault, including hidden state, and your `config.yaml`. Agent results, queues and review history are not caches.
 Protect the backup: it contains your credentials.
 On Unix, `lore self snapshot -- BACKUP_COMMAND ARGS...` excludes cooperating writers during backup.

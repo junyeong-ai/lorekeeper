@@ -11,65 +11,34 @@ metadata:
 
 # Lorekeeper collection and operations
 
-Run the CLI for the requested collection or operational action. Use command help
-for current flags; read only the relevant reference:
+`lore COMMAND --help` documents every flag.
 
-| Task | Reference |
+| Task | Use |
 |---|---|
-| Collect all/one source, backfill, retry, or inspect raw inbox preservation | [Ingestion](references/ingestion.md) before collecting |
-| Select a CLI operation or period synthesis | [Commands](references/commands.md) |
-| Install or change a schedule | [Scheduling](references/scheduling.md) |
-| Install, update, repair, back up or move a vault | [Installation and data preservation](references/installation.md) |
+| Collect | `lore ingest`, `lore ingest SOURCE`, with `--dry-run` first when unsure |
+| Collect and process in one job | `lore run daily` |
+| Save an article into the manual inbox | `lore fetch URL` |
+| Period reviews | `lore synthesis weekly\|monthly\|quarterly\|annual --previous`; `lore synthesis pending --status --json` when one is missing; `lore performance` |
+| State of everything | `lore status --json` names the command that owns each subsystem; `lore health --strict`, `lore doctor`, `lore validate` |
+| Schedules | [Scheduling](references/scheduling.md) |
+| Install, update, back up, move, remove | [Installation](references/installation.md) |
+| Clean up | `lore maintenance --dry-run`, then `lore maintenance` |
+| A run report, a held request, a paused job | `/lore-process` |
 
-For morning brief/task-board requests, use `/lore-day`; for wiki evidence lookup,
-use `/lore-wiki`. Configuration discovery is `--config`/`LORE_CONFIG`, then
-`./config.yaml`, then `${XDG_CONFIG_HOME:-$HOME/.config}/lorekeeper/config.yaml`. Relative `vault.root`
-resolves against the config file's directory. Templates are embedded unless
-`--template-dir` selects an override.
+The configuration is `--config` or `LORE_CONFIG`, then `./config.yaml`, then
+`${XDG_CONFIG_HOME:-$HOME/.config}/lorekeeper/config.yaml`. A `config.yaml` in the current directory
+therefore wins: check the path `lore validate` prints before you collect.
 
-## Collection is not semantic completion
+## Collection
 
-`lore ingest` collects and normalizes observations, then publishes each page/request
-batch through a recoverable mutation journal. Document-unit sources (`manual`, `nodex`, `google-drive`) write
-documents; day-unit sources write daily aggregates. Follow the source descriptor,
-not a hardcoded source-name rule. Concept pages aggregate evidence across sources.
-
-In queue mode, run `/lore-process` afterward. It owns the typed publication,
-reconciliation and completion checks. An empty inbox is a filesystem observation;
-publication receipts, pending synthesis and knowledge reviews retain separate states.
-Do not call queued pages fully knowledge-integrated.
-
-A run is not a multi-page transaction. Retirement requires successful entry/request
-publication and complete dependency guards; publication failures retain inputs.
-Exact replay requires retained identical inputs; refetch
-can return edited, missing or expired evidence. `lore ingest --date <past>` is a
-refetch, not restoration from an immutable historical snapshot.
-
-A filtered ingest cannot regenerate the full cross-source work-log. Personal
-tracking requires the configured module, selected sources and adapter ownership;
-manual/nodex/RSS/Drive cannot acquire authorship from mentions or inclusion alone.
-
-## Operational boundaries
-
-- Use `lore validate` for config and `lore status --json` for subsystem routing.
-  `lore health` measures collection freshness, not semantic quality. It can exit
-  nonzero for overdue sources; `--strict` also reports never-collected sources.
-- `lore doctor` reports defects/unreadable pages and credentials in known issuer
-  formats. Editing source text is not credential rotation; use the issuer.
-- `lore queue prune`, also run by `lore maintenance --prune-queue`, alone retires
-  classified queue work. Maintenance preserves each source's latest collection state
-  and permanent streaming evidence logs.
-- `lore self status` checks deployed artifacts; `self deploy` restores copies from
-  the running binary. `self update` refuses pending semantic work. Do not overwrite
-  intentional local artifact edits without accounting for them. Unix installation
-  changes also refuse active shared users; `--force` cannot bypass those claims.
-  Stop shared sessions before bootstrap or manual binary replacement.
-- Scheduled pipelines do not auto-commit user edits. Review the vault separately.
-- Data goes to stdout and diagnostics to stderr. Use JSON/bare-value contracts,
-  not parsed terminal tables. Graph violations gate; hubs/orphans/open reviews are
-  observations, not automatic failures.
-
-Credentials belong to `lore init credentials`. Environment overrides include
-Google client ID/secret/refresh token, Slack tokens, and supported Atlassian API
-credentials. Rotating OAuth refresh tokens require the credential store. Source
-setup belongs to `/lore-setup`; this skill does not discover or invent account IDs.
+- Collection only queues semantic work. Report pages as collected, not integrated, until `/lore-process`
+  has published.
+- Collecting a past day again (`lore ingest --date DAY`, `--recover`) replaces its page with what the
+  provider returns now, which can be less: deleted messages, edits, a filter that has moved on. Only RSS
+  keeps its own event log. Run `--dry-run`, compare event counts and copy the page first.
+- A section filled in by hand has no completion marker, so collecting that day again empties it.
+- A manual document is identified by its file's location. A renamed or copied inbox file becomes a second
+  document.
+- A dry run still signs in and can rotate the OAuth token. Never run one against a copied credential store.
+- `lore doctor` reports credentials found in pages. Rotate them at the issuer: editing the page leaves the
+  credential valid.

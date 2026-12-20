@@ -82,21 +82,9 @@ pub(in crate::commands) fn generation_contracts(
     }
     if kind == TaskKind::ExtractConcepts {
         append(
-            "lore-process/references/processing-kinds.md",
-            rules,
-            "### Concept-link targets",
-        )?;
-        append(
             "lore-process/references/source-types.md",
             reference("references/source-types.md")?,
             "## Extract-concepts (`kind: extract-concepts`) — per-type scoping",
-        )?;
-    }
-    if kind == TaskKind::ExtractConcepts {
-        append(
-            "lore-process/references/queue-format.md",
-            reference("references/queue-format.md")?,
-            "## Extraction read scope",
         )?;
     }
     let schema = crate::commands::schema::render_agents_md(
@@ -109,12 +97,7 @@ pub(in crate::commands) fn generation_contracts(
             .and_then(|personal| personal.tasks.as_ref())
             .map(|tasks| tasks.board.as_str()),
     );
-    for heading in [
-        "## Links",
-        "## Knowledge reviews",
-        "## Knowledge lifecycle and retrieval",
-        "## Concept convergence",
-    ] {
+    for heading in ["## Links", "## Knowledge reviews", "## Concept convergence"] {
         append("generated wiki/AGENTS.md", &schema, heading)?;
     }
     Ok(contracts)
