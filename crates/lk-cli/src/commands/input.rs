@@ -7,6 +7,8 @@ use lk_core::content::{InputFormat, InputProcessingConfig, PdfProjectionPolicy};
 
 use super::{GlobalOptions, find_config, load_config};
 
+const PIP_REQUIREMENTS: &str = include_str!("input/pip-requirements.txt");
+
 #[derive(clap::Subcommand)]
 pub enum InputCommand {
     /// Install the pinned optional document runtime into a new dedicated directory
@@ -261,7 +263,21 @@ async fn install_environment(
     } else {
         "venv/bin/python"
     });
-    let mut packages = tokio::process::Command::from(lk_core::process::command(&executable));
+    let installer = directory.join("pip-requirements.txt");
+    std::fs::write(&installer, PIP_REQUIREMENTS)
+        .map_err(|error| miette::miette!("write installer lock: {error}"))?;
+    install_step(
+        install_lock(&executable, &installer),
+        Duration::from_secs(300),
+    )
+    .await?;
+    install_step(install_lock(&executable, &requirements), timeout).await?;
+    Ok(executable)
+}
+
+/// Installs exactly the packages `lock` names into the environment of `executable`.
+fn install_lock(executable: &Path, lock: &Path) -> tokio::process::Command {
+    let mut packages = tokio::process::Command::from(lk_core::process::command(executable));
     packages
         .args([
             "-I",
@@ -277,9 +293,8 @@ async fn install_environment(
             "https://pypi.org/simple",
             "-r",
         ])
-        .arg(&requirements);
-    install_step(packages, timeout).await?;
-    Ok(executable)
+        .arg(lock);
+    packages
 }
 
 async fn install_step(

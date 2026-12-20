@@ -1,0 +1,3 @@
+# Installs every runtime lock. The pip a Python bundles is as old as that Python: one before 26.0
+# refuses valid metadata in the MLX lock.
+pip==26.3.1
