@@ -173,8 +173,8 @@ pub enum VaultError {
     #[error("missing or duplicate section: {0}")]
     MissingSection(String),
     /// An RSS citation's origin page no longer carries it: a writer removed the page, or
-    /// edited away its binding to that event, after the citation was derived. Immutable
-    /// originals that are missing are I/O failures, never this.
+    /// edited away its binding to that event, after the citation was derived. An
+    /// immutable original that is missing or altered is `RetainedCaptureChanged`, never this.
     #[error("RSS citation origin changed after the citation was derived: {0}")]
     RssOriginChanged(String),
     /// A page a writer removed after it was enumerated or named.

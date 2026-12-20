@@ -205,8 +205,8 @@ impl QueueTask {
 
 /// What a drained task produced, for the kinds whose output Lorekeeper materializes itself.
 ///
-/// Most tasks write one section of one page, and the drain writes it directly — there is
-/// nothing to decide. Concept extraction is different: its output lands on a SHARED page
+/// Most tasks answer one section of one page, staged as a [`SectionResult`]. Concept
+/// extraction is different: its output lands on a SHARED page
 /// per concept, under merge rules (preserved `## Synthesis`, aliases, category, citation
 /// count) that already exist as tested Rust. Returning the extraction as data lets that
 /// code own the merge, which keeps one implementation of it and leaves the extraction

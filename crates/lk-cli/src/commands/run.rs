@@ -648,9 +648,10 @@ mod native {
     }
 
     /// Consecutive unanswered invocation failures of one host configuration, with no answered call
-    /// on it between them, that end a run. One failure is usually its own request's and is held
-    /// or replanned while the run continues; a repeat points at a fault shared by every
-    /// request, which further calls would only spend.
+    /// on it between them, after which the run sends that configuration no further call and
+    /// defers its work. One failure is usually its own request's and is held or replanned while
+    /// the run continues; a repeat points at a fault shared by every request, which further
+    /// calls would only spend.
     const HOST_FAILURE_LIMIT: usize = 2;
 
     const FINALIZATION_CHANGED_AGAIN: &str =

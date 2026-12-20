@@ -186,15 +186,16 @@ launchd 작업은 `~/Library/Logs/lorekeeper`에 기록하므로 등록하기 �
 `execution.automation`을 설정하면 큐 처리를 별도로 예약하고, 모든 예약 작업이 하나의 UTC 일일 호출 한도와 실행별 시간 제한을 공유합니다.
 이 설정에는 `process_schedule`, `max_run_seconds`, `max_calls_per_day`가 필수이며, `max_calls_per_day`를 `null`로 지정하면 일일 한도가 없습니다.
 
-신호에 의한 종료나 알 수 없는 호스트 오류처럼 입력 하나로 한정할 수 없는 실패가 나면 해당 작업의 예약 실행이 일시 중지됩니다.
+손상된 저장 기록, 읽을 수 없는 페이지, 잘못된 설정처럼 사람이 고쳐야 하는 실패가 나면 해당 작업의 예약 실행이 일시 중지됩니다.
 `lore status`는 중지를 일으킨 단계를 보여 주고, `lore status --json`은 기록된 상세 내용이 있으면 함께 보여 줍니다. 원인을 해결한 뒤 그 작업만 `lore run OPERATION --scheduled --resume`으로 재개하세요.
 업데이트는 중지를 지우지 않습니다. 단계 이름만으로는 호스트 실패와 무결성 실패를 구분할 수 없기 때문입니다.
-한 입력에서 시간 초과가 반복되거나 호출이 오류 코드로 끝나면 그 입력만 보류됩니다.
-끝난 결과는 저장된 채로 남고 다른 작업은 계속 진행되며, 보류된 입력은 해제하거나 입력이 바뀔 때까지 다시 호출되지 않습니다.
+에이전트 호출이 시간 초과, 오류 코드, 외부 신호로 답 없이 끝나면 그 입력만 보류됩니다.
+끝난 결과는 저장된 채로 남고 다른 작업은 계속 진행됩니다. 보류된 입력은 그 호스트가 다시 응답하면 자동으로 다시 호출되고,
+응답하는 호스트에서도 실패한 입력은 하루 뒤, 그 뒤로는 2일, 4일, 7일 간격으로 다시 호출됩니다. 바로 다시 호출하려면 직접 해제하세요.
 마찬가지로 백링크 정합화가 갱신하지 못하는 개념 페이지나 `lore graph lint` 위반은 고칠 페이지를 알려 줄 뿐, 다른 작업은 계속 진행되고 작업은 미완료로 남습니다. 읽을 수 없는 페이지는 여전히 해당 작업을 일시 중지합니다.
 실행이 읽는 도중에 페이지나 작업을 편집하거나 삭제해도 해당 작업은 일시 중지되지 않습니다. 실행은 그 내용을 읽은 작업만 다시 계획하거나 미루고, 변경을 한정할 수 없으면 일찍 끝나며 다음 예약 실행이 바뀐 내용을 기준으로 다시 계획합니다.
 진전 없이 이렇게 일찍 끝난 예약 실행이 세 번 이어지면 해당 작업은 `repeated input drift`로 일시 중지됩니다.
-`/lore-process`에 진단과 해제를 맡기거나, 정확한 `lore work retry` 명령은 [계획과 재개](skills/lore-process/references/bounded-work.md#plan-and-resume)를 따르세요. 각 명령은 `--dry-run`으로 먼저 확인할 수 있습니다.
+`/lore-process`에 진단과 해제를 맡기거나, 정확한 `lore work retry` 명령은 [보류와 재시도](skills/lore-process/references/bounded-work.md#native-holds-and-retries)를 따르세요. 각 명령은 `--dry-run`으로 먼저 확인할 수 있습니다.
 
 업데이트는 `lore self update`, 설치 상태 확인은 `lore self status`를 사용합니다. 큐 작업이나 중단된 게시가 남아 있으면 업데이트를 거부하며,
 `--force`를 쓸 조건은 [설치 안내](skills/lore-ingest/references/installation.md#update-and-repair)에 있습니다.

@@ -19,9 +19,11 @@ const BASE_BACKOFF_SECS: u64 = 2;
 /// `Retry-After` header when present (exponential backoff otherwise).
 ///
 /// `send` rebuilds and sends the request on each attempt — a `reqwest::Response` (and the
-/// `RequestBuilder` that produced it) is single-use — so only wrap IDEMPOTENT requests
-/// (GETs, token refresh). On exhaustion the last response is returned as-is so the
-/// caller's existing status handling produces the final error.
+/// `RequestBuilder` that produced it) is single-use — so only wrap IDEMPOTENT requests.
+/// Never wrap an exchange of a rotating refresh token (Atlassian): a lost response cannot tell
+/// whether the provider spent the token, and a second attempt can revoke the grant. On
+/// exhaustion the last response is returned as-is so the caller's existing status handling
+/// produces the final error.
 pub(crate) async fn send_with_retry<F, Fut>(send: F) -> Result<reqwest::Response, SourceError>
 where
     F: Fn() -> Fut,

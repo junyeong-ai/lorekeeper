@@ -164,6 +164,8 @@ Automatic audits plan only the kinds in `graph.audit.subjects` (concepts by defa
 never-assessed subjects and take each group in order of scoped review obligations, a recorded follow-up, citing pages and
 discovery already started. The `audit` row of `lore status` shows the share of subjects with a current assessment;
 lower-risk subjects can wait, and full coverage is not promised.
+With `graph.audit.min_sources`, only concepts cited by at least that many distinct pages count as required. The others are
+counted separately as `below_min_sources` and assessed after every required subject is planned.
 
 ## Operations and completion
 
@@ -185,18 +187,19 @@ launchd jobs write to `~/Library/Logs/lorekeeper` (create it before loading them
 With `execution.automation`, queue processing gets its own schedule and every scheduled job shares one UTC-day call allowance
 and per-run duration limit. It requires `process_schedule`, `max_run_seconds` and `max_calls_per_day` (`null` for no daily cap).
 
-When an agent call fails in a way that cannot be confined to one input, such as a signal exit or an unknown host error,
+When a failure needs someone to repair it, such as a damaged stored record, an unreadable page or invalid configuration,
 scheduled runs of that operation pause. `lore status` names the stage that stopped it, and `lore status --json`
 adds its recorded detail when there is one; fix that cause and continue only that operation with
 `lore run OPERATION --scheduled --resume`. An upgrade clears no pause: a stage name alone cannot tell a host failure
 from an integrity failure.
-A call that keeps timing out or exits with an error on one input holds only that input:
-completed results stay saved, independent work continues, and the held input is not called again until you release it or it changes.
+An agent call that ends without an answer, by a timeout, an error exit or an outside signal, holds only that input:
+completed results stay saved and independent work continues. The held input is called again automatically once its host answers
+again. One that fails on an answering host is called again after a day, then at intervals of 2, 4 and 7 days. Release it to call it at once.
 Likewise, a concept page the backlink sweep cannot update and a `lore graph lint` violation name the pages to fix:
 the job stays incomplete while other work continues. A page that cannot be read still pauses the operation.
 A page or task you edit or delete while a run reads it does not pause the operation: the run replans or defers only the work that read it, and when it cannot confine the change it ends early and the next scheduled run plans from your change.
 Three scheduled runs in a row that end early this way without progress pause the operation as `repeated input drift`.
-Ask `/lore-process` to diagnose and release it, or follow [plan and resume](skills/lore-process/references/bounded-work.md#plan-and-resume)
+Ask `/lore-process` to diagnose and release it, or follow [holds and retries](skills/lore-process/references/bounded-work.md#native-holds-and-retries)
 for the exact `lore work retry` commands, each previewable with `--dry-run`.
 
 Use `lore self update` to update and `lore self status` to check installation coherence. Updates refuse while queue work
