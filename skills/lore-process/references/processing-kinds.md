@@ -23,8 +23,9 @@ titles and names stay as the source writes them, whatever the page's language.
   the page that will hold the output. A repository path, filename, document ID or uncollected
   reference stays plain text: naming it does not make it a vault page.
 - Write links inline as `[label](destination)`. Define and use no link reference or footnote,
-  and close every HTML element the body opens. Publication refuses a body that reaches into
-  the rest of its page.
+  and close every HTML element the body opens. Give any subheading at least `###`: `#` and `##`
+  start another section of the page. Publication refuses a body that reaches into the rest of
+  its page.
 
 ## `kind: summarize`
 
