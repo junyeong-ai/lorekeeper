@@ -1513,25 +1513,7 @@ fn a_probe_settled_without_its_call_passes_the_turn_to_the_next_hold() {
     subjects.sort();
     assert_eq!(subjects, [held, sealed]);
     // The later hold's subject is completed by hand through its Work, sealed but unpublished.
-    let plan = json(&["work", "plan", "--path", sealed]);
-    let work = plan["work_id"].as_str().unwrap();
-    loop {
-        let status = json(&["work", "status", work]);
-        if status["complete"] == true {
-            break;
-        }
-        let node = status["ready"][0].as_str().unwrap();
-        let request = json(&["work", "read", work, node]);
-        let observation = write(
-            "observation.json",
-            serde_json::json!({
-                "work_id": work, "node_id": node, "input_revision": request["input_revision"],
-                "summary": "Read every exact assigned observation by hand.",
-                "findings": [], "source_questions": [], "unresolved": [], "resolutions": [],
-            }),
-        );
-        json(&["work", "record", "--file", &observation]);
-    }
+    let work = &observe_audit_work(&fixture, sealed);
     let candidate = json(&["wiki", "audit-plan", "--path", sealed])["candidates"][0].clone();
     let assessment = write(
         "assessment.json",

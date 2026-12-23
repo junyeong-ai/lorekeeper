@@ -275,32 +275,7 @@ fn a_whole_assessment_hold_does_not_hold_the_bounded_route_a_recorded_work_takes
         "the whole hold stands: {report}"
     );
     // A writer records the subject's Work, so it now takes the bounded route.
-    let mut status = execution_json(
-        &fixture,
-        &["work", "plan", "--path", "wiki/concepts/a-held.md"],
-    );
-    let work = status["work_id"].as_str().unwrap().to_owned();
-    while status["complete"] != true {
-        let ready = status["ready"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|node| node.as_str().unwrap().to_owned())
-            .collect::<Vec<_>>();
-        for node in &ready {
-            let request = execution_json(&fixture, &["work", "read", &work, node]);
-            let output = serde_json::json!({"work_id":work, "node_id":node,
-                "input_revision":request["input_revision"],
-                "summary":"A writer observed the subject's assigned evidence.",
-                "findings":[], "source_questions":[], "unresolved":[], "resolutions":[]});
-            let file = fixture.root().join("observation.json");
-            std::fs::write(&file, output.to_string()).unwrap();
-            status = execution_json(
-                &fixture,
-                &["work", "record", "--file", file.to_str().unwrap()],
-            );
-        }
-    }
+    observe_audit_work(&fixture, "wiki/concepts/a-held.md");
     let (_, report) = fixture.run("knowledge");
     assert_eq!(report["semantic_calls"], 1, "{report}");
     assert_eq!(

@@ -288,9 +288,7 @@ fn a_held_frontier_assessment_leaves_its_work_to_reduce_and_assess_the_root() {
 
 #[test]
 fn bounded_review_refusals_preserve_sealed_state_and_independent_progress() {
-    // The refusal holds the root assessment its reductions lead to, never a frontier's.
     let fixture = bounded_audit_fixture("codex", 64, RECORD_BOUNDED_AUDIT);
-    bound_below_inspection_frontier(&fixture);
     write_review_attention_at(
         &fixture,
         "wiki/concepts/large.md",
@@ -301,27 +299,9 @@ fn bounded_review_refusals_preserve_sealed_state_and_independent_progress() {
     let (output, report) = fixture.run("knowledge");
     assert!(!output.status.success(), "{report}");
     assert_eq!(report["halted"], false, "{report}");
-    let calls = bounded_calls(&fixture);
-    let finalizer = calls
-        .iter()
-        .find(|call| call["action"] == "finish")
-        .unwrap();
-    let id = finalizer["work_id"].as_str().unwrap();
-    let work = fixture.root().join("vault/.lorekeeper/work").join(id);
-    let action = work.join("finalization-action.json");
-    let action_before = std::fs::read(&action).unwrap();
-    for name in [
-        "final.json",
-        "assessment.json",
-        "seal.json",
-        "frontier-seal.json",
-    ] {
-        assert!(!work.join(name).exists(), "{name}");
-    }
-    let (_, report) = fixture.run("knowledge");
-    assert_eq!(report["halted"], false, "{report}");
     assert_eq!(report["semantic_calls"], 0, "{report}");
-    assert_eq!(std::fs::read(&action).unwrap(), action_before);
+    let id = &observe_audit_work(&fixture, "wiki/concepts/large.md");
+    let work = fixture.root().join("vault/.lorekeeper/work").join(id);
 
     let output = fixture
         .command()
@@ -374,7 +354,6 @@ fn bounded_review_refusals_preserve_sealed_state_and_independent_progress() {
     assert_eq!(report["halted"], false, "{report}");
     assert_eq!(report["semantic_calls"], 0, "{report}");
     assert_eq!(report["audit_deferred_count"], 1, "{report}");
-    assert_eq!(bounded_calls(&fixture).len(), calls.len());
 
     write_audit_concept(&fixture, "second");
     let second = fixture.root().join("vault/wiki/concepts/second.md");
@@ -390,12 +369,10 @@ fn bounded_review_refusals_preserve_sealed_state_and_independent_progress() {
     );
     assert_eq!(report["audit"].as_array().unwrap().len(), 1, "{report}");
     assert!(report["semantic_calls"].as_u64().unwrap() > 0, "{report}");
-    assert_eq!(
+    assert!(
         bounded_calls(&fixture)
             .iter()
-            .filter(|call| call["work_id"] == id)
-            .count(),
-        calls.len()
+            .all(|call| call["work_id"] != id.as_str())
     );
     assert_eq!(std::fs::read(&fixture.config).unwrap(), config);
     for (path, bytes) in &originals {

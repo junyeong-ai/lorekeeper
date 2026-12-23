@@ -9646,9 +9646,18 @@ mod native {
                             capacity_deferred.push((candidate.path.clone(), reason.clone()));
                             Some(reason)
                         }
-                        Ok(hold) => {
-                            hold.map(crate::commands::work::AuditProcessingHold::into_reason)
-                        }
+                        // No call is spent on a subject whatever reply it gets could not record.
+                        Ok(hold) => hold
+                            .map(crate::commands::work::AuditProcessingHold::into_reason)
+                            .or_else(|| {
+                                candidate
+                                    .reviews
+                                    .iter()
+                                    .find_map(
+                                        lk_graph::audit::AuditReviewDependency::assessment_blocker,
+                                    )
+                                    .map(|blocker| blocker.to_string())
+                            }),
                         // A page a writer edited after admission derived the subject: it waits
                         // for a later run.
                         Err(error)

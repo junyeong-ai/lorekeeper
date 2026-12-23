@@ -1764,11 +1764,17 @@ fn scoped_review_reassessment_preserves_independent_scheduled_audits() {
         serde_json::from_slice(&std::fs::read(state.join("automation-usage.json")).unwrap())
             .unwrap();
     assert!(usage["paused"].as_object().unwrap().is_empty(), "{usage}");
-    let action = state.join("audit-actions").join(format!(
-        "{}.json",
-        lk_core::concept::file_revision("wiki/concepts/a.md")
-    ));
-    let before = std::fs::read(&action).unwrap();
+    // Only the review's author can judge its changed evidence, so no audit reads its subject.
+    let deferred = &result["audit_deferred"][0];
+    assert_eq!(deferred["path"], "wiki/concepts/a.md", "{report}");
+    assert!(
+        deferred["reasons"][0]
+            .as_str()
+            .unwrap()
+            .contains("wiki/explorations/review.md"),
+        "{report}"
+    );
+    assert!(!state.join("audit-actions").exists());
     let output = fixture
         .command()
         .args(["run", "knowledge", "--scheduled", "--json"])
@@ -1784,7 +1790,6 @@ fn scoped_review_reassessment_preserves_independent_scheduled_audits() {
             .all(|run| run["halted"] == false && run["semantic_calls"] == 0),
         "{report}"
     );
-    assert_eq!(std::fs::read(&action).unwrap(), before);
     let after: serde_json::Value =
         serde_json::from_slice(&std::fs::read(state.join("automation-usage.json")).unwrap())
             .unwrap();
@@ -4495,6 +4500,30 @@ fn execution_json(fixture: &Fixture, arguments: &[&str]) -> serde_json::Value {
         String::from_utf8_lossy(&output.stderr),
     );
     serde_json::from_slice(&output.stdout).unwrap()
+}
+
+/// Plans the audit Work of `subject` and records an observation of every node by hand. Returns
+/// its ID.
+fn observe_audit_work(fixture: &Fixture, subject: &str) -> String {
+    let mut status = execution_json(fixture, &["work", "plan", "--path", subject]);
+    let work = status["work_id"].as_str().unwrap().to_owned();
+    let file = fixture.root().join("observation.json");
+    while status["complete"] != true {
+        for node in status["ready"].as_array().unwrap().clone() {
+            let node = node.as_str().unwrap();
+            let request = execution_json(fixture, &["work", "read", &work, node]);
+            let output = serde_json::json!({"work_id":work, "node_id":node,
+                "input_revision":request["input_revision"],
+                "summary":"A writer observed the subject's assigned evidence.",
+                "findings":[], "source_questions":[], "unresolved":[], "resolutions":[]});
+            std::fs::write(&file, output.to_string()).unwrap();
+            status = execution_json(
+                fixture,
+                &["work", "record", "--file", file.to_str().unwrap()],
+            );
+        }
+    }
+    work
 }
 
 fn screening_decisions(request: &serde_json::Value, defer: bool) -> serde_json::Value {

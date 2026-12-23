@@ -878,6 +878,16 @@ impl AuditReviewDependency {
             )
     }
 
+    /// Why no assessment of the subject records while this review stays as it is: its evidence
+    /// changed, and only its author can judge it again.
+    pub fn assessment_blocker(&self) -> Option<AuditAssessmentError> {
+        (self.state == AuditReviewState::NeedsReassessment && !self.requires_audit_settlement())
+            .then(|| AuditAssessmentError::ReviewNotCurrent {
+                review: self.path.clone(),
+                state: self.state,
+            })
+    }
+
     fn document(&self) -> Option<AuditPageInput> {
         Some(AuditPageInput {
             path: self.path.clone(),
