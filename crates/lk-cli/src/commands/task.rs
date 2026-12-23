@@ -1240,6 +1240,31 @@ fn parse_id(text: &str) -> miette::Result<TaskId> {
     text.parse().map_err(|e| miette::miette!("{e}"))
 }
 
+/// Adds a reminder due now for each of `texts`, for the timer that says reminders out loud.
+#[cfg(unix)]
+pub(super) fn remind_now(vault_root: &std::path::Path, texts: &[String]) -> miette::Result<()> {
+    if texts.is_empty() {
+        return Ok(());
+    }
+    let _plane = lk_task::PlaneLock::hold(vault_root).map_err(|e| miette::miette!("{e}"))?;
+    let store = lk_task::Reminders::new(vault_root);
+    let at = jiff::Timestamp::now();
+    for text in texts {
+        let text = one_line(text.clone(), REMINDER_ONE_LINE)?;
+        let held = store.read().map_err(|e| miette::miette!("{e}"))?;
+        let taken = held.into_iter().map(|reminder| reminder.id).collect();
+        store
+            .add(lk_task::Reminder {
+                id: TaskId::mint(&format!("{text}{at}"), &taken),
+                at,
+                text,
+                task: None,
+            })
+            .map_err(|e| miette::miette!("{e}"))?;
+    }
+    Ok(())
+}
+
 /// `lore task remind` — the promises, and the half a timer fires.
 async fn remind(plane: &IntentPlane, cmd: RemindCommand) -> miette::Result<()> {
     let store = lk_task::Reminders::new(&plane.vault_root);

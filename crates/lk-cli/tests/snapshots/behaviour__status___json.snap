@@ -35,6 +35,7 @@ exit: 0
       "total": 4,
       "unreviewed": 4
     },
+    "host_outages": [],
     "subsystems": [
       {
         "name": "install",

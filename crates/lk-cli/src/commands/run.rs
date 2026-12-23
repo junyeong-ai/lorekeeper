@@ -106,6 +106,7 @@ mod native {
     use crate::commands::audit::{CandidateReadiness, DeferredAudit, InputAvailability};
     use crate::commands::drift::FailureKind;
     use crate::commands::queue::application::{is_semantic_context_changed, is_work_input_changed};
+    use crate::commands::work::host::HOST_FAILURE_LIMIT;
     use crate::commands::work::state::{RequestHold, Standing};
     use crate::commands::{
         CONFIG_REVISION_ENV, EXECUTION_PROFILE_ENV, GlobalOptions, execution, typed_error, workflow,
@@ -649,12 +650,6 @@ mod native {
         ))
     }
 
-    /// Consecutive unanswered invocation failures of one host configuration, with no answered call
-    /// on it between them, after which the run sends that configuration no further call and
-    /// defers its work. One failure is usually its own request's and is held or replanned while
-    /// the run continues; a repeat points at a fault shared by every request, which further
-    /// calls would only spend.
-    const HOST_FAILURE_LIMIT: usize = 2;
     /// Room for the complete `codex mcp list --json`, which repeats every server's environment.
     const MCP_LISTING_BYTES: usize = 1024 * 1024;
 
@@ -1372,11 +1367,54 @@ mod native {
         queue_replan: QueueReplan,
         writer_access_failed: bool,
         started_at: Instant,
+        began_at: jiff::Timestamp,
         result: JobResult,
     }
 
     impl Runner<'_> {
+        /// Has the board's reminders say that a host stopped answering, once per outage: in the
+        /// scheduled run that meets it first. Nobody reads a scheduled run's report, and its
+        /// later runs keep meeting the same outage until an operator repairs the host.
+        fn remind_of_outages(&mut self) {
+            let board = self.config.personal.as_ref();
+            if self.automation.is_none()
+                || self.tripped_hosts.is_empty()
+                || board.and_then(|personal| personal.tasks.as_ref()).is_none()
+            {
+                return;
+            }
+            let reminded = crate::commands::work::host::outages(&self.root).and_then(|outages| {
+                let texts = outages
+                    .iter()
+                    .filter(|outage| !outage.stood_before(self.began_at))
+                    .map(|outage| {
+                        format!(
+                            "lore: {}. Check that profile's login and model.",
+                            outage.summary(&self.config.vault.timezone())
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                crate::commands::task::remind_now(&self.root, &texts)?;
+                Ok(texts)
+            });
+            match reminded {
+                Ok(texts) => {
+                    for text in texts {
+                        self.record("host outage reminder", StageState::Completed, Some(text));
+                    }
+                }
+                Err(error) => {
+                    self.record(
+                        "host outage reminder",
+                        StageState::Failed,
+                        Some(error.to_string()),
+                    );
+                }
+            }
+        }
+
         fn finish(mut self) -> JobResult {
+            self.remind_of_outages();
             if !self.result.cancelled
                 && self.automation.is_some()
                 && self.lease.is_some()
@@ -10672,6 +10710,7 @@ mod native {
             queue_replan: QueueReplan::None,
             writer_access_failed: false,
             started_at: Instant::now(),
+            began_at: jiff::Timestamp::now(),
             result: JobResult::new(operation),
         };
         if let Some(pin) = campaign_root.as_ref()

@@ -445,6 +445,59 @@ fn an_answer_from_the_profile_that_replaced_a_failed_one_releases_every_hold_it_
     assert_eq!(probes, 1, "{report}");
 }
 
+#[test]
+fn a_host_that_stops_answering_shows_in_status_and_is_reminded_of_once() {
+    let fixture = Fixture::new("codex");
+    let config = std::fs::read_to_string(&fixture.config).unwrap();
+    std::fs::write(
+        &fixture.config,
+        config.replace("max_calls: 6", "max_calls: 64").replace(
+            "execution:\n",
+            "  board: {type: tasks}\npersonal: {tasks: {board: tasks.md}}\nexecution:\n  automation: {process_schedule: \"0 * * * *\", max_calls_per_day: 64, max_run_seconds: 120}\n",
+        ),
+    )
+    .unwrap();
+    std::fs::write(fixture.root().join("mode"), "host-failure").unwrap();
+    for name in ["first", "second", "third"] {
+        fixture.add(name, lk_queue::TaskKind::SynthesizeConcept, true);
+    }
+    let scheduled = || {
+        let output = fixture
+            .command()
+            .args(["run", "process", "--scheduled", "--json"])
+            .output()
+            .unwrap();
+        serde_json::from_slice::<Value>(&output.stdout).unwrap()
+    };
+    let outages = || fixture.json(&["status", "--json"])["data"]["host_outages"].clone();
+    let reminders = || {
+        std::fs::read_to_string(
+            fixture
+                .root()
+                .join("vault/.lorekeeper/reminders/pending.jsonl"),
+        )
+        .unwrap_or_default()
+        .lines()
+        .count()
+    };
+    assert_eq!(outages(), json!([]));
+
+    let first = scheduled();
+    let out = outages();
+    assert_eq!(out[0]["profile"], "primary", "{first}");
+    assert_eq!(out[0]["answered_at"], Value::Null, "{out}");
+    assert_eq!(out[0]["failed_at"].as_array().unwrap().len(), 2, "{out}");
+    assert_eq!(reminders(), 1, "{first}");
+
+    let second = scheduled();
+    assert_eq!(outages()[0]["profile"], "primary", "{second}");
+    assert_eq!(reminders(), 1, "one outage is reminded of once: {second}");
+
+    std::fs::write(fixture.root().join("mode"), "complete").unwrap();
+    let recovered = fixture.run();
+    assert_eq!(outages(), json!([]), "{recovered}");
+}
+
 /// A changed input bound plans a held finalizer's task under a new Work, whose first request is
 /// an inspection on another profile. The recovery turn probes the failed host with its latest
 /// hold, which is still asked, rather than spending its one call on the new inspection.

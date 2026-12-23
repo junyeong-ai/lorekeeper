@@ -886,6 +886,87 @@ pub(in crate::commands) fn plan_supersede(
     }
 }
 
+/// How many answerless calls take a host configuration to be out. A run that meets them
+/// consecutively sends that configuration no further call and defers its work; requests it holds
+/// between runs are reported as an outage. One failure is usually its own request's and is held
+/// or replanned while the run continues; a repeat points at a fault shared by every request,
+/// which further calls would only spend.
+#[cfg(unix)]
+pub(in crate::commands) const HOST_FAILURE_LIMIT: usize = 2;
+
+/// A host configuration that has answered nothing since requests began failing on it: a retired
+/// model, an expired login, an exhausted plan. What an operator repairs is the host, not the
+/// requests.
+#[cfg(unix)]
+#[derive(Debug, Serialize)]
+pub(in crate::commands) struct Outage {
+    pub profile: String,
+    /// The host's last answer, if the vault recorded one.
+    pub answered_at: Option<Timestamp>,
+    /// When each request it holds last failed, oldest first.
+    #[serde(rename = "failed_at")]
+    pub failures: Vec<Timestamp>,
+}
+
+#[cfg(unix)]
+impl Outage {
+    /// Whether this outage already stood before `moment`.
+    pub(in crate::commands) fn stood_before(&self, moment: Timestamp) -> bool {
+        self.failures.iter().filter(|at| **at < moment).count() >= HOST_FAILURE_LIMIT
+    }
+
+    /// The outage as an operator reads it, in the vault's `zone`.
+    pub(in crate::commands) fn summary(&self, zone: &jiff::tz::TimeZone) -> String {
+        let since = self.answered_at.map_or_else(
+            || "has never answered".to_owned(),
+            |at| {
+                format!(
+                    "has not answered since {}",
+                    at.to_zoned_datetime(zone.clone()).strftime("%F %H:%M")
+                )
+            },
+        );
+        format!(
+            "{} {since} · {} request(s) held",
+            self.profile,
+            self.failures.len()
+        )
+    }
+}
+
+/// The host configurations out now, by profile: each holds at least `HOST_FAILURE_LIMIT`
+/// requests no answer has released.
+#[cfg(unix)]
+pub(in crate::commands) fn outages(root: &Path) -> miette::Result<Vec<Outage>> {
+    let answers = HostAnswers::load(root)?;
+    let mut failures = BTreeMap::<String, Vec<Timestamp>>::new();
+    for hold in pending_holds(root)? {
+        if let Some(host) = &hold.host
+            && !answers.is_released(hold.engine, host_key(Some(host)))
+        {
+            failures
+                .entry(host.profile.clone())
+                .or_default()
+                .push(host.at);
+        }
+    }
+    Ok(failures
+        .into_iter()
+        .filter(|(_, failures)| failures.len() >= HOST_FAILURE_LIMIT)
+        .map(|(profile, mut failures)| {
+            failures.sort();
+            Outage {
+                answered_at: answers
+                    .profiles
+                    .get(&ProfileKey::from_profile(&profile))
+                    .copied(),
+                profile,
+                failures,
+            }
+        })
+        .collect())
+}
+
 /// Every pending unanswered hold of every store, for choosing a probe.
 #[cfg(unix)]
 pub(in crate::commands) fn pending_holds(root: &Path) -> miette::Result<Vec<PendingHold>> {

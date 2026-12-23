@@ -112,6 +112,31 @@ pub async fn run(opts: &super::GlobalOptions, json: bool) -> miette::Result<()> 
         serde_json::json!({"state":"unsupported"})
     });
 
+    #[cfg(unix)]
+    let hosts = {
+        let outages = super::work::host::outages(&vault_root);
+        match &outages {
+            Ok(outages) if outages.is_empty() => {}
+            Ok(outages) => subsystems.push(Subsystem {
+                name: "hosts",
+                ok: false,
+                state: outages
+                    .iter()
+                    .map(|outage| outage.summary(&config.vault.timezone()))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+                next: "check that profile's login and model, then lore run process",
+            }),
+            Err(error) => subsystems.push(Subsystem {
+                name: "hosts",
+                ok: false,
+                state: format!("unreadable: {error}"),
+                next: "lore run process",
+            }),
+        }
+        outages.ok()
+    };
+
     let in_flight = super::queue::work_in_flight(&vault_root);
     let audit = super::doctor::audit(
         &super::doctor::managed_roots(&vault_root, &config.vault.dirs),
@@ -209,6 +234,11 @@ pub async fn run(opts: &super::GlobalOptions, json: bool) -> miette::Result<()> 
         });
         if let Some(automation) = automation {
             envelope["data"]["automation"] = automation;
+        }
+        #[cfg(unix)]
+        if let Some(hosts) = &hosts {
+            envelope["data"]["host_outages"] =
+                serde_json::to_value(hosts).map_err(|e| miette::miette!("{e}"))?;
         }
         if let Ok(coverage) = &coverage {
             envelope["data"]["audit"] =
