@@ -5432,6 +5432,30 @@ fn verify_finished_prepared(root: &Path, work: &Work, prepared: &Prepared) -> mi
     )
 }
 
+/// Why the publication of `result` would refuse the sections it writes on `task`'s target, for a
+/// synthesis. An extraction's pages are derived as it publishes.
+fn section_refusal(
+    root: &Path,
+    task: &lk_queue::QueueTask,
+    prepared: &Prepared,
+    result: &Value,
+) -> miette::Result<Option<super::queue::application::PublicationRejection>> {
+    if task.kind != lk_queue::TaskKind::SynthesizeConcept {
+        return Ok(None);
+    }
+    let target = Path::new(&task.target.vault_path);
+    let owner = lk_vault::resolve_page_owner(root, target).into_diagnostic()?;
+    let page = prepared
+        .pages
+        .get(&owner)
+        .ok_or_else(|| miette::miette!("synthesis target is absent from captured pages"))?;
+    let result = serde_json::from_value(result.clone()).into_diagnostic()?;
+    match super::queue::synthesis::prepare_content(root, target, &page.raw, task, &result) {
+        Ok(_) => Ok(None),
+        Err(error) => error.downcast().map(Some),
+    }
+}
+
 /// Whether apply would refuse the final result a sealed Work holds while the Work stayed
 /// current: an extraction because an input it publishes against moved on, such as the
 /// bookkeeping of a concept owner it reuses, whose exact bytes the result binds, or a synthesis
@@ -5453,7 +5477,7 @@ fn is_unpublishable_seal(
             .into_diagnostic()?;
     if kind == lk_queue::TaskKind::SynthesizeConcept {
         let task = super::queue::current_task_controlled(root, task_id, prepared.read_control())?;
-        return Ok(generation::section_refusal(root, &task, prepared, result)?
+        return Ok(section_refusal(root, &task, prepared, result)?
             .is_some_and(|refusal| refusal.kind == RejectionKind::InvalidSection));
     }
     if kind != lk_queue::TaskKind::ExtractConcepts {
@@ -6427,7 +6451,7 @@ fn plan_finish_completion(
                         ));
                     }
                     if let Some(refusal) =
-                        generation::section_refusal(session.root(), &task, prepared, &result)?
+                        section_refusal(session.root(), &task, prepared, &result)?
                     {
                         return Err(miette::Report::new(refusal));
                     }
