@@ -6,7 +6,7 @@ pub(super) mod readiness;
 mod regenerate;
 pub(super) mod rejections;
 mod retention;
-mod synthesis;
+pub(super) mod synthesis;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

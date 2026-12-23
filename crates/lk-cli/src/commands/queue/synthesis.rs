@@ -409,7 +409,7 @@ pub(super) fn apply(
     Ok(report)
 }
 
-pub(super) fn prepare_content(
+pub(in crate::commands) fn prepare_content(
     root: &Path,
     target: &Path,
     original: &str,

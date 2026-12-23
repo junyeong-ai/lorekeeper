@@ -244,8 +244,8 @@ pub(in crate::commands) enum Outcome {
     Orphaned {
         reason: String,
     },
-    /// The result answers a read scope or target its still-pending request no longer has. The
-    /// result is kept under `results/superseded/` and the request is drafted again.
+    /// The still-pending request is drafted again (`supersedes`), and the result is kept under
+    /// `results/superseded/`.
     Superseded {
         kind: RejectionKind,
         detail: String,
@@ -702,15 +702,18 @@ pub(super) fn reject_group(
 /// again, rather than held under a receipt that clears only if its inputs return byte for byte.
 /// An extraction answers its RSS selection, screening decisions, discovery context, target and
 /// the concept owners it reuses or selects, none of which a writer restores, so any input change
-/// supersedes it. A synthesis is superseded by a changed read scope or target; its citation
-/// changes stay held because reconciliation retires the request. Section results keep their
+/// supersedes it. A synthesis is superseded by a changed read scope or target, and by a section
+/// its target cannot take, which no later input makes valid; its citation changes stay held
+/// because reconciliation retires the request. Section results keep their
 /// receipts, from which a changed context may be recovered (`recover_sections_controlled`).
 fn supersedes(task: lk_queue::TaskKind, kind: RejectionKind) -> bool {
     match task {
         lk_queue::TaskKind::ExtractConcepts => kind.is_input_change(),
         lk_queue::TaskKind::SynthesizeConcept => matches!(
             kind,
-            RejectionKind::SemanticContextChanged | RejectionKind::TargetChanged
+            RejectionKind::SemanticContextChanged
+                | RejectionKind::TargetChanged
+                | RejectionKind::InvalidSection
         ),
         _ => false,
     }
@@ -727,15 +730,15 @@ pub(super) fn hold_group(
     Ok(())
 }
 
-/// Why a result whose request's read scope changed is set aside.
-const SUPERSEDED: &str = "the result answers a read scope or target its pending request no longer has; it is kept under results/superseded and the request is drafted again from its current scope";
+/// What becomes of a result `supersedes` sets aside, after its refusal.
+const SUPERSEDED: &str = "the result is kept under results/superseded and its pending request is drafted again from its current scope";
 
 /// A results subdirectory that keeps what apply will not publish, beside each reason.
 #[derive(Clone, Copy)]
 pub(super) enum ResultStore {
     /// The result's exact request is no longer pending.
     Orphaned,
-    /// The result answers a read scope or target its pending request no longer has.
+    /// The result's pending request is drafted again (`supersedes`).
     Superseded,
 }
 

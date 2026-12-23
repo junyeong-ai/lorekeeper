@@ -175,6 +175,7 @@ if request.get('schema') in ['native-selected-results-v4','native-finalize-resul
                     value['gap_claims']=['The protocol is deployed in production.']
         if mode=='metadata': value['task_id']='forged'
         if mode=='oversized': value={'synthesis':'x'*40000,'related':''}
+        if mode=='missing-related' and 'blocked' in target: value.pop('related')
         if mode=='invalid-body' and ('blocked' in target or 'frontier' in target):
             value={'synthesis':'## Unexpected section\nEscaped body.','related':''}
         results.append({'status':'complete','value':value})
@@ -2169,63 +2170,44 @@ fn native_recovers_stale_scoped_sections_without_repeating_paid_inspections() {
 }
 
 #[test]
-fn sealed_invalid_synthesis_restages_without_calls_and_remains_locally_rejected() {
+fn a_synthesis_its_target_cannot_take_is_never_sealed_and_its_reading_serves_the_next_draft() {
     let fixture = Fixture::new("codex");
-    let (independent, _) = fixture.add("z-ready", lk_queue::TaskKind::SynthesizeConcept, false);
-    let (task, plan) = fixture.add("a-blocked", lk_queue::TaskKind::SynthesizeConcept, true);
+    let (task, plan) = fixture.add("subject", lk_queue::TaskKind::SynthesizeConcept, true);
     let plan = plan.unwrap();
     let id = plan["work_id"].as_str().unwrap();
     assert_eq!(fixture.record_ready_inspections(&plan), 1);
     let context = fixture.json(&["work", "context", "--task-id", &task.task_id]);
-    let target = fixture.root().join("vault").join(&task.target.vault_path);
-    let target_before = std::fs::read(&target).unwrap();
-    let result = json!({"task_id":task.task_id,"cache_hash":task.cache_hash,"target_revision":lk_core::concept::file_revision(std::str::from_utf8(&target_before).unwrap()),"context_revision":context["context_revision"],"synthesis":"## Unexpected sibling\nInvalid body.","related":null});
-    let file = fixture.root().join("legacy-result.json");
-    std::fs::write(&file, serde_json::to_vec(&result).unwrap()).unwrap();
-    fixture.json(&["work", "finish", id, "--file", file.to_str().unwrap()]);
     let directory = fixture.root().join("vault/.lorekeeper/work").join(id);
-    let snapshot = || {
-        walkdir::WalkDir::new(&directory)
-            .into_iter()
-            .map(Result::unwrap)
-            .filter(|entry| entry.file_type().is_file())
-            .map(|entry| {
-                (
-                    entry.path().to_owned(),
-                    std::fs::read(entry.path()).unwrap(),
-                )
-            })
-            .collect::<std::collections::BTreeMap<_, _>>()
-    };
-    let before = snapshot();
-    let results = fixture.root().join("vault/.lorekeeper/queue/results");
-    let proposal = std::fs::read_dir(&results)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    let raw = std::fs::read(&proposal).unwrap();
+    let file = fixture.root().join("result.json");
+    for (synthesis, related, refusal) in [
+        (
+            "## Unexpected sibling\nInvalid body.",
+            json!(""),
+            "must not introduce a sibling or parent heading",
+        ),
+        (
+            "The source reports a proposal.",
+            Value::Null,
+            "related section must match the task's anchors",
+        ),
+    ] {
+        let result = json!({"task_id":task.task_id,"cache_hash":task.cache_hash,
+            "target_revision":context["subject"]["target_revision"],
+            "context_revision":context["context_revision"],"synthesis":synthesis,"related":related});
+        std::fs::write(&file, serde_json::to_vec(&result).unwrap()).unwrap();
+        let refused = fixture
+            .command()
+            .args(["work", "finish", id, "--file", file.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(!refused.status.success());
+        let error = String::from_utf8_lossy(&refused.stderr);
+        assert!(error.contains(refusal), "{error}");
+        assert!(!directory.join("final.json").exists());
+    }
     let report = fixture.run();
-    assert_eq!(report["halted"], false, "{report}");
-    assert_eq!(report["queue_application"]["latest"]["fatal"], Value::Null);
     assert_eq!(report["semantic_calls"], 1, "{report}");
-    assert!(fixture.done(&independent), "{report}");
-    assert!(!fixture.done(&task));
-    assert_eq!(snapshot(), before);
-    assert_eq!(std::fs::read(&proposal).unwrap(), raw);
-    std::fs::remove_file(&proposal).unwrap();
-    let calls = fixture.calls();
-    let restaged = fixture.run();
-    assert_eq!(restaged["halted"], false, "{restaged}");
-    assert_eq!(restaged["semantic_calls"], 0, "{restaged}");
-    assert_eq!(fixture.calls(), calls);
-    assert_eq!(std::fs::read(&proposal).unwrap(), raw);
-    assert_eq!(std::fs::read(&target).unwrap(), target_before);
-    assert_eq!(snapshot(), before);
-    let repeated = fixture.run();
-    assert_eq!(repeated["semantic_calls"], 0, "{repeated}");
-    assert_eq!(snapshot(), before);
+    assert!(fixture.done(&task), "{report}");
 }
 
 #[test]
@@ -2661,9 +2643,15 @@ fn malformed_missing_oversized_and_changed_scope_results_never_publish() {
     // A reply attributed to its task that breaks the result contract is that task's
     // rejection; an independent task still publishes, and the rejection reads back as
     // written: the next run holds the task without a call and its retry is available.
-    for (mode, target) in [
-        ("metadata", "subject"),
-        ("null-reply", "blocked"),
+    let contract = "native reply breaks its result contract";
+    for (mode, target, refusal) in [
+        ("metadata", "subject", contract),
+        (
+            "missing-related",
+            "blocked",
+            "publication guards refused the result",
+        ),
+        ("null-reply", "blocked", contract),
     ] {
         for planned in [false, true] {
             let fixture = Fixture::new(engine);
@@ -2689,9 +2677,9 @@ fn malformed_missing_oversized_and_changed_scope_results_never_publish() {
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(|stage| stage["detail"].as_str().is_some_and(
-                        |detail| detail.contains("native reply breaks its result contract")
-                    )),
+                    .any(|stage| stage["detail"]
+                        .as_str()
+                        .is_some_and(|detail| detail.contains(refusal))),
                 "{engine}/{mode}/{planned}: {report}"
             );
             let report = fixture.run();

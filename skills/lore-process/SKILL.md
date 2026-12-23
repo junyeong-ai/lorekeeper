@@ -65,7 +65,7 @@ Read the report of that run, because a second run does not repeat it:
 | Group | Meaning |
 |---|---|
 | `applied`, `dropped` | Published, or retired because its task no longer needs that answer |
-| `superseded` | Its inputs changed. If the task is still current, draft it again from its new context |
+| `superseded` | Its inputs changed, or its target cannot take a section it writes. If the task is still current, draft it again from its current context |
 | `held` | A page, capture or record needs the repair the reason names. The draft stays valid: report it, do not redraft |
 | `rejected`, `orphaned` | Kept for review, or moved to `results/orphaned/`. Report it and continue with the rest |
 | `fatal` with `unreadable` above 0 | A result file did not parse and moved to `results/corrupt/`, and nothing was published. Write that result again and repeat apply |

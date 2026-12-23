@@ -5432,12 +5432,13 @@ fn verify_finished_prepared(root: &Path, work: &Work, prepared: &Prepared) -> mi
     )
 }
 
-/// Whether apply would refuse the final result a sealed extraction Work holds because an input
-/// it publishes against moved on while the Work stayed current, such as the bookkeeping of a
-/// concept owner it reuses, whose exact bytes the result binds. Such a seal is finalized again,
-/// as one whose observations changed is: restaging it would only be refused again. Any other
-/// outcome leaves the seal to be restaged and judged by apply.
-fn is_stale_sealed_extraction(
+/// Whether apply would refuse the final result a sealed Work holds while the Work stayed
+/// current: an extraction because an input it publishes against moved on, such as the
+/// bookkeeping of a concept owner it reuses, whose exact bytes the result binds, or a synthesis
+/// because its target cannot take a section it writes. Such a seal is finalized again, as one
+/// whose observations changed is: restaging it would only be refused again. Any other outcome
+/// leaves the seal to be restaged and judged by apply.
+fn is_unpublishable_seal(
     root: &Path,
     config: &lk_core::config::Config,
     config_revision: &str,
@@ -5447,9 +5448,15 @@ fn is_stale_sealed_extraction(
     let Subject::Queue { task_id, .. } = &prepared.subject else {
         return Ok(false);
     };
-    if prepared.context["purpose"]["task_kind"]
-        != serde_json::to_value(lk_queue::TaskKind::ExtractConcepts).into_diagnostic()?
-    {
+    let kind: lk_queue::TaskKind =
+        serde_json::from_value(prepared.context["purpose"]["task_kind"].clone())
+            .into_diagnostic()?;
+    if kind == lk_queue::TaskKind::SynthesizeConcept {
+        let task = super::queue::current_task_controlled(root, task_id, prepared.read_control())?;
+        return Ok(generation::section_refusal(root, &task, prepared, result)?
+            .is_some_and(|refusal| refusal.kind == RejectionKind::InvalidSection));
+    }
+    if kind != lk_queue::TaskKind::ExtractConcepts {
         return Ok(false);
     }
     match guard_queue_controlled(
@@ -5536,7 +5543,7 @@ fn is_finished_prepared(
                             }
                             prepared.validate_audit_result(root, &result)?;
                         }
-                        Ok(!is_stale_sealed_extraction(
+                        Ok(!is_unpublishable_seal(
                             root,
                             config,
                             config_revision,
@@ -5637,10 +5644,10 @@ pub(super) fn restage_finished(
         &result,
         &mut mutation,
     )?;
-    if is_stale_sealed_extraction(root, config, config_revision, &prepared, &result)? {
+    if is_unpublishable_seal(root, config, config_revision, &prepared, &result)? {
         return Err(publication_rejection(
             RejectionKind::SemanticContextChanged,
-            "an input the sealed result publishes against changed; a fresh finalization replaces it",
+            "publication would refuse the sealed result; a fresh finalization replaces it",
         ));
     }
     prepared.guard_pages(&mut mutation);
@@ -6418,6 +6425,11 @@ fn plan_finish_completion(
                         return Err(miette::miette!(
                             "synthesis context revision does not match the work read scope"
                         ));
+                    }
+                    if let Some(refusal) =
+                        generation::section_refusal(session.root(), &task, prepared, &result)?
+                    {
+                        return Err(miette::Report::new(refusal));
                     }
                     (typed.task_id, typed.cache_hash, typed.target_revision)
                 }
@@ -10332,10 +10344,8 @@ mod tests {
             }],
         })
         .unwrap();
-        let stale = || {
-            is_stale_sealed_extraction(&root, &config, &config_revision, &prepared, &result)
-                .unwrap()
-        };
+        let stale =
+            || is_unpublishable_seal(&root, &config, &config_revision, &prepared, &result).unwrap();
         assert!(!stale());
         write(
             &root,
@@ -10350,6 +10360,63 @@ mod tests {
             stale(),
             "a reused owner's exact bytes moved on, so restaging the sealed result would be refused"
         );
+    }
+
+    #[test]
+    fn a_sealed_synthesis_its_target_cannot_take_is_finalized_again() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("config.yaml");
+        std::fs::write(&config_path, "vault:\n  root: vault\n  locale: en\nidentity:\n  name: Tester\n  email: tester@example.com\nsources:\n  notes:\n    type: manual\n    params: {inbox_dir: inbox}\n").unwrap();
+        let (config, config_revision) =
+            lk_core::config::Config::load_with_revision(&config_path).unwrap();
+        std::fs::create_dir_all(directory.path().join("vault")).unwrap();
+        let root = directory.path().join("vault").canonicalize().unwrap();
+        let (source, target) = ("wiki/documents/source.md", "wiki/concepts/subject.md");
+        let evidence =
+            "---\ntype: document\n---\nA proposal about [Subject](../concepts/subject.md).\n";
+        write(&root, source, evidence);
+        let citation = lk_core::concept::Citation::new(
+            Path::new(source),
+            &lk_vault::parse_page(evidence).unwrap(),
+        );
+        let digest = lk_core::concept::citation_digest(std::slice::from_ref(&citation));
+        write(
+            &root,
+            target,
+            &format!(
+                "---\ntype: concept\ntitle: Subject\nsource_count: 1\nllm_inputs:\n  synthesis: {digest}\n---\n## Synthesis\n\n## Related\n"
+            ),
+        );
+        let task = lk_queue::QueueLlmClient::new(root.join(".lorekeeper/queue")).build_task(
+            &digest,
+            lk_queue::TaskKind::SynthesizeConcept,
+            lk_queue::ConceptSynthesisRequest {
+                citations: vec![citation],
+                locale: lk_core::i18n::Locale::En,
+                related_anchor: Some("## Related".into()),
+                target: lk_queue::TaskTarget {
+                    vault_path: target.into(),
+                    kind: lk_queue::TargetKind::ConceptSynthesis,
+                    anchor: "## Synthesis".into(),
+                },
+            },
+        );
+        write(
+            &root,
+            ".lorekeeper/queue/fixture.jsonl",
+            &serde_json::to_string(&task).unwrap(),
+        );
+        let prepared = resources::task(&root, &config, &task.task_id).unwrap();
+        let is_unpublishable = |related: Option<&str>| {
+            let result = json!({"task_id":task.task_id,"cache_hash":task.cache_hash,
+                "context_revision":prepared.revision(&config_revision).unwrap(),
+                "target_revision":"unread","synthesis":"The source records a proposal.",
+                "related":related});
+            is_unpublishable_seal(&root, &config, &config_revision, &prepared, &result).unwrap()
+        };
+        assert!(!is_unpublishable(Some("")));
+        assert!(is_unpublishable(None));
+        assert!(is_unpublishable(Some("## Sibling\nNot a section body.")));
     }
 
     #[test]

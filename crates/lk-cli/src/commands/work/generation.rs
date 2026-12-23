@@ -8,6 +8,7 @@ use super::action::{Action, GENERATION, REVIEW_REFUSAL, digest};
 use super::state::{RequestHold, Standing};
 use super::{Prepared, Subject};
 use crate::commands::execution::reply;
+use crate::commands::queue::{application::PublicationRejection, synthesis};
 mod owners;
 pub(super) mod rejection;
 pub(super) use owners::Owners;
@@ -453,7 +454,7 @@ pub(super) fn assemble_prepared(
     // A refused proposal never holds the synthesis: its reply's synthesis is published and
     // only the proposal is dropped. Once the target spent its review in this run, only an
     // admissible proposal waits for a later run.
-    Ok(match outcome {
+    let (outcome, refused_review) = match outcome {
         Outcome::NeedsReview(proposal, reason, synthesis) => {
             match super::review::admit(root, config, task, prepared, &proposal.review)? {
                 Ok(_) if review == ReviewAllowance::Spent => (
@@ -470,7 +471,42 @@ pub(super) fn assemble_prepared(
             }
         }
         outcome => (outcome, None),
-    })
+    };
+    let refusal = match &outcome {
+        Outcome::Complete(result) => section_refusal(root, task, prepared, result)?,
+        _ => None,
+    };
+    let outcome = refusal.map_or(outcome, |refusal| {
+        Outcome::Rejected(rejection::ProposalRejection::PublicationGuard {
+            kind: refusal.kind,
+            detail: refusal.detail,
+        })
+    });
+    Ok((outcome, refused_review))
+}
+
+/// Why the publication of `result` would refuse the sections it writes on `task`'s target, for a
+/// synthesis. An extraction's pages are derived as it publishes.
+pub(super) fn section_refusal(
+    root: &Path,
+    task: &QueueTask,
+    prepared: &Prepared,
+    result: &Value,
+) -> miette::Result<Option<PublicationRejection>> {
+    if task.kind != TaskKind::SynthesizeConcept {
+        return Ok(None);
+    }
+    let target = Path::new(&task.target.vault_path);
+    let owner = lk_vault::resolve_page_owner(root, target).into_diagnostic()?;
+    let page = prepared
+        .pages
+        .get(&owner)
+        .ok_or_else(|| miette::miette!("synthesis target is absent from captured pages"))?;
+    let result = serde_json::from_value(result.clone()).into_diagnostic()?;
+    match synthesis::prepare_content(root, target, &page.raw, task, &result) {
+        Ok(_) => Ok(None),
+        Err(error) => error.downcast().map(Some),
+    }
 }
 
 #[derive(Debug)]

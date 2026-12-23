@@ -3014,8 +3014,10 @@ fn shortened_synthesis_citations_cannot_bypass_source_validation_or_be_pruned() 
     }
 }
 
+/// A section result keeps its receipt; a synthesis is set aside, since no later input makes it
+/// valid and its request is drafted again.
 #[test]
-fn invalid_section_bodies_are_retained_while_independent_results_publish() {
+fn invalid_section_bodies_are_kept_while_independent_results_publish() {
     for (synthesis, field, body) in [
         (false, "body", "## Sibling\nNot a section body."),
         (true, "synthesis", "Parent\n======\nNot a section body."),
@@ -3093,18 +3095,23 @@ fn invalid_section_bodies_are_retained_while_independent_results_publish() {
             let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
             assert!(report["fatal"].is_null(), "{report}");
             assert!(!output.status.success());
-            assert_eq!(report["rejected"], 1, "{report}");
+            let outcome = if synthesis { "superseded" } else { "rejected" };
+            assert_eq!(report[outcome], 1, "{report}");
             assert_eq!(report["applied"], 1, "{report}");
             assert!(
                 report["groups"]
                     .as_array()
                     .unwrap()
                     .iter()
-                    .any(|group| group["outcome"] == "rejected"
-                        && group["kind"] == "invalid-section")
+                    .any(|group| group["outcome"] == outcome && group["kind"] == "invalid-section")
             );
             assert_eq!(ws.read(target), page);
-            assert_eq!(ws.read(&original_path), original);
+            let kept = if synthesis && !dry_run {
+                original_path.replace("/results/", "/results/superseded/")
+            } else {
+                original_path.clone()
+            };
+            assert_eq!(ws.read(&kept), original);
             assert_eq!(ws.read(".lorekeeper/queue/invalid.jsonl"), task);
             if dry_run {
                 assert_eq!(ws.read(independent), independent_page);
