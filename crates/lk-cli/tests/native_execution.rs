@@ -1990,6 +1990,42 @@ fn bounded_calls(fixture: &Fixture) -> Vec<serde_json::Value> {
         .collect()
 }
 
+/// The shorter subject has no part left, and its assessment falls due, while the longer one is
+/// still being read. Neither ends a wave early.
+#[test]
+fn an_uneven_audit_batch_is_read_in_full_waves() {
+    let fixture = bounded_audit_fixture("codex", 64, RECORD_BOUNDED_AUDIT);
+    let config = std::fs::read_to_string(&fixture.config)
+        .unwrap()
+        .replace("batch_size: 1", "batch_size: 2")
+        .replace("max_calls: 64}", "max_calls: 64, max_parallel: 3}");
+    std::fs::write(&fixture.config, config).unwrap();
+    write_audit_concept(&fixture, "short");
+    for (name, clauses) in [("large", 270), ("short", 180)] {
+        let path = format!("wiki/concepts/{name}.md");
+        let page = fixture.root().join("vault").join(&path);
+        let body = std::fs::read_to_string(&page).unwrap()
+            + &"\nEvidence clause with Unicode 한🙂 remains source scoped.\n".repeat(clauses);
+        std::fs::write(page, body).unwrap();
+        record_discovery(&fixture, &path);
+    }
+    let (_, report) = fixture.run("knowledge");
+    assert_eq!(report["audit"].as_array().unwrap().len(), 2, "{report}");
+    // A wave's first call carries what preparing the wave took.
+    let mut waves = Vec::new();
+    for step in report["work_steps"].as_array().unwrap() {
+        if step["node_kind"] == "inspect" {
+            if !step["preparation_duration_ms"].is_null() {
+                waves.push(0);
+            }
+            *waves.last_mut().unwrap() += 1;
+        }
+    }
+    let (_, earlier) = waves.split_last().unwrap();
+    assert!(earlier.len() > 1, "{waves:?}");
+    assert!(earlier.iter().all(|calls| *calls == 3), "{waves:?}");
+}
+
 #[test]
 fn preflight_configuration_drift_stops_audit_before_invocation_and_accounting() {
     for bounded in [true, false] {
@@ -8722,13 +8758,14 @@ MIXED
         if continuation {
             assert_eq!(steps.len(), count, "{report}");
             assert!(steps.iter().all(|step| step["outcome"] == "recorded"));
-            assert_eq!(steps[0]["role"], "screening");
-            let work_id = &steps[1]["work_id"];
-            for step in &steps[1..count - 1] {
-                assert_eq!(step["role"], "evidence", "{report}");
-                assert_eq!(&step["work_id"], work_id, "{report}");
+            assert_eq!(
+                steps.iter().map(|step| &step["role"]).collect::<Vec<_>>(),
+                ["screening", "evidence", "screening", "evidence"][..count],
+                "the slot a finished screening leaves goes to the next target while the evidence continues: {report}"
+            );
+            if same_phase {
+                assert_eq!(steps[1]["work_id"], steps[3]["work_id"], "{report}");
             }
-            assert_eq!(steps[count - 1]["role"], "screening", "{report}");
             let cursor: serde_json::Value = serde_json::from_slice(
                 &std::fs::read(
                     fixture

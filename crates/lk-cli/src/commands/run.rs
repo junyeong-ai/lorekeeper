@@ -867,6 +867,24 @@ mod native {
         }
     }
 
+    /// What a planned queue does next.
+    enum QueueStep {
+        /// The one call that ends in a publication, or prepares the target's evidence plan.
+        Finalize {
+            target: String,
+            eligible: std::collections::BTreeSet<String>,
+        },
+        /// Evidence calls sent together, for as many targets as the wave has slots.
+        Read {
+            targets: Vec<String>,
+            eligible: std::collections::BTreeSet<String>,
+        },
+        /// The target whose turn is next is not planned yet.
+        Replan,
+        Done,
+    }
+
+    /// `keys` are the targets the round-robin cursor may name for this turn.
     struct QueueTurn {
         keys: std::collections::BTreeSet<String>,
         targets: Vec<String>,
@@ -4011,7 +4029,6 @@ mod native {
                     self.failure("queue scheduling", error);
                     return Reservation::Refused;
                 }
-                self.queue_admitted.clear();
                 if let Some(binding) = &turn.binding
                     && let Err(error) = self.queue_admitted.admit(std::slice::from_ref(binding))
                 {
@@ -4028,48 +4045,48 @@ mod native {
             Reservation::Reserved
         }
 
+        /// Sends one wave of evidence calls for the subjects `keys` names, `selected` first: a
+        /// call each, then further ready nodes of the same subjects in the slots left. A subject
+        /// the wave has no call for, read in full or refused by its preparation, joins `due` for
+        /// a step of its own. Returns whether the audit goes on.
         async fn bounded_audit_wave(
             &mut self,
             selected: &str,
             jobs: &std::collections::BTreeMap<String, String>,
             keys: &std::collections::BTreeSet<String>,
-        ) -> Option<bool> {
+            due: &mut std::collections::BTreeSet<String>,
+        ) -> bool {
             let budget = match self.config.execution.effective_work() {
                 Ok(budget) => budget,
                 Err(error) => {
-                    return Some(self.failure("semantic work budget", typed_error(error)));
+                    return self.failure("semantic work budget", typed_error(error));
                 }
             };
             let limit = self.wave_limit(budget);
-            if limit <= 1 || !jobs.contains_key(selected) {
-                return None;
+            if limit <= 1 {
+                due.insert(selected.to_owned());
+                return true;
             }
             let mut order = keys.iter().cloned().collect::<Vec<_>>();
             let first = order
                 .iter()
                 .position(|target| target == selected)
-                .expect("selected queue target");
+                .expect("selected audit subject");
             order.rotate_left(first);
-            let mut prepared = std::collections::BTreeMap::<String, PreparedObservations>::new();
-            let mut request_counts = std::collections::BTreeMap::<String, usize>::new();
-            let mut planned_targets = Vec::new();
-            let mut index = 0;
-            while planned_targets.len() < limit {
-                let target = &order[index % order.len()];
-                index += 1;
-                let Some(id) = jobs.get(target) else {
-                    break;
-                };
-                *request_counts.entry(id.clone()).or_default() += 1;
-                planned_targets.push(target.clone());
-            }
-            let demands = request_counts.into_iter().collect::<Vec<_>>();
+            order.truncate(limit);
+            let demands = order
+                .iter()
+                .map(|subject| jobs[subject].clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .map(|id| (id, limit))
+                .collect::<Vec<_>>();
             // Audit Work is revalidated against current inputs here, so a wait needs no replan.
             let Some((session, _)) = self.mutation_session("bounded work progress").await else {
-                return Some(false);
+                return false;
             };
             if !self.can_prepare_calls("audit evidence preparation") {
-                return Some(false);
+                return false;
             }
             let captured = match crate::commands::work::prepare_audit_inspections_batch(
                 &session,
@@ -4079,29 +4096,41 @@ mod native {
                 self.supervisor.read_control(),
             ) {
                 Ok(captured) => captured,
-                Err(error) if is_semantic_context_changed(&error) => return None,
-                Err(error) => return Some(self.failure("bounded work progress", error)),
+                Err(error) if is_semantic_context_changed(&error) => {
+                    due.insert(selected.to_owned());
+                    return true;
+                }
+                Err(error) => {
+                    return self.failure("bounded work progress", error);
+                }
             };
             self.result.work_telemetry.evidence_preparation_duration_ms += captured.duration_ms;
             let mut preparation_duration_ms = Some(captured.duration_ms);
+            let mut prepared = std::collections::BTreeMap::<String, PreparedObservations>::new();
             for ((id, _), result) in demands.into_iter().zip(captured.turns) {
-                let (progress, requests) = match result {
+                let requests = match result {
                     Ok(crate::commands::work::EvidenceTurn::Evidence(progress, requests)) => {
-                        (progress, requests)
+                        if !progress.complete && requests.is_empty() {
+                            return self.failure(
+                                "bounded work progress",
+                                miette::miette!("incomplete work has no ready node"),
+                            );
+                        }
+                        requests
                     }
-                    // Its own step assesses the frontier; the wave sends nothing for it.
-                    Ok(crate::commands::work::EvidenceTurn::Frontier) => continue,
-                    Err(error) if crate::commands::work::state::is_input_capacity(&error) => {
-                        return None;
+                    Ok(crate::commands::work::EvidenceTurn::Frontier) => Vec::new(),
+                    Err(error)
+                        if crate::commands::work::state::is_input_capacity(&error)
+                            || is_semantic_context_changed(&error) =>
+                    {
+                        Vec::new()
                     }
-                    Err(error) if is_semantic_context_changed(&error) => return None,
-                    Err(error) => return Some(self.failure("bounded work progress", error)),
+                    Err(error) => {
+                        return self.failure("bounded work progress", error);
+                    }
                 };
-                if !progress.complete && requests.is_empty() {
-                    return Some(self.failure(
-                        "bounded work progress",
-                        miette::miette!("incomplete work has no ready node"),
-                    ));
+                if requests.is_empty() {
+                    due.extend(order.iter().filter(|subject| jobs[*subject] == id).cloned());
                 }
                 prepared.insert(
                     id,
@@ -4111,15 +4140,13 @@ mod native {
                 );
             }
             let mut turns = Vec::new();
-            let mut reserved_targets = Vec::new();
-            for target in planned_targets {
-                let Some(id) = jobs.get(&target) else { break };
-                // A Work that assesses its frontier ends the wave as one whose requests ran out.
-                let Some(work) = prepared.get_mut(id) else {
-                    break;
-                };
+            let mut subjects = order.iter().cycle();
+            while turns.len() < limit && prepared.values().any(|work| !work.requests.is_empty()) {
+                let target = subjects.next().expect("a wave has subjects");
+                let id = &jobs[target];
+                let work = prepared.get_mut(id).expect("prepared work");
                 let Some(request) = work.requests.pop_front() else {
-                    break;
+                    continue;
                 };
                 match crate::commands::work::inspection_action(session.root(), id, &request) {
                     Ok(Some(reason)) => {
@@ -4128,9 +4155,10 @@ mod native {
                         break;
                     }
                     Ok(None) => {}
-                    Err(error) => return Some(self.failure("bounded work action", error)),
+                    Err(error) => {
+                        return self.failure("bounded work action", error);
+                    }
                 }
-                reserved_targets.push(target.clone());
                 let node_id = request["node_id"]
                     .as_str()
                     .expect("prepared node id")
@@ -4160,21 +4188,17 @@ mod native {
             }
             drop(session);
             if turns.is_empty() {
-                return if self.inspection_deferred.contains_key(&jobs[selected]) {
-                    Some(true)
-                } else {
-                    None
-                };
+                return true;
             }
             if self.result.is_halted() || self.result.cancelled || !self.configuration_is_current()
             {
-                return Some(false);
+                return false;
             }
             if self.config.llm.provider == lk_core::config::LlmProvider::Noop {
-                return Some(self.failure(
+                return self.failure(
                     "bounded work receipt",
                     miette::miette!("semantic execution is disabled by llm.provider"),
-                ));
+                );
             }
             let mut requests = Vec::new();
             let mut directories = Vec::new();
@@ -4182,24 +4206,20 @@ mod native {
             // A turn routed to a host this run tripped is deferred alone, and the wave still
             // sends the turns of healthy hosts.
             let mut ready = Vec::new();
-            let mut sent_subjects = Vec::new();
-            let mut pending = turns.into_iter().zip(reserved_targets.iter());
-            while let Some((mut turn, subject)) = pending.next() {
+            let mut pending = turns.into_iter();
+            while let Some(mut turn) = pending.next() {
                 if let Err(error) = self.prepare_agent(&mut turn.metrics).await {
                     if let Some(unavailable) = error.downcast_ref::<HostUnavailable>() {
                         let reason = unavailable.to_string();
                         self.inspection_deferred
                             .insert(turn.work_id.clone(), reason.clone());
+                        let subject = turn.audit_subject.as_deref().unwrap_or_default();
                         self.deferred("host unavailable", format!("{subject}: {reason}"));
                         turn.metrics.outcome = WorkOutcome::Unsent;
                         self.record_work_step(turn.metrics);
                         continue;
                     }
-                    for mut turn in ready
-                        .into_iter()
-                        .chain([turn])
-                        .chain(pending.map(|(turn, _)| turn))
-                    {
+                    for mut turn in ready.into_iter().chain([turn]).chain(pending) {
                         turn.metrics.outcome = if self.result.cancelled {
                             WorkOutcome::Cancelled
                         } else {
@@ -4207,17 +4227,13 @@ mod native {
                         };
                         self.record_work_step(turn.metrics);
                     }
-                    return Some(self.agent_preflight_failure("bounded work receipt", error));
+                    return self.agent_preflight_failure("bounded work receipt", error);
                 }
                 if !self.can_prepare_calls("native invocation preparation") {
                     self.record_uninvoked_observations(
-                        ready
-                            .into_iter()
-                            .chain([turn])
-                            .chain(pending.map(|(turn, _)| turn))
-                            .collect(),
+                        ready.into_iter().chain([turn]).chain(pending).collect(),
                     );
-                    return Some(false);
+                    return false;
                 }
                 let timeout = self.agent_profile(&turn.metrics).timeout();
                 let (invocation, capture_limit, workload) = match self.observation_invocation(
@@ -4227,7 +4243,9 @@ mod native {
                     budget,
                 ) {
                     Ok(invocation) => invocation,
-                    Err(error) => return Some(self.failure("bounded work receipt", error)),
+                    Err(error) => {
+                        return self.failure("bounded work receipt", error);
+                    }
                 };
                 turn.metrics.request_json_bytes = Some(invocation.request_json_bytes);
                 turn.metrics.workload = workload;
@@ -4236,39 +4254,32 @@ mod native {
                 requests.push(request);
                 directories.push(directory);
                 ready.push(turn);
-                sent_subjects.push(subject.clone());
             }
             let turns = ready;
             if turns.is_empty() {
-                return Some(true);
+                return true;
             }
             // The cursor passes only subjects this wave sends: a subject none of whose turns
             // was sent leaves the eligible set, and the reservation is checked against the rest.
-            let unsent = reserved_targets
-                .iter()
-                .filter(|subject| !sent_subjects.contains(subject))
-                .cloned()
-                .collect::<std::collections::BTreeSet<_>>();
+            let (sent, unsent): (Vec<_>, Vec<_>) = order.into_iter().partition(|subject| {
+                turns
+                    .iter()
+                    .any(|turn| turn.audit_subject.as_ref() == Some(subject))
+            });
             let eligible = keys
-                .difference(&unsent)
+                .iter()
+                .filter(|subject| !unsent.contains(subject))
                 .cloned()
                 .collect::<std::collections::BTreeSet<_>>();
-            let keys = &eligible;
-            let reservations = reserved_targets
-                .iter()
-                .filter(|subject| !unsent.contains(*subject))
-                .cloned()
-                .collect::<Vec<_>>();
-            let reservations = reservations.as_slice();
             if !self.admits_calls(requests.len()) {
                 self.record_uninvoked_observations(turns);
-                return Some(false);
+                return false;
             }
             {
                 let Some((session, _)) = self.mutation_session("bounded work scheduling").await
                 else {
                     self.record_uninvoked_observations(turns);
-                    return Some(false);
+                    return false;
                 };
                 // Preparing the hosts and waiting for the claim let another writer in: a wave
                 // holding a request it answered or changed is prepared again.
@@ -4286,7 +4297,7 @@ mod native {
                     Ok(standings) => standings,
                     Err(error) => {
                         self.record_uninvoked_observations(turns);
-                        return Some(self.failure("call admission", error));
+                        return self.failure("call admission", error);
                     }
                 };
                 if !standings.iter().all(Standing::is_open) {
@@ -4294,21 +4305,21 @@ mod native {
                         turn.metrics.outcome = unsent_outcome(std::slice::from_ref(standing));
                         self.record_work_step(turn.metrics);
                     }
-                    return Some(true);
+                    return true;
                 }
                 // The calls are reserved before the cursor passes their subjects, so a wave
                 // refused after waiting for the claim keeps its place.
                 if !self.reserve_calls(requests.len()) {
                     self.record_uninvoked_observations(turns);
-                    return Some(false);
+                    return false;
                 }
                 if let Err(error) = scheduler::reserve_in_session(
                     &session,
                     scheduler::Stage::Audit,
-                    keys,
-                    reservations,
+                    &eligible,
+                    &sent,
                 ) {
-                    return Some(self.failure("bounded work scheduling", error));
+                    return self.failure("bounded work scheduling", error);
                 }
             }
             let attempts = self
@@ -4319,16 +4330,14 @@ mod native {
             let cancelled = attempts
                 .iter()
                 .any(|attempt| attempt.result.as_ref().is_ok_and(|child| child.cancelled));
-            Some(
-                self.settle_observation_attempts(
-                    turns,
-                    attempts,
-                    engines,
-                    budget.max_result_bytes,
-                    cancelled,
-                )
-                .await,
+            self.settle_observation_attempts(
+                turns,
+                attempts,
+                engines,
+                budget.max_result_bytes,
+                cancelled,
             )
+            .await
         }
 
         fn decode_observation_attempts(
@@ -6167,11 +6176,14 @@ mod native {
             }
         }
 
+        /// Sends one wave of evidence calls for `targets`: a call each, then further ready nodes
+        /// of the same targets in the slots left. The cursor passes, among `eligible`, the
+        /// targets this wave admits.
         async fn queue_read_wave(
             &mut self,
-            selected: &str,
+            targets: &[String],
             jobs: &mut std::collections::BTreeMap<String, QueueDispatch>,
-            keys: &std::collections::BTreeSet<String>,
+            eligible: &std::collections::BTreeSet<String>,
         ) -> bool {
             let budget = match self.config.execution.effective_work() {
                 Ok(budget) => budget,
@@ -6181,77 +6193,21 @@ mod native {
             if limit == 0 {
                 return self.call_budget_available();
             }
-            let continued = jobs[selected].binding(selected).is_some_and(|binding| {
-                self.queue_admitted
-                    .can_continue(std::slice::from_ref(&binding))
-            });
-            let mut order = if continued {
-                self.queue_admitted
-                    .remaining_bindings()
-                    .map(|binding| binding.target.clone())
-                    .collect::<Vec<_>>()
-            } else {
-                match scheduler::order(&self.root, scheduler::Stage::Queue, keys) {
-                    Ok(order) => order,
-                    Err(error) => return self.failure("queue scheduling", error),
-                }
-            };
-            let first = order
-                .iter()
-                .position(|target| target == selected)
-                .expect("selected queue target");
-            order.rotate_left(first);
-            let targets = order
-                .iter()
-                .take(limit)
-                .take_while(|target| {
-                    matches!(
-                        jobs.get(*target),
-                        Some(
-                            QueueDispatch::Screening { .. }
-                                | QueueDispatch::Partitioned { .. }
-                                | QueueDispatch::Source { .. }
-                        )
-                    )
-                })
-                .cloned()
-                .collect::<Vec<_>>();
-            let mut planned = targets.clone();
+            let mut allowances = std::collections::BTreeMap::new();
             let mut demands = std::collections::BTreeMap::<String, usize>::new();
-            for target in &targets {
+            for target in targets {
+                let binding = jobs[target].binding(target).expect("read-only binding");
+                let allowance = match self.queue_admitted.remaining(&binding) {
+                    0 => budget.max_consecutive_calls,
+                    remaining => remaining,
+                }
+                .min(limit);
+                allowances.insert(target.clone(), allowance);
                 if let QueueDispatch::Partitioned { id, .. } | QueueDispatch::Source { id } =
                     &jobs[target]
                 {
-                    *demands.entry(id.clone()).or_default() += 1;
-                }
-            }
-            if targets.len() == order.len() {
-                while planned.len() < limit {
-                    let before = planned.len();
-                    for target in &targets {
-                        if planned.len() == limit {
-                            break;
-                        }
-                        let (QueueDispatch::Partitioned { id, .. } | QueueDispatch::Source { id }) =
-                            &jobs[target]
-                        else {
-                            continue;
-                        };
-                        let binding = jobs[target].binding(target).expect("work binding");
-                        let allowance = if continued {
-                            self.queue_admitted.remaining(&binding)
-                        } else {
-                            budget.max_consecutive_calls
-                        };
-                        let count = demands.get_mut(id).expect("selected work demand");
-                        if *count < allowance {
-                            *count += 1;
-                            planned.push(target.clone());
-                        }
-                    }
-                    if planned.len() == before {
-                        break;
-                    }
+                    let demand = demands.entry(id.clone()).or_default();
+                    *demand = (*demand + allowance).min(limit);
                 }
             }
             let screen_targets = targets
@@ -6337,7 +6293,7 @@ mod native {
                                     },
                                 );
                             }
-                            return true;
+                            continue;
                         }
                         Err(error) if crate::commands::work::state::is_input_capacity(&error) => {
                             self.deferred("bounded work capacity", error);
@@ -6399,18 +6355,18 @@ mod native {
                             self.record_work_step(metrics);
                             self.queue_replan = QueueReplan::Invalidate;
                             self.queue_admitted.clear();
-                        } else {
-                            for (target, task) in completed {
-                                jobs.insert(
-                                    target,
-                                    QueueDispatch::RootFinalization {
-                                        id: id.clone(),
-                                        task,
-                                    },
-                                );
-                            }
+                            return true;
                         }
-                        return true;
+                        for (target, task) in completed {
+                            jobs.insert(
+                                target,
+                                QueueDispatch::RootFinalization {
+                                    id: id.clone(),
+                                    task,
+                                },
+                            );
+                        }
+                        continue;
                     }
                     if requests.is_empty() {
                         return self.failure(
@@ -6426,55 +6382,81 @@ mod native {
                     );
                 }
             }
+            // The step after this wave finalizes an admitted target found read. One the cursor
+            // still names is finalized first, before the cursor passes it.
+            if targets.iter().any(|target| {
+                !jobs[target].is_read_only()
+                    && jobs[target]
+                        .binding(target)
+                        .is_some_and(|binding| self.queue_admitted.remaining(&binding) == 0)
+            }) {
+                return true;
+            }
             let mut turns = Vec::new();
-            for target in planned {
-                let turn = match &jobs[&target] {
-                    QueueDispatch::Screening { .. } => QueueReadTurn::Screening(
-                        screening_turns
-                            .remove(&target)
-                            .expect("one screening per target"),
-                    ),
-                    QueueDispatch::Partitioned { id, .. } | QueueDispatch::Source { id } => {
-                        let work = prepared.get_mut(id).expect("prepared work");
-                        let Some(request) = work.requests.pop_front() else {
-                            continue;
-                        };
-                        match crate::commands::work::inspection_action(session.root(), id, &request)
-                        {
-                            Ok(Some(reason)) => {
-                                self.inspection_deferred.insert(id.clone(), reason.clone());
-                                self.deferred("bounded work action", reason);
-                                self.queue_replan = QueueReplan::Invalidate;
-                                break;
-                            }
-                            Ok(None) => {}
-                            Err(error) => return self.failure("bounded work action", error),
-                        }
-                        let node_id = request["node_id"]
-                            .as_str()
-                            .expect("prepared node identity")
-                            .to_owned();
-                        let mut metrics = WorkStepMetrics::new(WorkRole::Evidence);
-                        metrics.work_id = Some(id.clone());
-                        metrics.node_id = Some(node_id.clone());
-                        metrics.node_kind = Some(match request["kind"].as_str() {
-                            Some("inspect") => NodeKind::Inspect,
-                            Some("reduce") => NodeKind::Reduce,
-                            _ => unreachable!("prepared node kind"),
-                        });
-                        metrics.preparation_duration_ms = preparation_duration_ms.take();
-                        QueueReadTurn::Evidence(ObservationTurn {
-                            target: Some(target.clone()),
-                            audit_subject: None,
-                            work_id: id.clone(),
-                            node_id,
-                            request,
-                            metrics,
-                        })
+            'filling: loop {
+                let filled = turns.len();
+                for target in targets {
+                    if turns.len() == limit {
+                        break 'filling;
                     }
-                    _ => unreachable!("read-only queue prefix"),
-                };
-                turns.push((target, turn));
+                    let turn = match &jobs[target] {
+                        QueueDispatch::Screening { .. } => match screening_turns.remove(target) {
+                            Some(turn) => QueueReadTurn::Screening(turn),
+                            None => continue,
+                        },
+                        QueueDispatch::Partitioned { id, .. } | QueueDispatch::Source { id } => {
+                            let allowance = allowances.get_mut(target).expect("target allowance");
+                            if *allowance == 0 {
+                                continue;
+                            }
+                            let work = prepared.get_mut(id).expect("prepared work");
+                            let Some(request) = work.requests.pop_front() else {
+                                continue;
+                            };
+                            *allowance -= 1;
+                            match crate::commands::work::inspection_action(
+                                session.root(),
+                                id,
+                                &request,
+                            ) {
+                                Ok(Some(reason)) => {
+                                    self.inspection_deferred.insert(id.clone(), reason.clone());
+                                    self.deferred("bounded work action", reason);
+                                    self.queue_replan = QueueReplan::Invalidate;
+                                    break 'filling;
+                                }
+                                Ok(None) => {}
+                                Err(error) => return self.failure("bounded work action", error),
+                            }
+                            let node_id = request["node_id"]
+                                .as_str()
+                                .expect("prepared node identity")
+                                .to_owned();
+                            let mut metrics = WorkStepMetrics::new(WorkRole::Evidence);
+                            metrics.work_id = Some(id.clone());
+                            metrics.node_id = Some(node_id.clone());
+                            metrics.node_kind = Some(match request["kind"].as_str() {
+                                Some("inspect") => NodeKind::Inspect,
+                                Some("reduce") => NodeKind::Reduce,
+                                _ => unreachable!("prepared node kind"),
+                            });
+                            metrics.preparation_duration_ms = preparation_duration_ms.take();
+                            QueueReadTurn::Evidence(ObservationTurn {
+                                target: Some(target.clone()),
+                                audit_subject: None,
+                                work_id: id.clone(),
+                                node_id,
+                                request,
+                                metrics,
+                            })
+                        }
+                        _ => continue,
+                    };
+                    turns.push((target.clone(), turn));
+                }
+                if turns.len() == filled {
+                    break;
+                }
             }
             drop(session);
             if turns.is_empty() {
@@ -6504,10 +6486,6 @@ mod native {
             let mut engines = Vec::new();
             // A turn routed to a host this run tripped is deferred alone; the wave still sends
             // the turns of healthy hosts.
-            let planned = turns
-                .iter()
-                .map(|(target, _)| target.clone())
-                .collect::<Vec<_>>();
             let mut ready = Vec::new();
             let mut unavailable_hosts = false;
             let mut pending = turns.into_iter();
@@ -6627,41 +6605,35 @@ mod native {
                     .iter()
                     .map(|(target, _)| jobs[target].binding(target).expect("read-only binding"))
                     .collect::<Vec<_>>();
-                if !self.queue_admitted.can_continue(&bindings) {
-                    let mut seen = std::collections::BTreeSet::new();
-                    let admitted = bindings
+                // The cursor passes only targets this wave sends: a target none of whose turns
+                // was sent leaves the eligible set, and the reservation is checked against the
+                // rest, in the order the wave was planned.
+                let (sent, unsent): (Vec<_>, Vec<_>) = targets
+                    .iter()
+                    .partition(|target| turns.iter().any(|(sent, _)| sent == *target));
+                let admitted = sent
+                    .into_iter()
+                    .map(|target| jobs[target].binding(target).expect("read-only binding"))
+                    .filter(|binding| self.queue_admitted.remaining(binding) == 0)
+                    .collect::<Vec<_>>();
+                if !admitted.is_empty() {
+                    let eligible = eligible
                         .iter()
-                        .filter(|binding| seen.insert(binding.target.clone()))
-                        .cloned()
-                        .collect::<Vec<_>>();
-                    // The cursor passes only targets this wave sends: a target none of whose
-                    // turns was sent leaves the eligible set, and the reservation is checked
-                    // against the rest, in the order the wave was planned.
-                    let unsent = planned
-                        .iter()
-                        .filter(|target| !turns.iter().any(|(sent, _)| sent == *target))
+                        .filter(|target| !unsent.contains(target))
                         .cloned()
                         .collect::<std::collections::BTreeSet<_>>();
-                    let eligible = keys
-                        .difference(&unsent)
-                        .cloned()
-                        .collect::<std::collections::BTreeSet<_>>();
-                    let mut reserved = std::collections::BTreeSet::new();
-                    let targets = planned
+                    let reserved = admitted
                         .iter()
-                        .filter(|target| !unsent.contains(*target))
-                        .filter(|target| reserved.insert((*target).clone()))
-                        .cloned()
+                        .map(|binding| binding.target.clone())
                         .collect::<Vec<_>>();
                     if let Err(error) = scheduler::reserve_in_session(
                         &session,
                         scheduler::Stage::Queue,
                         &eligible,
-                        &targets,
+                        &reserved,
                     ) {
                         return self.failure("queue scheduling", error);
                     }
-                    self.queue_admitted.clear();
                     if let Err(error) = self.queue_admitted.admit(&admitted) {
                         return self.failure("queue scheduling", error);
                     }
@@ -7300,7 +7272,8 @@ mod native {
             let mut order = probe.iter().cloned().collect::<Vec<_>>();
             let continuation_start = order.len();
             for binding in &admitted {
-                if targets.contains_key(&binding.target) {
+                if targets.contains_key(&binding.target) && probe.as_ref() != Some(&binding.target)
+                {
                     order.push(binding.target.clone());
                 } else {
                     self.queue_admitted.clear_binding(binding);
@@ -7313,6 +7286,7 @@ mod native {
                 &keys,
             )?);
             let independent_limit = self.wave_limit(budget).min(MAX_PREPARED_QUEUE_TARGETS);
+            let mut continued = 0;
             let mut next = 0;
             while next < order.len() {
                 self.supervisor
@@ -7344,7 +7318,7 @@ mod native {
                     targets[&order[next]].kind,
                     budget.extraction_context,
                 );
-                let limit = if !continuing && batch && jobs.is_empty() {
+                let limit = if !continuing && batch && jobs.len() == continued {
                     MAX_PREPARED_QUEUE_TARGETS
                 } else {
                     independent_limit.saturating_sub(jobs.len())
@@ -7629,10 +7603,10 @@ mod native {
                             jobs.remove(target);
                         }
                     }
+                    continued = jobs.len();
                 }
                 if !jobs.is_empty()
                     && (jobs.len() >= independent_limit
-                        || continuing && next == continuation_end
                         || jobs.values().any(|job| !job.is_read_only()))
                 {
                     break;
@@ -7709,7 +7683,84 @@ mod native {
             Ok(Some(unfinished))
         }
 
+        /// The next step of a queue whose planned `jobs` serve some of the targets in `keys`. A
+        /// released probe goes first and alone, then an admitted target whose evidence is read.
+        /// A wave reads the other admitted targets and gives each slot they leave to the next
+        /// target in cursor order, so the targets that finish early do not leave the slowest
+        /// one to run alone. When that next target needs one call of its own instead, the call
+        /// goes before the wave.
+        fn next_queue_step(
+            &self,
+            jobs: &std::collections::BTreeMap<String, QueueDispatch>,
+            keys: &std::collections::BTreeSet<String>,
+        ) -> miette::Result<QueueStep> {
+            let step = |target: &String, eligible| {
+                if jobs[target].is_read_only() {
+                    QueueStep::Read {
+                        targets: vec![target.clone()],
+                        eligible,
+                    }
+                } else {
+                    QueueStep::Finalize {
+                        target: target.clone(),
+                        eligible,
+                    }
+                }
+            };
+            if let Some(target) = self
+                .probe_target(crate::commands::work::host::ProbeScope::Queue)
+                .filter(|target| jobs.contains_key(target))
+            {
+                // A probe's turn is reserved for its target alone, outside the round-robin
+                // order of ordinary targets.
+                return Ok(step(&target, [target.clone()].into()));
+            }
+            let mut targets = self
+                .queue_admitted
+                .remaining_bindings()
+                .filter(|binding| {
+                    jobs.get(&binding.target)
+                        .and_then(|job| job.binding(&binding.target))
+                        .as_ref()
+                        == Some(*binding)
+                })
+                .map(|binding| binding.target.clone())
+                .collect::<Vec<_>>();
+            let eligible = keys
+                .iter()
+                .filter(|target| !targets.contains(target))
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>();
+            if let Some(target) = targets.iter().find(|target| !jobs[*target].is_read_only()) {
+                return Ok(step(target, eligible));
+            }
+            let budget = self
+                .config
+                .execution
+                .effective_work()
+                .map_err(typed_error)?;
+            let limit = self.wave_limit(budget);
+            targets.truncate(limit);
+            if targets.len() < limit {
+                let waiting = scheduler::order(&self.root, scheduler::Stage::Queue, &eligible)?;
+                match waiting.first().map(|target| (target, jobs.get(target))) {
+                    Some((_, None)) => return Ok(QueueStep::Replan),
+                    Some((target, Some(job))) if !job.is_read_only() => {
+                        return Ok(step(target, eligible));
+                    }
+                    None if targets.is_empty() => return Ok(QueueStep::Done),
+                    _ => {}
+                }
+                let open = limit - targets.len();
+                targets.extend(waiting.into_iter().take(open).take_while(|target| {
+                    jobs.get(target).is_some_and(QueueDispatch::is_read_only)
+                }));
+            }
+            Ok(QueueStep::Read { targets, eligible })
+        }
+
         async fn dispatch_queue(&mut self) -> bool {
+            let mut finalizing = None;
             'planning: loop {
                 let replan = std::mem::take(&mut self.queue_replan);
                 if self.result.is_halted()
@@ -7729,8 +7780,12 @@ mod native {
                     return false;
                 }
                 self.queue_turn = None;
-                if replan != QueueReplan::Refresh {
+                if replan == QueueReplan::Invalidate {
                     self.queue_admitted.clear();
+                }
+                // Whatever became of its finalizer, that target waits for its next fair turn.
+                if let Some(binding) = finalizing.take() {
+                    self.queue_admitted.clear_binding(&binding);
                 }
                 let started_at = Instant::now();
                 let acquisition_before = self.result.mutation_access.duration_ms;
@@ -7811,64 +7866,34 @@ mod native {
                     if !self.can_prepare_calls("queue preparation") || self.yield_to_waiter() {
                         return false;
                     }
-                    let keys = &plan.keys;
-                    let admitted = self
-                        .queue_admitted
-                        .remaining_bindings()
-                        .find(|binding| {
-                            jobs.get(&binding.target)
-                                .and_then(|job| job.binding(&binding.target))
-                                .as_ref()
-                                == Some(*binding)
-                        })
-                        .map(|binding| binding.target.clone());
-                    let probing = self
-                        .probe_target(crate::commands::work::host::ProbeScope::Queue)
-                        .filter(|target| jobs.contains_key(target));
-                    let probe_turn = probing.is_some();
-                    let selected = match probing.or(admitted) {
-                        Some(selected) => selected,
-                        None => {
-                            self.queue_admitted.clear();
-                            match scheduler::order(&self.root, scheduler::Stage::Queue, keys) {
-                                Ok(order) if !order.is_empty() => order[0].clone(),
-                                Ok(_) => return true,
-                                Err(error) => return self.failure("queue scheduling", error),
+                    let (selected, eligible) = match self.next_queue_step(&jobs, &plan.keys) {
+                        Ok(QueueStep::Finalize { target, eligible }) => (target, eligible),
+                        Ok(QueueStep::Read { targets, eligible }) => {
+                            if !self.queue_read_wave(&targets, &mut jobs, &eligible).await {
+                                return false;
                             }
+                            if self.queue_replan.is_requested()
+                                || jobs.values().any(|job| match job {
+                                    QueueDispatch::Partitioned { id, .. }
+                                    | QueueDispatch::Source { id } => {
+                                        self.inspection_deferred.contains_key(id)
+                                    }
+                                    _ => false,
+                                })
+                            {
+                                continue 'planning;
+                            }
+                            continue;
                         }
+                        Ok(QueueStep::Replan) => continue 'planning,
+                        Ok(QueueStep::Done) => return true,
+                        Err(error) => return self.failure("queue scheduling", error),
                     };
-                    if !jobs.contains_key(&selected) {
-                        continue 'planning;
-                    }
-                    if jobs[&selected].is_read_only() {
-                        let probe_keys = std::collections::BTreeSet::from([selected.clone()]);
-                        let wave_keys = if probe_turn { &probe_keys } else { keys };
-                        if !self.queue_read_wave(&selected, &mut jobs, wave_keys).await {
-                            return false;
-                        }
-                        if self.queue_replan.is_requested()
-                            || jobs.values().any(|job| match job {
-                                QueueDispatch::Partitioned { id, .. }
-                                | QueueDispatch::Source { id } => {
-                                    self.inspection_deferred.contains_key(id)
-                                }
-                                _ => false,
-                            })
-                        {
-                            continue 'planning;
-                        }
-                        continue;
-                    }
+                    finalizing = jobs[&selected].binding(&selected);
                     self.reserved_targets.clear();
                     self.queue_turn = Some(QueueTurn {
-                        // A probe's turn is reserved for its target alone, outside the
-                        // round-robin order of ordinary targets.
-                        keys: if probe_turn {
-                            std::collections::BTreeSet::from([selected.clone()])
-                        } else {
-                            keys.clone()
-                        },
-                        binding: jobs[&selected].binding(&selected),
+                        keys: eligible,
+                        binding: finalizing.clone(),
                         targets: match &jobs[&selected] {
                             QueueDispatch::WholeInput { tasks, .. } => tasks
                                 .iter()
@@ -7955,9 +7980,6 @@ mod native {
                         }
                     }
                     self.queue_turn = None;
-                    if let Some(binding) = jobs[&selected].binding(&selected) {
-                        self.queue_admitted.clear_binding(&binding);
-                    }
                     if !self
                         .native("selected queue apply", &["queue", "apply"])
                         .await
@@ -10282,6 +10304,7 @@ mod native {
                 let mut jobs = prepared
                     .take()
                     .expect("the bounded route prepared its Work");
+                let mut due = std::collections::BTreeSet::new();
                 while !jobs.is_empty() {
                     let held = jobs
                         .iter()
@@ -10327,10 +10350,10 @@ mod native {
                     let (selected, step) = if let Some(subject) = wave_replan {
                         (subject, WorkStep::Replan)
                     } else {
-                        let selected =
+                        let next =
                             match scheduler::order(&self.root, scheduler::Stage::Audit, &keys) {
                                 Ok(order) => match order.into_iter().next() {
-                                    Some(selected) => selected,
+                                    Some(next) => next,
                                     None => break,
                                 },
                                 Err(error) => {
@@ -10338,15 +10361,23 @@ mod native {
                                     return false;
                                 }
                             };
-                        if let Some(completed) =
-                            self.bounded_audit_wave(&selected, &jobs, &keys).await
-                        {
-                            if !completed {
+                        let Some(selected) =
+                            due.iter().find(|subject| keys.contains(*subject)).cloned()
+                        else {
+                            if !self.bounded_audit_wave(&next, &jobs, &keys, &mut due).await {
                                 return false;
                             }
                             continue;
-                        }
-                        self.audit_turn = Some((keys.clone(), selected.clone()));
+                        };
+                        due.remove(&selected);
+                        // The cursor names only `next`: another subject's step is reserved for it
+                        // alone.
+                        let turn = if selected == next {
+                            keys
+                        } else {
+                            [selected.clone()].into()
+                        };
+                        self.audit_turn = Some((turn, selected.clone()));
                         let step = self
                             .bounded_step(&jobs[&selected], ExecutionStage::Audit)
                             .await;

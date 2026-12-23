@@ -74,22 +74,21 @@ impl AdmittedTurns {
     }
 
     pub fn remaining_bindings(&self) -> impl Iterator<Item = &TurnBinding> {
-        self.turns
-            .iter()
-            .filter(|turn| turn.remaining != 0)
-            .map(|turn| &turn.binding)
+        self.turns.iter().map(|turn| &turn.binding)
     }
 
     pub fn can_continue(&self, bindings: &[TurnBinding]) -> bool {
         self.charges(bindings).is_ok()
     }
 
-    /// Charge the actual invocation attempts, including repeated bindings in a wave.
+    /// Charge the actual invocation attempts, including repeated bindings in a wave. A turn
+    /// whose allowance is spent ends, so its target can be admitted again in its fair order.
     pub fn charge(&mut self, bindings: &[TurnBinding]) -> miette::Result<()> {
         let charges = self.charges(bindings)?;
         for (index, count) in charges {
             self.turns[index].remaining -= count;
         }
+        self.turns.retain(|turn| turn.remaining != 0);
         Ok(())
     }
 
