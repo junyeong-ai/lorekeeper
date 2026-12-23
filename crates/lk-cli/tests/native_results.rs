@@ -47,7 +47,7 @@ if mode in ['host-failure','host-envelope-error']:
     raise SystemExit(1 if mode=='host-failure' else 0)
 if request.get('kind') in ['whole-section','finalize-section']:
     assert 'New scoped issue' in json.dumps(request), 'fresh section must contain the current review'
-    response={'status':'complete','body':'The source remains a proposal with a current scoped review.','reason':None}
+    response={'result':{'status':'complete','body':'The source remains a proposal with a current scoped review.'}}
     if engine=='codex' and '--output-last-message' in sys.argv:
         Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(response))
     if engine=='claude-code':
@@ -111,7 +111,7 @@ if request.get('schema') in ['native-selected-results-v4','native-finalize-resul
         if mode=='null-reply' and 'blocked' in target:
             results.append(None); continue
         if (mode.startswith('frontier-action') and 'frontier' in target) or (mode=='action' and 'blocked' in target) or (mode=='batch-capacity' and 'blocked' in target and request['max_response_bytes'] < item['max_response_bytes']):
-            results.append({'status':'needs-action','value':None,'reason':'A scoped review action is required.'}); continue
+            results.append({'status':'needs-action','reason':'A scoped review action is required.'}); continue
         if mode.startswith('needs-review') and task['kind']=='synthesize-concept':
             roster=request['inspected_resources'] if completed is not None else item['resources']
             authority=lambda entry: entry.get('authority') or entry.get('guard',{}).get('authority')
@@ -133,7 +133,7 @@ if request.get('schema') in ['native-selected-results-v4','native-finalize-resul
                     return None
                 reviews=lookup(item, 'open_reviews') or lookup(request, 'open_reviews') or []
                 distinct=[{'review':review['path'],'difference':'This asks whether the deployment was rolled back, not whether it happened.'} for review in reviews if review['kind']==kind] if mode in ['needs-review-distinct','needs-review-alternating'] else []
-                synthesis={'synthesis':'The source reports a proposal; its deployment remains unknown.'+('\n\n## Sibling\n\nA heading the section cannot hold.' if mode=='needs-review-invalid-body' else ''),'related':None,
+                synthesis={'synthesis':'The source reports a proposal; its deployment remains unknown.'+('\n\n## Sibling\n\nA heading the section cannot hold.' if mode=='needs-review-invalid-body' else ''),'related':'No other concept is evidenced.',
                     'review_refs':[review['path'] for review in reviews] if reviews else None,
                     'gap_claims':['The protocol is deployed in production.'] if any(review['kind']=='evidence-gap' for review in reviews) else None}
                 results.append({'status':'needs-review','value':{'kind':kind,'title':'Deployment rollback question' if mode=='needs-review-distinct' else 'Deployment evidence gap' if alternate else 'Deployment status disagreement',
@@ -158,7 +158,7 @@ if request.get('schema') in ['native-selected-results-v4','native-finalize-resul
             if mode=='new-concept': value={'concepts':[{'name':'Transactional Outbox','category':None,'aliases':[],
                 'admission':{'decision':'new'},'synthesis':'The source proposes a transactional outbox; deployment is unverified.','rss_evidence':[]}]}
         else:
-            value={'synthesis':'The source reports a proposal; its deployment remains unknown.','related':None}
+            value={'synthesis':'The source reports a proposal; its deployment remains unknown.','related':'No other concept is evidenced.'}
             def find(node, key):
                 if isinstance(node, dict):
                     if key in node: return node[key]
@@ -174,11 +174,10 @@ if request.get('schema') in ['native-selected-results-v4','native-finalize-resul
                 if any(review['kind']=='evidence-gap' for review in reviews):
                     value['gap_claims']=['The protocol is deployed in production.']
         if mode=='metadata': value['task_id']='forged'
-        if mode=='oversized': value={'synthesis':'x'*40000,'related':None}
-        if mode=='missing-related' and 'blocked' in target: value.pop('related', None)
+        if mode=='oversized': value={'synthesis':'x'*40000,'related':''}
         if mode=='invalid-body' and ('blocked' in target or 'frontier' in target):
-            value={'synthesis':'## Unexpected section\nEscaped body.','related':None}
-        results.append({'status':'complete','value':value,'reason':None})
+            value={'synthesis':'## Unexpected section\nEscaped body.','related':''}
+        results.append({'status':'complete','value':value})
     output={'results':results}
     if mode=='wrong-count': output={'results':[]}
     if mode=='prose': output='Completed without a native result.'
@@ -196,12 +195,12 @@ else:
         action=root/'vault/.lorekeeper/work'/request['work_id']/'finalization-action.json'
         if not (root/'first-frontier-action.json').exists():
             (root/'first-frontier-action.json').write_bytes(action.read_bytes())
-    output={'status':'complete','observation':{'summary':'Exact supplied evidence; deployment unknown.',
-        'findings':[],'source_questions':[],'unresolved':[],'resolutions':[]},'action':None}
+    output={'result':{'status':'complete','observation':{'summary':'Exact supplied evidence; deployment unknown.',
+        'findings':[],'source_questions':[],'unresolved':[],'resolutions':[]}}}
     if mode=='frontier-action-root-capacity' and request['node_id']==(root/'capacity-root').read_text():
-        output['observation']['summary']='x'*40000
+        output['result']['observation']['summary']='x'*40000
     if mode=='frontier-action-reduce-held':
-        output={'status':'needs-action','observation':None,'action':{'reason':'This exact reducer requires an explicit processing action.'}}
+        output={'result':{'status':'needs-action','reason':'This exact reducer requires an explicit processing action.'}}
 if engine=='claude-code': output={'type':'result','subtype':'success','is_error':False,'structured_output':output}
 print(encode(output))
 "#;
@@ -927,7 +926,7 @@ impl Fixture {
             std::fs::write(self.root().join("vault").join(&path), &raw).unwrap();
             let revision = lk_core::concept::source_revision(&lk_vault::parse_page(&raw).unwrap());
             client.build_task("fixture",kind,serde_json::from_value::<lk_queue::ConceptSynthesisRequest>(json!({
-                "citations":[{"path":path,"revision":revision}],"locale":"en","related_anchor":null,
+                "citations":[{"path":path,"revision":revision}],"locale":"en","related_anchor":"## Related",
                 "target":{"vault_path":format!("wiki/concepts/{name}.md"),"kind":"concept-synthesis","anchor":"## Synthesis"}
             })).unwrap())
         };
@@ -1831,9 +1830,12 @@ fn scheduled_controller_recovers_a_cooperating_writers_journal_before_preparing_
     let (task, _) = fixture.add("subject", lk_queue::TaskKind::SynthesizeConcept, false);
     let vault = fixture.root().join("vault");
     let before = std::fs::read_to_string(vault.join(&task.target.vault_path)).unwrap();
-    let after = format!("{before}\nRecovered cooperating edit.\n");
+    let after = before.replace(
+        "\n\n## Sources",
+        "\nRecovered cooperating edit.\n\n## Sources",
+    );
     let mut plan = lk_vault::MutationPlan::default();
-    plan.edit(&task.target.vault_path, before, after.clone());
+    plan.edit(&task.target.vault_path, before, after);
     let journal = vault.join(".lorekeeper/mutation/pending.json");
     std::fs::create_dir_all(journal.parent().unwrap()).unwrap();
     std::fs::write(
@@ -2661,7 +2663,6 @@ fn malformed_missing_oversized_and_changed_scope_results_never_publish() {
     // written: the next run holds the task without a call and its retry is available.
     for (mode, target) in [
         ("metadata", "subject"),
-        ("missing-related", "blocked"),
         ("null-reply", "blocked"),
     ] {
         for planned in [false, true] {
@@ -2891,14 +2892,21 @@ fn selected_response_capacity_splits_before_calling_and_publishes_every_task() {
         calls.len()
     );
     let mut combined = calls[0].clone();
-    let all = calls.iter().flat_map(|call| {
+    let all = calls
+        .iter()
+        .flat_map(|call| {
             assert_eq!(call["schema"], "native-selected-results-v4");
             assert_eq!(call["contracts"], combined["contracts"]);
             let count = call["tasks"].as_array().unwrap().len();
-            let minimum = json!({"results":vec![json!({"status":"complete","value":{"concepts":[]},"reason":null});count]});
-            assert!(serde_json::to_vec(&minimum).unwrap().len() <= call["max_response_bytes"].as_u64().unwrap() as usize);
+            let minimum =
+                json!({"results":vec![json!({"status":"complete","value":{"concepts":[]}});count]});
+            assert!(
+                serde_json::to_vec(&minimum).unwrap().len()
+                    <= call["max_response_bytes"].as_u64().unwrap() as usize
+            );
             call["tasks"].as_array().unwrap().clone()
-        }).collect::<Vec<_>>();
+        })
+        .collect::<Vec<_>>();
     assert_eq!(all.len(), tasks.len());
     combined["tasks"] = json!(all);
     assert!(serde_json::to_vec(&combined).unwrap().len() <= 262144);
@@ -2910,7 +2918,8 @@ fn selected_response_capacity_splits_before_calling_and_publishes_every_task() {
         .map(|resource| resource["text"].as_str().unwrap().chars().count())
         .sum::<usize>();
     assert!(characters <= lk_core::semantic::INSPECTION_CHARACTERS.get());
-    let minimum = json!({"results":vec![json!({"status":"complete","value":{"concepts":[]},"reason":null});tasks.len()]});
+    let minimum =
+        json!({"results":vec![json!({"status":"complete","value":{"concepts":[]}});tasks.len()]});
     assert!(
         serde_json::to_vec(&minimum).unwrap().len()
             > combined["max_response_bytes"].as_u64().unwrap() as usize

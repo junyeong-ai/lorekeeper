@@ -261,7 +261,7 @@ value={{'subjects':[]}}
 for subject in request['subjects']:
     raw=(root/'vault'/subject['path']).read_text()
     title=next(line.removeprefix('title: ') for line in raw.splitlines() if line.startswith('title: '))
-    value['subjects'].append({{'subject_ref':subject['subject_ref'],'status':'complete','reason':None,'queries':[{{'query':title,'phrase':True,'spacing':False}}]}})
+    value['subjects'].append({{'subject_ref':subject['subject_ref'],'status':'complete','queries':[{{'query':title,'phrase':True,'spacing':False}}]}})
 Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(value))
 (root/'discovery-finished').write_text('complete')
 DISCOVER
@@ -272,7 +272,7 @@ fi
     );
     let fixture = Fixture::new("codex", 30, &behavior);
     let config=std::fs::read_to_string(&fixture.config).unwrap()
-        .replace("  default_profile: primary\n","  default_profile: primary\n  work: {max_input_bytes: 8192, max_result_bytes: 1024, max_calls: 64}\n")
+        .replace("  default_profile: primary\n","  default_profile: primary\n  work: {max_input_bytes: 9600, max_result_bytes: 1024, max_calls: 64}\n")
         + "graph:\n  audit:\n    batch_size: 1\n    subjects: [concept, document]\n    max_input_bytes: 4096\n";
     std::fs::write(&fixture.config, config).unwrap();
     route_profiles(

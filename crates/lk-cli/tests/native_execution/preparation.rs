@@ -106,7 +106,7 @@ python3 - "$@" <<'ACTION'
 import json,os,sys
 from pathlib import Path
 request=json.loads(Path(os.environ['TEST_INTERACTIVE_INPUT']).read_text().split('\nNative request:\n',1)[1])
-value={'subjects':[{'subject_ref':subject['subject_ref'],'status':'needs-action','queries':None,
+value={'subjects':[{'subject_ref':subject['subject_ref'],'status':'needs-action',
     'reason':'A required source read needs an explicit decision.'} for subject in request['subjects']]}
 if '--output-last-message' in sys.argv:
     Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(value))
@@ -120,7 +120,7 @@ ACTION
 fn discovery_action_preserves_independent_recipe_and_audit_publication() {
     for engine in ["codex", "claude-code"] {
         let behavior = RECORD_AUDIT.replace("    value={'subjects':rows}",
-            "    rows[0]={'subject_ref':rows[0]['subject_ref'],'status':'needs-action','queries':None,'reason':'The first subject requires an explicit source decision.'}\n    value={'subjects':rows}");
+            "    rows[0]={'subject_ref':rows[0]['subject_ref'],'status':'needs-action','reason':'The first subject requires an explicit source decision.'}\n    value={'subjects':rows}");
         let fixture = Fixture::new(engine, 30, &behavior);
         let config = std::fs::read_to_string(&fixture.config).unwrap()
             + "\ngraph:\n  audit: {batch_size: 2, subjects: [concept, document]}\n";
@@ -174,7 +174,7 @@ fn ordinary_audit_subjects_follow_a_probe_whose_own_reply_deferred_its_subject()
         "if [ -f \"$TEST_EXECUTION_ROOT/fail\" ]; then exit 51; fi\n{}",
         RECORD_AUDIT.replace(
             "    value={'subjects':rows}\n",
-            "    if (root/'action').exists(): rows=[{'subject_ref':subject['subject_ref'],'status':'needs-action','reason':'The subject needs an explicit decision.','queries':None} for subject in request['subjects']]\n    value={'subjects':rows}\n",
+            "    if (root/'action').exists(): rows=[{'subject_ref':subject['subject_ref'],'status':'needs-action','reason':'The subject needs an explicit decision.'} for subject in request['subjects']]\n    value={'subjects':rows}\n",
         )
     );
     let fixture = Fixture::new("codex", 30, &behavior);

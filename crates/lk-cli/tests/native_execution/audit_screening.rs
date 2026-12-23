@@ -122,13 +122,13 @@ if mode=='edit-peer' and not (root/'peer-edited').exists():
         if request['subject']['path'].endswith(subject_path):
             page=root/'vault'/page
             page.write_text(page.read_text()+'\nA concurrent correction.\n')
-response={'status':'complete','reason':None,'decisions':[{'candidate_ref':card['candidate_ref'],
+response={'result':{'status':'complete','decisions':[{'candidate_ref':card['candidate_ref'],
     'decision':('defer' if mode=='defer-first' and card['candidate']['path'].endswith('/candidate-00.md') else 'inspect' if mode=='inspect' else 'not-selected'),
     'reason':reason}
-    for card in request['candidates']]}
-if mode=='missing': response['decisions']=[]
-if mode=='other-packet': response['decisions'][0]['candidate_ref']='unassigned'
-if mode=='action': response={'status':'needs-action','decisions':None,'reason':'A required candidate read needs an explicit decision.'}
+    for card in request['candidates']]}}
+if mode=='missing': response['result']['decisions']=[]
+if mode=='other-packet': response['result']['decisions'][0]['candidate_ref']='unassigned'
+if mode=='action': response={'result':{'status':'needs-action','reason':'A required candidate read needs an explicit decision.'}}
 if '--output-last-message' in sys.argv:
     Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(response))
 if '--json-schema' in sys.argv:

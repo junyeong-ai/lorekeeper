@@ -572,7 +572,7 @@ mod tests {
             "task_id":"task", "created_at":"2026-10-24T00:00:00Z", "kind":"extract-concepts", "cache_hash":"a".repeat(32),
             "target":{"vault_path":"wiki/documents/source.md","kind":"document-concepts","anchor":"## Related Concepts"},"input":{}
         })).unwrap();
-        let reply = json!({"status":"complete","value":{"concepts":[]},"reason":null});
+        let reply = json!({"status":"complete","value":{"concepts":[]}});
         let receipt = json!({
             "schema":"native-generation-rejection-v2", "task_id":task.task_id, "cache_hash":task.cache_hash,
             "input":{"kind":"selected"}, "input_revision":"b".repeat(64), "request_revision":"c".repeat(64),

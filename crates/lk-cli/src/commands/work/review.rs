@@ -98,10 +98,6 @@ pub(in crate::commands) fn proposal_properties() -> serde_json::Map<String, Valu
     properties
 }
 
-/// The required fields of a proposed review's reply schema.
-pub(in crate::commands) const PROPOSAL_FIELDS: [&str; 5] =
-    ["kind", "title", "body", "evidence", "distinct_from"];
-
 const MAX_TITLE_CHARACTERS: usize = 200;
 
 /// A proposal checked against the judged Work: the review it publishes, at the address its title

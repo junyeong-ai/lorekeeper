@@ -7,16 +7,152 @@ use std::path::Path;
 use super::action::{Action, GENERATION, REVIEW_REFUSAL, digest};
 use super::state::{RequestHold, Standing};
 use super::{Prepared, Subject};
+use crate::commands::execution::reply;
 mod owners;
 pub(super) mod rejection;
 pub(super) use owners::Owners;
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Reply {
-    status: String,
-    value: Option<Value>,
-    reason: Option<String>,
+#[serde(tag = "status", rename_all = "kebab-case", deny_unknown_fields)]
+enum Reply {
+    Complete { value: Value },
+    NeedsAction { reason: String },
+    NeedsDiscovery { value: Value, reason: String },
+    NeedsReview { value: Value, reason: String },
+}
+
+/// What a complete answer to one task carries, as its request fixes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum ReplyContract {
+    /// An unsearched extraction has looked up no owner, so it admits no concept.
+    Extraction { is_searched: bool },
+    Synthesis {
+        has_related: bool,
+        open_reviews: Vec<String>,
+        /// Whether an evidence-gap review is among them, whose unsupported claims are named.
+        has_gap: bool,
+    },
+}
+
+impl ReplyContract {
+    pub(super) fn build(
+        task: &QueueTask,
+        discovery: &[lk_core::discovery::DiscoveryQuery],
+        reviews: &[super::open_review::OpenReview],
+    ) -> miette::Result<Self> {
+        match task.kind {
+            TaskKind::ExtractConcepts => Ok(Self::Extraction {
+                is_searched: !discovery.is_empty(),
+            }),
+            TaskKind::SynthesizeConcept => Ok(Self::Synthesis {
+                has_related: task.anchors().len() == 2,
+                open_reviews: reviews.iter().map(|review| review.path.clone()).collect(),
+                has_gap: reviews.iter().any(super::open_review::OpenReview::is_gap),
+            }),
+            _ => Err(miette::miette!("task uses the section generation contract")),
+        }
+    }
+
+    /// The contract whose schema every `kind` request carries at least.
+    pub(super) fn least(kind: TaskKind) -> Self {
+        if kind == TaskKind::ExtractConcepts {
+            Self::Extraction { is_searched: false }
+        } else {
+            Self::Synthesis {
+                has_related: false,
+                open_reviews: Vec::new(),
+                has_gap: false,
+            }
+        }
+    }
+
+    fn value_schema(&self) -> Value {
+        match self {
+            Self::Extraction { is_searched: false } => reply::object(
+                json!({"concepts":{"type":"array","maxItems":0,"items":{"type":"string"}}}),
+            ),
+            Self::Extraction { is_searched: true } => {
+                let admission = json!({"anyOf":[
+                    reply::object(json!({"decision":{"type":"string","enum":["new"]}})),
+                    reply::object(json!({"decision":{"type":"string","enum":["reuse"]},"owner_ref":{"type":"string"}}))
+                ]});
+                let concept = reply::object(json!({
+                    "admission":admission,"name":{"type":"string"},"category":{"type":["string","null"]},
+                    "aliases":{"type":"array","items":{"type":"string"}},"synthesis":{"type":["string","null"]},
+                    "rss_evidence":{"type":"array","items":reply::object(
+                        json!({"event_id":{"type":"string"},"revision":{"type":"string"}}))}}));
+                reply::object(json!({"concepts":{"type":"array","items":concept}}))
+            }
+            Self::Synthesis {
+                has_related,
+                open_reviews,
+                has_gap,
+            } => {
+                let mut value = json!({"synthesis":{"type":"string"}});
+                if *has_related {
+                    value["related"] = json!({"type":"string"});
+                }
+                if !open_reviews.is_empty() {
+                    value["review_refs"] =
+                        json!({"type":"array","items":{"type":"string","enum":open_reviews}});
+                }
+                if *has_gap {
+                    value["gap_claims"] =
+                        json!({"type":"array","items":{"type":"string","minLength":1}});
+                }
+                reply::object(value)
+            }
+        }
+    }
+
+    fn answers(&self) -> [Value; 2] {
+        let alternative = match self {
+            Self::Extraction { .. } => reply::answer(
+                "needs-discovery",
+                json!({"value":reply::object(json!({"queries":{"type":"array","minItems":1,"maxItems":16,
+                    "items":reply::object(json!({"query":{"type":"string","minLength":1},
+                        "phrase":{"type":"boolean"},"spacing":{"type":"boolean"}}))}})),
+                    "reason":reply::reason()}),
+            ),
+            Self::Synthesis { .. } => {
+                let mut proposal = super::review::proposal_properties();
+                proposal.insert("synthesis".into(), self.value_schema());
+                reply::answer(
+                    "needs-review",
+                    json!({"value":reply::object(proposal.into()),"reason":reply::reason()}),
+                )
+            }
+        };
+        [
+            reply::answer("complete", json!({"value":self.value_schema()})),
+            alternative,
+        ]
+    }
+
+    /// The smallest complete reply.
+    pub(super) fn minimum_reply(&self) -> Value {
+        let value = match self {
+            Self::Extraction { .. } => json!({"concepts":[]}),
+            Self::Synthesis {
+                has_related,
+                open_reviews,
+                has_gap,
+            } => {
+                let mut value = json!({"synthesis":"x"});
+                if *has_related {
+                    value["related"] = "".into();
+                }
+                if !open_reviews.is_empty() {
+                    value["review_refs"] = json!(open_reviews);
+                }
+                if *has_gap {
+                    value["gap_claims"] = json!(["x"]);
+                }
+                value
+            }
+        };
+        json!({"status":"complete","value":value})
+    }
 }
 
 pub(in crate::commands) enum Outcome {
@@ -52,38 +188,18 @@ pub(in crate::commands) enum SelectedFinish {
     Rejected(String),
 }
 
-pub(in crate::commands) fn schema() -> Value {
-    let admission = json!({"anyOf":[
-        {"type":"object","additionalProperties":false,"properties":{"decision":{"type":"string","enum":["new"]}},"required":["decision"]},
-        {"type":"object","additionalProperties":false,"properties":{"decision":{"type":"string","enum":["reuse"]},"owner_ref":{"type":"string"}},"required":["decision","owner_ref"]}
-    ]});
-    let concept = json!({"type":"object","additionalProperties":false,"properties":{
-        "admission":admission,"name":{"type":"string"},"category":{"type":["string","null"]},
-        "aliases":{"type":"array","items":{"type":"string"}},"synthesis":{"type":["string","null"]},
-        "rss_evidence":{"type":"array","items":{"type":"object","additionalProperties":false,
-            "properties":{"event_id":{"type":"string"},"revision":{"type":"string"}},"required":["event_id","revision"]}}},
-        "required":["admission","name","category","aliases","synthesis","rss_evidence"]});
-    let synthesis = json!({"type":"object","additionalProperties":false,"properties":{"synthesis":{"type":"string"},"related":{"type":["string","null"]},"review_refs":{"type":["array","null"],"items":{"type":"string"}},"gap_claims":{"type":["array","null"],"items":{"type":"string"}}},"required":["synthesis","related","review_refs","gap_claims"]});
-    let value = json!({"anyOf":[{"type":"null"},
-        {"type":"object","additionalProperties":false,"properties":{"concepts":{"type":"array","items":concept}},"required":["concepts"]},
-        synthesis.clone(),
-        {"type":"object","additionalProperties":false,"properties":{"queries":{"type":"array","minItems":1,"maxItems":16,"items":{
-            "type":"object","additionalProperties":false,"properties":{"query":{"type":"string","minLength":1},"phrase":{"type":"boolean"},"spacing":{"type":"boolean"}},"required":["query","phrase","spacing"]}}},"required":["queries"]},
-        review_proposal(synthesis)]});
-    json!({"type":"object","additionalProperties":false,"properties":{"results":{"type":"array","items":{
-        "type":"object","additionalProperties":false,"properties":{
-            "status":{"type":"string","enum":["complete","needs-action","needs-discovery","needs-review"]},"value":value,"reason":{"type":["string","null"]}},
-        "required":["status","value","reason"]}}},"required":["results"]})
-}
-
-/// A synthesis's review proposal: the review's fields beside the synthesis published if Rust
-/// refuses it.
-fn review_proposal(synthesis: Value) -> Value {
-    let mut properties = super::review::proposal_properties();
-    properties.insert("synthesis".into(), synthesis);
-    let mut required = super::review::PROPOSAL_FIELDS.to_vec();
-    required.push("synthesis");
-    json!({"type":"object","additionalProperties":false,"properties":properties,"required":required})
+/// The reply schema of a request for tasks under `contracts`, one result for each in order.
+pub(super) fn schema(contracts: &[ReplyContract]) -> Value {
+    let mut answers = vec![reply::answer(
+        "needs-action",
+        json!({"reason":reply::reason()}),
+    )];
+    for answer in contracts.iter().flat_map(ReplyContract::answers) {
+        if !answers.contains(&answer) {
+            answers.push(answer);
+        }
+    }
+    reply::each("results", answers, Some(contracts.len()))
 }
 
 pub(in crate::commands) fn replies(value: Value, count: usize) -> miette::Result<Vec<Value>> {
@@ -118,22 +234,20 @@ pub(super) fn assemble(
 ) -> miette::Result<Outcome> {
     // The reply is already attributed to this task, so a reply that breaks the result contract
     // is this task's rejection; only a reply the run cannot attribute stops it.
-    for key in ["status", "value", "reason"] {
-        if reply.get(key).is_none() {
-            return invalid_reply(format!("missing native result field: {key}"));
-        }
-    }
     let reply: Reply = match serde_json::from_value(reply) {
         Ok(reply) => reply,
         Err(error) => return invalid_reply(error),
     };
-    let semantic = match (reply.status.as_str(), reply.value, reply.reason) {
-        ("needs-action", None, Some(reason)) if !reason.trim().is_empty() => {
-            return Ok(Outcome::NeedsAction(reason));
-        }
-        ("needs-discovery", Some(value), Some(reason))
-            if task.kind == TaskKind::ExtractConcepts && !reason.trim().is_empty() =>
+    let semantic = match reply {
+        Reply::NeedsAction { reason }
+        | Reply::NeedsDiscovery { reason, .. }
+        | Reply::NeedsReview { reason, .. }
+            if reason.trim().is_empty() =>
         {
+            return invalid_reply("native result requires a nonblank reason");
+        }
+        Reply::NeedsAction { reason } => return Ok(Outcome::NeedsAction(reason)),
+        Reply::NeedsDiscovery { value, reason } if task.kind == TaskKind::ExtractConcepts => {
             let recovery: super::discovery::recovery::Recovery = match serde_json::from_value(value)
             {
                 Ok(recovery) => recovery,
@@ -144,9 +258,7 @@ pub(super) fn assemble(
                 Err(error) => invalid_reply(error),
             };
         }
-        ("needs-review", Some(value), Some(reason))
-            if task.kind == TaskKind::SynthesizeConcept && !reason.trim().is_empty() =>
-        {
+        Reply::NeedsReview { value, reason } if task.kind == TaskKind::SynthesizeConcept => {
             let proposal = match super::review::ReviewProposal::from_value(value) {
                 Ok(proposal) => proposal,
                 Err(error) => return invalid_reply(error),
@@ -159,7 +271,7 @@ pub(super) fn assemble(
                 binding,
                 context_revision,
                 owners,
-                json!({"status":"complete","value":proposal.synthesis,"reason":null}),
+                json!({"status":"complete","value":proposal.synthesis}),
                 max_result_bytes,
             )? {
                 Outcome::Complete(synthesis) => synthesis,
@@ -172,8 +284,10 @@ pub(super) fn assemble(
             };
             return Ok(Outcome::NeedsReview(proposal, reason, synthesis));
         }
-        ("complete", Some(value), None) if value.is_object() => value,
-        _ => return invalid_reply("native result has conflicting or unknown states"),
+        Reply::Complete { value } => value,
+        Reply::NeedsDiscovery { .. } | Reply::NeedsReview { .. } => {
+            return invalid_reply("native result does not answer its task's kind");
+        }
     };
     let Subject::Queue {
         task_id,
@@ -261,14 +375,12 @@ pub(super) fn assemble(
             #[serde(deny_unknown_fields)]
             struct Synthesis {
                 synthesis: String,
+                #[serde(default)]
                 related: Option<String>,
                 #[serde(default)]
                 review_refs: Option<Vec<String>>,
                 #[serde(default)]
                 gap_claims: Option<Vec<String>>,
-            }
-            if semantic.get("related").is_none() {
-                return invalid_reply("native synthesis requires explicit related body or null");
             }
             let mut value: Synthesis = match serde_json::from_value(semantic) {
                 Ok(value) => value,
@@ -277,6 +389,8 @@ pub(super) fn assemble(
             if let Some(refs) = &mut value.review_refs {
                 refs.sort();
             }
+            // An empty list states that no gap review is left open.
+            value.gap_claims = value.gap_claims.filter(|claims| !claims.is_empty());
             let body_error = super::open_review::check_reply(
                 &binding.open_reviews,
                 value.review_refs.as_deref(),
@@ -385,7 +499,8 @@ pub(super) fn response_limit(
     owners: &Owners,
     limit: usize,
 ) -> miette::Result<usize> {
-    let reply = minimum_reply(task, &binding.open_reviews)?;
+    let reply =
+        ReplyContract::build(task, &binding.discovery, &binding.open_reviews)?.minimum_reply();
     let Outcome::Complete(result) = assemble(
         task,
         subject,
@@ -424,44 +539,19 @@ pub(super) fn response_limit(
 /// Appended to a finalizer's instructions when its request discloses a candidate roster.
 pub(super) const ROSTER_INSTRUCTION: &str = "`discovery` lists each recorded query with the pages whose name, alias or text matched it, and how many of them the candidate roster carried. The search covers every page, so a name that matched none has no owner. Matches beyond the roster were not examined: that calls for another search only when a candidate's own subject may be among them.";
 
-pub(super) fn minimum_reply(
-    task: &QueueTask,
-    reviews: &[super::open_review::OpenReview],
-) -> miette::Result<Value> {
-    let value = match task.kind {
-        TaskKind::ExtractConcepts => json!({"concepts":[]}),
-        TaskKind::SynthesizeConcept => json!({
-            "synthesis":"x",
-            "related":(task.anchors().len() == 2).then_some(""),
-            "review_refs":(!reviews.is_empty()).then(|| {
-                reviews
-                    .iter()
-                    .map(|review| review.path.as_str())
-                    .collect::<Vec<_>>()
-            }),
-            "gap_claims":reviews
-                .iter()
-                .any(|review| review.kind == Some(lk_vault::ReviewKind::EvidenceGap))
-                .then(|| json!(["x"])),
-        }),
-        _ => return Err(miette::miette!("task uses section response bounds")),
-    };
-    Ok(json!({"status":"complete","value":value,"reason":null}))
-}
-
 /// When a finalizer may hold its task.
 const NEEDS_ACTION: &str = "needs-action is only for evidence the answer cannot do without that neither this request nor its commands can give, or for material content that cannot fit max_response_bytes: name it. A resource you did not reread and a name you did not look up are yours to read or look up, not reasons to hold.";
 
 /// The extraction-only reply contract.
-const EXTRACTION_REPLY: &str = "An extraction's value is {concepts}, each with name, category, aliases, synthesis, rss_evidence and admission: {decision: new}, or {decision: reuse, owner_ref} naming one of the task's `owners` whose subject and scope the evidence shows to be the same. Rust refuses a new concept whose name or alias a page owns, so look up the names that no unmatched `discovery` query settles, all in one `lore resolve NAME... --json`. Leave out a candidate whose identity stays uncertain and return the others; an empty list is valid when nothing qualifies. When a candidate's owner may lie beyond the search, return {status: needs-discovery, value: {queries: [{query, phrase: boolean, spacing: boolean}]}, reason} with 1 to 16 queries: they replace the recorded ones, so repeat those still needed.";
+const EXTRACTION_REPLY: &str = "An extraction's value is {concepts}, each with name, category, aliases, synthesis, rss_evidence and admission: {decision: new}, or {decision: reuse, owner_ref} naming one of the task's `owners` whose subject and scope the evidence shows to be the same. Rust refuses a new concept whose name or alias a page owns, so look up the names that no unmatched `discovery` query settles, all in one `lore resolve NAME... --json`. Leave out a candidate whose identity stays uncertain and return the others; an empty list is valid when nothing qualifies. When a candidate's owner may lie beyond the search, or context.purpose.discovery and `discovery` record no query for a task with a candidate, return {status: needs-discovery, value: {queries: [{query, phrase: boolean, spacing: boolean}]}, reason} with 1 to 16 queries: they replace the recorded ones, so repeat those still needed.";
 
 /// The synthesis-only reply contract.
-const SYNTHESIS_REPLY: &str = "A synthesis's value is {synthesis, related, review_refs, gap_claims}. Dropping a prior claim the citations do not support completes the synthesis, never needs-action. When context.purpose.parameters.open_reviews names open reviews of this concept, review_refs lists by exact path each one whose question the synthesis leaves open, and the prose states where that question stands; an empty list answers that the citations now settle every one. A review recorded with citations_changed: false was judged against these exact citations, so it stays listed. For each listed evidence-gap review, gap_claims gives the defining claims it names that the citations still do not support, one line each; otherwise gap_claims is null. Rust writes the callouts for every listed review, so never write one in synthesis. Without open_reviews, review_refs and gap_claims are null. When the synthesis contract requires a durable review that no open review already records, return {status: needs-review, value: {kind: conflict|evidence-gap, title, body, evidence: [resource_index], distinct_from: [{review: path, difference}], synthesis}, reason}. body is the review's Markdown judgment and never links a concept page; evidence indexes the resources it rests on. distinct_from states how its question differs from each open review of its kind naming this concept, omitting none. synthesis is the complete value you would return without the review, referencing only existing reviews: Rust publishes it when it refuses the proposal, as it does when the only inputs changed since a synthesis published an open review are such unedited reviews. An admitted review is published first, and the next finalization writes the synthesis against it.";
+const SYNTHESIS_REPLY: &str = "A synthesis's value is {synthesis}, with `related` when the request gives a related_anchor. Dropping a prior claim the citations do not support completes the synthesis, never needs-action. When context.purpose.parameters.open_reviews names open reviews of this concept, review_refs lists by exact path each one whose question the synthesis leaves open, and the prose states where that question stands; an empty list answers that the citations now settle every one. A review recorded with citations_changed: false was judged against these exact citations, so it stays listed. When an evidence-gap review is among them, gap_claims gives the defining claims each listed one names that the citations still do not support, one line each, and is empty when none is listed. Rust writes the callouts for every listed review, so never write one in synthesis. When the synthesis contract requires a durable review that no open review already records, return {status: needs-review, value: {kind: conflict|evidence-gap, title, body, evidence: [resource_index], distinct_from: [{review: path, difference}], synthesis}, reason}. body is the review's Markdown judgment and never links a concept page; evidence indexes the resources it rests on. distinct_from states how its question differs from each open review of its kind naming this concept, omitting none. synthesis is the complete value you would return without the review, referencing only existing reviews: Rust publishes it when it refuses the proposal, as it does when the only inputs changed since a synthesis published an open review are such unedited reviews. An admitted review is published first, and the next finalization writes the synthesis against it.";
 
 pub(super) fn instruction(kinds: impl IntoIterator<Item = TaskKind>) -> String {
     let kinds = kinds.into_iter().collect::<Vec<_>>();
     let mut instruction = format!(
-        "Return one results entry for each supplied task, in order (one for a completed Work): {{status: complete, value, reason: null}} or {{status: needs-action, value: null, reason}}. {NEEDS_ACTION} {}",
+        "Return one results entry for each supplied task, in order (one for a completed Work): {{status: complete, value}} or {{status: needs-action, reason}}. {NEEDS_ACTION} {}",
         crate::commands::execution::finalization::publication_rules()
     );
     if kinds.contains(&TaskKind::ExtractConcepts) {
@@ -563,14 +653,20 @@ pub(in crate::commands) fn plan_prune(
 
 /// The recipes a selected extraction input was prepared under: its disclosed roster
 /// coverage when screened, its context's own recipes otherwise.
-fn input_queries(input: &Value) -> miette::Result<Vec<lk_core::discovery::DiscoveryQuery>> {
+pub(super) fn input_queries(
+    input: &Value,
+) -> miette::Result<Vec<lk_core::discovery::DiscoveryQuery>> {
     match input.get("discovery").and_then(Value::as_array) {
         Some(coverage) => coverage
             .iter()
             .map(|row| serde_json::from_value(row["query"].clone()).into_diagnostic())
             .collect(),
-        None => serde_json::from_value(input["context"]["purpose"]["discovery"]["queries"].clone())
-            .into_diagnostic(),
+        None => match input["context"]["purpose"].get("discovery") {
+            Some(discovery) => {
+                serde_json::from_value(discovery["queries"].clone()).into_diagnostic()
+            }
+            None => Ok(Vec::new()),
+        },
     }
 }
 
@@ -836,6 +932,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_reply_schema_admits_only_what_its_task_can_publish() {
+        let value = |contract: ReplyContract| {
+            contract.answers()[0]["properties"]["value"]["properties"].clone()
+        };
+        let concepts = |is_searched| {
+            value(ReplyContract::Extraction { is_searched })["concepts"]["maxItems"].clone()
+        };
+        assert_eq!(concepts(false), 0);
+        assert!(concepts(true).is_null());
+        let related = |has_related| {
+            value(ReplyContract::Synthesis {
+                has_related,
+                open_reviews: Vec::new(),
+                has_gap: false,
+            })
+            .get("related")
+            .is_some()
+        };
+        assert!(related(true) && !related(false));
+    }
+
+    #[test]
     fn native_semantic_body_guards_preserve_bounds_and_valid_markdown() {
         for field in ["synthesis", "related", "grounding"] {
             let kind = if field == "grounding" {
@@ -871,13 +989,13 @@ mod tests {
                 ("```md\n## Example\n```\n", true),
                 ("    ## Indented example\n", true),
             ] {
-                let mut value = json!({"synthesis":"Evidence.","related":null});
+                let mut value = json!({"synthesis":"Evidence."});
                 if field == "grounding" {
                     value = json!({"concepts":[{"name":"Subject","aliases":[],"category":null,"admission":{"decision":"new"},"synthesis":body,"rss_evidence":[]}]});
                 } else {
                     value[field] = json!(body);
                 }
-                let reply = json!({"status":"complete","value":value,"reason":null});
+                let reply = json!({"status":"complete","value":value});
                 let result = assemble(
                     &task,
                     &subject,
@@ -945,7 +1063,7 @@ mod tests {
         }]);
         let limit = response_limit(&task, &subject, &binding, &revision, &owners, 4096).unwrap();
         assert!(limit < 4096);
-        let mut reply = json!({"status":"complete","reason":null,"value":{"concepts":[{
+        let mut reply = json!({"status":"complete","value":{"concepts":[{
             "name":"Protocol — 좁은 범위", "aliases":[],"category":null,"admission":{"decision":"reuse","owner_ref":"o0"},
             "synthesis":"A source question remains unknown.","rss_evidence":[{"event_id":"rss:exact","revision":"1".repeat(64)}]
         }]}});

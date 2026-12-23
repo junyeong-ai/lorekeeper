@@ -1,10 +1,10 @@
 use lk_graph::audit::{AuditAssessment, AuditDisposition, AuditResolution, AuditReviewDependency};
 use miette::IntoDiagnostic;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::Breach;
-use crate::commands::work::{PROPOSAL_FIELDS, ProposedReview, proposal_properties};
+use super::{Breach, reply};
+use crate::commands::work::{ProposedReview, proposal_properties};
 
 pub(in crate::commands) enum Judgment {
     Complete {
@@ -20,16 +20,25 @@ pub(in crate::commands) enum Judgment {
     NeedsAction(String),
 }
 
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-struct Response {
-    subject_ref: String,
-    status: String,
-    disposition: Option<AuditDisposition>,
-    reason: String,
-    review_refs: Vec<String>,
-    resolutions: Vec<AuditResolution>,
-    review: Option<Value>,
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "kebab-case", deny_unknown_fields)]
+enum Response {
+    Complete {
+        subject_ref: String,
+        disposition: AuditDisposition,
+        reason: String,
+        /// Named only where open reviews are, and by a follow-up.
+        #[serde(default)]
+        review_refs: Vec<String>,
+        #[serde(default)]
+        resolutions: Vec<AuditResolution>,
+        #[serde(default)]
+        review: Option<ProposedReview>,
+    },
+    NeedsAction {
+        subject_ref: String,
+        reason: String,
+    },
 }
 
 /// The reply schema of an assessment whose subjects the reviews at `open` name. It admits no other
@@ -40,31 +49,41 @@ pub(in crate::commands) fn schema(open: &std::collections::BTreeSet<&str>) -> Va
     } else {
         json!({"type":"string","enum":open})
     };
-    let reviews = |items: Value| {
-        let mut list = json!({"type":"array","items":items});
-        if open.is_empty() {
-            list["maxItems"] = 0.into();
-        }
-        list
-    };
+    let list = |items: Value| json!({"type":"array","items":items});
     let mut proposal = proposal_properties();
     proposal["distinct_from"]["items"]["properties"]["review"] = address.clone();
-    proposal["distinct_from"] = reviews(proposal["distinct_from"]["items"].take());
-    let review = json!({"anyOf":[{"type":"null"},{"type":"object","additionalProperties":false,
-        "properties":proposal,"required":PROPOSAL_FIELDS}]});
-    json!({"type":"object","additionalProperties":false,
-        "properties":{"results":{"type":"array","items":{
-            "type":"object","additionalProperties":false,"properties":{
-                "subject_ref":{"type":"string","minLength":1},
-                "status":{"type":"string","enum":["complete","needs-action"]},
-                "disposition":{"anyOf":[{"type":"null"},{"type":"string","enum":["reviewed","follow-up"]}]},
-                "reason":{"type":"string","minLength":1},
-                "review_refs":reviews(address.clone()),
-                "resolutions":reviews(json!({"type":"object","additionalProperties":false,
-                    "properties":{"review":address,"resolution":{"type":"string","minLength":1}},
-                    "required":["review","resolution"]})),
-                "review":review},
-            "required":["subject_ref","status","disposition","reason","review_refs","resolutions","review"]}}},"required":["results"]})
+    if open.is_empty() {
+        proposal["distinct_from"]["maxItems"] = 0.into();
+    }
+    let answer = |status: &str, fields: Value| {
+        let mut answer = json!({"subject_ref":{"type":"string"},"reason":reply::reason()});
+        for (field, value) in fields.as_object().expect("answer fields are an object") {
+            answer[field] = value.clone();
+        }
+        reply::answer(status, answer)
+    };
+    let mut reviewed = json!({"disposition":{"type":"string","enum":["reviewed"]}});
+    let mut proposing = json!({"disposition":{"type":"string","enum":["follow-up"]},
+        "review":reply::object(proposal.into())});
+    let mut answers = vec![answer("needs-action", json!({}))];
+    if !open.is_empty() {
+        let resolutions = list(reply::object(
+            json!({"review":address.clone(),"resolution":{"type":"string","minLength":1}}),
+        ));
+        reviewed["resolutions"] = resolutions.clone();
+        proposing["resolutions"] = resolutions;
+        proposing["review_refs"] = list(address);
+        // A follow-up rests on an open review it names, or on the one it proposes.
+        let mut resting = proposing.clone();
+        resting
+            .as_object_mut()
+            .expect("answer fields are an object")
+            .remove("review");
+        resting["review_refs"]["minItems"] = 1.into();
+        answers.push(answer("complete", resting));
+    }
+    answers.extend([answer("complete", reviewed), answer("complete", proposing)]);
+    reply::each("results", answers, None)
 }
 
 /// The judgment `value` gives the subject `subject_ref`, whose capture read the reviews `scoped`
@@ -74,66 +93,58 @@ pub(in crate::commands) fn decode(
     subject_ref: &str,
     scoped: &[AuditReviewDependency],
 ) -> miette::Result<Judgment> {
-    for field in [
-        "subject_ref",
-        "status",
-        "disposition",
-        "reason",
-        "review_refs",
-        "resolutions",
-        "review",
-    ] {
-        if value.get(field).is_none() {
-            return Err(miette::miette!("missing audit response field: {field}"));
-        }
-    }
     let response: Response = serde_json::from_value(value)
         .map_err(|_| miette::miette!("invalid native audit response"))?;
-    if response.subject_ref != subject_ref {
+    let (Response::Complete {
+        subject_ref: answered,
+        reason,
+        ..
+    }
+    | Response::NeedsAction {
+        subject_ref: answered,
+        reason,
+    }) = &response;
+    if answered != subject_ref {
         return Err(miette::miette!(
             "audit response differs from its subject_ref"
         ));
     }
-    if response.reason.trim().is_empty() {
+    if reason.trim().is_empty() {
         return Err(miette::miette!("audit response requires a nonblank reason"));
     }
-    let (disposition, review) = match (
-        response.status.as_str(),
-        response.disposition,
-        response.review,
-    ) {
-        ("complete", Some(disposition), None) => (disposition, None),
-        ("complete", Some(AuditDisposition::FollowUp), Some(review)) => (
-            AuditDisposition::FollowUp,
-            Some(
-                serde_json::from_value(review)
-                    .map_err(|_| miette::miette!("invalid audit review proposal"))?,
-            ),
-        ),
-        ("needs-action", None, None)
-            if response.review_refs.is_empty() && response.resolutions.is_empty() =>
-        {
-            return Ok(Judgment::NeedsAction(response.reason));
-        }
-        _ => {
+    let (disposition, reason, review_refs, resolutions, review) = match response {
+        Response::NeedsAction { reason, .. } => return Ok(Judgment::NeedsAction(reason)),
+        Response::Complete {
+            disposition: AuditDisposition::Reviewed,
+            review: Some(_),
+            ..
+        } => {
             return Err(miette::miette!(
-                "audit response has conflicting or unknown states"
+                "a reviewed subject leaves no finding to propose"
             ));
         }
+        Response::Complete {
+            disposition,
+            reason,
+            review_refs,
+            resolutions,
+            review,
+            ..
+        } => (disposition, reason, review_refs, resolutions, review),
     };
     lk_graph::audit::check_review_settlement(
         scoped,
         disposition,
-        &response.review_refs,
-        &response.resolutions,
+        &review_refs,
+        &resolutions,
         review.is_some(),
     )
     .map_err(|error| miette::miette!("{error}"))?;
     Ok(Judgment::Complete {
         disposition,
-        reason: response.reason,
-        review_refs: response.review_refs,
-        resolutions: response.resolutions,
+        reason,
+        review_refs,
+        resolutions,
         review,
     })
 }
@@ -225,14 +236,10 @@ fn settlement_sizes(assessments: &[AuditAssessment]) -> miette::Result<(usize, u
     let responses = assessments
         .iter()
         .enumerate()
-        .map(|(index, assessment)| Response {
-            subject_ref: format!("s{index}"),
-            status: "complete".into(),
-            disposition: Some(assessment.disposition),
-            reason: assessment.reason.clone(),
-            review_refs: assessment.review_refs.clone(),
-            resolutions: assessment.resolutions.clone(),
-            review: None,
+        .map(|(index, assessment)| {
+            json!({"subject_ref":format!("s{index}"),"status":"complete",
+                "disposition":assessment.disposition,"reason":assessment.reason,
+                "review_refs":assessment.review_refs,"resolutions":assessment.resolutions})
         })
         .collect::<Vec<_>>();
     let response_bytes = serde_json::to_vec(&json!({"results":responses}))
@@ -353,34 +360,61 @@ mod tests {
         resolutions: Value,
         review: Value,
     ) -> Value {
-        json!({"subject_ref":"s0","status":status,"disposition":disposition,
-            "reason":"Read the supplied scope.","review_refs":refs,"resolutions":resolutions,
-            "review":review})
+        let mut reply =
+            json!({"subject_ref":"s0","status":status,"reason":"Read the supplied scope."});
+        for (field, value) in [
+            ("disposition", disposition),
+            ("review_refs", refs),
+            ("resolutions", resolutions),
+            ("review", review),
+        ] {
+            if !value.is_null() {
+                reply[field] = value;
+            }
+        }
+        reply
     }
 
     #[test]
     fn a_reply_can_name_only_the_open_reviews_its_request_lists() {
-        let lists = |open: &[&str]| {
-            let reply = &schema(&open.iter().copied().collect())["properties"]["results"]["items"]
-                ["properties"];
-            let proposal = &reply["review"]["anyOf"][1]["properties"];
+        let follow_ups = |open: &[&str]| {
+            schema(&open.iter().copied().collect())["properties"]["results"]["items"]["anyOf"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|answer| answer["properties"].clone())
+                .filter(|fields| fields["disposition"]["enum"][0] == "follow-up")
+                .collect::<Vec<_>>()
+        };
+        let lists = |fields: &Value| {
             [
-                (&reply["review_refs"], "/items"),
-                (&reply["resolutions"], "/items/properties/review"),
-                (&proposal["distinct_from"], "/items/properties/review"),
+                (&fields["review_refs"], "/items"),
+                (&fields["resolutions"], "/items/properties/review"),
+                (
+                    &fields["review"]["properties"]["distinct_from"],
+                    "/items/properties/review",
+                ),
             ]
             .map(|(list, address)| (list.clone(), list.pointer(address).unwrap().clone()))
         };
-        for (list, address) in lists(&["wiki/explorations/a.md", "wiki/explorations/b.md"]) {
-            assert_eq!(
-                address["enum"],
-                json!(["wiki/explorations/a.md", "wiki/explorations/b.md"])
-            );
+        let open = ["wiki/explorations/a.md", "wiki/explorations/b.md"];
+        let [resting, proposing] = &follow_ups(&open)[..] else {
+            panic!("a follow-up proposes a review or rests on an open one");
+        };
+        for (list, address) in lists(proposing) {
+            assert_eq!(address["enum"], json!(open));
             assert!(list["maxItems"].is_null());
         }
-        for (list, _) in lists(&[]) {
-            assert_eq!(list["maxItems"], 0);
-        }
+        assert!(resting["review"].is_null());
+        assert_eq!(resting["review_refs"]["minItems"], 1);
+        let [proposing] = &follow_ups(&[])[..] else {
+            panic!("a follow-up proposes its review where none is open");
+        };
+        assert!(proposing["review_refs"].is_null() && proposing["resolutions"].is_null());
+        assert_eq!(
+            proposing["review"]["properties"]["distinct_from"]["maxItems"],
+            0
+        );
     }
 
     #[test]
@@ -403,8 +437,8 @@ mod tests {
                 reply(
                     "needs-action",
                     Value::Null,
-                    json!([]),
-                    json!([]),
+                    Value::Null,
+                    Value::Null,
                     Value::Null
                 ),
                 "s0",
@@ -452,13 +486,12 @@ mod tests {
             }
         ));
         for value in [
-            json!({"subject_ref":"s0","status":"complete","disposition":null,"reason":"Incomplete","review_refs":[],"resolutions":[],"review":null}),
-            json!({"subject_ref":"s0","status":"needs-action","disposition":"reviewed","reason":"Conflicting","review_refs":[],"resolutions":[],"review":null}),
-            json!({"subject_ref":"s0","status":"complete","disposition":"reviewed","reason":"  ","review_refs":[],"resolutions":resolved,"review":null}),
-            json!({"subject_ref":"s0","status":"complete","reason":"Missing disposition","review_refs":[],"resolutions":[],"review":null}),
-            json!({"subject_ref":"s0","status":"complete","disposition":"reviewed","reason":"Claim","resolutions":resolved,"review":null}),
-            json!({"subject_ref":"s0","status":"complete","disposition":"reviewed","reason":"Claim","review_refs":[],"resolutions":resolved,"review":null,"path":"forged"}),
-            json!({"subject_ref":"s0","status":"unknown","disposition":null,"reason":"Unknown","review_refs":[],"resolutions":[],"review":null}),
+            json!({"subject_ref":"s0","status":"needs-action","disposition":"reviewed","reason":"Conflicting"}),
+            json!({"subject_ref":"s0","status":"complete","disposition":"reviewed","reason":"  ","resolutions":resolved}),
+            json!({"subject_ref":"s0","status":"complete","reason":"Missing disposition","resolutions":resolved}),
+            json!({"subject_ref":"s0","status":"complete","disposition":"reviewed","reason":"Unsettled audit review"}),
+            json!({"subject_ref":"s0","status":"complete","disposition":"reviewed","reason":"Claim","resolutions":resolved,"path":"forged"}),
+            json!({"subject_ref":"s0","status":"unknown","reason":"Unknown"}),
             reply(
                 "complete",
                 json!("reviewed"),
@@ -469,8 +502,8 @@ mod tests {
             reply(
                 "needs-action",
                 Value::Null,
-                json!([]),
-                json!([]),
+                Value::Null,
+                Value::Null,
                 review.clone(),
             ),
             reply(
@@ -485,7 +518,7 @@ mod tests {
                 "needs-action",
                 Value::Null,
                 json!([owner]),
-                json!([]),
+                Value::Null,
                 Value::Null,
             ),
             reply(
@@ -557,7 +590,7 @@ mod tests {
 
     #[test]
     fn batches_bind_unique_complete_references_without_relying_on_response_order() {
-        let response = |reference| json!({"subject_ref":reference,"status":"complete","disposition":"reviewed","reason":"Read the supplied scope.","review_refs":[],"resolutions":[],"review":null});
+        let response = |reference| json!({"subject_ref":reference,"status":"complete","disposition":"reviewed","reason":"Read the supplied scope.","review_refs":[],"resolutions":[]});
         let scoped: [&[AuditReviewDependency]; 2] = [&[], &[]];
         let ordered =
             decode_batch(json!({"results":[response("s1"), response("s0")]}), &scoped).unwrap();
@@ -617,7 +650,7 @@ mod tests {
         );
         let allowance = response_limit(std::slice::from_ref(&assessment), 1024).unwrap();
         assert!(allowance < 1024);
-        let response = json!({"results":[{"subject_ref":"s0","status":"complete","disposition":"reviewed","reason":"x".repeat(100),"review_refs":[],"resolutions":[],"review":null}]});
+        let response = json!({"results":[{"subject_ref":"s0","status":"complete","disposition":"reviewed","reason":"x".repeat(100),"review_refs":[],"resolutions":[]}]});
         let result =
             json!({"assessments":[AuditAssessment { reason:"x".repeat(100), ..assessment }]});
         assert_eq!(
@@ -669,7 +702,7 @@ mod tests {
             json!({"results":assessments.iter().enumerate().map(|(index, assessment)| json!({
                 "subject_ref":format!("s{index}"),"status":"complete","disposition":assessment.disposition,
                 "reason":assessment.reason,"review_refs":assessment.review_refs,
-                "resolutions":assessment.resolutions,"review":null
+                "resolutions":assessment.resolutions
             })).collect::<Vec<_>>()})
         };
         let reply_bytes = |value: &Value| serde_json::to_vec(value).unwrap().len();

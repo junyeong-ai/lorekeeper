@@ -153,7 +153,7 @@ pub(in crate::commands) fn prepare_controlled(
         result.target_revision.clone(),
         &json!({"work":request["work"],"events":request["events"]}),
         &request,
-        &crate::commands::execution::finalization::schema(),
+        &crate::commands::execution::finalization::schema(&request),
     )?;
     if let Some(reason) = binding.held(root)? {
         return Ok(Preparation::NeedsAction(reason));

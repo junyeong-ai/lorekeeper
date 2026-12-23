@@ -3,7 +3,7 @@ use super::*;
 fn fixture(engine: &str) -> Fixture {
     let behavior = RECORD_AUDIT.replace(
         "if '--output-last-message' in sys.argv:",
-        "for reply, subject in zip(value['results'], request['subjects']):\n    if subject['context']['subject']['path']=='wiki/concepts/a-held.md':\n        reply.update(status='needs-action',disposition=None,reason='The selected source requires an explicit decision.')\nif '--output-last-message' in sys.argv:",
+        "for reply, subject in zip(value['results'], request['subjects']):\n    if subject['context']['subject']['path']=='wiki/concepts/a-held.md':\n        reply_ref=reply['subject_ref']; reply.clear(); reply.update(subject_ref=reply_ref,status='needs-action',reason='The selected source requires an explicit decision.')\nif '--output-last-message' in sys.argv:",
     );
     let fixture = Fixture::new(engine, 30, &behavior);
     let config = std::fs::read_to_string(&fixture.config).unwrap()
@@ -509,7 +509,7 @@ assert request['kind']=='audit-discovery', 'fixed output identity must not launc
 with (root/'discovery-calls').open('a') as stream: stream.write('discovery\n')
 for path in (root/'reviews').glob('*.md'):
     shutil.copyfile(path,root/'vault/wiki/explorations'/path.name)
-value={'subjects':[{'subject_ref':subject['subject_ref'],'status':'complete','reason':None,'queries':[{'query':'private absent capacity fixture','phrase':True,'spacing':False}]} for subject in request['subjects']]}
+value={'subjects':[{'subject_ref':subject['subject_ref'],'status':'complete','queries':[{'query':'private absent capacity fixture','phrase':True,'spacing':False}]} for subject in request['subjects']]}
 if '--output-last-message' in sys.argv:
     Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(value))
 if '--json-schema' in sys.argv:

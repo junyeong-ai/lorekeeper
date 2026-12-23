@@ -140,7 +140,7 @@ fn an_observation_recorded_during_its_call_is_kept_whatever_the_host_answers() {
         (
             INSPECT,
             "needs action",
-            "print(json.dumps({'status':'needs-action','observation':None,'action':'An operator decision is needed.'})); raise SystemExit(0)",
+            "print(json.dumps({'result':{'status':'needs-action','reason':'An operator decision is needed.'}})); raise SystemExit(0)",
         ),
         (INSPECT, "exits", "raise SystemExit(7)"),
         (REDUCE, "completes", "pass"),
@@ -1113,7 +1113,7 @@ fn an_audit_packet_recorded_during_its_call_keeps_those_decisions() {
     std::fs::write(&fixture.config, config).unwrap();
     let agent = fixture.root().join("agent executable");
     let script = std::fs::read_to_string(&agent).unwrap();
-    let anchor = "response={'status':'complete','reason':None,'decisions'";
+    let anchor = "response={'result':{'status':'complete','decisions'";
     std::fs::write(&agent, interrupted(&script, anchor, "pass")).unwrap();
     install(&fixture, "writer", SCREEN_AUDIT);
     let (_, report) = fixture.run("knowledge");
@@ -1151,7 +1151,8 @@ fn selected_fixture(results: &str) -> Fixture {
 
 #[test]
 fn a_page_a_synthesis_cites_removed_during_its_call_halts_nothing() {
-    let reply = "        value={'results':[{'status':'complete','value':{'synthesis':'A claim.','related':None},'reason':None}]}";
+    let reply =
+        "        value={'results':[{'status':'complete','value':{'synthesis':'A claim.'}}]}";
     let whole = build_extraction_behavior(&format!(
         "    if match is None:
 {reply}
@@ -1256,8 +1257,7 @@ fn a_request_settled_while_its_host_is_checked_is_not_sent() {
     std::fs::write(&page, raw + "\nAn edit its discovery did not read.\n").unwrap();
     let screening = audit_screening::fixture("codex", 3, "forbid", false, RECORD_AUDIT);
     // A recorded recipe, even one that names no query, starts a progressive extraction's screening.
-    let progressive =
-        selected_fixture("[{'status':'complete','value':{'concepts':[]},'reason':None}]");
+    let progressive = selected_fixture("[{'status':'complete','value':{'concepts':[]}}]");
     let config = std::fs::read_to_string(&progressive.config)
         .unwrap()
         .replace("full-context", "progressive");
@@ -1464,7 +1464,7 @@ fn an_unreadable_reply_halts_the_run_only_while_its_request_needs_it() {
 fn a_held_discovery_is_reported_though_its_peer_changed_meanwhile() {
     for rows in ["rows[:1]", "rows"] {
         let action = format!(
-            "[row.update(status='needs-action',queries=None,reason='An operator decision is needed.') for row in {rows}]"
+            "[(row.pop('queries'),row.update(status='needs-action',reason='An operator decision is needed.')) for row in {rows}]"
         );
         let behavior = interrupted(RECORD_AUDIT, "    value={'subjects':rows}", &action);
         let fixture = whole_audit_fixture(&behavior, 2);

@@ -246,7 +246,7 @@ else:
     body='Completed the evidence review task and checked retained source evidence.'
 with (root/'whole-section-calls.jsonl').open('a') as stream:
     stream.write(json.dumps({'target':work['context']['subject']['target']})+'\n')
-response={'status':'complete','body':body,'reason':None,'events':events}
+response={'result':{'status':'complete',**({'body':body} if events is None else {'events':events})}}
 if '--output-last-message' in sys.argv:
     Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(response))
 if '--safe-mode' in sys.argv or '--json-schema' in sys.argv:
@@ -287,10 +287,10 @@ if request.get('kind')=='audit-discovery':
         raw=(root/'vault'/subject['path']).read_text()
         title=next((line.removeprefix('title: ') for line in raw.splitlines() if line.startswith('title: ')),Path(subject['path']).stem)
         query=(root/'audit-query').read_text() if (root/'audit-query').exists() else title
-        rows.append({'subject_ref':subject['subject_ref'],'status':'complete','reason':None,'queries':[{'query':query,'phrase':True,'spacing':False}]})
+        rows.append({'subject_ref':subject['subject_ref'],'status':'complete','queries':[{'query':query,'phrase':True,'spacing':False}]})
     value={'subjects':rows}
 elif request.get('kind')=='audit-screening':
-    value={'status':'complete','reason':None,'decisions':[{'candidate_ref':card['candidate_ref'],'decision':'inspect','reason':'Explicit fixture decision to inspect the complete candidate scope.'} for card in request['candidates']]}
+    value={'result':{'status':'complete','decisions':[{'candidate_ref':card['candidate_ref'],'decision':'inspect','reason':'Explicit fixture decision to inspect the complete candidate scope.'} for card in request['candidates']]}}
 else:
     assert request['schema']=='native-audit-results-v1'
     assert {item['source'] for item in request['contracts']} == {'lore-wiki/references/maintenance.md','lore-wiki/references/curation.md'}
@@ -304,12 +304,13 @@ else:
         if only and not any(part in subject['context']['subject']['path'] for part in only):
             return None
         return {'kind':'evidence-gap','title':'Unlinked note evidence gap','body':'No source supports the retry policy this subject states.','evidence':subject['review_evidence'],'distinct_from':[]}
-    value={'results':[{'subject_ref':subject['subject_ref'],'status':'complete','disposition':'follow-up' if review(subject) else 'reviewed','reason':'Read the exact supplied subject and its scoped evidence.','review':review(subject)} for subject in request['subjects']]}
+    value={'results':[{'subject_ref':subject['subject_ref'],'status':'complete','disposition':'follow-up' if review(subject) else 'reviewed','reason':'Read the exact supplied subject and its scoped evidence.',**({'review':review(subject)} if review(subject) else {})} for subject in request['subjects']]}
     def settle(reply, subject):
+        if reply['status']!='complete': return
         open_reviews=subject.get('open_reviews', [])
         follow_up=reply.get('disposition')=='follow-up' and not reply.get('review')
-        reply.setdefault('review_refs', [review['review'] for review in open_reviews if not review['evidence_changed']] if follow_up else [])
-        reply.setdefault('resolutions', [] if reply['status']!='complete' else [{'review':review['review'],'resolution':'The fixture judges the subject as read to settle this review.'} for review in open_reviews if review['audit_published'] and review['review'] not in reply['review_refs']])
+        if follow_up: reply.setdefault('review_refs', [review['review'] for review in open_reviews if not review['evidence_changed']])
+        reply.setdefault('resolutions', [{'review':review['review'],'resolution':'The fixture judges the subject as read to settle this review.'} for review in open_reviews if review['audit_published'] and review['review'] not in reply.get('review_refs', [])])
     for reply, subject in zip(value['results'], request['subjects']):
         settle(reply, subject)
 if '--output-last-message' in sys.argv:
@@ -1025,7 +1026,7 @@ fn a_bounded_follow_up_publishes_its_review_with_the_assessment_it_records() {
     let fixture = Fixture::new("codex", 30, RECORD_BOUNDED_AUDIT);
     let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
         "  default_profile: primary\n",
-        "  default_profile: primary\n  work: {max_input_bytes: 8192, max_result_bytes: 1024, max_calls: 64}\n",
+        "  default_profile: primary\n  work: {max_input_bytes: 9600, max_result_bytes: 1024, max_calls: 64}\n",
     ) + "graph:\n  audit:\n    batch_size: 1\n    subjects: [document]\n    max_input_bytes: 4096\n";
     std::fs::write(&fixture.config, config).unwrap();
     let subject = "wiki/documents/large.md";
@@ -1076,7 +1077,7 @@ fn a_bounded_follow_up_citing_evidence_outside_its_review_evidence_holds_its_sub
     let fixture = Fixture::new("codex", 30, RECORD_BOUNDED_AUDIT);
     let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
         "  default_profile: primary\n",
-        "  default_profile: primary\n  work: {max_input_bytes: 8192, max_result_bytes: 1024, max_calls: 64}\n",
+        "  default_profile: primary\n  work: {max_input_bytes: 9600, max_result_bytes: 1024, max_calls: 64}\n",
     ) + "graph:\n  audit:\n    batch_size: 1\n    subjects: [document]\n    max_input_bytes: 4096\n";
     std::fs::write(&fixture.config, config).unwrap();
     let subject = "wiki/documents/large.md";
@@ -1124,7 +1125,7 @@ prompt=Path(os.environ['TEST_INTERACTIVE_INPUT']).read_text() if Path(os.environ
 if '\nNative request:\n' not in prompt: raise SystemExit(100)
 request=json.loads(prompt.split('\nNative request:\n',1)[1])
 if request.get('kind')!='audit-discovery': raise SystemExit(100)
-value={'subjects':[{'subject_ref':subject['subject_ref'],'status':'complete','reason':None,
+value={'subjects':[{'subject_ref':subject['subject_ref'],'status':'complete',
     'queries':[{'query':'transactional outbox' if subject['path'].endswith('/a.md') else 'Independent subject b','phrase':True,'spacing':False}]}
     for subject in request['subjects']]}
 if (root/'corrupt-after-discovery').exists():
@@ -1819,10 +1820,11 @@ prompt=prompt or '\n'.join(sys.argv[1:])
 prepared_input=json.loads(prompt.split('\nNative request:\n',1)[1]) if '\nNative request:\n' in prompt else None
 audit_final=prepared_input is not None and prepared_input.get('schema')=='native-audit-results-v1'
 def settle(reply, subject):
+    if reply['status']!='complete': return
     open_reviews=subject.get('open_reviews', [])
     follow_up=reply.get('disposition')=='follow-up' and not reply.get('review')
-    reply.setdefault('review_refs', [review['review'] for review in open_reviews if not review['evidence_changed']] if follow_up else [])
-    reply.setdefault('resolutions', [] if reply['status']!='complete' else [{'review':review['review'],'resolution':'The fixture judges the subject as read to settle this review.'} for review in open_reviews if review['audit_published'] and review['review'] not in reply['review_refs']])
+    if follow_up: reply.setdefault('review_refs', [review['review'] for review in open_reviews if not review['evidence_changed']])
+    reply.setdefault('resolutions', [{'review':review['review'],'resolution':'The fixture judges the subject as read to settle this review.'} for review in open_reviews if review['audit_published'] and review['review'] not in reply.get('review_refs', [])])
 def respond(value):
     for reply in value.get('results', []):
         reply['subject_ref']='s0'
@@ -1833,11 +1835,10 @@ def respond(value):
     if mode=='exit':
         raise SystemExit(7)
     if mode=='needs-action':
-        value={'results':[{'subject_ref':'s0','status':'needs-action','disposition':None,'reason':'Required scoped evidence needs an explicit decision.'}]}
+        value={'results':[{'subject_ref':'s0','status':'needs-action','reason':'Required scoped evidence needs an explicit decision.'}]}
     if mode=='blank-reason':
         value={'results':[{'subject_ref':'s0','status':'complete','disposition':'reviewed','reason':' '}]}
     for reply in value.get('results', []):
-        reply.setdefault('review', None)
         if (root/'audit-review').exists() and reply['status']=='complete':
             reply['disposition']='follow-up'
             reply['review']={'kind':'evidence-gap','title':'Bounded evidence gap','body':'No source supports the scoped claim this subject states.','evidence':[len(prepared_input['subjects'][0]['inspected_resources'])] if (root/'review-outside-evidence').exists() else prepared_input['subjects'][0]['review_evidence'],'distinct_from':[]}
@@ -1892,7 +1893,7 @@ if action=='inspect':
     if native:
         for key in ['work_id','node_id','input_revision']:
             del output[key]
-        output={'status':'complete','observation':output,'action':None}
+        output={'result':{'status':'complete','observation':output}}
     row['output_bytes']=len(json.dumps(output, ensure_ascii=False, separators=(',', ':')).encode())
     if native:
         if '--safe-mode' in sys.argv:
@@ -2669,8 +2670,8 @@ fn oversized_audit_completes_through_fresh_bounded_workers_on_both_hosts() {
 #[test]
 fn native_observation_cannot_record_another_selected_node() {
     let behavior = RECORD_BOUNDED_AUDIT.replace(
-        "output={'status':'complete','observation':output,'action':None}",
-        "output['node_id']='not-selected'\n        output={'status':'complete','observation':output,'action':None}",
+        "output={'result':{'status':'complete','observation':output}}",
+        "output['node_id']='not-selected'\n        output={'result':{'status':'complete','observation':output}}",
     );
     let fixture = bounded_audit_fixture("codex", 1, &behavior);
     let (output, result) = fixture.run("knowledge");
@@ -3249,8 +3250,8 @@ fn process_campaign_stops_after_progress_on_a_signaled_host_cancellation_or_chan
 
 #[test]
 fn process_campaign_defers_unchanged_actions_without_new_calls_and_holds_a_damaged_one() {
-    let behavior=WHOLE_SECTION.replace("response={'status':'complete','body':body,'reason':None,'events':events}",
-        "response={'status':'needs-action','body':None,'reason':'An explicit scoped action is required.','events':None}");
+    let behavior=WHOLE_SECTION.replace("response={'result':{'status':'complete',**({'body':body} if events is None else {'events':events})}}",
+        "response={'result':{'status':'needs-action','reason':'An explicit scoped action is required.'}}");
     let fixture = queue_quantum_fixture(&behavior, 1, 1, None, 1, 20);
     let run = || {
         let output = fixture
@@ -3819,7 +3820,7 @@ if '\nNative request:\n' in prompt:
         if (root/'require-unplanned-discovery').exists():
             assert not (root/'vault/.lorekeeper/work').exists(), 'discovery must precede bounded planning'
         assert (root/'vault'/prepared['subjects'][0]['path']).is_file()
-        value={'subjects':[{'subject_ref':subject['subject_ref'],'status':'complete','reason':None,'queries':[{'query':'transactional outbox','phrase':True,'spacing':False}]} for subject in prepared['subjects']]}
+        value={'subjects':[{'subject_ref':subject['subject_ref'],'status':'complete','queries':[{'query':'transactional outbox','phrase':True,'spacing':False}]} for subject in prepared['subjects']]}
         (root/'discovery-called').write_text('returned')
         if '--output-last-message' in sys.argv:
             Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(value))
@@ -3840,7 +3841,7 @@ if result_role:
         if failure.exists():
             failure.unlink()
             raise SystemExit(1)
-        output={'results':[{'status':'complete','value':{'concepts':[]},'reason':None}]}
+        output={'results':[{'status':'complete','value':{'concepts':[]}}]}
         with (root/'bounded-calls.jsonl').open('a') as stream:
             stream.write(json.dumps({'action':'finish','work_id':(prepared.get('completed') or prepared['frontier'])['work_id']})+'\n')
         if '--output-last-message' in sys.argv:
@@ -4147,7 +4148,7 @@ fn small_extraction_hands_expanded_discovery_to_bounded_work() {
                 result.update(target_revision=row['target_revision'],body='Completed the other selected source.')
                 (results/(task['task_id']+'.section.json')).write_text(json.dumps(result))
         (root/'selected-handoff.json').write_text(json.dumps(ids))
-        output={'results':[{'status':'needs-action','value':None,'reason':'Fresh discovery scope requires replanning.'} for _ in ids]}
+        output={'results':[{'status':'needs-action','reason':'Fresh discovery scope requires replanning.'} for _ in ids]}
         if '--output-last-message' in sys.argv:
             Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(output))
         else: print(json.dumps({'type':'result','subtype':'success','is_error':False,'structured_output':output}))
@@ -4330,12 +4331,12 @@ if result_role:
             cli('work','discover','--task-id',task['task_id'],'--file',str(file))
             cli('work','select','--task-id',task['task_id'])
             log({'action':'discovery','task_id':task['task_id']})
-            output['results'].append({'status':'needs-action','value':None,'reason':'Explicit discovery requires fresh candidate screening.'})
+            output['results'].append({'status':'needs-action','reason':'Explicit discovery requires fresh candidate screening.'})
             continue
         addresses=[resource['address'] for resource in selected['resources'] if resource['address']!=selected['target_resource']]
         assert 'wiki/documents/candidate-000.md' in addresses
         assert all('candidate-' not in address or address.endswith('/candidate-000.md') for address in addresses)
-        output['results'].append({'status':'complete','value':{'concepts':[]},'reason':None})
+        output['results'].append({'status':'complete','value':{'concepts':[]}})
         purpose=selected['context']['purpose']
         assert 'discovery' not in purpose
         assert purpose['extraction_scope']=={'policy':'independent-screening-v1','selected':['wiki/documents/candidate-000.md']}
@@ -6664,10 +6665,10 @@ if leader and mode=='malformed':
 if not leader:
     time.sleep(.2)
 output=dict(summary='Read native node '+node,findings=[],source_questions=[],unresolved=[],resolutions=[])
-output={'status':'complete','observation':output,'action':None}
+output={'result':{'status':'complete','observation':output}}
 if mode=='needs-action':
     action={'reason':'Cannot complete this selected evidence node.'}
-    output={'status':'needs-action','observation':None,'action':action}
+    output={'result':{'status':'needs-action',**action}}
 if '--safe-mode' in sys.argv:
     print(json.dumps({'type':'result','subtype':'success','is_error':False,'structured_output':output}))
 else:
@@ -7619,11 +7620,11 @@ fn parallel_processing_actions_remain_incomplete_and_do_not_repeat_paid_nodes() 
 #[test]
 fn explicit_inspection_actions_allow_an_independent_audit_assessment() {
     let behavior = RECORD_BOUNDED_AUDIT.replace(
-        "output={'status':'complete','observation':output,'action':None}",
-        r#"output={'status':'complete','observation':output,'action':None}
+        "output={'result':{'status':'complete','observation':output}}",
+        r#"output={'result':{'status':'complete','observation':output}}
         if request['context']['subject'].get('path')=='wiki/concepts/large.md':
             blocked={'reason':'Cannot complete the selected assigned read.'}
-            output={'status':'needs-action','observation':None,'action':blocked}"#,
+            output={'result':{'status':'needs-action',**blocked}}"#,
     );
 
     let engine = "codex";
@@ -7650,10 +7651,10 @@ fn explicit_inspection_actions_allow_an_independent_audit_assessment() {
 #[test]
 fn held_first_audit_admits_later_ready_subject_without_changing_batch_size() {
     let behavior = RECORD_BOUNDED_AUDIT.replace(
-        "output={'status':'complete','observation':output,'action':None}",
-        r#"output={'status':'complete','observation':output,'action':None}
+        "output={'result':{'status':'complete','observation':output}}",
+        r#"output={'result':{'status':'complete','observation':output}}
         if request['context']['subject'].get('path')=='wiki/concepts/large.md':
-            output={'status':'needs-action','observation':None,'action':{'reason':'Cannot complete the selected assigned read.'}}"#,
+            output={'result':{'status':'needs-action','reason':'Cannot complete the selected assigned read.'}}"#,
     );
 
     let engine = "codex";
@@ -8413,9 +8414,9 @@ if leader and mode=='unreadable':
     with (root/'vault/wiki/documents/candidate-000.md').open('ab') as f: f.write(b'\xff')
 if leader and mode=='added':
     (root/'vault/wiki/documents/new.md').write_text('---\ntype: document\n---\nNew transactional outbox evidence.\n')
-response={'status':'complete','observation':{'summary':'The assigned source is observed; deployment is unverified.','findings':[],'source_questions':[],'unresolved':[],'resolutions':[]},'action':None}
-if leader and mode=='capacity': response['observation']['summary']='x'*20000
-if leader and mode=='action': response={'status':'needs-action','observation':None,'action':{'reason':'An explicit evidence action is required.'}}
+response={'result':{'status':'complete','observation':{'summary':'The assigned source is observed; deployment is unverified.','findings':[],'source_questions':[],'unresolved':[],'resolutions':[]}}}
+if leader and mode=='capacity': response['result']['observation']['summary']='x'*20000
+if leader and mode=='action': response={'result':{'status':'needs-action','reason':'An explicit evidence action is required.'}}
 if '--safe-mode' in sys.argv: response={'type':'result','subtype':'success','is_error':False,'structured_output':response}
 print(json.dumps(response))
 EVIDENCE
@@ -8681,7 +8682,7 @@ if failed=='corrupt-screening' and screen:
 if screen:
     output={'decisions':[{'candidate_ref':card['candidate_ref'],'decision':'not-selected','reason':'Card-scoped exclusion.'} for card in request['candidates']]}
 else:
-    output={'status':'complete','observation':{'summary':'The assigned source retains exact observations.','findings':[],'source_questions':[],'unresolved':[],'resolutions':[]},'action':None}
+    output={'result':{'status':'complete','observation':{'summary':'The assigned source retains exact observations.','findings':[],'source_questions':[],'unresolved':[],'resolutions':[]}}}
 if '--safe-mode' in sys.argv: output={'type':'result','subtype':'success','is_error':False,'structured_output':output}
 print(json.dumps(output))
 MIXED

@@ -342,7 +342,7 @@ impl Binding {
             subject_revision.into(),
             &serde_json::json!({"task":task,"subject_revision":subject_revision}),
             &discovery_contract(DiscoveryKind::Extraction, max_response_bytes),
-            &discovery_schema(),
+            &discovery_schema(DiscoveryKind::Extraction),
         )
     }
 
@@ -359,7 +359,7 @@ impl Binding {
             subject_revision.into(),
             &serde_json::json!({"path":path,"subject_revision":subject_revision}),
             &discovery_contract(DiscoveryKind::Audit, max_response_bytes),
-            &discovery_schema(),
+            &discovery_schema(DiscoveryKind::Audit),
         )
     }
 

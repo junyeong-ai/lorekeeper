@@ -392,7 +392,9 @@ impl Runner<'_> {
                 "complete request or its minimum response exceeds the configured byte allowance",
             );
         }
-        let schema = execution::preparation::discovery_schema();
+        let schema = execution::preparation::discovery_schema(
+            execution::preparation::DiscoveryKind::Extraction,
+        );
         let binding = match Binding::extraction_discovery(
             task,
             &subject.revision,
@@ -537,7 +539,8 @@ impl Runner<'_> {
                 Err(error) => return self.failure("audit discovery input", error),
             }
         }
-        let schema = execution::preparation::discovery_schema();
+        let schema =
+            execution::preparation::discovery_schema(execution::preparation::DiscoveryKind::Audit);
         let limit = self.discovery_allowance();
         let mut available = Vec::new();
         for subject in subjects {

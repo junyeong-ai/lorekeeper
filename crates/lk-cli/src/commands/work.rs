@@ -38,7 +38,7 @@ pub(super) use publication::publication_scope_controlled;
 pub(in crate::commands) use resources::SourceChanged;
 pub(super) use resources::graph_citation_digest;
 #[cfg(unix)]
-pub(in crate::commands) use review::{PROPOSAL_FIELDS, ProposedReview, proposal_properties};
+pub(in crate::commands) use review::{ProposedReview, proposal_properties};
 #[cfg(unix)]
 pub(super) use selection::ScreeningDecision;
 pub(super) use selection::ScreeningRejection;

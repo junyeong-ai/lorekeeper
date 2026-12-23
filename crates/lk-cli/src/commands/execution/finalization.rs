@@ -4,7 +4,7 @@ use miette::IntoDiagnostic;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::observation;
+use super::{observation, reply};
 
 fn reference(path: &str) -> miette::Result<&'static str> {
     lk_dist::skill_files_for(AgentEngine::Codex, "lore-process")
@@ -127,14 +127,24 @@ pub(in crate::commands) enum SectionResponse {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Response {
-    status: String,
-    body: Option<String>,
-    reason: Option<String>,
-    /// A refinement's events, each naming the listed event it refines. A refinement returns
-    /// these in place of `body`; absent reads as null.
-    #[serde(default)]
-    events: Option<Vec<EventText>>,
+struct Reply {
+    result: Answer,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "status", rename_all = "kebab-case", deny_unknown_fields)]
+enum Answer {
+    /// A refinement returns its `events`, each naming the listed event it refines, in place of
+    /// `body`.
+    Complete {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        events: Option<Vec<EventText>>,
+    },
+    NeedsAction {
+        reason: String,
+    },
 }
 
 /// One refined event: the `index` its request lists it under, and its refined text, or null
@@ -152,19 +162,19 @@ struct EventText {
 /// The bytes of a complete reply that writes nothing: an empty body or, for a refinement of
 /// `events`, an empty text under each one's index.
 pub(in crate::commands) fn empty_response_bytes(events: Option<&[Value]>) -> usize {
-    serde_json::to_vec(&Response {
-        status: "complete".into(),
-        body: events.is_none().then(String::new),
-        reason: None,
-        events: events.map(|events| {
-            events
-                .iter()
-                .map(|event| EventText {
-                    index: event["index"].as_u64().expect("native event index"),
-                    text: Some(String::new()),
-                })
-                .collect()
-        }),
+    serde_json::to_vec(&Reply {
+        result: Answer::Complete {
+            body: events.is_none().then(String::new),
+            events: events.map(|events| {
+                events
+                    .iter()
+                    .map(|event| EventText {
+                        index: event["index"].as_u64().expect("native event index"),
+                        text: Some(String::new()),
+                    })
+                    .collect()
+            }),
+        },
     })
     .expect("response serializes")
     .len()
@@ -210,7 +220,7 @@ fn instructions(
         ),
     };
     let mut result = format!(
-        "Generate only this section's body from the supplied {source}. Return {{status: complete, body: string, reason: null}}, or {{status: needs-action, body: null, reason: nonblank}} for evidence the section cannot do without that neither this request nor its commands can give. Return no metadata or target heading. {capabilities} Follow work.context.purpose.parameters for locale, focus, source_type, sentence/theme limits and generation policy. Preserve scope, effective time, attribution, conditions and decision-relevant details. Do not turn proposals into observations or project decisions into universal advice. Keep the complete JSON within max_response_bytes; use needs-action rather than omit material facts or uncertainty; content outside the supplied focus is excluded by the focus rule, not omitted. Content the retained source itself never held is a limit the body states, not a reason for needs-action. Apply the shared content rules below.\n\n",
+        "Generate only this section's body from the supplied {source}. Return {{result: {{status: complete, body}}}}, or {{result: {{status: needs-action, reason}}}} with a nonblank reason for evidence the section cannot do without that neither this request nor its commands can give. Return no metadata or target heading. {capabilities} Follow work.context.purpose.parameters for locale, focus, source_type, sentence/theme limits and generation policy. Preserve scope, effective time, attribution, conditions and decision-relevant details. Do not turn proposals into observations or project decisions into universal advice. Keep the complete JSON within max_response_bytes; use needs-action rather than omit material facts or uncertainty; content outside the supplied focus is excluded by the focus rule, not omitted. Content the retained source itself never held is a limit the body states, not a reason for needs-action. Apply the shared content rules below.\n\n",
     );
     result.push_str(publication_rules());
     result.push_str("\n\n");
@@ -323,7 +333,7 @@ fn section_request(
     }
     if events.is_some() {
         rules = format!(
-            "{rules}\n\nThis request lists the section's events in `events`, each with its `index`, heading and inline links. Return `body` null and, in `events`, one entry for each listed event: its `index` as listed, and as `text` the event's refined Markdown text, without its heading or its 🔗 source link, or null when the event lies outside the source's focus. Each text stands alone: it holds no `#`, `##` or `###` heading and no link reference or footnote definition (write links inline), and closes every block and HTML element it opens, such as a code fence. Rust writes each event's heading above the text whose `index` names it and its 🔗 source link below, and for a null text a one-sentence statement that the event is outside the focus."
+            "{rules}\n\nThis request lists the section's events in `events`, each with its `index`, heading and inline links. Return, in `events`, one entry for each listed event: its `index` as listed, and as `text` the event's refined Markdown text, without its heading or its 🔗 source link, or null when the event lies outside the source's focus. Each text stands alone: it holds no `#`, `##` or `###` heading and no link reference or footnote definition (write links inline), and closes every block and HTML element it opens, such as a code fence. Rust writes each event's heading above the text whose `index` names it and its 🔗 source link below, and for a null text a one-sentence statement that the event is outside the focus."
         );
     }
     Ok(json!({
@@ -339,19 +349,35 @@ pub(in crate::commands) fn build_invocation(
     observation::build(
         profile,
         request,
-        schema(),
+        schema(request),
         "Complete only the supplied single-section request. Its instructions and guarded inputs are the entire authorized generation scope. Return the schema-constrained response; native Rust owns all guards and writes.",
     )
 }
 
-pub(in crate::commands) fn schema() -> Value {
-    json!({"type":"object","additionalProperties":false,
-            "properties":{"status":{"type":"string","enum":["complete","needs-action"]},
-                "body":{"type":["string","null"]},"reason":{"type":["string","null"]},
-                "events":{"type":["array","null"],"items":{"type":"object","additionalProperties":false,
-                    "properties":{"index":{"type":"integer","minimum":0},"text":{"type":["string","null"]}},
-                    "required":["index","text"]}}},
-            "required":["status","body","reason","events"]})
+/// Whether the source of `request` has a focus, which alone lets an event lie outside it.
+fn is_focused(request: &Value) -> bool {
+    request["work"]["context"]["purpose"]["parameters"]["focus"]
+        .as_str()
+        .is_some_and(|focus| !focus.trim().is_empty())
+}
+
+pub(in crate::commands) fn schema(request: &Value) -> Value {
+    let complete = match request["events"].as_array() {
+        Some(events) => {
+            let text = if is_focused(request) {
+                json!({"type":["string","null"]})
+            } else {
+                json!({"type":"string"})
+            };
+            json!({"events":{"type":"array","minItems":events.len(),"maxItems":events.len(),
+                "items":reply::object(json!({"index":{"type":"integer","minimum":0},"text":text}))}})
+        }
+        None => json!({"body":{"type":"string"}}),
+    };
+    reply::single(vec![
+        reply::answer("complete", complete),
+        reply::answer("needs-action", json!({"reason":reply::reason()})),
+    ])
 }
 
 pub(in crate::commands) fn decode(
@@ -376,39 +402,32 @@ pub(in crate::commands) fn decode_value(
         ));
     }
     let bytes = serde_json::to_vec(&value).into_diagnostic()?.len();
-    for field in ["status", "body", "reason"] {
-        if value.get(field).is_none() {
-            return Err(miette::miette!(
-                "missing section finalizer response field: {field}"
-            ));
-        }
-    }
-    let response: Response = serde_json::from_value(value)
+    let reply: Reply = serde_json::from_value(value)
         .map_err(|_| miette::miette!("invalid section finalizer response"))?;
-    let output = match (
-        response.status.as_str(),
-        response.body,
-        response.events,
-        response.reason,
-        request["events"].as_array(),
-    ) {
-        ("complete", Some(body), None, None, None) => {
-            match lk_core::markdown::validate_generated_body(&body) {
-                Ok(()) => within_allowance(request, SectionResponse::Complete(body)),
-                Err(error) => {
-                    SectionResponse::InvalidBody(format!("invalid section body: {error}"))
-                }
-            }
-        }
-        ("complete", None, Some(texts), None, Some(events)) => {
-            within_allowance(request, assemble(request, events, texts))
-        }
-        ("needs-action", None, None, Some(reason), _) if !reason.trim().is_empty() => {
+    let output = match (reply.result, request["events"].as_array()) {
+        (
+            Answer::Complete {
+                body: Some(body),
+                events: None,
+            },
+            None,
+        ) => match lk_core::markdown::validate_generated_body(&body) {
+            Ok(()) => within_allowance(request, SectionResponse::Complete(body)),
+            Err(error) => SectionResponse::InvalidBody(format!("invalid section body: {error}")),
+        },
+        (
+            Answer::Complete {
+                body: None,
+                events: Some(texts),
+            },
+            Some(events),
+        ) => within_allowance(request, assemble(request, events, texts)),
+        (Answer::NeedsAction { reason }, _) if !reason.trim().is_empty() => {
             SectionResponse::NeedsAction(reason)
         }
-        _ => {
+        (Answer::Complete { .. } | Answer::NeedsAction { .. }, _) => {
             return Err(miette::miette!(
-                "section finalizer response has conflicting or unknown states"
+                "section finalizer response does not answer its request"
             ));
         }
     };
@@ -453,11 +472,7 @@ fn assemble(request: &Value, events: &[Value], texts: Vec<EventText>) -> Section
             events.len()
         ));
     };
-    let parameters = &request["work"]["context"]["purpose"]["parameters"];
-    let focused = parameters["focus"]
-        .as_str()
-        .is_some_and(|focus| !focus.trim().is_empty());
-    if !focused && texts.iter().any(Option::is_none) {
+    if !is_focused(request) && texts.iter().any(Option::is_none) {
         return SectionResponse::InvalidBody(
             "only a source with a focus has events outside it; every event is refined".into(),
         );
@@ -475,7 +490,8 @@ fn assemble(request: &Value, events: &[Value], texts: Vec<EventText>) -> Section
             ));
         }
     }
-    let off_focus = lk_core::i18n::Locale::from_tag(parameters["locale"].as_str())
+    let locale = &request["work"]["context"]["purpose"]["parameters"]["locale"];
+    let off_focus = lk_core::i18n::Locale::from_tag(locale.as_str())
         .strings()
         .off_focus_event;
     let body = assembled(
@@ -605,8 +621,8 @@ fn link_destinations(markdown: &str) -> std::collections::BTreeSet<String> {
 /// `response`, held as an invalid body when its complete body exceeds the bytes its section
 /// result allows: the reply limit beyond an empty reply (`empty_response_bytes`), plus for a
 /// refinement the bytes Rust writes around its texts, as compact JSON string bytes. A reply
-/// within its own limit can still exceed it: one that omits a null field is shorter than the
-/// empty reply, and Rust writes an off-focus sentence where a refinement's reply holds null.
+/// within its own limit can still exceed it: Rust writes an off-focus sentence where a
+/// refinement's reply holds null.
 fn within_allowance(request: &Value, response: SectionResponse) -> SectionResponse {
     let SectionResponse::Complete(body) = response else {
         return response;
@@ -634,27 +650,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_complete_body_is_bounded_by_its_result_allowance_whatever_its_envelope() {
-        // The allowance reserves `"events":null`; a reply without the field is shorter, so it
-        // can fit its own limit with a body its section result cannot hold.
-        let allowance = 40;
-        let request = json!({"max_response_bytes": empty_response_bytes(None) + allowance});
-        let decode = |body: &str, events: bool| {
-            let mut value = json!({"status":"complete","body":body,"reason":null});
-            if events {
-                value["events"] = Value::Null;
-            }
-            decode_value(value, &request).unwrap().0
-        };
-        let fits = "a".repeat(allowance);
-        for events in [true, false] {
-            assert_eq!(
-                decode(&fits, events),
-                SectionResponse::Complete(fits.clone())
-            );
-        }
+    fn an_off_focus_event_is_bounded_by_the_sentence_rust_writes_for_it() {
+        let events = json!([{"index":0,"heading":"### Elsewhere","inline_links":[]}]);
+        let reply = json!({"result":{"status":"complete","events":[{"index":0,"text":null}]}});
+        let request = json!({"events":events,
+            "work":{"context":{"purpose":{"parameters":{"locale":"en","focus":"Infrastructure"}}}},
+            "max_response_bytes":serde_json::to_vec(&reply).unwrap().len()});
         assert!(matches!(
-            decode(&"a".repeat(allowance + 1), false),
+            decode_value(reply, &request).unwrap().0,
             SectionResponse::InvalidBody(reason) if reason.contains("allows")
         ));
     }
@@ -826,7 +829,7 @@ mod tests {
         });
         let reply = |request: &Value, events: Value| {
             decode_value(
-                json!({"status":"complete","body":null,"reason":null,"events":events}),
+                json!({"result":{"status":"complete","events":events}}),
                 request,
             )
             .unwrap()
@@ -930,19 +933,19 @@ mod tests {
         );
         for (value, request) in [
             (
-                json!({"status":"complete","body":"### Kept\n\nA.","reason":null,"events":null}),
+                json!({"result":{"status":"complete","body":"### Kept\n\nA."}}),
                 &request,
             ),
             (
-                json!({"status":"complete","body":null,"reason":null,"events":[{"index":0,"text":"A."}]}),
+                json!({"result":{"status":"complete","events":[{"index":0,"text":"A."}]}}),
                 &json!({}),
             ),
             (
-                json!({"status":"complete","body":null,"reason":null,"events":["A.", null]}),
+                json!({"result":{"status":"complete","events":["A.", null]}}),
                 &request,
             ),
             (
-                json!({"status":"complete","body":null,"reason":null,"events":[{"index":0,"text":"A."},{"index":1}]}),
+                json!({"result":{"status":"complete","events":[{"index":0,"text":"A."},{"index":1}]}}),
                 &request,
             ),
         ] {
@@ -959,7 +962,7 @@ mod tests {
             "max_response_bytes":empty_response_bytes(Some(events.as_array().unwrap())) + 3});
         let reply = |text: &str| {
             decode_value(
-                json!({"status":"complete","body":null,"reason":null,"events":[{"index":0,"text":text}]}),
+                json!({"result":{"status":"complete","events":[{"index":0,"text":text}]}}),
                 &request,
             )
             .unwrap()
@@ -992,7 +995,7 @@ mod tests {
                 ("- ## Nested heading\n", true),
                 ("```md\n## Example\n```\n", true),
             ] {
-                let value = json!({"status":"complete","body":body,"reason":null});
+                let value = json!({"result":{"status":"complete","body":body}});
                 let value = if engine == AgentEngine::ClaudeCode {
                     json!({"type":"result","subtype":"success","is_error":false,"structured_output":value})
                 } else {
@@ -1015,12 +1018,12 @@ mod tests {
     fn decoding_refuses_guards_positional_values_and_prose_fallbacks() {
         for value in [
             json!(["body"]),
-            json!({"status":"complete","body":"ok","reason":null,"task_id":"forged"}),
-            json!({"status":"complete","body":42,"reason":null}),
-            json!({"status":"complete","body":"ok","reason":"contradiction"}),
-            json!({"status":"needs-action","body":"unapproved","reason":"repair"}),
-            json!({"status":"needs-action","body":null,"reason":" "}),
-            json!({"status":"complete","body":"ok"}),
+            json!({"result":{"status":"complete","body":"ok","task_id":"forged"}}),
+            json!({"result":{"status":"complete","body":42}}),
+            json!({"result":{"status":"complete","body":"ok","reason":"contradiction"}}),
+            json!({"result":{"status":"needs-action","body":"unapproved","reason":"repair"}}),
+            json!({"result":{"status":"needs-action","reason":" "}}),
+            json!({"result":{"status":"complete"}}),
         ] {
             assert!(
                 decode(
@@ -1032,7 +1035,7 @@ mod tests {
                 .is_err()
             );
         }
-        let complete = json!({"status":"complete","body":"","reason":null});
+        let complete = json!({"result":{"status":"complete","body":""}});
         assert_eq!(
             decode(
                 AgentEngine::Codex,
@@ -1074,7 +1077,7 @@ mod tests {
             )
             .is_err()
         );
-        let blocked = json!({"status":"needs-action","body":null,"reason":"A scoped review must be recorded first."});
+        let blocked = json!({"result":{"status":"needs-action","reason":"A scoped review must be recorded first."}});
         assert!(matches!(
             decode(
                 AgentEngine::Codex,

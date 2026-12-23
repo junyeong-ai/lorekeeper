@@ -517,7 +517,7 @@ fn review_during_finalization(repeated: bool) -> String {
         marker.write_text('review published')
         with (root/'bounded-calls.jsonl').open('a') as stream:
             stream.write(json.dumps({{'action':'changed-input','work_id':work_id}})+'\n')
-        respond({{'results':[{{'status':'needs-action','disposition':None,'reason':'Scoped repair changed the selected inputs.'}}]}})
+        respond({{'results':[{{'status':'needs-action','reason':'Scoped repair changed the selected inputs.'}}]}})
         raise SystemExit(0)
     assert request['context']['purpose']['review_dependencies']==['wiki/explorations/repair-0.md']
     assessment={{key:subject[key] for key in ['path','file_revision','input_revision']}}"#,
@@ -735,7 +735,7 @@ fn bounded_audit_replans_a_workflow_merge_to_its_current_survivor() {
         cli('wiki','audit-discover','--file',str(path))
         subprocess.run(['python3',str(root/'screen-audit-fixture.py'),discovery['path']],check=True)
         (root/'merged-once').write_text('merged')
-        respond({'results':[{'status':'needs-action','disposition':None,'reason':'The supported merge changed this audit subject.'}]})
+        respond({'results':[{'status':'needs-action','reason':'The supported merge changed this audit subject.'}]})
         raise SystemExit(0)
     assessment={key:subject[key] for key in ['path','file_revision','input_revision']}",
     );

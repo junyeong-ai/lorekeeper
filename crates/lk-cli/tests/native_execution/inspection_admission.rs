@@ -15,11 +15,11 @@ with (root/'prefix-calls.jsonl').open('a') as log:
 if not record:
     if first:
         raise SystemExit(1)
-    response={'status':'needs-action','observation':None,'action':{'reason':'The second assigned inspection requires explicit action.'}}
+    response={'result':{'status':'needs-action','reason':'The second assigned inspection requires explicit action.'}}
 else:
     assert first, 'A held or later inspection must not be invoked'
-    response={'status':'complete','observation':{'summary':'The exact first assigned synthetic source range was inspected.',
-        'findings':[],'source_questions':[],'unresolved':[],'resolutions':[]},'action':None}
+    response={'result':{'status':'complete','observation':{'summary':'The exact first assigned synthetic source range was inspected.',
+        'findings':[],'source_questions':[],'unresolved':[],'resolutions':[]}}}
 if '--safe-mode' in sys.argv:
     response={'type':'result','subtype':'success','is_error':False,'structured_output':response}
 print(json.dumps(response))
@@ -71,9 +71,9 @@ from pathlib import Path
 root=Path(os.environ['TEST_EXECUTION_ROOT'])
 request=json.loads((root/('admission-'+str(os.getpid())+'.txt')).read_text().split('\nNative request:\n',1)[1])
 if request['kind'] in ('inspect','reduce'):
-    response={'status':'needs-action','observation':None,'action':{'reason':'An explicit scoped evidence action is required.'}}
+    response={'result':{'status':'needs-action','reason':'An explicit scoped evidence action is required.'}}
 elif request['kind']=='whole-section':
-    response={'status':'complete','body':'Independent fixture evidence is summarized.','reason':None}
+    response={'result':{'status':'complete','body':'Independent fixture evidence is summarized.'}}
 else:
     raise SystemExit('unexpected fixture role')
 if '--safe-mode' in sys.argv:

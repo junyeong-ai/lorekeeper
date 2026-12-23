@@ -167,7 +167,7 @@ mod tests {
                 path,
                 revision: "a".repeat(64),
             }]);
-            let empty = json!({"status":"complete","value":{"concepts":[]},"reason":null});
+            let empty = json!({"status":"complete","value":{"concepts":[]}});
             let empty_bytes = serde_json::to_vec(&empty).unwrap().len();
             for budget in [empty_bytes, 1024, 8192] {
                 let limit = owners.response_limit(budget, empty_bytes).unwrap();

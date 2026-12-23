@@ -101,7 +101,7 @@ Return exactly one `results` entry per supplied `subject_ref`, copied verbatim, 
 
 - `complete` with `reviewed`: support holds, after any repair you completed.
 - `complete` with `follow-up`: a finding remains, on a current open review naming this subject or on the one you propose.
-- `needs-action` with null disposition: evidence the judgment cannot do without that neither this request nor its
+- `needs-action`: evidence the judgment cannot do without that neither this request nor its
   `source_read` gives, or a finding its review cannot cite. It names and resolves nothing.
 
 Compare definitions, conditions, effective time, modality and attribution with the supplied evidence. Judge aliases and
@@ -123,7 +123,7 @@ defect you leave unrepaired (a misattributed claim, an omitted condition, an ali
 When no open review naming this subject records a `follow-up`'s conflict or evidence gap, propose one in `review`, and never
 write it with a tool. `body` is its Markdown judgment and links no concept. `evidence` is a nonempty subset of the subject's
 `review_evidence`; without one the result is `needs-action`. `distinct_from` states how it differs from each open review of
-its kind naming this subject. Otherwise `review` is null.
+its kind naming this subject.
 
 Each subject carries the complete reading of its evidence, as `resources` in full or as the observations in `work`. A
 question the sources leave open is a finding to judge, not a reading still to do.

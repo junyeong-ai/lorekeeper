@@ -4,7 +4,7 @@ use super::*;
 fn explicit_queue_refinement_resumes_serial_and_parallel_hosts_with_independent_publication() {
     let behavior = build_extraction_behavior("")
         .replace("'value':{'concepts':[]}", "'value':{'synthesis':'The source retains its declared conditions and attribution.','related':''}")
-        .replace("output={'status':'complete','observation':output,'action':None}", r#"output={'status':'complete','observation':output,'action':None}
+        .replace("output={'result':{'status':'complete','observation':output}}", r#"output={'result':{'status':'complete','observation':output}}
         if request['kind']=='inspect':
             count=sum(len(item['text']) for item in request['input']['ranges'])
             if (root/'refinement-ready').exists():
@@ -16,7 +16,7 @@ fn explicit_queue_refinement_resumes_serial_and_parallel_hosts_with_independent_
                 try:
                     with (root/'initial-observation').open('x') as flag: flag.write(node_id)
                 except FileExistsError:
-                    output={'status':'needs-action','observation':None,'action':{'reason':'This assigned inspection requires explicit smaller units.'}}"#)
+                    output={'result':{'status':'needs-action','reason':'This assigned inspection requires explicit smaller units.'}}"#)
         .replace("\"$TEST_EXECUTION_ROOT/native-request.txt\"", "\"$TEST_EXECUTION_ROOT/native-request-$$.txt\"")
         .replace("(root/'native-request.txt')", "(root/('native-request-'+str(os.getpid())+'.txt'))");
     let section = WHOLE_SECTION;
@@ -173,8 +173,8 @@ fn explicit_queue_refinement_resumes_serial_and_parallel_hosts_with_independent_
 #[test]
 fn explicit_audit_refinement_resumes_native_workers_without_rewriting_paid_state() {
     let behavior = RECORD_BOUNDED_AUDIT.replace(
-        "output={'status':'complete','observation':output,'action':None}",
-        r#"output={'status':'complete','observation':output,'action':None}
+        "output={'result':{'status':'complete','observation':output}}",
+        r#"output={'result':{'status':'complete','observation':output}}
         if request['kind']=='inspect':
             count=sum(len(item['text']) for item in request['input']['ranges'])
             row['characters']=count
@@ -184,7 +184,7 @@ fn explicit_audit_refinement_resumes_native_workers_without_rewriting_paid_state
                 try:
                     with (root/'initial-observation').open('x') as flag: flag.write(node_id)
                 except FileExistsError:
-                    output={'status':'needs-action','observation':None,'action':{'reason':'This assigned inspection requires explicit smaller units.'}}"#,
+                    output={'result':{'status':'needs-action','reason':'This assigned inspection requires explicit smaller units.'}}"#,
     ).replace(
         "request=json.loads((root/'native-request.txt').read_text().split('\\nNative request:\\n',1)[1])",
         "delivered=(root/'native-request.txt').read_text()\n    request=json.loads(delivered.split('\\nNative request:\\n',1)[1])\n    if request['kind']=='reduce':\n        assert \"Compose this node's supplied child observations\" in delivered\n        assert 'not a whole-Work assessment' in delivered",
@@ -304,21 +304,21 @@ fn explicit_audit_refinement_resumes_native_workers_without_rewriting_paid_state
 fn typed_native_refinement_is_bounded_and_resumes_without_replaying_holds() {
     let behavior = build_extraction_behavior("")
         .replace("'value':{'concepts':[]}", "'value':{'synthesis':'The source retains its declared conditions and attribution.','related':''}")
-        .replace("output={'status':'complete','observation':output,'action':None}", r#"output={'status':'complete','observation':output,'action':None}
+        .replace("output={'result':{'status':'complete','observation':output}}", r#"output={'result':{'status':'complete','observation':output}}
         if request['kind']=='inspect':
             count=sum(len(item['text']) for item in request['input']['ranges'])
             assert count<=80000
             if request['inspection']['can_refine']:
                 try:
                     with (root/'native-refinement-requested').open('x') as flag: flag.write(node_id)
-                    output={'status':'needs-smaller-inspection','observation':None,'action':{'reason':'A smaller complete assignment is required for this inspection.'}}
+                    output={'result':{'status':'needs-smaller-inspection','reason':'A smaller complete assignment is required for this inspection.'}}
                 except FileExistsError: pass
             elif (root/'hold-children').exists():
-                output={'status':'needs-action','observation':None,'action':{'reason':'Smaller reading units are not evidence that this processing blocker is resolved.'}}"#)
+                output={'result':{'status':'needs-action','reason':'Smaller reading units are not evidence that this processing blocker is resolved.'}}"#)
         .replace("    row['output_bytes']=", r#"    row['input_revision']=request['input_revision']
-    row['response_status']=output['status']
+    row['response_status']=output['result']['status']
     raw=output if '--safe-mode' not in sys.argv else {'type':'result','subtype':'success','is_error':False,'structured_output':output}
-    if output['status']=='needs-smaller-inspection':
+    if output['result']['status']=='needs-smaller-inspection':
         (root/('captured-'+node_id+'.json')).write_text(json.dumps(raw)+'\n')
     row['output_bytes']="#)
         .replace("\"$TEST_EXECUTION_ROOT/native-request.txt\"", "\"$TEST_EXECUTION_ROOT/native-request-$$.txt\"")
@@ -424,12 +424,12 @@ fn typed_native_refinement_is_bounded_and_resumes_without_replaying_holds() {
 #[test]
 fn typed_native_audit_refinement_completes_within_its_call_budget() {
     let behavior = RECORD_BOUNDED_AUDIT.replace(
-        "output={'status':'complete','observation':output,'action':None}",
-        r#"output={'status':'complete','observation':output,'action':None}
+        "output={'result':{'status':'complete','observation':output}}",
+        r#"output={'result':{'status':'complete','observation':output}}
         if request['kind']=='inspect' and request['inspection']['can_refine']:
             try:
                 with (root/'native-refinement-requested').open('x') as flag: flag.write(node_id)
-                output={'status':'needs-smaller-inspection','observation':None,'action':{'reason':'A smaller complete assignment is required for this inspection.'}}
+                output={'result':{'status':'needs-smaller-inspection','reason':'A smaller complete assignment is required for this inspection.'}}
             except FileExistsError: pass"#);
 
     let engine = "codex";

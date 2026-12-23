@@ -472,14 +472,22 @@ fn build_selected_request(limits: super::WorkLimits, tasks: &[Value]) -> miette:
         .into_iter()
         .min()
         .expect("nonempty selection");
-    let replies = tasks
+    let reply_contracts = tasks
         .iter()
-        .map(|task| {
-            let reviews = super::open_review::from_context(&task["context"])?;
-            let task: QueueTask = serde_json::from_value(task["task"].clone()).into_diagnostic()?;
-            super::generation::minimum_reply(&task, &reviews)
+        .map(|input| {
+            let task: QueueTask =
+                serde_json::from_value(input["task"].clone()).into_diagnostic()?;
+            super::generation::ReplyContract::build(
+                &task,
+                &super::generation::input_queries(input)?,
+                &super::open_review::from_context(&input["context"])?,
+            )
         })
         .collect::<miette::Result<Vec<_>>>()?;
+    let replies = reply_contracts
+        .iter()
+        .map(super::generation::ReplyContract::minimum_reply)
+        .collect::<Vec<_>>();
     let minimum_bytes = serde_json::to_vec(&json!({"results":replies}))
         .into_diagnostic()?
         .len();
@@ -505,7 +513,7 @@ fn build_selected_request(limits: super::WorkLimits, tasks: &[Value]) -> miette:
         "max_input_bytes":limits.max_input_bytes,
         "max_result_bytes":limits.max_result_bytes,
         "max_response_bytes":max_response_bytes,
-        "response_schema":super::generation::schema(),
+        "response_schema":super::generation::schema(&reply_contracts),
         "instructions":instructions,
     }))
 }
@@ -652,7 +660,7 @@ fn bounded_request(
         "source_read":super::source::descriptor(work)?,
         "max_input_bytes":work.max_input_bytes, "max_result_bytes":work.plan.max_result_bytes,
         "max_response_bytes":super::generation::response_limit(task, &subject, &binding, context_revision, owners, work.plan.max_result_bytes)?,
-        "response_schema":super::generation::schema(),
+        "response_schema":super::generation::schema(&[super::generation::ReplyContract::build(task, &binding.discovery, &binding.open_reviews)?]),
         "instructions":format!("{} {OBSERVED} {}", route.instructions(), super::generation::instruction([kind])),
     });
     request[route.observation()] = view.observation;
@@ -762,7 +770,7 @@ pub(in crate::commands) fn finalizer_floor(
 ) -> miette::Result<usize> {
     let floor = json!({
         "contracts":crate::commands::execution::finalization::generation_contracts(config, kind, target)?,
-        "response_schema":super::generation::schema(),
+        "response_schema":super::generation::schema(&[super::generation::ReplyContract::least(kind)]),
         "instructions":super::generation::instruction([kind]),
     });
     Ok(serde_json::to_vec(&floor).into_diagnostic()?.len())
@@ -990,7 +998,7 @@ mod tests {
                 .unwrap(),
             );
         }
-        let empty = json!({"status":"complete","value":{"concepts":[]},"reason":null});
+        let empty = json!({"status":"complete","value":{"concepts":[]}});
         for count in 1..=inputs.len() {
             let request = match selected_request(&config, &inputs[..count]) {
                 Ok(request) => request,
@@ -1030,7 +1038,9 @@ mod tests {
                 task.input
                     .insert("related_anchor".into(), json!("## Related"));
             }
-            let reply = super::super::generation::minimum_reply(&task, &[]).unwrap();
+            let reply = super::super::generation::ReplyContract::build(&task, &[], &[])
+                .unwrap()
+                .minimum_reply();
             assert!(
                 !reply["value"]["synthesis"]
                     .as_str()
@@ -1041,7 +1051,7 @@ mod tests {
             assert_eq!(reply["value"]["related"].is_string(), related);
         }
         task.kind = TaskKind::Summarize;
-        assert!(super::super::generation::minimum_reply(&task, &[]).is_err());
+        assert!(super::super::generation::ReplyContract::build(&task, &[], &[]).is_err());
     }
 
     #[test]

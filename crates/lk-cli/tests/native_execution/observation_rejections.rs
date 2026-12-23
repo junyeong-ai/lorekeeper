@@ -7,7 +7,7 @@ fn authored_observation_rejection_preserves_valid_peers_on_both_hosts() {
             let fixture = parallel_observation_fixture(engine, 2, 2, 1, "good");
             let path = fixture.root().join("agent executable");
             let script = std::fs::read_to_string(&path).unwrap();
-            let original = "output={'status':'complete','observation':output,'action':None}";
+            let original = "output={'result':{'status':'complete','observation':output}}";
             assert!(script.contains(original));
             let change = if evidence {
                 format!("output['findings']={INVALID_FINDINGS}")
@@ -91,10 +91,10 @@ from pathlib import Path
 root=Path(os.environ['TEST_EXECUTION_ROOT'])
 request=json.loads((root/('observation-'+str(os.getpid())+'.txt')).read_text().split('\nNative request:\n',1)[1])
 if request['kind'] in ('inspect','reduce'):
-    response={'status':'complete','observation':{'summary':' \u2003\t',
-        'findings':[],'source_questions':[],'unresolved':[],'resolutions':[]},'action':None}
+    response={'result':{'status':'complete','observation':{'summary':' \u2003\t',
+        'findings':[],'source_questions':[],'unresolved':[],'resolutions':[]}}}
 elif request['kind']=='whole-section':
-    response={'status':'complete','body':'The independent synthetic source was summarized.','reason':None}
+    response={'result':{'status':'complete','body':'The independent synthetic source was summarized.'}}
 else:
     raise SystemExit('unexpected fixture role')
 if '--safe-mode' in sys.argv:
@@ -106,8 +106,8 @@ OBSERVATION
 #[test]
 fn authored_text_hold_allows_independent_audit_completion() {
     let behavior=RECORD_BOUNDED_AUDIT.replace(
-        "output={'status':'complete','observation':output,'action':None}",
-        "if request['context']['subject'].get('path')=='wiki/concepts/large.md':\n            output['summary']=''\n        output={'status':'complete','observation':output,'action':None}");
+        "output={'result':{'status':'complete','observation':output}}",
+        "if request['context']['subject'].get('path')=='wiki/concepts/large.md':\n            output['summary']=''\n        output={'result':{'status':'complete','observation':output}}");
 
     let fixture = bounded_audit_fixture("codex", 8, &behavior);
     let config = std::fs::read_to_string(&fixture.config)
@@ -139,7 +139,7 @@ fn ambiguous_remote_text_is_held_without_becoming_a_semantic_rejection() {
     let original = "if '--safe-mode' in sys.argv:\n    print(json.dumps({'type':'result','subtype':'success','is_error':False,'structured_output':output}))\nelse:\n    print(json.dumps(output))";
     assert!(script.contains(original));
     let replaced = r#"if leader:
-    output['observation']['summary']=''
+    output['result']['observation']['summary']=''
 def emit(value):
     raw=json.dumps(value)
     if leader:

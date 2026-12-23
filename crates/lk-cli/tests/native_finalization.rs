@@ -69,7 +69,7 @@ if kind in ['finalize-section','whole-section']:
             subprocess.run([os.environ['LORE_BIN'],'work','record','--file',str(root/'amend-observation.json')],check=True,stdout=subprocess.DEVNULL,close_fds=False)
             (root/'amended').write_text('guarded correction recorded')
     if needs:
-        output={'status':'needs-action','body':None,'reason':'A scoped open review must be recorded before completing this section.'}
+        output={'result':{'status':'needs-action','reason':'A scoped open review must be recorded before completing this section.'}}
     else:
         events=request['events']
         body='원문이 설명한 결정이며 실제 배포는 확인되지 않았다.'
@@ -90,8 +90,8 @@ if kind in ['finalize-section','whole-section']:
         if mode=='oversized': body='x'*request['max_response_bytes']
         if mode=='empty': body=''
         if mode=='section-boundary': body='## Unexpected section\nEscaped body.'
-        output={'status':'complete','body':body,'reason':None} if texts is None else {'status':'complete','body':None,'reason':None,
-            'events':[{'index':e['index'],'text':t} for e,t in zip(events,texts)][::-1]}
+        output={'result':{'status':'complete','body':body}} if texts is None else {'result':{'status':'complete',
+            'events':[{'index':e['index'],'text':t} for e,t in zip(events,texts)][::-1]}}
         if mode=='forged-guards': output['task_id']='forged'
 else:
     questions=[]
@@ -106,7 +106,7 @@ else:
     output={'summary':'Read the assigned evidence. Deployment is not verified.',
             'findings':[],'source_questions':questions,'unresolved':unresolved,'resolutions':[]}
 if kind in ['inspect','reduce']:
-    output={'status':'complete','observation':output,'action':None}
+    output={'result':{'status':'complete','observation':output}}
     mode=(root/'mode').read_text()
     if mode in ['inspection-action','inspection-action-wrong-id','inspection-action-drift']:
         action={'reason':'Cannot complete this assigned evidence inspection without further action.'}
@@ -114,18 +114,18 @@ if kind in ['inspect','reduce']:
         if mode=='inspection-action-drift':
             path=root/'vault'/request['context']['subject']['target']
             path.write_text(path.read_text()+'\nExternal edit during inspection.\n')
-        output={'status':'needs-action','observation':None,'action':action}
+        output={'result':{'status':'needs-action',**action}}
     if mode=='compactable-inspection' and 'draft' in request:
-        output['observation']={**request['draft'],'summary':'Condensed from the draft.'}
+        output['result']['observation']={**request['draft'],'summary':'Condensed from the draft.'}
         (root/'compacted').write_text('compacted')
     oversized=mode in ['oversized-inspection','oversized-inspection-drift'] or (mode=='compactable-inspection' and not (root/'compacted').exists())
     if oversized and 'a-blocked' in request['context']['subject']['target']:
-        output['observation']['summary']='x'*2048
+        output['result']['observation']['summary']='x'*2048
         if mode=='oversized-inspection-drift':
             path=root/'vault'/request['context']['subject']['target']
             path.write_text(path.read_text()+'\nExternal edit during oversized inspection.\n')
     if mode=='empty-inspection-evidence':
-        output['observation']['unresolved']=[{'question':'Cannot establish mapping.','evidence':[]}]
+        output['result']['observation']['unresolved']=[{'question':'Cannot establish mapping.','evidence':[]}]
 if engine=='codex' and tool_result:
     Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(output))
     print('Tool events are not the structured terminal result.')

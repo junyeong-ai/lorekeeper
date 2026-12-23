@@ -48,7 +48,7 @@ fn referenced() -> bool {
 }
 
 impl OpenReview {
-    fn is_gap(&self) -> bool {
+    pub(super) fn is_gap(&self) -> bool {
         self.kind == Some(ReviewKind::EvidenceGap)
     }
 }

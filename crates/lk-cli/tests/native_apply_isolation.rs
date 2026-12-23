@@ -35,7 +35,7 @@ if ('--output-schema' in sys.argv and '--output-last-message' not in sys.argv) o
     target=subject['target']
     assert target=='wiki/documents/b-independent.md', 'rejected or dependent work must not invoke the host'
     record({'role':'queue','task_id':subject['task_id'],'target':target})
-    output={'status':'complete','body':'Independent source interpretation completed.','reason':None}
+    output={'result':{'status':'complete','body':'Independent source interpretation completed.'}}
     if engine=='claude-code':
         output={'type':'result','subtype':'success','is_error':False,'structured_output':output}
     print(json.dumps(output))
@@ -48,7 +48,7 @@ if '\nNative request:\n' in prompt:
     for subject in request['subjects']:
         target=subject['context']['subject']['path']
         record({'role':'audit','target':target})
-        output['results'].append({'subject_ref':subject['subject_ref'],'status':'complete','disposition':'reviewed','reason':'Read the supplied independent authored subject and its complete guarded resources.','review_refs':[],'resolutions':[{'review':review['review'],'resolution':'The subject as read settles this review.'} for review in subject.get('open_reviews', []) if review['audit_published']],'review':None})
+        output['results'].append({'subject_ref':subject['subject_ref'],'status':'complete','disposition':'reviewed','reason':'Read the supplied independent authored subject and its complete guarded resources.','resolutions':[{'review':review['review'],'resolution':'The subject as read settles this review.'} for review in subject.get('open_reviews', []) if review['audit_published']]})
     if engine=='codex':
         Path(sys.argv[sys.argv.index('--output-last-message')+1]).write_text(json.dumps(output))
     else:

@@ -776,7 +776,7 @@ mod tests {
             [REVIEW_ALIAS]
         );
         let resolution = json!({"subject_ref":"s0","status":"complete","disposition":"reviewed",
-            "reason":"The finding was settled.","review_refs":[],"review":null,
+            "reason":"The finding was settled.",
             "resolutions":[{"review":open[0]["review"],"resolution":"The conditions are explicit."}]});
         assert!(audit::decode(resolution, "s0", prepared.scoped_audit_reviews().unwrap()).is_ok());
 

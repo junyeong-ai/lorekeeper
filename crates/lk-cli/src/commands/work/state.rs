@@ -4129,7 +4129,7 @@ mod tests {
                 .contains("unknown inherited concern")
         );
         let canonical = encoded(&request).unwrap();
-        let reply = json!({"status":"complete","observation":{"summary":"All child observations inspected; closed history is retained in the children.","findings":[],"source_questions":[],"unresolved":[],"resolutions":[]},"action":null});
+        let reply = json!({"result":{"status":"complete","observation":{"summary":"All child observations inspected; closed history is retained in the children.","findings":[],"source_questions":[],"unresolved":[],"resolutions":[]}}});
         let ObservationResponse::Complete(output) =
             decode_observation(reply, &request, work.plan.max_result_bytes).unwrap()
         else {
@@ -4253,7 +4253,7 @@ mod tests {
                 let request = work.input(root.path(), &id, &source).unwrap();
                 assert!(encoded(&request).unwrap().len() <= work.max_input_bytes);
                 let ObservationResponse::Complete(output) = decode_observation(json!({
-                    "status":"complete", "observation":{"summary":"Every child and its evidence mapping were inspected; source unknowns remain open.","findings":[],"source_questions":[],"unresolved":[],"resolutions":[]}, "action":null
+                    "result":{"status":"complete", "observation":{"summary":"Every child and its evidence mapping were inspected; source unknowns remain open.","findings":[],"source_questions":[],"unresolved":[],"resolutions":[]}}
                 }), &request, work.plan.max_result_bytes).unwrap() else { panic!() };
                 let full = output.clone();
                 if encoded(&output).unwrap().len() > work.plan.max_result_bytes {

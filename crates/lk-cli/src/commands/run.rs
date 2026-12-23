@@ -5674,7 +5674,7 @@ mod native {
                         section: &section,
                     },
                     &section.request,
-                    &execution::finalization::schema(),
+                    &execution::finalization::schema(&section.request),
                     metrics,
                     decode,
                 )

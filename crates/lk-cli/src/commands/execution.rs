@@ -14,6 +14,7 @@ pub(super) mod diagnostic;
 pub(super) mod finalization;
 pub(super) mod observation;
 pub(super) mod preparation;
+pub(super) mod reply;
 pub(super) mod result;
 
 /// A reply attributed to its subject that breaks that role's result contract: it holds only
