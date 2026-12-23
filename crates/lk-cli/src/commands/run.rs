@@ -528,6 +528,8 @@ mod native {
         /// The queue target or audit subject the released hold belongs to, which its drain
         /// sends before other work.
         target: Option<String>,
+        /// Planning found nothing else admissible, so withdrawn candidates delay no other work.
+        idle: bool,
     }
 
     /// The queue target or audit subject a released hold belongs to.
@@ -1550,23 +1552,33 @@ mod native {
             }
             if step.answered
                 && let (Some(execution), Some(host)) = (&step.execution, &step.host_end)
-                && let Err(error) = crate::commands::work::host::record_answer(
+            {
+                let replaced = self
+                    .drain
+                    .and_then(|drain| self.host_probes.get(drain))
+                    .and_then(|probe| probe.released.as_ref())
+                    .filter(|hold| is_held_request(&hold.request, &step))
+                    .and_then(|hold| hold.host.as_ref());
+                if let Err(error) = crate::commands::work::host::record_answer(
                     &self.root,
                     execution.engine,
                     &host.profile,
+                    replaced.map(|held| held.profile.as_str()),
                     host.at,
-                )
-            {
-                self.failure("host answer", error);
+                ) {
+                    self.failure("host answer", error);
+                }
             }
             self.result.work_telemetry.record(step);
         }
 
-        /// With no admissible work, releases the oldest pending unanswered hold whose engine
-        /// this run has not invoked and which has not answered since, as the probe an operator
-        /// would send. Called again after planning still found nothing admissible, the probe
-        /// released last could not run: it is withdrawn and the next oldest is tried, until
-        /// one admits a call or none remains. Returns whether planning should run again.
+        /// Releases the pending unanswered hold that failed last, on a host this run has not
+        /// invoked and which has not answered since, as the probe an operator would send: a
+        /// change of its inputs or of the configuration leaves a hold unsendable for good, and
+        /// the latest failure is the likeliest to still be asked. The probe released before is
+        /// withdrawn. When it could not be sent, an idle queue tries the next candidate until one
+        /// admits a call or none remains; otherwise the queue's admissible work goes first.
+        /// Returns whether a hold was released.
         fn release_host_probe(
             &mut self,
             scope: crate::commands::work::host::ProbeScope,
@@ -1577,6 +1589,15 @@ mod native {
             let mut probe = self.host_probes.scope(scope).take().unwrap_or_default();
             let withdrawn = probe.released.take();
             probe.target = None;
+            probe.idle |= matches!(why, ProbeRelease::Idle);
+            if matches!(why, ProbeRelease::Unplannable)
+                && matches!(scope, host::ProbeScope::Queue)
+                && !probe.idle
+            {
+                *self.host_probes.scope(scope) = Some(probe);
+                self.withdraw_recorded_probe(scope);
+                return false;
+            }
             let mut remaining: std::collections::VecDeque<_> = match probe.remaining.take() {
                 // A candidate whose request settled or whose preparation was published since
                 // it was listed is no longer pending; only standing holds are released.
@@ -1627,22 +1648,14 @@ mod native {
             };
             probe.remaining = Some(remaining);
             *self.host_probes.scope(scope) = Some(probe);
-            // The vault keeps one probe: with none to release here, another drain's inherited one
-            // stands until its own turn.
-            let another = [host::ProbeScope::Queue, host::ProbeScope::Audit]
-                .into_iter()
-                .filter(|drain| *drain != scope)
-                .filter_map(|drain| self.host_probes.get(drain))
-                .any(|probe| probe.released.is_some());
-            if (next.is_some() || !another)
-                && let Err(error) = host::record_probe(&root, next.as_ref())
-            {
+            let Some(hold) = next else {
+                self.withdraw_recorded_probe(scope);
+                return false;
+            };
+            if let Err(error) = host::record_probe(&root, Some(&hold)) {
                 self.failure("host probe", error);
                 return false;
             }
-            let Some(hold) = next else {
-                return false;
-            };
             if let Err(error) = host::record_recovery_due(&root, scope, false) {
                 self.failure("host probe", error);
                 return false;
@@ -1652,7 +1665,7 @@ mod native {
                 "host probe",
                 StageState::Completed,
                 Some(format!(
-                    "{}; released the oldest pending unanswered hold {} as a probe of its {} host",
+                    "{}; released the latest pending unanswered hold {} as a probe of its {} host",
                     match why {
                         ProbeRelease::Idle => "no work was admissible",
                         ProbeRelease::RecoveryTurn => "the previous run gave its turn to other work while this hold waited, so recovery goes first",
@@ -1685,6 +1698,20 @@ mod native {
             true
         }
 
+        /// Retires `scope`'s probe from the ledger with none to release in its place. The vault
+        /// keeps one probe: another drain's inherited one stands until its own turn.
+        fn withdraw_recorded_probe(&mut self, scope: crate::commands::work::host::ProbeScope) {
+            use crate::commands::work::host;
+            let another = [host::ProbeScope::Queue, host::ProbeScope::Audit]
+                .into_iter()
+                .filter(|drain| *drain != scope)
+                .filter_map(|drain| self.host_probes.get(drain))
+                .any(|probe| probe.released.is_some());
+            if !another && let Err(error) = host::record_probe(&self.root, None) {
+                self.failure("host probe", error);
+            }
+        }
+
         /// Takes the probe an earlier run released, while its hold still stands released, as
         /// its drain's released probe: it goes first, or is withdrawn when planning cannot take
         /// it, exactly like one released now. A ledger probe whose hold was settled or renewed
@@ -1706,6 +1733,7 @@ mod native {
                         remaining: None,
                         released: Some(hold),
                         target,
+                        idle: false,
                     });
                     true
                 }
@@ -7225,6 +7253,9 @@ mod native {
                 .collect::<Vec<_>>();
             // A released probe is planned first and alone, ahead of continued and cursor-order
             // work, so it is dispatched before them and never batched with another target.
+            let unsent_probe = self
+                .unsent_probe(crate::commands::work::host::ProbeScope::Queue)
+                .is_some();
             let probe = self
                 .probe_target(crate::commands::work::host::ProbeScope::Queue)
                 .filter(|target| targets.contains_key(target));
@@ -7256,6 +7287,11 @@ mod native {
                 if jobs.contains_key(&order[next]) || !keys.contains(&order[next]) {
                     next += 1;
                     continue;
+                }
+                // A probe whose target planned no job is withdrawn for the next candidate, which
+                // plans afresh: preparing every other target here would be discarded each time.
+                if unsent_probe && next >= continuation_start && jobs.is_empty() {
+                    break;
                 }
                 let probing = next < continuation_start;
                 let continuing = (continuation_start..continuation_end).contains(&next);
@@ -7685,8 +7721,8 @@ mod native {
                     Err(_) if self.result.is_halted() || self.result.cancelled => return false,
                     Err(error) => return self.failure("queue planning", error),
                 };
-                self.report_queue_deferrals(&plan.deferred, &plan.held);
                 if plan.needs_application {
+                    self.report_queue_deferrals(&plan.deferred, &plan.held);
                     if !self.apply_queue("changed rejected-result validation").await {
                         return false;
                     }
@@ -7708,6 +7744,9 @@ mod native {
                     self.release_host_probe(crate::commands::work::host::ProbeScope::Queue, why);
                     continue 'planning;
                 }
+                // A withdrawn probe's plan read only its own target, so what it deferred is not
+                // what the queue keeps back.
+                self.report_queue_deferrals(&plan.deferred, &plan.held);
                 if jobs.is_empty() {
                     if !plan.keys.is_empty() && !self.call_budget_available() {
                         return false;

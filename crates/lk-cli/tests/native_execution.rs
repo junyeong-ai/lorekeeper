@@ -1850,6 +1850,9 @@ def respond(value):
 if audit_final:
     assert {item['source'] for item in prepared_input['contracts']} == {'lore-wiki/references/maintenance.md','lore-wiki/references/curation.md'}
     assert all(item['body'] for item in prepared_input['contracts'])
+    if 'work' not in prepared_input['subjects'][0]:
+        respond({'results':[{'status':'complete','disposition':'reviewed','reason':'Fixture judges a subject it was given whole.'}]})
+        raise SystemExit(0)
     request=prepared_input['subjects'][0]['work']
     action,work_id,node_id='finish',request['work_id'],None
     assert prepared_input['subjects'][0]['source_read']['command'][1:]==['work','source',work_id]

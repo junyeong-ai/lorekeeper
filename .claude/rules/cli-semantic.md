@@ -25,7 +25,7 @@ what neither shows.
 | State | Use it for | Ends when |
 |---|---|---|
 | Deferred | a target whose inputs moved, that a bound refuses, or whose host is unavailable | the next run plans it again |
-| Operational hold | one exact request whose host failed or answered unusably | an unanswered failure: its host answers again; an exhausted or unusable one: its re-judgment date; either: a changed input or the retry command |
+| Operational hold | one exact request whose host failed or answered unusably | an unanswered failure: its host answers again, or the profile its stage routes to now answers a request that host held; an exhausted or unusable one: its re-judgment date; either: a changed input or the retry command |
 | Semantic hold | one exact request a model judged (needs-action, refusal, blocker) | its re-judgment date, a changed request or the retry command, never another answer of the host |
 | Damaged record | a hold record that does not decode | an operator repairs it; it holds only its target and never reads as "no hold" |
 | Drift halt | guarded inputs that changed under the job | the batch ends without a pause; repeated unproductive drift pauses |

@@ -5,9 +5,12 @@
 //! configuration that served it (its execution profile) answers a later request: that answer
 //! shows the host serves requests, so the held request is retried once. Failing again after
 //! that answer exhausts it until an explicit retry. While no answer comes, a run with no
-//! admissible work releases the oldest pending hold as the probe an operator would send; a
-//! probe that fails again only renews its hold. A hold recorded before its host was kept
-//! follows any answer of its engine.
+//! admissible work releases the latest pending hold as the probe an operator would send; a
+//! probe that fails again only renews its hold. A probe goes to the profile its stage routes to
+//! now: when that is another profile and it answers, the requests the failed host held are
+//! served there, so they are released too, and one that then fails is a first failure of the
+//! host that served it. A hold recorded before its host was kept follows any answer of its
+//! engine.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -185,10 +188,10 @@ impl miette::Diagnostic for DamagedHold {}
 const PATH: &str = ".lorekeeper/queue/host-answers.json";
 const SCHEMA: &str = "host-answers-v1";
 /// The ledger keeps an answer per engine, the latest answers of at most `MAX_PROFILES`
-/// profiles under fixed-length keys (about 100 bytes each), and one probe, whose identity
-/// names at most a vault path. Whatever configurations share the vault, that stays well inside
-/// this bound; a ledger beyond it is refused before it is written, never left for later reads
-/// to reject.
+/// profiles and as many replaced profiles under fixed-length keys (about 100 bytes each), and
+/// one probe, whose identity names at most a vault path. Whatever configurations share the
+/// vault, that stays well inside this bound; a ledger beyond it is refused before it is
+/// written, never left for later reads to reject.
 const MAX_BYTES: usize = 65_536;
 /// The profiles whose latest answer the ledger keeps, most recent first. Several
 /// configurations may share one vault, so no run's configuration decides which to keep.
@@ -265,6 +268,8 @@ struct Stored {
     answers: BTreeMap<AgentEngine, Timestamp>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     profiles: BTreeMap<ProfileKey, Timestamp>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    replaced: BTreeMap<ProfileKey, Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     probe: Option<Probe>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
@@ -277,6 +282,8 @@ struct Stored {
 pub(in crate::commands) struct HostAnswers {
     answers: BTreeMap<AgentEngine, Timestamp>,
     profiles: BTreeMap<ProfileKey, Timestamp>,
+    /// When another profile last answered a request each of these profiles held.
+    replaced: BTreeMap<ProfileKey, Timestamp>,
     probe: Option<Probe>,
     #[cfg(unix)]
     recovery_due: std::collections::BTreeSet<ProbeScope>,
@@ -563,6 +570,7 @@ impl HostAnswers {
         Ok(Self {
             answers: stored.answers,
             profiles: stored.profiles,
+            replaced: stored.replaced,
             probe: stored.probe,
             #[cfg(unix)]
             recovery_due: stored.recovery_due,
@@ -592,6 +600,27 @@ impl HostAnswers {
             (None, Some(engine)) => self.answers.contains_key(&engine),
             (None, None) => self.has_answer(),
         }
+    }
+
+    /// Whether another profile answered a request held on the host a failure was recorded on,
+    /// after that failure: its peers go where that request went.
+    fn served_elsewhere_since(&self, host: Option<(ProfileKey, Timestamp)>) -> bool {
+        host.is_some_and(|(profile, at)| {
+            self.replaced
+                .get(&profile)
+                .is_some_and(|answered| *answered > at)
+        })
+    }
+
+    /// Whether a failure on `host` holds its request no longer: its host answered since, or
+    /// another profile answered a request that host held.
+    #[cfg(unix)]
+    fn is_released(
+        &self,
+        engine: Option<AgentEngine>,
+        host: Option<(ProfileKey, Timestamp)>,
+    ) -> bool {
+        self.answered_since(engine, host.clone()) || self.served_elsewhere_since(host)
     }
 
     /// Whether `identity`, failed at `failed_at`, is the vault's released probe.
@@ -628,6 +657,7 @@ impl HostAnswers {
         }
         if self.is_probe(identity, failure.host().map(|host| host.at))
             || self.answered_since(Some(failure.engine()), host_key(failure.host()))
+            || self.served_elsewhere_since(host_key(failure.host()))
         {
             Standing::Released
         } else {
@@ -641,7 +671,9 @@ impl HostAnswers {
     /// renews the hold, and `failure` records one more consecutive probe failure, which spaces
     /// the next probe (`probe_backoff`). A prior hold for diagnosis was asked again once its
     /// re-judgment came due: a failure that needs diagnosis again (unusable, or unanswered after
-    /// an exhausted hold) records one more re-judgment, which spaces the next one.
+    /// an exhausted hold) records one more re-judgment, which spaces the next one. A prior hold
+    /// released because another profile served its peers says nothing about the host that failed
+    /// now, so that failure is a first one.
     #[cfg(unix)]
     pub(in crate::commands) fn settle(
         &self,
@@ -664,6 +696,9 @@ impl HostAnswers {
             return exhausted;
         }
         let released = self.answered_since(Some(prior.engine()), host_key(prior.host()));
+        if !released && self.served_elsewhere_since(host_key(prior.host())) {
+            return false;
+        }
         self.settle_renewal(failure, released, prior.host())
     }
 
@@ -709,7 +744,7 @@ impl HostAnswers {
     ) -> Option<PendingHold> {
         holds.into_iter().find(|hold| {
             self.is_probe(&hold.identity, hold.host.as_ref().map(|host| host.at))
-                && !self.answered_since(hold.engine, host_key(hold.host.as_ref()))
+                && !self.is_released(hold.engine, host_key(hold.host.as_ref()))
         })
     }
 
@@ -719,7 +754,7 @@ impl HostAnswers {
         self.probe.is_some()
     }
 
-    /// The pending holds a probe may release for `scope`, oldest failure first: their
+    /// The pending holds a probe may release for `scope`, latest failure first: their
     /// request is still current, their probe backoff has elapsed by `now`, their host has
     /// not answered since, and this run has not yet
     /// invoked that host.
@@ -743,7 +778,7 @@ impl HostAnswers {
             );
             if reachable
                 && !invoked.reached(hold.engine, hold.host.as_ref())
-                && !self.answered_since(hold.engine, host_key(hold.host.as_ref()))
+                && !self.is_released(hold.engine, host_key(hold.host.as_ref()))
                 && next_probe(hold.host.as_ref()).is_none_or(|next| next <= now)
                 && hold.scope.is_current(root, &mut queue, read)?
             {
@@ -752,7 +787,7 @@ impl HostAnswers {
         }
         candidates.sort_by(|left, right| {
             let failed_at = |hold: &PendingHold| hold.host.as_ref().map(|host| host.at);
-            failed_at(left).cmp(&failed_at(right)).then_with(|| {
+            failed_at(right).cmp(&failed_at(left)).then_with(|| {
                 serde_json::to_string(&left.identity)
                     .ok()
                     .cmp(&serde_json::to_string(&right.identity).ok())
@@ -771,6 +806,7 @@ impl HostAnswers {
             schema: SCHEMA.into(),
             answers: self.answers.clone(),
             profiles: self.profiles.clone(),
+            replaced: self.replaced.clone(),
             probe: self.probe.clone(),
             recovery_due: self.recovery_due.clone(),
         })
@@ -861,8 +897,9 @@ pub(in crate::commands) fn pending_holds(root: &Path) -> miette::Result<Vec<Pend
 }
 
 /// Records that the host configuration `profile` of `engine` answered a request when it
-/// ended at `answered_at`. Only a later answer advances either record, and the ledger keeps
-/// the `MAX_PROFILES` most recently answering profiles, so renamed or removed profiles age
+/// ended at `answered_at`. `replaced` is the profile that request was held on when that is
+/// another one: the answer also releases its peers. Only a later answer advances a record, and
+/// the ledger keeps the latest `MAX_PROFILES` of each kind, so renamed or removed profiles age
 /// out without any configuration deciding for another sharing the vault. Runs hold the
 /// workflow lease while they invoke hosts, so these writes do not race.
 #[cfg(unix)]
@@ -870,6 +907,7 @@ pub(in crate::commands) fn record_answer(
     root: &Path,
     engine: AgentEngine,
     profile: &str,
+    replaced: Option<&str>,
     answered_at: Timestamp,
 ) -> miette::Result<()> {
     fn advance<K: Ord>(answers: &mut BTreeMap<K, Timestamp>, key: K, at: Timestamp) -> bool {
@@ -879,23 +917,29 @@ pub(in crate::commands) fn record_answer(
         answers.insert(key, at);
         true
     }
-    let mut answers = HostAnswers::load(root)?;
-    let engine_advanced = advance(&mut answers.answers, engine, answered_at);
-    let profile_advanced = advance(
-        &mut answers.profiles,
-        ProfileKey::from_profile(profile),
-        answered_at,
-    );
-    while answers.profiles.len() > MAX_PROFILES {
-        let oldest = answers
-            .profiles
-            .iter()
-            .min_by_key(|(key, answered)| (**answered, (*key).clone()))
-            .map(|(key, _)| key.clone())
-            .expect("profiles beyond the bound");
-        answers.profiles.remove(&oldest);
+    fn advance_profile(
+        answers: &mut BTreeMap<ProfileKey, Timestamp>,
+        profile: &str,
+        at: Timestamp,
+    ) -> bool {
+        let advanced = advance(answers, ProfileKey::from_profile(profile), at);
+        while answers.len() > MAX_PROFILES {
+            let oldest = answers
+                .iter()
+                .min_by_key(|(key, answered)| (**answered, (*key).clone()))
+                .map(|(key, _)| key.clone())
+                .expect("profiles beyond the bound");
+            answers.remove(&oldest);
+        }
+        advanced
     }
-    if engine_advanced || profile_advanced {
+    let mut answers = HostAnswers::load(root)?;
+    let mut advanced = advance(&mut answers.answers, engine, answered_at);
+    advanced |= advance_profile(&mut answers.profiles, profile, answered_at);
+    if let Some(replaced) = replaced.filter(|replaced| *replaced != profile) {
+        advanced |= advance_profile(&mut answers.replaced, replaced, answered_at);
+    }
+    if advanced {
         answers.store(root)?;
     }
     Ok(())
@@ -1032,6 +1076,56 @@ mod tests {
         assert_eq!(
             answers.standing(&identity(), &unusable, false),
             Standing::NeedsDiagnosis { repeated: false }
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn another_profile_that_answers_a_held_request_releases_its_peers_without_exhausting_them() {
+        let root = tempfile::tempdir().unwrap();
+        let held = exited(host("retired", 10));
+        record_answer(
+            root.path(),
+            AgentEngine::ClaudeCode,
+            "current",
+            None,
+            at(20).unwrap(),
+        )
+        .unwrap();
+        let answers = HostAnswers::load(root.path()).unwrap();
+        assert_eq!(
+            answers.standing(&identity(), &held, false),
+            Standing::AwaitingAnswer,
+            "an answer to a request the retired profile never held says nothing about its own"
+        );
+        record_answer(
+            root.path(),
+            AgentEngine::ClaudeCode,
+            "current",
+            Some("retired"),
+            at(30).unwrap(),
+        )
+        .unwrap();
+        let answers = HostAnswers::load(root.path()).unwrap();
+        assert_eq!(
+            answers.standing(&identity(), &held, false),
+            Standing::Released
+        );
+        assert_eq!(
+            answers.standing(&identity(), &exited(host("retired", 40)), false),
+            Standing::AwaitingAnswer,
+            "a later failure of the retired profile is held again"
+        );
+        let mut moved = exited(host("current", 50));
+        assert!(!answers.settle(&mut moved, Some((&held, false))));
+        assert_eq!(
+            moved.host().unwrap().probe_failures,
+            0,
+            "its first failure on the current profile was no probe"
+        );
+        assert_eq!(
+            answers.standing(&identity(), &moved, false),
+            Standing::AwaitingAnswer
         );
     }
 
@@ -1198,7 +1292,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn probe_candidates_are_current_reachable_unreached_due_and_oldest_first() {
+    fn probe_candidates_are_current_reachable_unreached_due_and_latest_first() {
         let root = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(root.path().join("wiki/concepts")).unwrap();
         std::fs::write(root.path().join("wiki/concepts/subject.md"), "Subject").unwrap();
@@ -1255,7 +1349,7 @@ mod tests {
         let none = InvokedHosts::default();
         assert_eq!(
             candidates(&answers, ProbeScope::Audit, &none),
-            ["older", "newer"]
+            ["newer", "older"]
         );
         assert!(
             candidates(&answers, ProbeScope::Queue, &none).is_empty(),
@@ -1305,6 +1399,7 @@ mod tests {
                 root.path(),
                 AgentEngine::Codex,
                 name,
+                None,
                 at(100 + index as i64).unwrap(),
             )
             .expect("however long or many the profile names, the ledger stays bounded");
@@ -1345,6 +1440,7 @@ mod tests {
             root.path(),
             AgentEngine::Codex,
             "synthesis",
+            None,
             at(20).unwrap(),
         )
         .unwrap();
@@ -1352,6 +1448,7 @@ mod tests {
             root.path(),
             AgentEngine::Codex,
             "synthesis",
+            None,
             at(10).unwrap(),
         )
         .unwrap();

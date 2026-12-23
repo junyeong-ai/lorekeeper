@@ -726,6 +726,7 @@ fn holds_name_exact_requests_and_clear_by_retry_or_their_rejudgment() {
         &fixture.root,
         lk_core::execution::AgentEngine::Codex,
         "codex",
+        None,
         jiff::Timestamp::now(),
     )
     .unwrap();
@@ -747,6 +748,7 @@ fn holds_name_exact_requests_and_clear_by_retry_or_their_rejudgment() {
         &fixture.root,
         lk_core::execution::AgentEngine::Codex,
         "codex",
+        None,
         jiff::Timestamp::now(),
     )
     .unwrap();

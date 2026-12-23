@@ -1485,7 +1485,7 @@ fn a_probe_settled_without_its_call_passes_the_turn_to_the_next_hold() {
     run(&fixture, "knowledge", false);
     std::fs::remove_file(fixture.root().join("fail")).unwrap();
     // Both assessments are held for a profile ordinary work no longer uses, the sealed
-    // subject's the older.
+    // subject's the later.
     let attempts = fixture
         .root()
         .join("vault/.lorekeeper/audit-preparation-attempts");
@@ -1501,9 +1501,9 @@ fn a_probe_settled_without_its_call_passes_the_turn_to_the_next_hold() {
             .unwrap();
         host.insert("profile".into(), "retired".into());
         let at = if subject == sealed {
-            "2026-01-01T00:00:00Z"
-        } else {
             "2026-01-02T00:00:00Z"
+        } else {
+            "2026-01-01T00:00:00Z"
         };
         host.insert("at".into(), at.into());
         host.remove("probe_failures");
@@ -1512,7 +1512,7 @@ fn a_probe_settled_without_its_call_passes_the_turn_to_the_next_hold() {
     }
     subjects.sort();
     assert_eq!(subjects, [held, sealed]);
-    // The older hold's subject is completed by hand through its Work, sealed but unpublished.
+    // The later hold's subject is completed by hand through its Work, sealed but unpublished.
     let plan = json(&["work", "plan", "--path", sealed]);
     let work = plan["work_id"].as_str().unwrap();
     loop {
@@ -1623,7 +1623,7 @@ fn a_serial_probe_of_a_later_ready_node_records_its_observation() {
     let status: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
     let ready = status["ready"].as_array().unwrap();
     assert!(ready.len() >= 2, "{status}");
-    // The oldest hold is released first; make it a node that does not lead the ready list.
+    // The latest hold is released first; make it a node that does not lead the ready list.
     let probe = ready[1].as_str().unwrap().to_owned();
     let nodes = held["entries"]
         .as_object()
@@ -1633,9 +1633,12 @@ fn a_serial_probe_of_a_later_ready_node_records_its_observation() {
         .collect::<Vec<_>>();
     assert!(nodes.contains(&probe), "{held}");
     for node in &nodes {
-        held["entries"][node]["failure"]["host"]["profile"] = "retired".into();
+        let host = &mut held["entries"][node]["failure"]["host"];
+        host["profile"] = "retired".into();
+        if *node != probe {
+            host["at"] = "2026-01-01T00:00:00Z".into();
+        }
     }
-    held["entries"][&probe]["failure"]["host"]["at"] = "2026-01-01T00:00:00Z".into();
     std::fs::write(&path, serde_json::to_vec(&held).unwrap()).unwrap();
     run(&fixture, "knowledge", false);
     assert!(

@@ -344,13 +344,13 @@ fn a_probe_passes_over_holds_that_cannot_run_to_a_reachable_hold_in_the_same_run
     )
     .unwrap();
     std::fs::write(fixture.root().join("mode"), "host-exit").unwrap();
+    let (reachable, _) = fixture.add("reachable", lk_queue::TaskKind::SynthesizeConcept, false);
+    fixture.run();
     let waiting = ["first", "second"].map(|name| {
         fixture
             .add(name, lk_queue::TaskKind::SynthesizeConcept, false)
             .0
     });
-    fixture.run();
-    let (reachable, _) = fixture.add("reachable", lk_queue::TaskKind::SynthesizeConcept, false);
     fixture.run();
     let holds = std::fs::read_dir(
         fixture
@@ -396,16 +396,60 @@ fn a_probe_passes_over_holds_that_cannot_run_to_a_reachable_hold_in_the_same_run
     assert_eq!(
         probes.len(),
         3,
-        "the two older holds whose synthesis awaits its source are withdrawn within the run: {report}"
+        "the two later holds whose synthesis awaits its source are withdrawn within the run: {report}"
     );
     assert!(probes[2].contains(&reachable.task_id), "{report}");
+    assert_eq!(
+        report["queue_planning"]["prepared_targets"], 2,
+        "the idle plan and the sent probe prepare the reachable target, a withdrawn probe none: {report}"
+    );
+}
+
+/// The profile that failed may be gone from the configuration. Its holds go to the profile their
+/// stage routes to now, and one answer there releases all of them.
+#[test]
+fn an_answer_from_the_profile_that_replaced_a_failed_one_releases_every_hold_it_left() {
+    let fixture = Fixture::new("codex");
+    let config = std::fs::read_to_string(&fixture.config).unwrap();
+    std::fs::write(
+        &fixture.config,
+        config.replace("max_calls: 6", "max_calls: 64"),
+    )
+    .unwrap();
+    std::fs::write(fixture.root().join("mode"), "host-failure").unwrap();
+    let held = ["first", "second"].map(|name| {
+        fixture
+            .add(name, lk_queue::TaskKind::SynthesizeConcept, false)
+            .0
+    });
+    fixture.run();
+    let receipts = fixture
+        .root()
+        .join("vault/.lorekeeper/queue/generation-rejections");
+    for entry in std::fs::read_dir(&receipts).unwrap() {
+        let path = entry.unwrap().path();
+        let mut receipt: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        receipt["cause"]["failure"]["host"]["profile"] = "retired".into();
+        std::fs::write(&path, receipt.to_string()).unwrap();
+    }
+
+    std::fs::write(fixture.root().join("mode"), "complete").unwrap();
+    let report = fixture.run();
+    assert!(held.iter().all(|task| fixture.done(task)), "{report}");
+    let probes = report["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|stage| stage["name"] == "host probe")
+        .count();
+    assert_eq!(probes, 1, "{report}");
 }
 
 /// A changed input bound plans a held finalizer's task under a new Work, whose first request is
-/// an inspection on another profile. The recovery turn passes that stale hold over and probes
-/// the next hold of the failed host, rather than spending its one call on the new inspection.
+/// an inspection on another profile. The recovery turn probes the failed host with its latest
+/// hold, which is still asked, rather than spending its one call on the new inspection.
 #[test]
-fn a_recovery_turn_passes_over_a_hold_whose_work_was_planned_anew_to_one_it_can_send() {
+fn a_recovery_turn_probes_the_latest_hold_of_the_failed_host_before_work_planned_anew() {
     let fixture = Fixture::new("codex");
     fixture.route_synthesis();
     let (replanned, _, _) =
@@ -476,9 +520,8 @@ fn a_recovery_turn_passes_over_a_hold_whose_work_was_planned_anew_to_one_it_can_
         .filter(|stage| stage["name"] == "host probe")
         .map(|stage| stage["detail"].as_str().unwrap().to_owned())
         .collect::<Vec<_>>();
-    assert_eq!(probes.len(), 2, "{report}");
-    assert!(probes[0].contains(&replanned.task_id), "{report}");
-    assert!(probes[1].contains(&held.task_id), "{report}");
+    assert_eq!(probes.len(), 1, "{report}");
+    assert!(probes[0].contains(&held.task_id), "{report}");
 }
 
 #[test]

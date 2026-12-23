@@ -827,6 +827,7 @@ mod tests {
                 root.path(),
                 lk_core::execution::AgentEngine::Codex,
                 "codex",
+                None,
                 jiff::Timestamp::now(),
             )
             .unwrap();
@@ -841,6 +842,7 @@ mod tests {
             root.path(),
             lk_core::execution::AgentEngine::ClaudeCode,
             "claude",
+            None,
             jiff::Timestamp::now(),
         )
         .unwrap();
@@ -946,6 +948,7 @@ mod tests {
             root.path(),
             lk_core::execution::AgentEngine::ClaudeCode,
             "claude",
+            None,
             jiff::Timestamp::now(),
         )
         .unwrap();

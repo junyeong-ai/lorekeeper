@@ -665,6 +665,7 @@ mod tests {
             root,
             lk_core::execution::AgentEngine::Codex,
             "codex",
+            None,
             jiff::Timestamp::now(),
         )
         .unwrap();
