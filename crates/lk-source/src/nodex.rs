@@ -124,6 +124,9 @@ struct Envelope<T> {
     warnings: Vec<NodexWarning>,
 }
 
+/// How a stored graph compares with the files, which a 0.69 query states because it answers from
+/// one. Later versions graph the files for each answer, so they state none, and name what an
+/// answer lacks in a `scope_coverage` warning.
 #[derive(Debug, Deserialize)]
 struct Snapshot {
     verification: String,
@@ -258,12 +261,13 @@ impl Source for NodexSource {
             .as_deref()
             .unwrap_or_else(|| Path::new("nodex"));
 
-        // A graph answers only for the exact documents and nodex version it was built from, and
-        // nothing rebuilds it when the checkout moves, so every collection builds its own. The
-        // build also reports scope declarations that match nothing, which query answers omit.
-        run_nodex::<serde_json::Value>(executable, &p.repo, last_day, &["build"], false).await?;
+        // A 0.69 query answers from the stored graph, which holds only for the exact documents
+        // and nodex version it was built from and is not rebuilt when the checkout moves, so every
+        // collection builds its own. In every version the build also reports scope declarations
+        // that match nothing, which query answers omit.
+        run_nodex::<serde_json::Value>(executable, &p.repo, last_day, &["build"]).await?;
         let lens: serde_json::Value =
-            run_nodex(executable, &p.repo, last_day, &["export", "config"], false).await?;
+            run_nodex(executable, &p.repo, last_day, &["export", "config"]).await?;
         let mut inventory = None;
         let mut items: Vec<RecentItem> = Vec::new();
         if p.reconcile {
@@ -272,7 +276,6 @@ impl Source for NodexSource {
                 &p.repo,
                 last_day,
                 &["query", "nodes", "--fields", INVENTORY_FIELDS],
-                true,
             )
             .await?;
             let rows = listing
@@ -346,7 +349,6 @@ impl Source for NodexSource {
                 &p.repo,
                 last_day,
                 &["query", "node", &item.id, "--with-body"],
-                true,
             )
             .await?;
             verify_selection(&item, &detail.node, p.reconcile)?;
@@ -369,7 +371,6 @@ impl Source for NodexSource {
                 &p.repo,
                 last_day,
                 &["query", "nodes", "--fields", INVENTORY_FIELDS],
-                true,
             )
             .await?;
             if before != after {
@@ -386,7 +387,6 @@ impl Source for NodexSource {
                 &p.repo,
                 last_day,
                 &["query", "nodes", "--fields", INVENTORY_FIELDS],
-                true,
             )
             .await?;
         }
@@ -399,7 +399,6 @@ impl Source for NodexSource {
                 &p.repo,
                 last_day,
                 &["query", "node", &item.id, "--with-body"],
-                true,
             )
             .await?;
             verify_selection(&item, &after.node, p.reconcile)?;
@@ -415,7 +414,7 @@ impl Source for NodexSource {
         // Configuration is another input to every public observation, including link
         // resolution. Check it again after all selected observations have been revalidated.
         let final_lens: serde_json::Value =
-            run_nodex(executable, &p.repo, last_day, &["export", "config"], false).await?;
+            run_nodex(executable, &p.repo, last_day, &["export", "config"]).await?;
         if lens != final_lens {
             return Err(SourceError::Parse(
                 "nodex configuration changed during observation".into(),
@@ -539,7 +538,6 @@ async fn query_recent(
         &[
             "query", "recent", "--field", field, "--since", &first, "--limit", &limit,
         ],
-        true,
     )
     .await?;
     Ok(data.items)
@@ -548,7 +546,6 @@ async fn query_recent(
 fn decode_envelope<T: serde::de::DeserializeOwned>(
     bytes: &[u8],
     success: bool,
-    query: bool,
 ) -> Result<T, SourceError> {
     let envelope: Envelope<T> = serde_json::from_slice(bytes)
         .map_err(|e| SourceError::Parse(format!("nodex envelope: {e}")))?;
@@ -580,16 +577,13 @@ fn decode_envelope<T: serde::de::DeserializeOwned>(
             )));
         }
     }
-    if query {
-        let snap = envelope.snapshot.ok_or_else(|| {
-            SourceError::Parse("nodex query omitted snapshot verification".into())
-        })?;
-        if snap.verification != "content" || snap.unbuildable != 0 || snap.unfollowed != Some(0) {
-            return Err(SourceError::Parse(format!(
-                "nodex incomplete snapshot: verification={}, unbuildable={}, unfollowed={:?}",
-                snap.verification, snap.unbuildable, snap.unfollowed
-            )));
-        }
+    if let Some(snap) = envelope.snapshot
+        && (snap.verification != "content" || snap.unbuildable != 0 || snap.unfollowed != Some(0))
+    {
+        return Err(SourceError::Parse(format!(
+            "nodex incomplete snapshot: verification={}, unbuildable={}, unfollowed={:?}",
+            snap.verification, snap.unbuildable, snap.unfollowed
+        )));
     }
     if !success {
         return Err(SourceError::Parse("nodex exited unsuccessfully".into()));
@@ -599,15 +593,14 @@ fn decode_envelope<T: serde::de::DeserializeOwned>(
         .ok_or_else(|| SourceError::Parse("nodex success omitted data".into()))
 }
 
-/// Ask `repo`'s own graph. The process starts inside the repository because a graph belongs to
-/// the exact version that built it: a version manager on PATH then picks the version the
-/// repository pins, and the repository's own tools keep reading the graph this one builds.
+/// Ask `repo`'s own graph. The process starts inside the repository so that a version manager on
+/// PATH picks the version the repository pins: a stored graph belongs to the exact version that
+/// built it, and the repository's own tools keep reading the one this builds.
 async fn run_nodex<T: serde::de::DeserializeOwned>(
     executable: &Path,
     repo: &Path,
     today: jiff::civil::Date,
     args: &[&str],
-    query: bool,
 ) -> Result<T, SourceError> {
     let output = tokio::process::Command::from(lk_core::process::command(executable))
         .kill_on_drop(true)
@@ -636,7 +629,7 @@ async fn run_nodex<T: serde::de::DeserializeOwned>(
             reason.chars().take(400).collect::<String>()
         )))
     } else {
-        decode_envelope(&output.stdout, output.status.success(), query)
+        decode_envelope(&output.stdout, output.status.success())
     };
     answer.map_err(|error| SourceError::Parse(format!(
         "nodex executable {} (requires {NODEX_COMPATIBILITY}): {error}; no other executable was tried",
@@ -1027,24 +1020,22 @@ printf '%s' '{"ok":true,"data":{"items":[]},"snapshot":{"verification":"content"
             "#!/bin/sh\necho 'configuration is not trusted' >&2\nexit 1\n",
         )
         .unwrap();
-        let error =
-            run_nodex::<serde_json::Value>(&executable, root.path(), day, &["build"], false)
-                .await
-                .unwrap_err()
-                .to_string();
+        let error = run_nodex::<serde_json::Value>(&executable, root.path(), day, &["build"])
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("configuration is not trusted"), "{error}");
         // An absolute executable's launch failure must be returned, never retried on PATH.
         std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o600)).unwrap();
-        let error =
-            run_nodex::<serde_json::Value>(&executable, root.path(), day, &["build"], false)
-                .await
-                .unwrap_err()
-                .to_string();
+        let error = run_nodex::<serde_json::Value>(&executable, root.path(), day, &["build"])
+            .await
+            .unwrap_err()
+            .to_string();
         assert!(error.contains(executable.to_str().unwrap()));
         assert!(error.contains("no other executable was tried"));
         std::fs::remove_file(&executable).unwrap();
         assert!(
-            run_nodex::<serde_json::Value>(&executable, root.path(), day, &["build"], false)
+            run_nodex::<serde_json::Value>(&executable, root.path(), day, &["build"])
                 .await
                 .is_err()
         );
@@ -1216,7 +1207,6 @@ template = "{kind}-{path_slug}"
             root.path(),
             ctx.target_date,
             &["export", "config"],
-            false,
         )
         .await
         .unwrap();
@@ -1260,13 +1250,19 @@ template = "{kind}-{path_slug}"
             // rebuilds. Exercise the entire first-read/final-requery loop, not only its
             // comparison helper.
             let unchanged = std::fs::read(&path).unwrap();
-            for (name, rebuild, refusal) in [
+            let changed = "changed during nodex observation";
+            for (name, rebuild, refusals) in [
                 (
                     "rebuilding-nodex",
                     format!("{supported:?} build >/dev/null || exit 2"),
-                    "changed during nodex observation",
+                    vec![changed],
                 ),
-                ("changing-nodex", String::new(), "GRAPH_OUTDATED"),
+                // A version that answers from the stored graph refuses it as outdated.
+                (
+                    "changing-nodex",
+                    String::new(),
+                    vec![changed, "GRAPH_OUTDATED"],
+                ),
             ] {
                 let changing = selected_through(
                     name,
@@ -1293,11 +1289,24 @@ exit "$rc"
                     .await
                     .unwrap_err()
                     .to_string();
-                assert!(error.contains(refusal), "{name}: {error}");
+                assert!(
+                    refusals.iter().any(|refusal| error.contains(refusal)),
+                    "{name}: {error}"
+                );
                 std::fs::write(&path, &unchanged).unwrap();
             }
         }
         std::fs::write(&path, original).unwrap();
+        // The build reports no document it could not read; only a query's answer does.
+        let unreadable = root.path().join("docs/unreadable.md");
+        std::fs::write(&unreadable, "---\nid: [unclosed\n---\n# Unreadable\n").unwrap();
+        let error = NodexSource
+            .extract(&selected, &ctx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("nodex incomplete"), "{error}");
+        std::fs::remove_file(&unreadable).unwrap();
         std::fs::write(&config_path, original_config).unwrap();
         let git = |args: &[&str]| {
             let output = std::process::Command::new("git")
@@ -1333,32 +1342,21 @@ exit "$rc"
             root.path(),
             ctx.target_date,
             &["classify", "docs/b.md"],
-            false,
         )
         .await
         .unwrap();
         assert_eq!(classified["items"][0]["in_scope"], true);
-        let history: serde_json::Value = run_nodex(
-            &supported,
-            root.path(),
-            ctx.target_date,
-            &["history", "b"],
-            false,
-        )
-        .await
-        .unwrap();
+        let history: serde_json::Value =
+            run_nodex(&supported, root.path(), ctx.target_date, &["history", "b"])
+                .await
+                .unwrap();
         assert_eq!(history["present"], false);
         assert_eq!(history["items"][0]["id"], "b");
         assert_eq!(history["items"][0]["removal"]["type"], "committed");
-        let retired: serde_json::Value = run_nodex(
-            &supported,
-            root.path(),
-            ctx.target_date,
-            &["history"],
-            false,
-        )
-        .await
-        .unwrap();
+        let retired: serde_json::Value =
+            run_nodex(&supported, root.path(), ctx.target_date, &["history"])
+                .await
+                .unwrap();
         assert_eq!(retired["total"], 1);
         assert_eq!(retired["items"], history["items"]);
         let blob = std::process::Command::new("git")
@@ -1405,7 +1403,6 @@ exit "$rc"
             root.path(),
             ctx.target_date,
             &["history", "--path", "docs/b.md"],
-            false,
         )
         .await
         .unwrap();
@@ -1419,15 +1416,10 @@ exit "$rc"
         .unwrap();
         git(&["add", "docs"]);
         git(&["commit", "--quiet", "-m", "Restore identity at a new path"]);
-        let retired: serde_json::Value = run_nodex(
-            &supported,
-            root.path(),
-            ctx.target_date,
-            &["history"],
-            false,
-        )
-        .await
-        .unwrap();
+        let retired: serde_json::Value =
+            run_nodex(&supported, root.path(), ctx.target_date, &["history"])
+                .await
+                .unwrap();
         assert_eq!(retired["total"], 0);
         let current = NodexSource.extract(&missing, &ctx).await.unwrap();
         assert_eq!(current.len(), 1);
@@ -1459,17 +1451,17 @@ exit "$rc"
         assert!(!ctx.vault_root.exists());
     }
 
-    fn complete_envelope() -> serde_json::Value {
-        serde_json::json!({"ok":true,"data":{"items":[]},"snapshot":{"verification":"content","unbuildable":0,"unfollowed":0}})
-    }
-
     #[test]
-    fn a_current_snapshot_is_not_necessarily_a_complete_observation() {
-        let clean = complete_envelope();
-        assert!(
-            decode_envelope::<serde_json::Value>(&serde_json::to_vec(&clean).unwrap(), true, true)
-                .is_ok()
-        );
+    fn an_answer_that_reports_a_gap_is_not_an_observation() {
+        let read = |envelope: &serde_json::Value| {
+            decode_envelope::<serde_json::Value>(&serde_json::to_vec(envelope).unwrap(), true)
+        };
+        let live = serde_json::json!({"ok":true,"data":{"items":[]}});
+        assert!(read(&live).is_ok());
+        let mut stored = live.clone();
+        stored["snapshot"] =
+            serde_json::json!({"verification":"content","unbuildable":0,"unfollowed":0});
+        assert!(read(&stored).is_ok());
         for (field, value) in [
             ("verification", serde_json::json!("unavailable")),
             ("verification", serde_json::json!("membership")),
@@ -1477,35 +1469,19 @@ exit "$rc"
             ("unfollowed", serde_json::json!(1)),
             ("unfollowed", serde_json::Value::Null),
         ] {
-            let mut e = clean.clone();
+            let mut e = stored.clone();
             e["snapshot"][field] = value;
-            assert!(
-                decode_envelope::<serde_json::Value>(&serde_json::to_vec(&e).unwrap(), true, true)
-                    .is_err()
-            );
+            assert!(read(&e).is_err());
         }
-        let mut missing = clean.clone();
-        missing.as_object_mut().unwrap().remove("snapshot");
-        assert!(
-            decode_envelope::<serde_json::Value>(
-                &serde_json::to_vec(&missing).unwrap(),
-                true,
-                true
-            )
-            .is_err()
-        );
         for code in [
             "scope_coverage",
             "snapshot_divergence",
             "file_skipped",
             "binary_compat",
         ] {
-            let mut e = clean.clone();
+            let mut e = live.clone();
             e["warnings"] = serde_json::json!([{"code":code,"message":"gap"}]);
-            assert!(
-                decode_envelope::<serde_json::Value>(&serde_json::to_vec(&e).unwrap(), true, true)
-                    .is_err()
-            );
+            assert!(read(&e).is_err());
         }
     }
 
