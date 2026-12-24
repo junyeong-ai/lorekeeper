@@ -86,8 +86,8 @@ Record with `lore wiki audit-record --file RESULTS.json`:
   subject in `review.subjects`, not only as evidence. Never record a subject you did not read completely, or a failed read.
 - `review_refs` names the candidate's open reviews whose question stays open. A `reviewed` subject names none.
 - An open review an earlier audit published (`unedited_publisher: audit`) that you do not name needs an entry in the
-  assessment's `resolutions`: `{"review": "PATH", "resolution": "WHY ITS QUESTION NO LONGER APPLIES"}`. Any other review is
-  its author's to close.
+  assessment's `resolutions`: `{"review": "PATH", "resolution": "WHY ITS QUESTION NO LONGER APPLIES"}`. So does any review
+  with an `unedited_publisher` whose `state` is `needs-reassessment`. Any other review is its author's to close.
 - To publish the review a follow-up needs in the same step, add
   `"reviews": [{"path": "wiki/explorations/NAME.md", "content": "COMPLETE PAGE"}]` beside `assessments`. It cites only
   pages the assessment read and links no concept.

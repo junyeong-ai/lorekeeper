@@ -51,7 +51,7 @@ pub struct KnowledgeReview {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub judged_input_digest: Option<String>,
     /// For a typed review a synthesis or an audit published, its `publication_digest` as
-    /// published, or as an audit resolved its own. While the page's current digest equals it,
+    /// published, or as an audit resolved it. While the page's current digest equals it,
     /// the review is exactly what that automation wrote (`ReviewPublisher`); an edit makes it an
     /// ordinary input. A review without one is never treated as automation's.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -591,10 +591,11 @@ pub fn plan_review_repointing(
     Ok(updates)
 }
 
-/// Plans resolving the open review `raw` at `path`, still exactly what an audit published, with
-/// `resolution`, and returns the resolved page, sealed with its own `publication_digest` so it
-/// stays the audit's. The edit takes the place of the plan's pins of `raw`. As in any rewrite of a
-/// review, its prior revision is archived first, so evidence pinned to it stays retrievable.
+/// Plans an audit's resolving the open review `raw` at `path`, still exactly what automation
+/// published, with `resolution`, and returns the resolved page, sealed with its own
+/// `publication_digest` so it stays automation's. The edit takes the place of the plan's pins of
+/// `raw`. As in any rewrite of a review, its prior revision is archived first, so evidence pinned
+/// to it stays retrievable.
 pub fn plan_review_resolution(
     root: &Path,
     path: &str,
@@ -609,11 +610,9 @@ pub fn plan_review_resolution(
         .cloned()
         .and_then(|value| serde_json::from_value::<KnowledgeReview>(value).ok())
         .ok_or_else(|| VaultError::ReviewRefused(format!("{path} is not a knowledge review")))?;
-    if review.status != ReviewStatus::Open
-        || review.unedited_publisher(&page) != Some(ReviewPublisher::Audit)
-    {
+    if review.status != ReviewStatus::Open || review.unedited_publisher(&page).is_none() {
         return Err(VaultError::ReviewRefused(format!(
-            "{path} is not an open review exactly as an audit published it"
+            "{path} is not an open review exactly as automation published it"
         )));
     }
     if resolution.trim().is_empty() {
@@ -839,10 +838,8 @@ impl ReviewReport {
             ReviewEffectiveState::Invalid
         } else if !self.held_evidence.is_empty() {
             ReviewEffectiveState::Held
-        } else if review.status == ReviewStatus::Resolved
-            && self.unedited_publisher == Some(ReviewPublisher::Audit)
-        {
-            // An audit's own resolution records its judgment of a subject that any later change
+        } else if review.status == ReviewStatus::Resolved && self.unedited_publisher.is_some() {
+            // An audit's resolution records its judgment of a subject that any later change
             // brings back to the audit, so a change in what it cited reopens nothing.
             ReviewEffectiveState::Resolved
         } else if !self.changed_evidence.is_empty() {
@@ -2927,10 +2924,16 @@ mod tests {
         }));
     }
 
-    /// Only an audit resolves its own review, exactly as it published it, and that resolution
-    /// stays settled when what the review cited later changes; an edit makes it its author's.
+    /// An audit resolves a review exactly as automation published it, and that resolution stays
+    /// settled when what the review cited later changes; an edit makes it its author's.
     #[test]
-    fn an_audits_own_resolution_stays_settled_when_its_evidence_changes() {
+    fn an_audits_resolution_stays_settled_when_its_evidence_changes() {
+        for publisher in [ReviewPublisher::Audit, ReviewPublisher::Synthesis] {
+            assert_resolution_stays_settled(publisher);
+        }
+    }
+
+    fn assert_resolution_stays_settled(publisher: ReviewPublisher) {
         let dir = tempfile::tempdir().unwrap();
         let dirs = VaultDirs::default();
         let source = |timeout: &str| format!("---\ntype: document\n---\nTimeout is {timeout}.\n");
@@ -2943,12 +2946,14 @@ mod tests {
             |review| sealed_review("Timeout", "The summary overstates the timeout.", review);
         let review = serde_json::json!({"status":"open","kind":"conflict","subjects":["a.md"],
             "evidence":evidence.citations,"resolution":null});
-        let mut synthesis = review.clone();
-        synthesis["judged_input_digest"] = "0".repeat(32).into();
         std::fs::write(dir.path().join("b.md"), source("30 seconds")).unwrap();
         let mut shared = review.clone();
         shared["subjects"] = serde_json::json!(["a.md", "b.md"]);
-        let published = publish(review);
+        let mut published = review;
+        if publisher == ReviewPublisher::Synthesis {
+            published["judged_input_digest"] = "0".repeat(32).into();
+        }
+        let published = publish(published);
         for (raw, owner) in [
             (
                 publish(shared),
@@ -2957,10 +2962,6 @@ mod tests {
             (
                 published.replace("overstates", "misstates"),
                 "an edited review is its author's",
-            ),
-            (
-                publish(synthesis),
-                "a synthesis's review is not the audit's",
             ),
         ] {
             assert!(
@@ -2999,10 +3000,7 @@ mod tests {
         std::fs::write(dir.path().join("a.md"), source("5 seconds")).unwrap();
         let reports = list_reviews(dir.path(), &dirs).unwrap();
         assert_eq!(reports[0].changed_evidence, vec!["a.md"]);
-        assert_eq!(
-            reports[0].unedited_publisher(),
-            Some(ReviewPublisher::Audit)
-        );
+        assert_eq!(reports[0].unedited_publisher(), Some(publisher));
         assert_eq!(reports[0].effective_state, ReviewEffectiveState::Resolved);
         std::fs::write(
             dir.path().join(&path),

@@ -135,11 +135,11 @@ pub enum AuditAssessmentError {
     #[error("an assessment rests only on open reviews of its subject, each once: {review}")]
     ReviewRefNotOpen { review: String },
     #[error(
-        "an assessment resolves only open reviews of its subject exactly as an audit published them, each once, with a nonblank resolution and never one it rests on: {review}"
+        "an assessment resolves only reviews of its subject it has to settle, each once, with a nonblank resolution and never one it rests on: {review}"
     )]
     ReviewNotResolvable { review: String },
     #[error(
-        "the open review {review} an audit published is neither rested on nor resolved by this assessment"
+        "the review {review} is this assessment's to settle, and it neither rests on nor resolves it"
     )]
     ReviewUnsettled { review: String },
     #[error("a reviewed subject rests on no open review: {review}")]
@@ -215,11 +215,12 @@ pub fn validate_assessment_reviews(
 }
 
 /// Checks what an assessment decides about the open reviews `scoped` to its subject: those it
-/// rests on (`review_refs`) and those it resolves, every open review an audit published, still
-/// exactly as published, being one or the other. One whose evidence changed since needs
-/// reassessment, so it cannot be rested on and is resolved; its finding, if it remains, takes a
-/// new review. Any other open review is its author's to close. A follow-up rests on a referenced
-/// review or on one its recording `publishes`; a reviewed subject rests on none.
+/// rests on (`review_refs`) and those it resolves, every review it has to settle
+/// (`AuditReviewDependency::requires_audit_settlement`) being one or the other. One whose
+/// evidence changed since needs reassessment, so it cannot be rested on and is resolved; its
+/// finding, if it remains, takes a new review. Any other open review stays open. A follow-up
+/// rests on a referenced review or on one its recording `publishes`; a reviewed subject rests on
+/// none.
 pub fn check_review_settlement(
     scoped: &[AuditReviewDependency],
     disposition: AuditDisposition,
@@ -870,16 +871,22 @@ pub struct AuditReviewDependency {
 }
 
 impl AuditReviewDependency {
+    /// Whether an assessment of the subject has to settle this review: an audit's own while it is
+    /// open, and any automation's once its evidence changed. A synthesis publishes a review and
+    /// never judges it again; until its evidence changes, though, an audit resolving it would
+    /// only have the next synthesis propose the question anew.
     pub fn requires_audit_settlement(&self) -> bool {
-        self.unedited_publisher == Some(lk_vault::ReviewPublisher::Audit)
-            && matches!(
-                self.state,
-                AuditReviewState::Open | AuditReviewState::NeedsReassessment
-            )
+        match self.state {
+            AuditReviewState::Open => {
+                self.unedited_publisher == Some(lk_vault::ReviewPublisher::Audit)
+            }
+            AuditReviewState::NeedsReassessment => self.unedited_publisher.is_some(),
+            _ => false,
+        }
     }
 
     /// Why no assessment of the subject records while this review stays as it is: its evidence
-    /// changed, and only its author can judge it again.
+    /// changed, and only the person who wrote or edited it can judge it again.
     pub fn assessment_blocker(&self) -> Option<AuditAssessmentError> {
         (self.state == AuditReviewState::NeedsReassessment && !self.requires_audit_settlement())
             .then(|| AuditAssessmentError::ReviewNotCurrent {
@@ -4693,7 +4700,7 @@ pub fn record_with_guard(
 }
 
 /// What a recording published: the subjects it assessed, the addresses of the reviews their
-/// follow-ups published and of the audits' own reviews their assessments resolved.
+/// follow-ups published and of the reviews their assessments resolved.
 #[derive(Debug, Serialize)]
 pub struct AuditRecordResult {
     pub recorded: Vec<String>,

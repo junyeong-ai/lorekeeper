@@ -25,8 +25,8 @@
 //! An audit's review travels with the follow-up it completes and publishes in the journal that
 //! records it (`lk_graph::audit::AuditResults::reviews`). It records its `publication_digest`
 //! too, without a `judged_input_digest`: while unedited it is the audits' own, which a later
-//! assessment of its subject either rests on or resolves
-//! (`lk_graph::audit::check_review_settlement`).
+//! assessment of its subject either rests on or resolves. An assessment also resolves a
+//! synthesis's review once its evidence changed (`lk_graph::audit::check_review_settlement`).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

@@ -552,40 +552,43 @@ mod tests {
         ] {
             assert!(decode(value, "s0", &scoped).is_err());
         }
-        // An audit's own review whose evidence changed cannot carry a follow-up: it is resolved.
+    }
+
+    /// A review whose evidence changed carries no follow-up. Automation's is resolved, whichever
+    /// automation published it; a person's admits no judgment until they reassess it.
+    #[test]
+    fn a_review_whose_evidence_changed_is_resolved_unless_a_person_wrote_it() {
+        use lk_graph::audit::AuditReviewState;
+        use lk_vault::ReviewPublisher::{Audit, Synthesis};
         let changed = "wiki/explorations/changed.md";
-        let mut stale = open_review(changed, Some(lk_vault::ReviewPublisher::Audit));
-        stale.state = lk_graph::audit::AuditReviewState::NeedsReassessment;
-        let stale = [stale];
-        let review_resolved = json!([{"review":changed,"resolution":"Its evidence changed and the finding is gone."}]);
+        let judge = |scoped: &AuditReviewDependency, disposition, refs, resolutions| {
+            let value = reply(
+                "complete",
+                json!(disposition),
+                refs,
+                resolutions,
+                Value::Null,
+            );
+            decode(value, "s0", std::slice::from_ref(scoped)).is_ok()
+        };
+        let settled = json!([{"review":changed,"resolution":"Its evidence changed and the finding is gone."}]);
+        for (publisher, resolvable) in [(Some(Audit), true), (Some(Synthesis), true), (None, false)]
+        {
+            let mut stale = open_review(changed, publisher);
+            stale.state = AuditReviewState::NeedsReassessment;
+            assert_eq!(stale.assessment_blocker().is_none(), resolvable);
+            assert_eq!(
+                judge(&stale, "reviewed", json!([]), settled.clone()),
+                resolvable
+            );
+            assert!(!judge(&stale, "follow-up", json!([changed]), json!([])));
+        }
+        let open = open_review(changed, Some(Synthesis));
         assert!(
-            decode(
-                reply(
-                    "complete",
-                    json!("reviewed"),
-                    json!([]),
-                    review_resolved,
-                    Value::Null
-                ),
-                "s0",
-                &stale
-            )
-            .is_ok()
+            !judge(&open, "reviewed", json!([]), settled),
+            "a synthesis's review stays open while its evidence is what it judged"
         );
-        assert!(
-            decode(
-                reply(
-                    "complete",
-                    json!("follow-up"),
-                    json!([changed]),
-                    json!([]),
-                    Value::Null
-                ),
-                "s0",
-                &stale
-            )
-            .is_err()
-        );
+        assert!(judge(&open, "reviewed", json!([]), json!([])));
     }
 
     #[test]
