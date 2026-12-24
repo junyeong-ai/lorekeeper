@@ -3,6 +3,7 @@ use crate::{VaultError, page_path, parse_page};
 use lk_core::{
     concept::{file_revision, source_revision},
     config::VaultDirs,
+    frontmatter::field,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -110,10 +111,12 @@ pub(super) fn document_page(
         issues.push("source_record.id disagrees with source_identity.document".into());
     }
     let mut declarations: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
-    if let Some(relations) = record
-        .and_then(|r| r.get("relations"))
-        .filter(|r| !r.is_null())
-    {
+    // A page rendered before the observation had its own field holds the relations in its record.
+    let (holder, relations) = match fm.get(field::SOURCE_OBSERVATION) {
+        Some(observation) => (field::SOURCE_OBSERVATION, observation.get("relations")),
+        None => ("source_record", record.and_then(|r| r.get("relations"))),
+    };
+    if let Some(relations) = relations.filter(|r| !r.is_null()) {
         if let Some(rows) = relations.as_array() {
             for (index, row) in rows.iter().enumerate() {
                 if let (Some(relation), Some(target)) =
@@ -122,13 +125,15 @@ pub(super) fn document_page(
                     declarations
                         .entry((relation.into(), target.into()))
                         .or_default()
-                        .push(format!("source_record.relations[{index}]"));
+                        .push(format!("{holder}.relations[{index}]"));
                 } else {
-                    issues.push(format!("invalid source_record.relations[{index}]: expected nonblank relation and target"));
+                    issues.push(format!(
+                        "invalid {holder}.relations[{index}]: expected nonblank relation and target"
+                    ));
                 }
             }
         } else {
-            issues.push("source_record.relations must be an array or null".into());
+            issues.push(format!("{holder}.relations must be an array or null"));
         }
     }
     if let Some(target) = record
@@ -490,6 +495,37 @@ mod tests {
         )
         .unwrap();
         assert!(incoming.entries.iter().any(|r|r["declaring"]["path"]=="wiki/documents/old.md" && r["incoming"]==true));
+
+        let old = root.join("wiki/documents/old.md");
+        let observed = crate::set_frontmatter_field(
+            &std::fs::read_to_string(&old).unwrap(),
+            field::SOURCE_OBSERVATION,
+            &json!({"relations":[{"relation":"cites","target":"new"}]}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(&old, observed).unwrap();
+        let report = inspect_provenance(
+            root,
+            &VaultDirs::default(),
+            Path::new("wiki/documents/old.md"),
+            &options(),
+        )
+        .unwrap();
+        let mut declared = report
+            .entries
+            .iter()
+            .filter(|r| r["kind"] == "declared-relation")
+            .map(|r| (r["relation"].as_str().unwrap(), r["fields"].clone()))
+            .collect::<Vec<_>>();
+        declared.sort_by_key(|(relation, _)| *relation);
+        assert_eq!(
+            declared,
+            [
+                ("cites", json!(["source_observation.relations[0]"])),
+                ("superseded_by", json!(["source_record.superseded_by"])),
+            ],
+            "the observation replaces the relations an earlier record holds"
+        );
     }
     #[test]
     fn ambiguity_and_invalid_metadata_are_visible_and_collection_changes_break_pagination() {

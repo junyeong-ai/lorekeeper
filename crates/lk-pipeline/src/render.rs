@@ -4,7 +4,7 @@ use std::path::Path;
 use lk_core::concept::ConceptIdentity;
 use lk_core::config::{HighlightSection, SourceType, VaultDirs};
 use lk_core::event::Event;
-use lk_core::frontmatter::field;
+use lk_core::frontmatter::{VaultPage, field};
 use lk_core::i18n::Locale;
 use lk_core::link;
 use lk_core::vault_path::VaultPath;
@@ -567,6 +567,7 @@ pub(crate) fn render_document_page_with_inputs(
         "source_url": event.url,
         "source_file": source_file,
         "source_record": event.metadata.get("source_record"),
+        (field::SOURCE_OBSERVATION): event.metadata.get(field::SOURCE_OBSERVATION),
         "original_link": original_link,
         "source_identity": event.metadata.get("source_identity"),
         "tags": tags,
@@ -583,6 +584,29 @@ pub(crate) fn render_document_page_with_inputs(
         .map_err(|e| PipelineError::Render(e.to_string()))?;
 
     Ok((RenderResult::fresh(path, content), inputs))
+}
+
+/// `event` with the source record its page already holds, when that record declares the same and
+/// also carries the adapter's observation, as pages rendered before
+/// [`field::SOURCE_OBSERVATION`] do. Replacing it would change the page's source revision and its
+/// summary input, and with them every concept and review citing a document that did not change.
+/// The observation is written beside it only where the two differ.
+pub(crate) fn with_recorded_source(event: &Event, page: Option<&VaultPage>) -> Option<Event> {
+    let recorded = page?.frontmatter.get("source_record")?.as_object()?;
+    let (observed, declared): (serde_json::Map<_, _>, serde_json::Map<_, _>) = recorded
+        .clone()
+        .into_iter()
+        .partition(|(key, _)| ["observation_revision", "relations"].contains(&key.as_str()));
+    if observed.is_empty() || event.metadata.get("source_record")?.as_object() != Some(&declared) {
+        return None;
+    }
+    let mut event = event.clone();
+    let metadata = event.metadata.as_object_mut()?;
+    metadata.insert("source_record".into(), recorded.clone().into());
+    if metadata.get(field::SOURCE_OBSERVATION) == Some(&observed.into()) {
+        metadata.remove(field::SOURCE_OBSERVATION);
+    }
+    Some(event)
 }
 
 /// Splice cached LLM-filled bodies into a freshly-rendered page. Each

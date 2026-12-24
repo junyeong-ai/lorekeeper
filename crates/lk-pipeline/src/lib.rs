@@ -1337,15 +1337,13 @@ impl Pipeline {
             };
             let event = projected_event.as_ref().unwrap_or(event);
 
-            let combined = match event.metadata.get("source_record") {
-                Some(record) => format!("{}\nSource record: {record}\n{}", event.title, event.body),
-                None => format!("{}\n{}", event.title, event.body),
-            };
-            projected_inputs.admit(&combined)?;
-            input_budgets.projections.admit(&combined)?;
-
-            let summary_req = lk_queue::SummarizeRequest {
-                text: combined.clone(),
+            let summary_request = |event: &Event| lk_queue::SummarizeRequest {
+                text: match event.metadata.get("source_record") {
+                    Some(record) => {
+                        format!("{}\nSource record: {record}\n{}", event.title, event.body)
+                    }
+                    None => format!("{}\n{}", event.title, event.body),
+                },
                 max_sentences: 5,
                 focus: focus.clone(),
                 locale: self.ctx.locale,
@@ -1356,6 +1354,19 @@ impl Pipeline {
                     anchor: format!("## {summary_heading}"),
                 },
             };
+            let recorded_event =
+                render::with_recorded_source(event, existing.as_ref()).filter(|recorded| {
+                    llm_cache::stored_hash(
+                        existing.as_ref(),
+                        lk_queue::TargetKind::DocumentSummary.llm_inputs_key(),
+                    ) == Some(summary_request(recorded).cache_hash().as_str())
+                });
+            let event = recorded_event.as_ref().unwrap_or(event);
+            let summary_req = summary_request(event);
+            let combined = summary_req.text.clone();
+            projected_inputs.admit(&combined)?;
+            input_budgets.projections.admit(&combined)?;
+
             let summary_decision = llm_cache::lookup(
                 existing.as_ref(),
                 summary_req.target.kind,

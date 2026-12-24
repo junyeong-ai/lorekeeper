@@ -117,12 +117,13 @@ impl Citation {
 }
 
 /// Top-level frontmatter that records the tooling's state rather than what a page states:
-/// task input/completion markers, the last-update date and the citation count change
-/// whenever citations or task state change, without changing what the page says.
-pub const BOOKKEEPING_FIELDS: [&str; 3] = [
+/// task input/completion markers, the last-update date, the citation count and an adapter's
+/// observation change without changing what the page says.
+pub const BOOKKEEPING_FIELDS: [&str; 4] = [
     crate::frontmatter::field::LLM_INPUTS,
     "updated",
     crate::frontmatter::field::SOURCE_COUNT,
+    crate::frontmatter::field::SOURCE_OBSERVATION,
 ];
 
 /// Authored input, excluding bookkeeping that does not change what a source states.

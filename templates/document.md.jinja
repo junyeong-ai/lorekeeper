@@ -17,6 +17,9 @@ source_identity: {{ source_identity | tojson }}
 {% if source_record -%}
 source_record: {{ source_record | tojson }}
 {% endif -%}
+{% if source_observation -%}
+source_observation: {{ source_observation | tojson }}
+{% endif -%}
 tags: {{ tags | tojson }}
 llm_inputs:
   summary: {{ llm_inputs.summary | tojson }}

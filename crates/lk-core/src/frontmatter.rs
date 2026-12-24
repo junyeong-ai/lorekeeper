@@ -65,6 +65,12 @@ pub mod field {
     /// the record proves a body is Lore's only while the body is unchanged.
     pub const GENERATED_SECTIONS: &str = "generated_sections";
 
+    /// What an adapter computed about a document rather than what the document declares: the
+    /// relations its repository's graph resolves, and the digest of the observation. Another
+    /// document or the repository's own configuration can change it, so it is no part of what the
+    /// page states. Written by document rendering; read by `lk_vault`'s provenance.
+    pub const SOURCE_OBSERVATION: &str = "source_observation";
+
     /// The build that rendered a generated page, carried on the page itself.
     ///
     /// `<wiki>/AGENTS.md` is the contract every skill reads, and it is rendered from the

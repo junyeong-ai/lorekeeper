@@ -4709,6 +4709,110 @@ async fn a_re_extracted_document_keeps_the_citations_the_one_before_it_created()
     );
 }
 
+/// A relation can change through another document or the repository's configuration. The page
+/// follows it, but its source revision and semantic inputs stay, or every concept and review
+/// citing the document would be judged again. A page from before the observation had its own
+/// field keeps that form until its document changes.
+#[tokio::test]
+async fn a_changed_observation_alone_leaves_what_a_document_page_states() {
+    let relations = |target: &str| {
+        serde_json::json!({
+            "observation_revision": {"scheme": "s", "value": target},
+            "relations": [{"relation": "references", "target": target}],
+        })
+    };
+    let record = serde_json::json!({"id": "adr-slot", "status": "active"});
+    let mut combined = record.clone();
+    combined
+        .as_object_mut()
+        .unwrap()
+        .extend(relations("before").as_object().unwrap().clone());
+    for (stored, held) in [
+        (
+            serde_json::json!({"source_record": record, "source_observation": relations("before")}),
+            &record,
+        ),
+        (serde_json::json!({"source_record": combined}), &combined),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let vault = dir.path();
+        let mut config = base_config(vault);
+        config.sources.get_mut("test-source").unwrap().source_type = SourceType::Nodex;
+        let llm: Arc<dyn LlmClient> = Arc::new(lk_queue::QueueLlmClient::new(vault.join("queue")));
+        let mut pages = Vec::new();
+        for (body, metadata) in [
+            ("body", stored),
+            (
+                "body",
+                serde_json::json!({"source_record": record, "source_observation": relations("before")}),
+            ),
+            (
+                "body",
+                serde_json::json!({"source_record": record, "source_observation": relations("after")}),
+            ),
+            (
+                "edited",
+                serde_json::json!({"source_record": record, "source_observation": relations("after")}),
+            ),
+        ] {
+            let mut item = raw_item(
+                "Slot bindings",
+                body,
+                "adr-slot",
+                "2026-06-14T00:00:00Z".parse().unwrap(),
+            );
+            item.metadata = metadata;
+            item.metadata["source_file"] = "/repo/docs/decisions/slot.md".into();
+            let plan = Pipeline::new(vault, build_ctx(&config, llm.clone()))
+                .plan(
+                    "test-source",
+                    &config.sources["test-source"],
+                    vec![item],
+                    &IngestOptions {
+                        target_date: None,
+                        today: far_future(),
+                        dry_run: false,
+                    },
+                )
+                .await
+                .unwrap();
+            let page = &plan.document_pages[0];
+            lk_vault::VaultWriter::new(vault)
+                .write_page(page.path.as_ref(), &page.content)
+                .await
+                .unwrap();
+            pages.push(page.content.clone());
+        }
+        let parsed = pages
+            .iter()
+            .map(|page| lk_core::frontmatter::parse_page(page).unwrap())
+            .collect::<Vec<_>>();
+        let [first, _, observed, edited] = &parsed[..] else {
+            unreachable!()
+        };
+        assert_eq!(
+            pages[0], pages[1],
+            "an unchanged observation rewrites nothing"
+        );
+        assert_eq!(
+            lk_core::concept::source_revision(observed),
+            lk_core::concept::source_revision(first)
+        );
+        assert_eq!(
+            observed.frontmatter.get("llm_inputs"),
+            first.frontmatter.get("llm_inputs")
+        );
+        assert_eq!(observed.frontmatter.get("source_record"), Some(held));
+        for page in [observed, edited] {
+            assert_eq!(
+                page.frontmatter.get("source_observation"),
+                Some(&relations("after"))
+            );
+        }
+        assert_eq!(edited.frontmatter.get("source_record"), Some(&record));
+    }
+}
+
 /// A document source RE-OBSERVES: a repository document edited later is the same document, so
 /// the same page. Two things made that fail. A document's cross-run identity is read from
 /// `source_file`/`source_url`, and a nodex source without `base_url` set neither — so every run

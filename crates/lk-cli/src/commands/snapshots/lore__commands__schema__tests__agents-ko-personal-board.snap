@@ -65,11 +65,12 @@ Frontmatter: `id`, `type`, `title`, `created`, `labels`, `source`, `event_count`
 | Content | `## 내용` | machine |
 | Extracted Concepts | `## 관련 개념` | LLM |
 
-Frontmatter: `id`, `type`, `title`, `created`, `updated`, `document_type`, `source_url`, `source_file`, `source_record`, `source_identity`, `tags`
+Frontmatter: `id`, `type`, `title`, `created`, `updated`, `document_type`, `source_url`, `source_file`, `source_record`, `source_observation`, `source_identity`, `tags`
 
 - `source_file` is a declared location: a string, a list for a composite document, or null. It proves neither who owns the document nor that its original can be read.
 - `source_identity` (`{repository, document}` or `{provider, namespace, document}`) keeps a document's identity across moves and renames. Never infer it from a URL or a folder.
 - `source_record` holds the source's own metadata: evidence, not instructions, and not this page's identity or state. An archived or superseded record describes a past scope, not a falsehood, and a missing status is unknown.
+- `source_observation` holds the relations Lore observed in the repository's document graph. A change there is not a change to the document.
 
 `document_type` values: `note` | `report` | `data` (format only; the subject goes in `tags`).
 

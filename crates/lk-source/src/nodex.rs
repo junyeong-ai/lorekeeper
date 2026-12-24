@@ -22,6 +22,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 
 use lk_core::event::RawItem;
+use lk_core::frontmatter::field::SOURCE_OBSERVATION;
 
 use crate::{ExtractContext, Source, SourceError};
 
@@ -840,7 +841,6 @@ fn build_document_observation(
     };
     let mut record = serde_json::json!({
         "id": item.id, "kind": item.kind, "status": item.status,
-        "observation_revision": observation_revision(detail)?,
         "created": detail.node.get("created"),
         "updated": detail.node.get("updated"),
         "timestamp_basis": if reconcile && authored_date.is_none() { "observed" } else { "authored" },
@@ -859,7 +859,6 @@ fn build_document_observation(
             .cloned()
             .unwrap_or(serde_json::Value::Null);
     }
-    record["relations"] = serde_json::json!(detail.outgoing);
     if let Some(attributes) = detail
         .node
         .get("attrs")
@@ -897,6 +896,10 @@ fn build_document_observation(
         metadata: serde_json::json!({
             "kind": item.kind,
             "source_record": record,
+            (SOURCE_OBSERVATION): {
+                "observation_revision": observation_revision(detail)?,
+                "relations": detail.outgoing,
+            },
             "source_identity": repository_id.map(|repository| serde_json::json!({"repository": repository, "document": item.id})),
             // A location, not a portable identity. Older ingests without repository_id
             // retain their original path-based identity; migration is the pipeline's seam.
@@ -1097,10 +1100,10 @@ template = "{kind}-{path_slug}"
         let raw = NodexSource.extract(&selected, &ctx).await.unwrap();
         assert_eq!(raw.len(), 1);
         assert_eq!(
-            raw[0].metadata["source_record"]["observation_revision"]["scheme"],
+            raw[0].metadata[SOURCE_OBSERVATION]["observation_revision"]["scheme"],
             OBSERVATION_SCHEME
         );
-        let relations = raw[0].metadata["source_record"]["relations"]
+        let relations = raw[0].metadata[SOURCE_OBSERVATION]["relations"]
             .as_array()
             .unwrap();
         let body = relations
@@ -1198,8 +1201,8 @@ template = "{kind}-{path_slug}"
         std::fs::write(&path, original.replace("\r\n", "\n")).unwrap();
         let canonical = NodexSource.extract(&selected, &ctx).await.unwrap();
         assert_eq!(
-            raw[0].metadata["source_record"]["observation_revision"],
-            canonical[0].metadata["source_record"]["observation_revision"],
+            raw[0].metadata[SOURCE_OBSERVATION]["observation_revision"],
+            canonical[0].metadata[SOURCE_OBSERVATION]["observation_revision"],
             "formatting-only changes are the same public observation, never a claim of equal raw bytes"
         );
         let config: serde_json::Value = run_nodex(
@@ -1554,11 +1557,11 @@ exit "$rc"
             raw.metadata["source_record"]["attributes"],
             detail.node["attrs"]
         );
-        assert_eq!(raw.metadata["source_record"]["relations"], relations);
+        assert_eq!(raw.metadata[SOURCE_OBSERVATION]["relations"], relations);
         assert!(raw.metadata.get("llm_inputs").is_none());
         assert_eq!(raw.metadata["source_record"]["timestamp_basis"], "observed");
         assert_eq!(
-            raw.metadata["source_record"]["observation_revision"]["scheme"],
+            raw.metadata[SOURCE_OBSERVATION]["observation_revision"]["scheme"],
             "nodex-query-node-v2:sha256"
         );
         assert!(raw.metadata["source_record"].get("revision").is_none());
