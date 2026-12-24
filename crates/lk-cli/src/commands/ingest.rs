@@ -112,6 +112,33 @@ struct IngestAccess {
     publication_workflow: Option<PublicationWorkflow>,
 }
 
+impl IngestAccess {
+    fn new(
+        dry_run: bool,
+        wait_for_vault: bool,
+        publication_workflow: Option<PublicationWorkflow>,
+    ) -> miette::Result<Self> {
+        #[cfg(not(unix))]
+        if !dry_run && publication_workflow.is_some() {
+            return Err(miette::miette!(
+                "publication workflow leases require Unix; Windows is unsupported"
+            ));
+        }
+        if !dry_run
+            && publication_workflow.is_some()
+            && std::env::var_os("LORE_WORKFLOW_ID").is_some()
+        {
+            return Err(miette::miette!(
+                "ingest --publication-workflow cannot nest a publication workflow; omit the option inside an existing workflow"
+            ));
+        }
+        Ok(Self {
+            wait_for_vault,
+            publication_workflow,
+        })
+    }
+}
+
 pub async fn run(
     opts: &super::GlobalOptions,
     source: Option<String>,
@@ -120,22 +147,41 @@ pub async fn run(
     wait_for_vault: bool,
     publication_workflow: Option<PublicationWorkflow>,
 ) -> miette::Result<()> {
-    run_with_identity(
-        opts,
-        source,
-        date_str,
-        dry_run,
-        IngestAccess {
-            wait_for_vault,
-            publication_workflow,
-        },
-        None,
-        None,
-    )
-    .await
+    let access = IngestAccess::new(dry_run, wait_for_vault, publication_workflow)?;
+    let collection = collect(opts, source, date_str, dry_run, access, None, None).await?;
+    #[cfg(unix)]
+    let _publication_workflow = collection.claim_workflow(opts).await?;
+    publish(collection).await
 }
 
-async fn run_with_identity(
+struct Acquired {
+    id: String,
+    started_at: std::time::Instant,
+    result: Result<(lk_source::Selection, capture::CapturedSource), lk_source::SourceError>,
+}
+
+/// What one collection observed, held outside the vault until [`publish`].
+struct Collection {
+    config: lk_core::config::Config,
+    config_path: std::path::PathBuf,
+    config_revision: String,
+    vault_root: std::path::PathBuf,
+    #[cfg(unix)]
+    root_pin: Option<super::workflow::VaultRootPin>,
+    access: IngestAccess,
+    source: Option<String>,
+    sources: Vec<(String, lk_core::config::SourceConfig)>,
+    options: lk_pipeline::IngestOptions,
+    llm: Arc<dyn lk_queue::LlmClient>,
+    pipeline: lk_pipeline::Pipeline,
+    extract_ctx: lk_source::ExtractContext,
+    started_at: jiff::Timestamp,
+    acquired: Vec<Acquired>,
+}
+
+/// Observe the selected sources. Source failures travel in the collection, so that publishing
+/// it records them; an error means nothing was collected.
+async fn collect(
     opts: &super::GlobalOptions,
     source: Option<String>,
     date_str: Option<String>,
@@ -143,21 +189,7 @@ async fn run_with_identity(
     access: IngestAccess,
     expected_identity: Option<&lk_source::CollectionIdentity>,
     expected_config_revision: Option<&str>,
-) -> miette::Result<()> {
-    #[cfg(not(unix))]
-    if !dry_run && access.publication_workflow.is_some() {
-        return Err(miette::miette!(
-            "publication workflow leases require Unix; Windows is unsupported"
-        ));
-    }
-    if !dry_run
-        && access.publication_workflow.is_some()
-        && std::env::var_os("LORE_WORKFLOW_ID").is_some()
-    {
-        return Err(miette::miette!(
-            "ingest --publication-workflow cannot nest a publication workflow; omit the option inside an existing workflow"
-        ));
-    }
+) -> miette::Result<Collection> {
     let config_path = find_config(opts)?;
     let (config, config_revision) = load_config_with_revision(&config_path)?;
     if expected_config_revision.is_some_and(|expected| expected != config_revision) {
@@ -190,8 +222,7 @@ async fn run_with_identity(
         lk_pipeline::PipelineContext::build(opts.template_dir.as_deref(), llm.clone(), &config)
             .map_err(|e| miette::miette!("{e}"))?,
     );
-    let mut pipeline = lk_pipeline::Pipeline::new(&vault_root, ctx);
-    let log = lk_vault::IngestLog::new(vault_root.join(".lorekeeper").join("ingest.jsonl"));
+    let pipeline = lk_pipeline::Pipeline::new(&vault_root, ctx);
     let options = lk_pipeline::IngestOptions {
         target_date,
         today,
@@ -299,29 +330,10 @@ async fn run_with_identity(
 
     // Capture source observations before acquiring the vault writer.
     let collection_started_at = jiff::Timestamp::now();
-    struct Planned {
-        id: String,
-        result: lk_pipeline::IngestResult,
-        started_at: std::time::Instant,
-        manual_originals: Vec<lk_core::manual_original::ManualBundleCapture>,
-        manual_retirement_blocked: bool,
-        manual: Option<manual::Acquisition>,
-        observation_outcome: lk_source::ObservationOutcome,
-    }
-    struct Acquired {
-        id: String,
-        started_at: std::time::Instant,
-        result: Result<(lk_source::Selection, capture::CapturedSource), lk_source::SourceError>,
-    }
     let mut acquired = Vec::new();
-    let mut planned: Vec<Planned> = Vec::new();
     let mut manual_capture_bytes = 0usize;
     let mut acquired_inputs =
         lk_core::input::InputBudget::new(config.ingest.inputs.max_run_bytes.get());
-    // Set on any source/extract/pipeline/write failure so the process exits non-zero —
-    // a cron or CI run must be able to detect a partial failure, not see exit 0.
-    let mut had_failure = false;
-    let mut observations = std::collections::BTreeMap::new();
 
     for (id, sc) in &sources {
         let started_at = std::time::Instant::now();
@@ -470,29 +482,95 @@ async fn run_with_identity(
     let root_pin = (!dry_run)
         .then(|| super::workflow::VaultRootPin::capture(&config.vault.root_path(), &vault_root))
         .transpose()?;
+    Ok(Collection {
+        config,
+        config_path,
+        config_revision,
+        vault_root,
+        #[cfg(unix)]
+        root_pin,
+        access,
+        source,
+        sources,
+        options,
+        llm,
+        pipeline,
+        extract_ctx,
+        started_at: collection_started_at,
+        acquired,
+    })
+}
+
+impl Collection {
+    /// Claim the workflow these observations publish under, when the command asked for one.
     #[cfg(unix)]
-    let _publication_workflow = if dry_run || access.publication_workflow.is_none() {
-        None
-    } else {
-        {
-            let selected = super::GlobalOptions {
-                config: Some(config_path.clone()),
-                template_dir: opts.template_dir.clone(),
-            };
-            eprintln!("Claiming the vault workflow before publishing collected inputs...");
-            Some(
-                super::workflow::WorkflowLease::acquire_publication(
-                    &selected,
-                    &config,
-                    &vault_root,
-                    config_path.clone(),
-                    config_revision.clone(),
-                    matches!(access.publication_workflow, Some(PublicationWorkflow::Wait)),
-                )
-                .await?,
-            )
-        }
-    };
+    async fn claim_workflow(
+        &self,
+        opts: &super::GlobalOptions,
+    ) -> miette::Result<Option<super::workflow::WorkflowLease>> {
+        let Some(workflow) = self
+            .access
+            .publication_workflow
+            .filter(|_| !self.options.dry_run)
+        else {
+            return Ok(None);
+        };
+        let selected = super::GlobalOptions {
+            config: Some(self.config_path.clone()),
+            template_dir: opts.template_dir.clone(),
+        };
+        eprintln!("Claiming the vault workflow before publishing collected inputs...");
+        super::workflow::WorkflowLease::acquire_publication(
+            &selected,
+            &self.config,
+            &self.vault_root,
+            self.config_path.clone(),
+            self.config_revision.clone(),
+            matches!(workflow, PublicationWorkflow::Wait),
+        )
+        .await
+        .map(Some)
+    }
+}
+
+async fn publish(collection: Collection) -> miette::Result<()> {
+    struct Planned {
+        id: String,
+        result: lk_pipeline::IngestResult,
+        started_at: std::time::Instant,
+        manual_originals: Vec<lk_core::manual_original::ManualBundleCapture>,
+        manual_retirement_blocked: bool,
+        manual: Option<manual::Acquisition>,
+        observation_outcome: lk_source::ObservationOutcome,
+    }
+    let Collection {
+        config,
+        config_path,
+        config_revision,
+        vault_root,
+        #[cfg(unix)]
+        root_pin,
+        access,
+        source,
+        sources,
+        options,
+        llm,
+        mut pipeline,
+        extract_ctx,
+        started_at: collection_started_at,
+        acquired,
+    } = collection;
+    let lk_pipeline::IngestOptions {
+        target_date,
+        today,
+        dry_run,
+    } = options;
+    let log = lk_vault::IngestLog::new(vault_root.join(".lorekeeper").join("ingest.jsonl"));
+    let mut planned: Vec<Planned> = Vec::new();
+    // Set on any source/extract/pipeline/write failure so the process exits non-zero —
+    // a cron or CI run must be able to detect a partial failure, not see exit 0.
+    let mut had_failure = false;
+    let mut observations = std::collections::BTreeMap::new();
     let _mutation = if dry_run {
         None
     } else {
@@ -1021,7 +1099,7 @@ async fn run_with_identity(
                 .as_ref()
                 .expect("writing ingest holds mutation session"),
             super::synthesis::pending::CollectionPublication {
-                requested_day: extract_target,
+                requested_day: extract_ctx.target_date,
                 full_ingest: source.is_none(),
                 started_at: collection_started_at,
                 targeted: target_date.is_some(),
@@ -1248,7 +1326,7 @@ mod observation_log_tests {
             config: Some(path),
             template_dir: None,
         };
-        let result = super::run_with_identity(
+        let result = super::collect(
             &options,
             Some("notes".into()),
             Some("2020-01-01".into()),
@@ -1260,7 +1338,8 @@ mod observation_log_tests {
         .await;
         assert!(
             result
-                .unwrap_err()
+                .err()
+                .unwrap()
                 .to_string()
                 .contains("configuration changed since recovery planning")
         );

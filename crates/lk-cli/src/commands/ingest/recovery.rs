@@ -72,12 +72,7 @@ pub async fn run(
     wait_for_vault: bool,
     publication_workflow: Option<super::PublicationWorkflow>,
 ) -> miette::Result<()> {
-    #[cfg(not(unix))]
-    if !dry_run && publication_workflow.is_some() {
-        return Err(miette::miette!(
-            "publication workflow leases require Unix; Windows is unsupported"
-        ));
-    }
+    let access = super::IngestAccess::new(dry_run, wait_for_vault, publication_workflow)?;
     let config_path = find_config(opts)?;
     let (config, revision) = load_config_with_revision(&config_path)?;
     let today = jiff::Timestamp::now()
@@ -111,6 +106,7 @@ pub async fn run(
     }
     let mut failed = identity_failure;
     let mut attempts = 0;
+    let mut collections = Vec::new();
     for source in plans {
         let Some(identity) = identities.get(&source.id) else {
             continue;
@@ -133,33 +129,39 @@ pub async fn run(
             if dry_run {
                 continue;
             }
-            let result = super::run_with_identity(
+            let result = super::collect(
                 &pinned_opts,
                 Some(source.id.clone()),
                 Some(date.to_string()),
                 false,
-                super::IngestAccess {
-                    wait_for_vault,
-                    publication_workflow,
-                },
+                access,
                 Some(identity),
                 Some(&revision),
             )
             .await;
             super::ensure_config_current(&config_path, &revision)?;
-            if let Err(error) = result {
-                if error
-                    .downcast_ref::<crate::commands::workflow::WorkflowBusy>()
-                    .is_some()
-                {
-                    return Err(error);
+            match result {
+                Ok(collection) => collections.push((source.id.clone(), date, collection)),
+                Err(error) => {
+                    failed = true;
+                    report_failure(&source.id, date, &error);
                 }
-                failed = true;
-                eprintln!(
-                    "[recovery] {} {date}: failed; coverage remains pending: {error}",
-                    source.id
-                );
             }
+        }
+    }
+    // A claim can wait for another workflow's whole turn, so every collected day shares one.
+    #[cfg(unix)]
+    let _publication_workflow = match collections.first() {
+        Some((_, _, collection)) => collection.claim_workflow(&pinned_opts).await?,
+        None => None,
+    };
+    for (id, date, collection) in collections {
+        eprintln!("[recovery] {id} {date}: publishing");
+        let result = super::publish(collection).await;
+        super::ensure_config_current(&config_path, &revision)?;
+        if let Err(error) = result {
+            failed = true;
+            report_failure(&id, date, &error);
         }
     }
     eprintln!(
@@ -172,6 +174,10 @@ pub async fn run(
         ));
     }
     Ok(())
+}
+
+fn report_failure(id: &str, date: Date, error: &miette::Report) {
+    eprintln!("[recovery] {id} {date}: failed; coverage remains pending: {error}");
 }
 
 async fn current_identities(

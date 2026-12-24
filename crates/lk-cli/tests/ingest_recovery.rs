@@ -312,13 +312,19 @@ fn source_recovery_resumes_bounded_days_without_reprocessing_the_manual_inbox() 
     assert!(String::from_utf8_lossy(&preview.stderr).contains("2 source-day selections"));
     assert!(!root.join(".lorekeeper").exists());
 
-    let first = invoke(&config, &["--recover"]);
-    assert!(
-        first.status.success(),
-        "{}",
-        String::from_utf8_lossy(&first.stderr)
+    let first = if cfg!(unix) {
+        invoke(&config, &["--recover", "--publication-workflow", "wait"])
+    } else {
+        invoke(&config, &["--recover"])
+    };
+    let stderr = String::from_utf8_lossy(&first.stderr);
+    assert!(first.status.success(), "{stderr}");
+    assert!(stderr.contains("2 source-day attempts"), "{stderr}");
+    assert_eq!(
+        stderr.matches("Claiming the vault workflow").count(),
+        usize::from(cfg!(unix)),
+        "each claim can wait for another workflow's whole turn: {stderr}"
     );
-    assert!(String::from_utf8_lossy(&first.stderr).contains("2 source-day attempts"));
     let state = root.join(".lorekeeper/periods/state.json");
     let receipts: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
