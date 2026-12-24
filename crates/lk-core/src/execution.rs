@@ -138,9 +138,10 @@ pub struct AutomationConfig {
     pub max_run_seconds: NonZeroU64,
     #[serde(default)]
     pub max_wait_seconds: Option<NonZeroU64>,
-    /// How long a scheduled run keeps an acquired workflow before yielding it to a waiting
-    /// workflow. Every handoff repeats the next holder's fresh preparation, so this bounds
-    /// the share of a turn that preparation takes; 0 yields at the first checkpoint.
+    /// How long a scheduled run keeps an acquired workflow before yielding it to another
+    /// waiting turn. Every handoff repeats the next holder's fresh preparation, so this bounds
+    /// the share of a turn that preparation takes; 0 yields at the first checkpoint. A waiting
+    /// collection publishes at the first checkpoint whatever this is.
     #[serde(default = "default_yield_after_seconds")]
     pub yield_after_seconds: u64,
 }

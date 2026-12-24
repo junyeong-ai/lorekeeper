@@ -606,8 +606,31 @@ fn an_admitted_waiter_gets_the_next_workflow_before_a_new_batch_can_barge() {
 }
 
 #[test]
+fn a_workflow_stands_behind_a_collection_waiting_to_publish() {
+    let (directory, config) = fixture();
+    let state = directory.path().join("vault/.lorekeeper");
+    std::fs::create_dir(&state).unwrap();
+    let publication = std::fs::File::create(state.join("workflow-publication.lock")).unwrap();
+    publication.lock().unwrap();
+    let marker = directory.path().join("turn");
+    let mut turn = workflow(&config);
+    turn.arg("/usr/bin/touch").arg(&marker);
+    let output = turn.output().unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("workflow busy"));
+    assert!(!marker.exists());
+    publication.unlock().unwrap();
+    assert!(turn.status().unwrap().success());
+    assert!(marker.exists());
+}
+
+#[test]
 fn workflow_coordination_files_refuse_symlinks_without_touching_the_destination() {
-    for name in ["workflow.lock", "workflow-admission.lock"] {
+    for name in [
+        "workflow.lock",
+        "workflow-admission.lock",
+        "workflow-publication.lock",
+    ] {
         let (directory, config) = fixture();
         let state = directory.path().join("vault/.lorekeeper");
         std::fs::create_dir(&state).unwrap();

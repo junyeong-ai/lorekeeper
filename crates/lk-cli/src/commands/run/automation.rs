@@ -349,7 +349,7 @@ impl Control {
             && self.available() != 0
     }
 
-    /// Whether the current workflow turn has lasted long enough to yield to a waiter.
+    /// Whether the current workflow turn has lasted long enough to yield to another turn.
     pub fn may_yield(&self) -> bool {
         self.turn_started
             .is_some_and(|started| started.elapsed() >= self.policy.yield_after())

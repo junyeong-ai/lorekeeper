@@ -2812,6 +2812,66 @@ fn a_waiting_workflow_gets_a_settled_audit_screening_wave() {
 }
 
 #[test]
+fn a_waiting_collection_publishes_at_the_next_checkpoint_of_a_turn_too_young_to_yield() {
+    let fixture =
+        audit_screening::wave_fixture("codex", &[3, 3, 3], 2, 8, serde_json::json!({"hold": true}));
+    configure(&fixture, None, 60);
+    let owner = fixture
+        .command()
+        .args(["run", "knowledge", "--scheduled", "--wait", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let wait_until = |reached: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !reached() {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    };
+    let started = wait_until(&|| fixture.root().join("first-paid").exists());
+    let collection = fixture
+        .command()
+        .args(["ingest", "--publication-workflow", "wait"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let publication = std::fs::File::open(
+        fixture
+            .root()
+            .join("vault/.lorekeeper/workflow-publication.lock"),
+    )
+    .unwrap();
+    let queued = wait_until(&|| match publication.try_lock_shared() {
+        Ok(()) => {
+            publication.unlock().unwrap();
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => true,
+        Err(error) => panic!("{error}"),
+    });
+    std::fs::write(fixture.root().join("contender-queued"), "ready").unwrap();
+    let collection = collection.wait_with_output().unwrap();
+    let output = owner.wait_with_output().unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(started && queued, "{report}");
+    assert!(
+        collection.status.success(),
+        "{}",
+        String::from_utf8_lossy(&collection.stderr)
+    );
+    let runs = report["runs"].as_array().unwrap();
+    assert_eq!(runs[0]["yield_reason"], "workflow-contention", "{report}");
+    assert_eq!(runs[0]["semantic_calls"], 2, "{report}");
+    assert_eq!(audit_screening::recorded_packets(&fixture).len(), 3);
+}
+
+#[test]
 fn a_waiting_workflow_gets_a_settled_parallel_wave_without_renewing_the_run_budget() {
     use std::io::Write;
     let behavior = RECORD_BOUNDED_AUDIT.replacen(

@@ -60,11 +60,22 @@ impl std::fmt::Display for WorkflowBusy {
 impl std::error::Error for WorkflowBusy {}
 impl miette::Diagnostic for WorkflowBusy {}
 
+/// What a claimant holds the lease for.
+#[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Claim {
+    /// Work of any length.
+    Turn,
+    /// Publishing what a collection already captured, which takes seconds.
+    Publication,
+}
+
 #[cfg(unix)]
 pub(super) struct WorkflowLease {
     id: lk_core::execution::WorkflowId,
     lock: std::fs::File,
     admission: std::fs::File,
+    publication: std::fs::File,
     root: VaultRootPin,
     config_path: std::path::PathBuf,
     config_revision: String,
@@ -138,6 +149,7 @@ impl WorkflowLease {
         };
         let lock = open_lock("workflow.lock")?;
         let admission = open_lock("workflow-admission.lock")?;
+        let publication = open_lock("workflow-publication.lock")?;
         let flags = fcntl_getfd(&lock)
             .map_err(|e| miette::miette!("read workflow descriptor flags: {e}"))?;
         fcntl_setfd(&lock, flags & !FdFlags::CLOEXEC)
@@ -155,6 +167,7 @@ impl WorkflowLease {
             id: lk_core::execution::WorkflowId::from_bytes(identity),
             lock,
             admission,
+            publication,
             root,
             config_path,
             config_revision,
@@ -172,19 +185,50 @@ impl WorkflowLease {
         config_revision: String,
         wait: bool,
     ) -> miette::Result<Self> {
+        Self::acquire(
+            opts,
+            config,
+            expected_root,
+            config_path,
+            config_revision,
+            wait,
+            Claim::Turn,
+        )
+        .await
+    }
+
+    async fn acquire(
+        opts: &super::GlobalOptions,
+        config: &lk_core::config::Config,
+        expected_root: &std::path::Path,
+        config_path: std::path::PathBuf,
+        config_revision: String,
+        wait: bool,
+        claim: Claim,
+    ) -> miette::Result<Self> {
         let pin =
             super::ConfigurationPin::from_loaded(config_path.clone(), config_revision.clone());
         pin.validate()?;
         let lease =
             Self::prepare_selected(opts, config, expected_root, config_path, config_revision)?;
+        let queue = match claim {
+            Claim::Turn => &lease.admission,
+            Claim::Publication => &lease.publication,
+        };
         let mut waiting = false;
-        // A waiter holds admission while the active workflow finishes. The next
-        // batch must acquire admission too, so it cannot race past that waiter.
-        for lock in [&lease.admission, &lease.lock] {
+        // A waiter holds its queue's lock while the active workflow finishes. The next batch
+        // must acquire that lock too, so it cannot race past that waiter. A turn also stands
+        // behind a waiting publication.
+        for lock in [queue, &lease.lock] {
             loop {
                 pin.validate()?;
                 lease.root.validate()?;
-                match lock.try_lock() {
+                let attempt = if claim == Claim::Turn && lease.publication_waiting()? {
+                    Err(std::fs::TryLockError::WouldBlock)
+                } else {
+                    lock.try_lock()
+                };
+                match attempt {
                     Ok(()) => break,
                     Err(std::fs::TryLockError::WouldBlock) if wait => {
                         if !waiting {
@@ -204,25 +248,36 @@ impl WorkflowLease {
         }
         pin.validate()?;
         lease.root.validate()?;
-        lease
-            .admission
+        queue
             .unlock()
-            .map_err(|error| miette::miette!("release workflow admission: {error}"))?;
+            .map_err(|error| miette::miette!("release workflow queue: {error}"))?;
         Ok(lease)
     }
 
+    /// Whether another turn waits for this one to end.
     pub fn admission_contended(&self) -> miette::Result<bool> {
+        self.is_held(&self.admission)
+    }
+
+    /// Whether a collection waits to publish.
+    pub fn publication_waiting(&self) -> miette::Result<bool> {
+        self.is_held(&self.publication)
+    }
+
+    /// Whether a waiter holds `queue`. The probe is shared, so probes never mistake each other
+    /// for a waiter.
+    fn is_held(&self, queue: &std::fs::File) -> miette::Result<bool> {
         self.root.validate()?;
-        match self.admission.try_lock() {
+        match queue.try_lock_shared() {
             Ok(()) => {
-                self.admission.unlock().map_err(|error| {
-                    miette::miette!("release workflow admission probe: {error}")
-                })?;
+                queue
+                    .unlock()
+                    .map_err(|error| miette::miette!("release workflow queue probe: {error}"))?;
                 Ok(false)
             }
             Err(std::fs::TryLockError::WouldBlock) => Ok(true),
             Err(std::fs::TryLockError::Error(error)) => {
-                Err(miette::miette!("workflow admission probe failed: {error}"))
+                Err(miette::miette!("workflow queue probe failed: {error}"))
             }
         }
     }
@@ -236,13 +291,14 @@ impl WorkflowLease {
         wait: bool,
     ) -> miette::Result<Self> {
         use rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd};
-        let lease = Self::acquire_selected(
+        let lease = Self::acquire(
             opts,
             config,
             expected_root,
             config_path,
             config_revision,
             wait,
+            Claim::Publication,
         )
         .await?;
         let flags = fcntl_getfd(&lease.lock)

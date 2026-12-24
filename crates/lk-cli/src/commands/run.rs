@@ -3688,9 +3688,6 @@ mod native {
                 return true;
             }
             let control = self.automation.as_mut().expect("scheduled checkpoint");
-            if !control.may_yield() {
-                return false;
-            }
             let Some(lease) = &self.lease else {
                 self.failure(
                     "workflow checkpoint",
@@ -3698,6 +3695,18 @@ mod native {
                 );
                 return true;
             };
+            // A publication holds the lease for seconds, so it never waits for a whole turn.
+            let contended = lease.publication_waiting().and_then(|waiting| {
+                Ok(waiting || control.may_yield() && lease.admission_contended()?)
+            });
+            match contended {
+                Ok(true) => {}
+                Ok(false) => return false,
+                Err(error) => {
+                    self.failure("workflow checkpoint", error);
+                    return true;
+                }
+            }
             if let Err(error) = control.refresh_call_usage(lease.root_pin().root()) {
                 self.failure("automation allowance", error);
                 return true;
@@ -3705,18 +3714,9 @@ mod native {
             if !control.has_remaining_budget() {
                 return false;
             }
-            match lease.admission_contended() {
-                Ok(false) => false,
-                Ok(true) => {
-                    self.result.yield_reason = Some(YieldReason::WorkflowContention);
-                    self.record("workflow checkpoint", StageState::Skipped, Some("paid results retained; yielding to a waiting workflow before fresh preparation".into()));
-                    true
-                }
-                Err(error) => {
-                    self.failure("workflow checkpoint", error);
-                    true
-                }
-            }
+            self.result.yield_reason = Some(YieldReason::WorkflowContention);
+            self.record("workflow checkpoint", StageState::Skipped, Some("paid results retained; yielding to a waiting workflow before fresh preparation".into()));
+            true
         }
 
         fn call_budget_available(&mut self) -> bool {
