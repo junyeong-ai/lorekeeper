@@ -4813,6 +4813,55 @@ async fn a_changed_observation_alone_leaves_what_a_document_page_states() {
     }
 }
 
+/// The day a run collected such a document is part of its extraction's input, so taking it anew
+/// would extract every one of them again each day.
+#[tokio::test]
+async fn an_unchanged_document_that_states_no_date_keeps_the_one_its_page_carries() {
+    let dir = TempDir::new().unwrap();
+    let vault = dir.path();
+    let mut config = base_config(vault);
+    let source = config.sources.get_mut("test-source").unwrap();
+    source.source_type = SourceType::Nodex;
+    source.concept_policy = lk_core::config::ConceptPolicy::SupportedNew;
+    let llm: Arc<dyn LlmClient> = Arc::new(lk_queue::QueueLlmClient::new(vault.join("queue")));
+    let mut pages = Vec::new();
+    for (day, body) in [("14", "body"), ("15", "body"), ("16", "edited")] {
+        let mut item = raw_item(
+            "Slot bindings",
+            body,
+            "learning-slot",
+            format!("2026-06-{day}T00:00:00Z").parse().unwrap(),
+        );
+        item.metadata = serde_json::json!({
+            "source_record": {"id": "learning-slot", "timestamp_basis": "observed"},
+            "source_file": "/repo/docs/learnings/slot.md",
+        });
+        let plan = Pipeline::new(vault, build_ctx(&config, llm.clone()))
+            .plan(
+                "test-source",
+                &config.sources["test-source"],
+                vec![item],
+                &IngestOptions {
+                    target_date: None,
+                    today: far_future(),
+                    dry_run: false,
+                },
+            )
+            .await
+            .unwrap();
+        let page = &plan.document_pages[0];
+        lk_vault::VaultWriter::new(vault)
+            .write_page(page.path.as_ref(), &page.content)
+            .await
+            .unwrap();
+        pages.push(page.content.clone());
+    }
+    assert!(pages[0].contains("  concepts: "), "{}", pages[0]);
+    assert_eq!(pages[0], pages[1]);
+    assert!(pages[0].contains("updated: 2026-06-14"), "{}", pages[0]);
+    assert!(pages[2].contains("updated: 2026-06-16"), "{}", pages[2]);
+}
+
 /// A document source RE-OBSERVES: a repository document edited later is the same document, so
 /// the same page. Two things made that fail. A document's cross-run identity is read from
 /// `source_file`/`source_url`, and a nodex source without `base_url` set neither — so every run

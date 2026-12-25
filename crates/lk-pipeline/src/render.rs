@@ -586,25 +586,40 @@ pub(crate) fn render_document_page_with_inputs(
     Ok((RenderResult::fresh(path, content), inputs))
 }
 
-/// `event` with the source record its page already holds, when that record declares the same and
-/// also carries the adapter's observation, as pages rendered before
-/// [`field::SOURCE_OBSERVATION`] do. Replacing it would change the page's source revision and its
-/// summary input, and with them every concept and review citing a document that did not change.
-/// The observation is written beside it only where the two differ.
+/// `event` as its page already records it, when the page's source record declares the same.
+/// Writing it anew would change the page's source revision or its semantic inputs, and with them
+/// every concept and review citing a document that did not change.
+///
+/// - A document that states no date carries the day it was collected; the page keeps the day it
+///   last took a change.
+/// - Pages rendered before [`field::SOURCE_OBSERVATION`] hold the adapter's observation in the
+///   record. It stays there, and the current one is written beside it only where they differ.
 pub(crate) fn with_recorded_source(event: &Event, page: Option<&VaultPage>) -> Option<Event> {
-    let recorded = page?.frontmatter.get("source_record")?.as_object()?;
+    let frontmatter = &page?.frontmatter;
+    let recorded = frontmatter.get("source_record")?.as_object()?;
     let (observed, declared): (serde_json::Map<_, _>, serde_json::Map<_, _>) = recorded
         .clone()
         .into_iter()
         .partition(|(key, _)| ["observation_revision", "relations"].contains(&key.as_str()));
-    if observed.is_empty() || event.metadata.get("source_record")?.as_object() != Some(&declared) {
+    if event.metadata.get("source_record")?.as_object() != Some(&declared) {
         return None;
     }
     let mut event = event.clone();
-    let metadata = event.metadata.as_object_mut()?;
-    metadata.insert("source_record".into(), recorded.clone().into());
-    if metadata.get(field::SOURCE_OBSERVATION) == Some(&observed.into()) {
-        metadata.remove(field::SOURCE_OBSERVATION);
+    if declared
+        .get("timestamp_basis")
+        .is_some_and(|basis| basis == "observed")
+        && let Some(date) = frontmatter
+            .get("updated")
+            .and_then(|updated| updated.as_str()?.parse().ok())
+    {
+        event.date = date;
+    }
+    if !observed.is_empty() {
+        let metadata = event.metadata.as_object_mut()?;
+        metadata.insert("source_record".into(), recorded.clone().into());
+        if metadata.get(field::SOURCE_OBSERVATION) == Some(&observed.into()) {
+            metadata.remove(field::SOURCE_OBSERVATION);
+        }
     }
     Some(event)
 }
