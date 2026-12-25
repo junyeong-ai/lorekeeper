@@ -20,6 +20,10 @@ updates:
         versions: [">=0.41.0"]
       - dependency-name: markup5ever_rcdom
         versions: [">=0.41.0"]
+      # feed-rs parses each feed with quick-xml and the rss source reads its bases from the same
+      # text. Move the boundary with feed-rs's quick-xml requirement.
+      - dependency-name: quick-xml
+        versions: [">=0.43.0"]
     groups:
       patch-and-minor:
         update-types: [patch, minor]
