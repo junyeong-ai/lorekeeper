@@ -312,6 +312,7 @@ impl Supervisor {
         root: &Path,
         revision: &str,
         wait: bool,
+        claim: super::workflow::Claim,
     ) -> miette::Result<Option<super::workflow::WorkflowLease>> {
         if self.is_cancelled() {
             return Ok(None);
@@ -320,7 +321,7 @@ impl Supervisor {
             biased;
             _ = self.interrupt.recv() => Ok(None),
             _ = self.terminate.recv() => Ok(None),
-            lease = super::workflow::WorkflowLease::acquire_selected(opts, config, root, super::find_config(opts)?, revision.into(), wait) => lease.map(Some),
+            lease = super::workflow::WorkflowLease::acquire_selected(opts, config, root, super::find_config(opts)?, revision.into(), wait, claim) => lease.map(Some),
         }
     }
 

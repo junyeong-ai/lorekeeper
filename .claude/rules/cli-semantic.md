@@ -99,6 +99,6 @@ requests bound to it (`EvidenceHold`), and an unreadable queue target holds its 
 
 ## Locks
 
-Claim `workflow-admission` (`workflow-publication` to publish a collection), `workflow`, the vault mutation
-claim, then the queue claim, in that order.
+Claim `workflow-admission` (`workflow-publication` to publish a collection, and for the daily run's work on
+it), `workflow`, the vault mutation claim, then the queue claim, in that order.
 Hold no writer claim across a host call, collection or a workflow wait.

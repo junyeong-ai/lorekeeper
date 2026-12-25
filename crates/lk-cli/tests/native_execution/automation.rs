@@ -2872,6 +2872,22 @@ fn a_waiting_collection_publishes_at_the_next_checkpoint_of_a_turn_too_young_to_
 }
 
 #[test]
+fn the_daily_run_goes_ahead_of_a_turn_already_next_in_line() {
+    let fixture = Fixture::new("codex", 30, "exit 91");
+    configure(&fixture, Some(20), 60);
+    let state = fixture.root().join("vault/.lorekeeper");
+    std::fs::create_dir_all(&state).unwrap();
+    let next = std::fs::File::create(state.join("workflow-admission.lock")).unwrap();
+    next.lock().unwrap();
+    // Without waiting, a run that must stand behind that turn is refused.
+    let process = &run(&fixture, "process", false)["runs"][0];
+    assert_eq!(process["operation"], "process", "{process}");
+    assert!(process["workflow_id"].is_null(), "{process}");
+    let daily = run(&fixture, "daily", false);
+    assert!(daily["workflow_id"].is_string(), "{daily}");
+}
+
+#[test]
 fn a_waiting_workflow_gets_a_settled_parallel_wave_without_renewing_the_run_budget() {
     use std::io::Write;
     let behavior = RECORD_BOUNDED_AUDIT.replacen(

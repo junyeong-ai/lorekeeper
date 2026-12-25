@@ -63,11 +63,12 @@ impl miette::Diagnostic for WorkflowBusy {}
 /// What a claimant holds the lease for.
 #[cfg(unix)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Claim {
-    /// Work of any length.
+pub(super) enum Claim {
+    /// Work that takes turns with other runs.
     Turn,
-    /// Publishing what a collection already captured, which takes seconds.
-    Publication,
+    /// A collection's publication, or the daily run's work on the pages it published. Their
+    /// readers wait for them, so this goes ahead of every waiting turn.
+    Collection,
 }
 
 #[cfg(unix)]
@@ -184,26 +185,6 @@ impl WorkflowLease {
         config_path: std::path::PathBuf,
         config_revision: String,
         wait: bool,
-    ) -> miette::Result<Self> {
-        Self::acquire(
-            opts,
-            config,
-            expected_root,
-            config_path,
-            config_revision,
-            wait,
-            Claim::Turn,
-        )
-        .await
-    }
-
-    async fn acquire(
-        opts: &super::GlobalOptions,
-        config: &lk_core::config::Config,
-        expected_root: &std::path::Path,
-        config_path: std::path::PathBuf,
-        config_revision: String,
-        wait: bool,
         claim: Claim,
     ) -> miette::Result<Self> {
         let pin =
@@ -213,17 +194,17 @@ impl WorkflowLease {
             Self::prepare_selected(opts, config, expected_root, config_path, config_revision)?;
         let queue = match claim {
             Claim::Turn => &lease.admission,
-            Claim::Publication => &lease.publication,
+            Claim::Collection => &lease.publication,
         };
         let mut waiting = false;
         // A waiter holds its queue's lock while the active workflow finishes. The next batch
         // must acquire that lock too, so it cannot race past that waiter. A turn also stands
-        // behind a waiting publication.
+        // behind a waiting collection.
         for lock in [queue, &lease.lock] {
             loop {
                 pin.validate()?;
                 lease.root.validate()?;
-                let attempt = if claim == Claim::Turn && lease.publication_waiting()? {
+                let attempt = if claim == Claim::Turn && lease.collection_waiting()? {
                     Err(std::fs::TryLockError::WouldBlock)
                 } else {
                     lock.try_lock()
@@ -259,8 +240,8 @@ impl WorkflowLease {
         self.is_held(&self.admission)
     }
 
-    /// Whether a collection waits to publish.
-    pub fn publication_waiting(&self) -> miette::Result<bool> {
+    /// Whether a collection waits to publish, or the daily run to work on what it published.
+    pub fn collection_waiting(&self) -> miette::Result<bool> {
         self.is_held(&self.publication)
     }
 
@@ -291,14 +272,14 @@ impl WorkflowLease {
         wait: bool,
     ) -> miette::Result<Self> {
         use rustix::io::{FdFlags, fcntl_getfd, fcntl_setfd};
-        let lease = Self::acquire(
+        let lease = Self::acquire_selected(
             opts,
             config,
             expected_root,
             config_path,
             config_revision,
             wait,
-            Claim::Publication,
+            Claim::Collection,
         )
         .await?;
         let flags = fcntl_getfd(&lease.lock)
@@ -370,6 +351,7 @@ pub async fn run(
             config_path,
             revision,
             wait,
+            Claim::Turn,
         )
         .await?;
         let mut child = lk_core::process::command(program);

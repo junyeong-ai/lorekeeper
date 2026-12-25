@@ -87,6 +87,7 @@ pub async fn run(
                     config_path.clone(),
                     config_revision.clone(),
                     true,
+                    super::workflow::Claim::Turn,
                 )
                 .await?,
             )

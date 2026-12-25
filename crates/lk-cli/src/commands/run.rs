@@ -2811,6 +2811,11 @@ mod native {
                 &self.root,
                 &self.config_revision,
                 wait,
+                if matches!(self.result.operation, Operation::Daily) {
+                    workflow::Claim::Collection
+                } else {
+                    workflow::Claim::Turn
+                },
             );
             let acquired = if let Some(deadline) = wait_deadline {
                 let started = Instant::now();
@@ -3695,8 +3700,8 @@ mod native {
                 );
                 return true;
             };
-            // A publication holds the lease for seconds, so it never waits for a whole turn.
-            let contended = lease.publication_waiting().and_then(|waiting| {
+            // Readers wait for a collection's pages, so it never waits for a whole turn.
+            let contended = lease.collection_waiting().and_then(|waiting| {
                 Ok(waiting || control.may_yield() && lease.admission_contended()?)
             });
             match contended {
