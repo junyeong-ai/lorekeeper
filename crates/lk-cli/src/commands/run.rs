@@ -1353,8 +1353,8 @@ mod native {
         /// Host configurations that reached `HOST_FAILURE_LIMIT`; this run sends them nothing
         /// more, while other hosts keep their work.
         tripped_hosts: std::collections::BTreeSet<HostKey>,
-        /// Profiles whose host environment cannot start in this run's job, with why; this run
-        /// sends them nothing.
+        /// Profiles whose host cannot start or serves no request in this run, with why; this run
+        /// sends them nothing more.
         unavailable_profiles: std::collections::BTreeMap<String, String>,
         /// Host configurations that answered a call in this run.
         answered_hosts: std::collections::BTreeSet<HostKey>,
@@ -1396,7 +1396,7 @@ mod native {
         fn remind_of_outages(&mut self) {
             let board = self.config.personal.as_ref();
             if self.automation.is_none()
-                || self.tripped_hosts.is_empty()
+                || self.tripped_hosts.is_empty() && self.unavailable_profiles.is_empty()
                 || board.and_then(|personal| personal.tasks.as_ref()).is_none()
             {
                 return;
@@ -1584,7 +1584,17 @@ mod native {
                         Some(format!("profile {profile} stderr: {tail}")),
                     );
                 }
-                self.count_host_failure(step.host());
+                match (
+                    step.execution.as_ref(),
+                    step.host_failure
+                        .as_ref()
+                        .and_then(execution::diagnostic::HostFailure::refusal),
+                ) {
+                    (Some(execution), Some(refusal)) if refusal.covers_every_request() => {
+                        self.exclude_profile(&execution.profile, &refusal.to_string());
+                    }
+                    _ => self.count_host_failure(step.host()),
+                }
             } else if step.agent_duration_ms.is_some()
                 && !matches!(step.outcome, WorkOutcome::Cancelled | WorkOutcome::Yielded)
             {
@@ -2079,6 +2089,17 @@ mod native {
             }
             let count = *count;
             self.settle_host_fault();
+            let is_tripped = |channel| {
+                self.tripped_hosts
+                    .iter()
+                    .any(|other| other.1 == channel && other.2 == host.2)
+            };
+            let profile_is_out = is_tripped(HostChannel::Observation)
+                && is_tripped(HostChannel::Result)
+                && self
+                    .answered_hosts
+                    .iter()
+                    .all(|other| other.2 != host.2 || self.tripped_hosts.contains(other));
             let (role, channel, profile) = host;
             let name = |value: serde_json::Value| value.as_str().unwrap_or_default().to_owned();
             self.deferred(
@@ -2090,16 +2111,50 @@ mod native {
                     profile.as_deref().unwrap_or("unknown")
                 ),
             );
+            if let Some(profile) = profile
+                && profile_is_out
+            {
+                self.exclude_profile(
+                    &profile,
+                    "neither its observations nor its results get an answer",
+                );
+            }
         }
 
-        /// Whether no host remains admissible: some host tripped and none that did not trip
-        /// answered in this run.
+        /// Whether no host remains admissible: every profile is excluded, or some host tripped
+        /// and none that did not trip answered in this run.
         fn settle_host_fault(&mut self) {
-            self.result.host_fault = !self.tripped_hosts.is_empty()
-                && self
-                    .answered_hosts
-                    .iter()
-                    .all(|host| self.tripped_hosts.contains(host));
+            self.result.host_fault = !self.is_any_profile_available()
+                || !self.tripped_hosts.is_empty()
+                    && self
+                        .answered_hosts
+                        .iter()
+                        .all(|host| self.tripped_hosts.contains(host));
+        }
+
+        /// Sends `profile` nothing more in this run, because its host serves no request rather
+        /// than failing one; its work is deferred to a later run, which asks again.
+        fn exclude_profile(&mut self, profile: &str, reason: &str) {
+            if self.unavailable_profiles.contains_key(profile) {
+                return;
+            }
+            self.unavailable_profiles
+                .insert(profile.to_owned(), reason.to_owned());
+            let unavailable = host_unavailable(profile, reason);
+            self.deferred("host excluded", unavailable);
+            self.settle_host_fault();
+        }
+
+        /// Whether a profile the operation routes a stage to may still be called in this run.
+        fn is_any_profile_available(&self) -> bool {
+            self.config
+                .execution
+                .operation_profiles(self.result.operation.semantic())
+                .map_or(true, |profiles| {
+                    profiles
+                        .iter()
+                        .any(|profile| !self.unavailable_profiles.contains_key(*profile))
+                })
         }
 
         /// Sends nothing in this run to the profiles whose host environment cannot start, and
@@ -3766,7 +3821,10 @@ mod native {
         }
 
         fn can_prepare_calls(&mut self, stage: &str) -> bool {
-            if self.result.is_halted() || self.result.cancelled || !self.configuration_is_current()
+            if self.result.is_halted()
+                || self.result.cancelled
+                || !self.configuration_is_current()
+                || !self.is_any_profile_available()
             {
                 return false;
             }

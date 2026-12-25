@@ -99,6 +99,10 @@ pub(in crate::commands) struct HostFailure {
 }
 
 impl HostFailure {
+    pub fn refusal(&self) -> Option<HostRefusal> {
+        self.refusal
+    }
+
     pub fn stderr_tail(&self) -> Option<&str> {
         self.stderr_tail.as_deref()
     }

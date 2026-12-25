@@ -42,6 +42,10 @@ if mode=='host-exit-synthesizer' and '--model=stage-synthesis' in sys.argv:
     raise SystemExit(7)
 if mode=='host-exit-target' and request.get('schema') in ['native-selected-results-v4','native-finalize-results-v5','native-finalize-frontier-v5'] and 'concepts/failing.md' in raw:
     raise SystemExit(7)
+if mode=='host-down': raise SystemExit(7)
+if mode=='host-signed-out':
+    print(json.dumps({'type':'result','subtype':'success','is_error':True,'api_error':'no_credential','api_error_status':None,'result':'PRIVATE_CANARY'}))
+    raise SystemExit(1)
 if mode in ['host-failure','host-envelope-error']:
     print(json.dumps({'type':'result','subtype':'error_during_execution','is_error':True,'errors':['PRIVATE_CANARY_ERROR']}))
     raise SystemExit(1 if mode=='host-failure' else 0)
@@ -757,6 +761,80 @@ fn a_failing_profile_trips_alone_while_a_healthy_profile_keeps_its_work() {
     assert_eq!(
         held, 2,
         "the tripped profile is sent nothing more; its remaining work is deferred, not held: {report}"
+    );
+}
+
+/// A signed-out host would refuse every request alike: the run learns it from one call, plans
+/// nothing more, and the refused request waits like the unsent ones for the host to answer.
+#[test]
+fn a_signed_out_host_is_called_once_and_its_requests_resume_with_the_login() {
+    let fixture = Fixture::new("claude-code");
+    let config = std::fs::read_to_string(&fixture.config).unwrap();
+    std::fs::write(
+        &fixture.config,
+        config.replace("max_calls: 6", "max_calls: 64"),
+    )
+    .unwrap();
+    let tasks = ["first", "second", "third"].map(|name| {
+        fixture
+            .add(name, lk_queue::TaskKind::SynthesizeConcept, true)
+            .0
+    });
+    std::fs::write(fixture.root().join("mode"), "host-signed-out").unwrap();
+    let report = fixture.run();
+    assert_eq!(report["semantic_calls"], 1, "{report}");
+    assert_eq!(report["queue_planning"]["attempts"], 1, "{report}");
+    assert!(!report.to_string().contains("PRIVATE_CANARY"));
+    let status = fixture.json(&["status", "--json"]);
+    assert_eq!(
+        status["data"]["host_outages"][0]["refusal"], "sign-in",
+        "one refused request shows the outage: {status}"
+    );
+    std::fs::write(fixture.root().join("mode"), "complete").unwrap();
+    let report = fixture.run();
+    assert!(tasks.iter().all(|task| fixture.done(task)), "{report}");
+}
+
+/// Observations and results fail through separate channels, so either may break alone. Once both
+/// stopped answering, planning the remaining targets would only keep the vault from other jobs.
+#[test]
+fn a_run_stops_planning_once_a_profile_answers_on_neither_channel() {
+    let fixture = Fixture::new("codex");
+    let config = std::fs::read_to_string(&fixture.config).unwrap();
+    std::fs::write(
+        &fixture.config,
+        config.replace("max_calls: 6", "max_calls: 64"),
+    )
+    .unwrap();
+    // Too large to share one call, so each whole input is a result call of its own.
+    let text = "The protocol is proposed. ".repeat(1200);
+    for index in 0..4 {
+        fixture.add(
+            &format!("read{index}"),
+            lk_queue::TaskKind::SynthesizeConcept,
+            true,
+        );
+        fixture.add_with_text(
+            &format!("whole{index}"),
+            lk_queue::TaskKind::SynthesizeConcept,
+            false,
+            &text,
+        );
+    }
+    std::fs::write(fixture.root().join("mode"), "host-down").unwrap();
+    let report = fixture.run();
+    assert_eq!(report["halted"], false, "{report}");
+    assert_eq!(report["semantic_calls"], 4, "{report}");
+    let stages = report["stages"].as_array().unwrap();
+    let excluded = stages
+        .iter()
+        .position(|stage| stage["name"] == "host excluded")
+        .unwrap_or_else(|| panic!("{report}"));
+    assert!(
+        stages[excluded..]
+            .iter()
+            .all(|stage| stage["name"] != "host unavailable"),
+        "the targets left are not planned one by one to be deferred: {report}"
     );
 }
 
