@@ -96,6 +96,22 @@ impl TargetKind {
         }
     }
 
+    /// Whether the page covers one day or period, which its readers open for that date.
+    pub fn is_dated(self) -> bool {
+        match self {
+            Self::DailySummary
+            | Self::DailyConcepts
+            | Self::DailyRefineEvents
+            | Self::WorkLogSynthesis
+            | Self::WeeklySynthesisThemes
+            | Self::WeeklyReviewNarrative
+            | Self::MonthlyReviewNarrative
+            | Self::QuarterlyReviewNarrative
+            | Self::AnnualReviewNarrative => true,
+            Self::DocumentSummary | Self::DocumentConcepts | Self::ConceptSynthesis => false,
+        }
+    }
+
     /// The `llm_inputs.<key>` frontmatter field this task's result is cached under.
     /// One key per logical page section: the pipeline stamps the cache hash here at
     /// render time and the `/lore-process` skill compares against it (stale-task

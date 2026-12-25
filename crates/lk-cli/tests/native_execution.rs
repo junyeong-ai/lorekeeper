@@ -7330,6 +7330,92 @@ fn native_queue_limits_preparation_and_reserves_whole_sections_in_fair_order() {
 }
 
 #[test]
+fn a_days_page_is_answered_before_a_backlog_that_keeps_its_place() {
+    let fixture = Fixture::with_whole_sections("codex", 30, "exit 71");
+    let config = std::fs::read_to_string(&fixture.config).unwrap().replace(
+        "  default_profile: primary\n",
+        "  default_profile: primary\n  work: {max_input_bytes: 65536, max_result_bytes: 1024, max_calls: 1}\n",
+    );
+    std::fs::write(&fixture.config, config).unwrap();
+    let vault = fixture.root().join("vault");
+    let queue = vault.join(".lorekeeper/queue");
+    std::fs::create_dir_all(&queue).unwrap();
+    let client = lk_queue::QueueLlmClient::new(queue.clone());
+    let mut requests = String::new();
+    for (path, format, kind) in [
+        (
+            "wiki/documents/a.md",
+            "document",
+            lk_queue::TargetKind::DocumentSummary,
+        ),
+        (
+            "wiki/documents/b.md",
+            "document",
+            lk_queue::TargetKind::DocumentSummary,
+        ),
+        (
+            "daily/2026-10-18.md",
+            "daily",
+            lk_queue::TargetKind::DailySummary,
+        ),
+    ] {
+        let task = client.build_task(
+            path,
+            lk_queue::TaskKind::Summarize,
+            lk_queue::SummarizeRequest {
+                text: "One retained fact.".into(),
+                max_sentences: 3,
+                focus: None,
+                locale: lk_core::i18n::Locale::En,
+                source_type: None,
+                target: lk_queue::TaskTarget {
+                    vault_path: path.into(),
+                    kind,
+                    anchor: "## Summary".into(),
+                },
+            },
+        );
+        let page = vault.join(path);
+        std::fs::create_dir_all(page.parent().unwrap()).unwrap();
+        std::fs::write(
+            page,
+            format!(
+                "---\ntype: {format}\ntitle: Page\nllm_inputs:\n  summary: {}\n---\n## Summary\n\n## Content\nOne retained fact.\n",
+                task.cache_hash
+            ),
+        )
+        .unwrap();
+        requests += &(serde_json::to_string(&task).unwrap() + "\n");
+    }
+    std::fs::write(queue.join("backlog.jsonl"), requests).unwrap();
+    std::fs::write(
+        vault.join(".lorekeeper/execution-cursor.json"),
+        r#"{"queue":"wiki/documents/b.md","audit":null}"#,
+    )
+    .unwrap();
+    let mut answered = Vec::new();
+    for _ in 0..3 {
+        let (_, report) = fixture.run("process");
+        assert_eq!(report["semantic_calls"], 1, "{report}");
+        let status = execution_json(&fixture, &["queue", "status", "--json"]);
+        for task in status["data"]["tasks"].as_array().unwrap() {
+            let target = task["vault_path"].as_str().unwrap().to_owned();
+            if task["status"] == "done" && !answered.contains(&target) {
+                answered.push(target);
+            }
+        }
+    }
+    assert_eq!(
+        answered,
+        [
+            "daily/2026-10-18.md",
+            "wiki/documents/b.md",
+            "wiki/documents/a.md"
+        ]
+    );
+}
+
+#[test]
 fn native_queue_does_not_materialize_unselected_targets_before_first_call() {
     let fixture = queue_window_fixture(65, true);
     let (output, report) = fixture.run("process");

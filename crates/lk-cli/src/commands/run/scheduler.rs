@@ -127,6 +127,51 @@ impl AdmittedTurns {
     }
 }
 
+/// The targets a turn may name. Dated pages come first, because their readers open them on their
+/// day. The cursor goes round the standing targets alone, so the dated pages each day brings
+/// never send it back.
+#[derive(Clone, Default)]
+pub(super) struct Candidates {
+    dated: BTreeSet<String>,
+    standing: BTreeSet<String>,
+}
+
+impl Candidates {
+    pub fn standing(targets: BTreeSet<String>) -> Self {
+        Self {
+            dated: BTreeSet::new(),
+            standing: targets,
+        }
+    }
+
+    pub fn insert(&mut self, target: String, dated: bool) {
+        if dated {
+            self.dated.insert(target);
+        } else {
+            self.standing.insert(target);
+        }
+    }
+
+    pub fn remove(&mut self, target: &str) {
+        self.dated.remove(target);
+        self.standing.remove(target);
+    }
+
+    pub fn retain(mut self, keep: impl Fn(&String) -> bool) -> Self {
+        self.dated.retain(&keep);
+        self.standing.retain(&keep);
+        self
+    }
+
+    pub fn contains(&self, target: &str) -> bool {
+        self.dated.contains(target) || self.standing.contains(target)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.dated.is_empty() && self.standing.is_empty()
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Cursor {
@@ -150,26 +195,27 @@ fn load(root: &Path) -> miette::Result<(Option<String>, Cursor)> {
     Ok((before, cursor))
 }
 
-fn ordered(cursor: &Cursor, stage: Stage, candidates: &BTreeSet<String>) -> Vec<String> {
+fn ordered(cursor: &Cursor, stage: Stage, candidates: &Candidates) -> Vec<String> {
     let next = match stage {
         Stage::Queue => &cursor.queue,
         Stage::Audit => &cursor.audit,
     };
-    let mut values = candidates.iter().cloned().collect::<Vec<_>>();
+    let standing = &candidates.standing;
+    let mut values = standing.iter().cloned().collect::<Vec<_>>();
     if let Some(start) = next
         .as_ref()
-        .and_then(|next| candidates.range(next.clone()..).next())
+        .and_then(|next| standing.range(next.clone()..).next())
     {
         let index = values.binary_search(start).expect("candidate exists");
         values.rotate_left(index);
     }
-    values
+    candidates.dated.iter().cloned().chain(values).collect()
 }
 
 pub(super) fn order(
     root: &Path,
     stage: Stage,
-    candidates: &BTreeSet<String>,
+    candidates: &Candidates,
 ) -> miette::Result<Vec<String>> {
     if candidates.is_empty() {
         return Ok(Vec::new());
@@ -181,7 +227,7 @@ pub(super) fn order(
 pub(super) fn reserve(
     root: &Path,
     stage: Stage,
-    candidates: &BTreeSet<String>,
+    candidates: &Candidates,
     expected: &[String],
 ) -> miette::Result<()> {
     if expected.is_empty() {
@@ -194,7 +240,7 @@ pub(super) fn reserve(
 pub(super) fn reserve_in_session(
     session: &lk_vault::MutationSession,
     stage: Stage,
-    candidates: &BTreeSet<String>,
+    candidates: &Candidates,
     expected: &[String],
 ) -> miette::Result<()> {
     if expected.is_empty() {
@@ -212,7 +258,15 @@ pub(super) fn reserve_in_session(
             "execution turn changed during preparation; unfinished work retained"
         ));
     }
-    let next = Some(order[expected.len() % order.len()].clone());
+    let passed = expected
+        .iter()
+        .filter(|target| candidates.standing.contains(*target))
+        .count();
+    if passed == 0 {
+        return Ok(());
+    }
+    let standing = &order[candidates.dated.len()..];
+    let next = Some(standing[passed % standing.len()].clone());
     match stage {
         Stage::Queue => cursor.queue = next,
         Stage::Audit => cursor.audit = next,
@@ -237,7 +291,7 @@ pub(super) fn reserve_in_session(
 pub(super) fn select(
     root: &Path,
     stage: Stage,
-    candidates: &BTreeSet<String>,
+    candidates: &Candidates,
 ) -> miette::Result<Option<String>> {
     if candidates.is_empty() {
         return Ok(None);
@@ -250,7 +304,7 @@ pub(super) fn select(
 fn select_in_session(
     session: &lk_vault::MutationSession,
     stage: Stage,
-    candidates: &BTreeSet<String>,
+    candidates: &Candidates,
 ) -> miette::Result<Option<String>> {
     if candidates.is_empty() {
         return Ok(None);
@@ -272,6 +326,10 @@ mod tests {
             target: target.into(),
             identity: identity.into(),
         }
+    }
+
+    fn standing<const N: usize>(targets: [&str; N]) -> Candidates {
+        Candidates::standing(targets.map(String::from).into())
     }
 
     #[test]
@@ -405,7 +463,7 @@ mod tests {
     #[test]
     fn turns_survive_restarts_and_removed_targets_without_sharing_queue_and_audit_order() {
         let root = tempfile::tempdir().unwrap();
-        let candidates = ["a".into(), "b".into()].into();
+        let candidates = standing(["a", "b"]);
         assert_eq!(
             select(root.path(), Stage::Queue, &candidates)
                 .unwrap()
@@ -424,7 +482,7 @@ mod tests {
                 .as_deref(),
             Some("b")
         );
-        let changed = ["c".into(), "d".into()].into();
+        let changed = standing(["c", "d"]);
         assert_eq!(
             select(root.path(), Stage::Queue, &changed)
                 .unwrap()
@@ -449,14 +507,14 @@ mod tests {
     fn invalid_state_is_not_reset_and_empty_selection_writes_nothing() {
         let root = tempfile::tempdir().unwrap();
         assert!(
-            select(root.path(), Stage::Queue, &BTreeSet::new())
+            select(root.path(), Stage::Queue, &Candidates::default())
                 .unwrap()
                 .is_none()
         );
         assert!(!root.path().join(".lorekeeper").exists());
         std::fs::create_dir(root.path().join(".lorekeeper")).unwrap();
         std::fs::write(root.path().join(CURSOR), "invalid").unwrap();
-        assert!(select(root.path(), Stage::Queue, &["a".into()].into()).is_err());
+        assert!(select(root.path(), Stage::Queue, &standing(["a"])).is_err());
         assert_eq!(
             std::fs::read_to_string(root.path().join(CURSOR)).unwrap(),
             "invalid"
@@ -467,12 +525,12 @@ mod tests {
     fn new_arrivals_do_not_displace_the_already_reserved_next_target() {
         let root = tempfile::tempdir().unwrap();
         assert_eq!(
-            select(root.path(), Stage::Queue, &["a".into(), "z".into()].into())
+            select(root.path(), Stage::Queue, &standing(["a", "z"]))
                 .unwrap()
                 .as_deref(),
             Some("a")
         );
-        let expanded = ["a".into(), "m".into(), "z".into()].into();
+        let expanded = standing(["a", "m", "z"]);
         assert_eq!(
             select(root.path(), Stage::Queue, &expanded)
                 .unwrap()
@@ -490,7 +548,7 @@ mod tests {
     #[test]
     fn planning_order_is_read_only_and_legacy_next_target_keeps_lower_bound_meaning() {
         let root = tempfile::tempdir().unwrap();
-        let keys = ["a".into(), "m".into(), "z".into()].into();
+        let keys = standing(["a", "m", "z"]);
         assert_eq!(
             order(root.path(), Stage::Queue, &keys).unwrap(),
             ["a", "m", "z"]
@@ -518,7 +576,7 @@ mod tests {
             "{\"queue\":\"z\",\"audit\":\"keep\"}",
         )
         .unwrap();
-        let keys = ["a".into(), "m".into(), "z".into()].into();
+        let keys = standing(["a", "m", "z"]);
         reserve(root.path(), Stage::Queue, &keys, &["z".into(), "a".into()]).unwrap();
         assert_eq!(
             order(root.path(), Stage::Queue, &keys).unwrap(),
@@ -532,6 +590,38 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(root.path().join(CURSOR)).unwrap(),
             before
+        );
+    }
+
+    #[test]
+    fn dated_targets_come_first_each_day_and_leave_the_rotation_where_it_was() {
+        let root = tempfile::tempdir().unwrap();
+        let concepts = standing(["concepts/a", "concepts/m", "concepts/z"]);
+        let on = |day: &str| {
+            let mut candidates = concepts.clone();
+            candidates.insert(format!("daily/{day}"), true);
+            candidates
+        };
+        for (day, following) in [("1", "concepts/a"), ("2", "concepts/m")] {
+            let day = on(day);
+            let first = select(root.path(), Stage::Queue, &day).unwrap().unwrap();
+            assert!(day.dated.contains(&first), "{first}");
+            assert_eq!(
+                select(root.path(), Stage::Queue, &concepts)
+                    .unwrap()
+                    .as_deref(),
+                Some(following)
+            );
+        }
+        assert_eq!(
+            order(root.path(), Stage::Queue, &on("3")).unwrap(),
+            ["daily/3", "concepts/z", "concepts/a", "concepts/m"]
+        );
+        let both = ["daily/3".to_owned(), "concepts/z".to_owned()];
+        reserve(root.path(), Stage::Queue, &on("3"), &both).unwrap();
+        assert_eq!(
+            order(root.path(), Stage::Queue, &concepts).unwrap()[0],
+            "concepts/a"
         );
     }
 }

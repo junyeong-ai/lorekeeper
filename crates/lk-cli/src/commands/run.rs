@@ -754,7 +754,7 @@ mod native {
         deferred: std::collections::BTreeMap<String, Vec<String>>,
         /// Pending tasks selection passed over because each awaits a repair.
         held: Vec<crate::commands::queue::HeldTask>,
-        keys: std::collections::BTreeSet<String>,
+        keys: scheduler::Candidates,
         needs_application: bool,
     }
 
@@ -872,21 +872,21 @@ mod native {
         /// The one call that ends in a publication, or prepares the target's evidence plan.
         Finalize {
             target: String,
-            eligible: std::collections::BTreeSet<String>,
+            eligible: scheduler::Candidates,
         },
         /// Evidence calls sent together, for as many targets as the wave has slots.
         Read {
             targets: Vec<String>,
-            eligible: std::collections::BTreeSet<String>,
+            eligible: scheduler::Candidates,
         },
         /// The target whose turn is next is not planned yet.
         Replan,
         Done,
     }
 
-    /// `keys` are the targets the round-robin cursor may name for this turn.
+    /// `keys` are the targets this turn may be reserved among.
     struct QueueTurn {
-        keys: std::collections::BTreeSet<String>,
+        keys: scheduler::Candidates,
         targets: Vec<String>,
         binding: Option<scheduler::TurnBinding>,
     }
@@ -1377,7 +1377,7 @@ mod native {
         queue_turn: Option<QueueTurn>,
         /// The audit subject selected for a single bounded step and the keys it was ordered
         /// among; its cursor turn is reserved with its call (`reserve_turn`).
-        audit_turn: Option<(std::collections::BTreeSet<String>, String)>,
+        audit_turn: Option<(scheduler::Candidates, String)>,
         /// Targets of the turn reserved for the current host invocation. Reservation consumes
         /// `queue_turn`; a finalization whose inputs changed afterwards charges these targets.
         reserved_targets: Vec<String>,
@@ -4266,11 +4266,8 @@ mod native {
                     .iter()
                     .any(|turn| turn.audit_subject.as_ref() == Some(subject))
             });
-            let eligible = keys
-                .iter()
-                .filter(|subject| !unsent.contains(subject))
-                .cloned()
-                .collect::<std::collections::BTreeSet<_>>();
+            let eligible = scheduler::Candidates::standing(keys.clone())
+                .retain(|subject| !unsent.contains(subject));
             if !self.admits_calls(requests.len()) {
                 self.record_uninvoked_observations(turns);
                 return false;
@@ -6183,7 +6180,7 @@ mod native {
             &mut self,
             targets: &[String],
             jobs: &mut std::collections::BTreeMap<String, QueueDispatch>,
-            eligible: &std::collections::BTreeSet<String>,
+            eligible: &scheduler::Candidates,
         ) -> bool {
             let budget = match self.config.execution.effective_work() {
                 Ok(budget) => budget,
@@ -6617,11 +6614,7 @@ mod native {
                     .filter(|binding| self.queue_admitted.remaining(binding) == 0)
                     .collect::<Vec<_>>();
                 if !admitted.is_empty() {
-                    let eligible = eligible
-                        .iter()
-                        .filter(|target| !unsent.contains(target))
-                        .cloned()
-                        .collect::<std::collections::BTreeSet<_>>();
+                    let eligible = eligible.clone().retain(|target| !unsent.contains(&target));
                     let reserved = admitted
                         .iter()
                         .map(|binding| binding.target.clone())
@@ -7245,7 +7238,10 @@ mod native {
                 }
                 targets.insert(target, task);
             }
-            let mut keys = targets.keys().cloned().collect();
+            let mut keys = scheduler::Candidates::default();
+            for (target, task) in &targets {
+                keys.insert(target.clone(), task.target.kind.is_dated());
+            }
             let mut jobs = std::collections::BTreeMap::new();
             if needs_application {
                 return Ok(Some(QueuePlan {
@@ -7328,7 +7324,7 @@ mod native {
                     .take(limit)
                     .take_while(|target| {
                         !jobs.contains_key(*target)
-                            && keys.contains(*target)
+                            && keys.contains(target)
                             && is_whole_input_batch_candidate(
                                 targets[*target].kind,
                                 budget.extraction_context,
@@ -7692,7 +7688,7 @@ mod native {
         fn next_queue_step(
             &self,
             jobs: &std::collections::BTreeMap<String, QueueDispatch>,
-            keys: &std::collections::BTreeSet<String>,
+            keys: &scheduler::Candidates,
         ) -> miette::Result<QueueStep> {
             let step = |target: &String, eligible| {
                 if jobs[target].is_read_only() {
@@ -7713,7 +7709,7 @@ mod native {
             {
                 // A probe's turn is reserved for its target alone, outside the round-robin
                 // order of ordinary targets.
-                return Ok(step(&target, [target.clone()].into()));
+                return Ok(step(&target, keys.clone().retain(|key| *key == target)));
             }
             let mut targets = self
                 .queue_admitted
@@ -7726,11 +7722,7 @@ mod native {
                 })
                 .map(|binding| binding.target.clone())
                 .collect::<Vec<_>>();
-            let eligible = keys
-                .iter()
-                .filter(|target| !targets.contains(target))
-                .cloned()
-                .collect::<std::collections::BTreeSet<_>>();
+            let eligible = keys.clone().retain(|target| !targets.contains(target));
             if let Some(target) = targets.iter().find(|target| !jobs[*target].is_read_only()) {
                 return Ok(step(target, eligible));
             }
@@ -10359,17 +10351,20 @@ mod native {
                     let (selected, step) = if let Some(subject) = wave_replan {
                         (subject, WorkStep::Replan)
                     } else {
-                        let next =
-                            match scheduler::order(&self.root, scheduler::Stage::Audit, &keys) {
-                                Ok(order) => match order.into_iter().next() {
-                                    Some(next) => next,
-                                    None => break,
-                                },
-                                Err(error) => {
-                                    self.failure("audit scheduling", error);
-                                    return false;
-                                }
-                            };
+                        let next = match scheduler::order(
+                            &self.root,
+                            scheduler::Stage::Audit,
+                            &scheduler::Candidates::standing(keys.clone()),
+                        ) {
+                            Ok(order) => match order.into_iter().next() {
+                                Some(next) => next,
+                                None => break,
+                            },
+                            Err(error) => {
+                                self.failure("audit scheduling", error);
+                                return false;
+                            }
+                        };
                         let Some(selected) =
                             due.iter().find(|subject| keys.contains(*subject)).cloned()
                         else {
@@ -10386,7 +10381,8 @@ mod native {
                         } else {
                             [selected.clone()].into()
                         };
-                        self.audit_turn = Some((turn, selected.clone()));
+                        self.audit_turn =
+                            Some((scheduler::Candidates::standing(turn), selected.clone()));
                         let step = self
                             .bounded_step(&jobs[&selected], ExecutionStage::Audit)
                             .await;
