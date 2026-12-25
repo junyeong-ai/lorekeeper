@@ -1,6 +1,6 @@
 # Lorekeeper
 
-[![Rust](https://img.shields.io/badge/rust-1.100.1%2B-orange?style=flat-square&logo=rust)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.101.0%2B-orange?style=flat-square&logo=rust)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![DeepWiki](https://img.shields.io/badge/DeepWiki-junyeong--ai%2Florekeeper-blue?style=flat-square)](https://deepwiki.com/junyeong-ai/lorekeeper)
 
@@ -244,7 +244,7 @@ A backup contains your credentials, so keep it somewhere safe. `.lorekeeper/` is
 | Auditing and maintaining knowledge | [Maintenance](skills/lore-wiki/references/maintenance.md) |
 | Code structure and contribution rules | [AGENTS.md](AGENTS.md) |
 
-Building from source needs Rust **1.100.1** or later.
+Building from source needs Rust **1.101.0** or later.
 
 ```bash
 cargo build --release --locked

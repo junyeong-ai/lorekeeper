@@ -1,6 +1,6 @@
 # Lorekeeper
 
-[![Rust](https://img.shields.io/badge/rust-1.100.1%2B-orange?style=flat-square&logo=rust)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/rust-1.101.0%2B-orange?style=flat-square&logo=rust)](https://www.rust-lang.org)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 [![DeepWiki](https://img.shields.io/badge/DeepWiki-junyeong--ai%2Florekeeper-blue?style=flat-square)](https://deepwiki.com/junyeong-ai/lorekeeper)
 
@@ -244,7 +244,7 @@ flowchart TD
 | 지식 감사와 유지관리 | [유지관리](skills/lore-wiki/references/maintenance.md) |
 | 코드 구조와 기여 규칙 | [AGENTS.md](AGENTS.md) |
 
-소스에서 빌드하려면 Rust **1.100.1** 이상이 필요합니다.
+소스에서 빌드하려면 Rust **1.101.0** 이상이 필요합니다.
 
 ```bash
 cargo build --release --locked
