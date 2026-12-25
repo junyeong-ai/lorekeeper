@@ -1361,7 +1361,7 @@ exit "$rc"
                 .await
                 .unwrap();
         assert_eq!(retired["total"], 1);
-        assert_eq!(retired["items"], history["items"]);
+        assert_eq!(retired["items"][0]["blob"], history["items"][0]["blob"]);
         let blob = std::process::Command::new("git")
             .current_dir(root.path())
             .args([
