@@ -6,11 +6,11 @@ updates:
       interval: cron
       cronjob: "0 6 * * *"
       timezone: Asia/Seoul
-    # A version update waits until its release is a week old, so a compromised publish has time
+    # A version update waits until its release is a day old, so a compromised publish has time
     # to be found and yanked before a pull request proposes it. Security updates are never held:
     # Dependabot applies cooldown to version updates only.
     cooldown:
-      default-days: 7
+      default-days: 1
     open-pull-requests-limit: 10
     ignore:
       # htmd parses with html5ever, and search, remote text and table serialization use the
@@ -34,7 +34,7 @@ updates:
       cronjob: "0 6 * * *"
       timezone: Asia/Seoul
     cooldown:
-      default-days: 7
+      default-days: 1
     open-pull-requests-limit: 5
     groups:
       actions:
