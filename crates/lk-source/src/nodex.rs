@@ -332,38 +332,36 @@ impl Source for NodexSource {
 
         let attempted = admitted.len();
         let mut kept = crate::SourceItems::new(ctx);
-        let mut observations = Vec::new();
-        for item in admitted {
+        let mut revisions = Vec::new();
+        for batch in admitted.chunks(QUERIES_AT_ONCE) {
             // A path that leaves the repository is refused before it is read, and refusing it
             // ends the SOURCE rather than skipping the document. A read that failed is one
             // document missing; a path the query had no business naming is the answer itself
             // being wrong, and the next one cannot be trusted either.
-            contained(&item.path).map_err(|why| {
-                SourceError::Parse(format!(
-                    "{} names '{}', which {why} — a document graph addresses files inside the \
-                     repository it describes",
-                    item.id, item.path
-                ))
-            })?;
-            let detail: NodeDetail = run_nodex(
-                executable,
-                &p.repo,
-                last_day,
-                &["query", "node", &item.id, "--with-body"],
-            )
-            .await?;
-            verify_selection(&item, &detail.node, p.reconcile)?;
-            let raw = build_document_observation(
-                &p.repo,
-                &item,
-                p.base_url.as_deref(),
-                ctx,
-                &detail,
-                p.reconcile,
-                p.repository_id.as_deref(),
-            )?;
-            observations.push((item, observation_revision(&detail)?));
-            kept.push(raw)?;
+            for item in batch {
+                contained(&item.path).map_err(|why| {
+                    SourceError::Parse(format!(
+                        "{} names '{}', which {why} — a document graph addresses files inside the \
+                         repository it describes",
+                        item.id, item.path
+                    ))
+                })?;
+            }
+            let details = query_documents(executable, &p.repo, last_day, batch).await?;
+            for (item, detail) in batch.iter().zip(details) {
+                verify_selection(item, &detail.node, p.reconcile)?;
+                let raw = build_document_observation(
+                    &p.repo,
+                    item,
+                    p.base_url.as_deref(),
+                    ctx,
+                    &detail,
+                    p.reconcile,
+                    p.repository_id.as_deref(),
+                )?;
+                revisions.push(observation_revision(&detail)?);
+                kept.push(raw)?;
+            }
         }
         let kept = kept.into_vec();
         if let Some(before) = inventory {
@@ -394,23 +392,20 @@ impl Source for NodexSource {
         // Requery public observations, including resolved outgoing edges whose targets can
         // change without changing this file. Link projection also depends on live paths.
         // These are bounded live checks, not a filesystem-wide writer lock.
-        for ((item, before), raw) in observations.into_iter().zip(&kept) {
-            let after: NodeDetail = run_nodex(
-                executable,
-                &p.repo,
-                last_day,
-                &["query", "node", &item.id, "--with-body"],
-            )
-            .await?;
-            verify_selection(&item, &after.node, p.reconcile)?;
-            verify_observation(
-                &item,
-                &before,
-                &after,
-                &raw.body,
-                &p.repo,
-                p.base_url.as_deref(),
-            )?;
+        let mut before = revisions.iter().zip(&kept);
+        for batch in admitted.chunks(QUERIES_AT_ONCE) {
+            let details = query_documents(executable, &p.repo, last_day, batch).await?;
+            for ((item, after), (revision, raw)) in batch.iter().zip(details).zip(&mut before) {
+                verify_selection(item, &after.node, p.reconcile)?;
+                verify_observation(
+                    item,
+                    revision,
+                    &after,
+                    &raw.body,
+                    &p.repo,
+                    p.base_url.as_deref(),
+                )?;
+            }
         }
         // Configuration is another input to every public observation, including link
         // resolution. Check it again after all selected observations have been revalidated.
@@ -592,6 +587,30 @@ fn decode_envelope<T: serde::de::DeserializeOwned>(
     envelope
         .data
         .ok_or_else(|| SourceError::Parse("nodex success omitted data".into()))
+}
+
+/// How many documents are queried at a time. Each query checks every file the stored graph was
+/// built from, so asked one by one a repository of a few hundred documents can outlast its
+/// source's acquisition budget. Every process uses all cores, and more than four gained little.
+const QUERIES_AT_ONCE: usize = 4;
+
+/// The current detail of each of `items`, in their order.
+async fn query_documents(
+    executable: &Path,
+    repo: &Path,
+    today: jiff::civil::Date,
+    items: &[RecentItem],
+) -> Result<Vec<NodeDetail>, SourceError> {
+    futures_util::future::try_join_all(items.iter().map(async |item| {
+        run_nodex(
+            executable,
+            repo,
+            today,
+            &["query", "node", &item.id, "--with-body"],
+        )
+        .await
+    }))
+    .await
 }
 
 /// Ask `repo`'s own graph. The process starts inside the repository so that a version manager on

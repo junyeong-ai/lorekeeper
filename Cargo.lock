@@ -1566,6 +1566,7 @@ dependencies = [
  "encoding_rs",
  "feed-rs",
  "flate2",
+ "futures-util",
  "htmd",
  "html5ever",
  "jiff",
