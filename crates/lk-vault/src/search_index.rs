@@ -1,8 +1,7 @@
-use std::cmp::Reverse;
-use std::collections::{BTreeMap, BinaryHeap, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
-use aho_corasick::{Anchored, automaton::Automaton, nfa::noncontiguous::NFA};
+use aho_corasick::{Anchored, automaton::Automaton, nfa::contiguous::NFA};
 use lk_core::config::VaultDirs;
 use rusqlite::{Connection, OpenFlags, params};
 use serde::Serialize;
@@ -1060,12 +1059,13 @@ fn build_candidate_filter(
     )
 }
 
-/// SQLite filters the same candidates as single-query search. Share each indexed lookup
-/// across the batch and answer every unindexed substring in a single scan of the rows.
+/// The candidates single-query search filters, for a whole batch in one pass over the
+/// knowledge rows. One scan of their text finds every literal term at once, so its cost
+/// does not grow with a lookup per term; only stems, which are not literal, are looked up.
 #[derive(Default)]
 pub(super) struct DiscoveryFilters {
-    filters: Vec<(bool, CandidateFilter<usize>)>,
-    predicates: Vec<(CandidatePredicate, bool)>,
+    filters: Vec<CandidateFilter<usize>>,
+    predicates: Vec<CandidatePredicate>,
 }
 
 impl DiscoveryFilters {
@@ -1074,30 +1074,32 @@ impl DiscoveryFilters {
         options: &[SearchOptions<'_>],
         read: &crate::ReadControl,
     ) -> Result<(Vec<super::search::QueryPlan>, Self), VaultError> {
-        let mut indexes = std::collections::HashMap::new();
+        let mut indexes = HashMap::new();
         let mut filters = Vec::new();
         let mut plans = Vec::new();
         for options in options {
             read.check()?;
             let plan = query_plan(connection, options)?;
-            let filter = candidate_filter(options, &plan.spellings, &plan.terms, |predicate| {
-                let next = indexes.len();
-                let (index, include_sources) = indexes.entry(predicate).or_insert((next, false));
-                *include_sources |= options.include_sources;
-                *index
-            });
-            filters.push((options.include_sources, filter));
+            filters.push(candidate_filter(
+                options,
+                &plan.spellings,
+                &plan.terms,
+                |predicate| {
+                    let next = indexes.len();
+                    *indexes.entry(predicate).or_insert(next)
+                },
+            ));
             plans.push(plan);
         }
         let mut predicates = indexes.into_iter().collect::<Vec<_>>();
-        predicates.sort_unstable_by_key(|&(_, (index, _))| index);
+        predicates.sort_unstable_by_key(|&(_, index)| index);
         Ok((
             plans,
             Self {
                 filters,
                 predicates: predicates
                     .into_iter()
-                    .map(|(predicate, (_, include_sources))| (predicate, include_sources))
+                    .map(|(predicate, _)| predicate)
                     .collect(),
             },
         ))
@@ -1109,57 +1111,61 @@ impl DiscoveryFilters {
         read: &crate::ReadControl,
         mut visit: impl FnMut(PathBuf, String, Vec<usize>),
     ) -> Result<(), VaultError> {
-        let mut lookups = Vec::new();
         let mut exact = Vec::new();
         let mut spacing = Vec::new();
-        for (index, (predicate, include_sources)) in self.predicates.iter().enumerate() {
+        let mut names = HashMap::new();
+        let mut postings = HashMap::<i64, Vec<usize>>::new();
+        for (index, predicate) in self.predicates.iter().enumerate() {
             read.check()?;
             match predicate {
-                CandidatePredicate::Substring(CandidateText::Exact, value) => {
-                    exact.push((index, value.as_str()))
+                CandidatePredicate::Trigram(field, value)
+                | CandidatePredicate::Substring(field, value) => match field {
+                    CandidateText::Exact => exact.push((index, value.as_str())),
+                    CandidateText::Spacing => spacing.push((index, value.as_str())),
+                },
+                CandidatePredicate::NameSpacing(key) => {
+                    names.insert(key.as_str(), index);
                 }
-                CandidatePredicate::Substring(CandidateText::Spacing, value) => {
-                    spacing.push((index, value.as_str()))
-                }
-                _ => {
-                    let (sql, argument) = predicate.indexed().expect("indexed predicate");
-                    let statement = connection.prepare(&format!("{sql} ?1 ORDER BY 1"))?;
-                    lookups.push((index, *include_sources, statement, argument));
+                CandidatePredicate::Stem(_) => {
+                    let (sql, argument) = predicate.indexed().expect("stems are indexed");
+                    let mut statement = connection.prepare_cached(&format!("{sql} ?1"))?;
+                    let mut rows = statement.query([argument])?;
+                    while let Some(row) = rows.next()? {
+                        read.check()?;
+                        postings.entry(row.get(0)?).or_default().push(index);
+                    }
                 }
             }
         }
-        let include_sources = self.filters.iter().any(|(include, _)| *include);
-        let mut postings = if lookups.is_empty() {
-            ScopedPostings::default()
-        } else {
-            ScopedPostings::new(connection, include_sources, read)?
-        };
-        for (index, include_sources, statement, argument) in &mut lookups {
-            postings.push(
-                *index,
-                *include_sources,
-                statement.query([argument.as_str()])?,
-                read,
-            )?;
+        if !names.is_empty() {
+            let mut statement = connection.prepare("SELECT spacing_key, page_id FROM names")?;
+            let mut rows = statement.query([])?;
+            while let Some(row) = rows.next()? {
+                read.check()?;
+                let key = row.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
+                if let Some(&index) = names.get(key) {
+                    postings.entry(row.get(1)?).or_default().push(index);
+                }
+            }
         }
         let exact = SubstringPredicates::build(exact)?;
         let spacing = SubstringPredicates::build(spacing)?;
-        // These are wide rows. Scan in rowid order instead of walking a browse index
-        // and seeking into the table for each row's revision and visible text.
+        // These are wide rows. Scan the table instead of walking a browse index and
+        // seeking into it for each row's revision and visible text.
         let mut statement = connection.prepare(
             "SELECT id, path, json_extract(metadata, '$.file_revision'),
                     CASE WHEN ?1 THEN name_text END, CASE WHEN ?1 THEN text END,
-                    CASE WHEN ?2 THEN spacing_name_text END, CASE WHEN ?2 THEN spacing_text END,
-                    knowledge
-             FROM pages NOT INDEXED WHERE ?3 OR knowledge = 1 ORDER BY id",
+                    CASE WHEN ?2 THEN spacing_name_text END, CASE WHEN ?2 THEN spacing_text END
+             FROM pages NOT INDEXED WHERE knowledge = 1",
         )?;
-        let mut rows =
-            statement.query(params![exact.is_some(), spacing.is_some(), include_sources])?;
+        let mut rows = statement.query(params![exact.is_some(), spacing.is_some()])?;
         let mut present = vec![false; self.predicates.len()];
         while let Some(row) = rows.next()? {
             read.check()?;
             present.fill(false);
-            postings.mark(row.get(0)?, &mut present, read)?;
+            for index in postings.remove(&row.get(0)?).unwrap_or_default() {
+                present[index] = true;
+            }
             if let Some(exact) = &exact {
                 exact.mark(
                     [
@@ -1192,124 +1198,29 @@ impl DiscoveryFilters {
                     || read.check(),
                 )?;
             }
-            let knowledge = row.get::<_, bool>(7)?;
             let candidates = self
                 .filters
                 .iter()
                 .enumerate()
-                .filter_map(|(index, (include_sources, filter))| {
-                    if !knowledge && !include_sources {
-                        return None;
-                    }
+                .filter(|(_, filter)| {
                     let mut needles = filter
                         .needles
                         .iter()
                         .map(|variants| variants.iter().any(|index| present[*index]));
-                    (present[filter.name]
+                    present[filter.name]
                         || if filter.require_all {
                             needles.all(|found| found)
                         } else {
                             needles.any(|found| found)
-                        })
-                    .then_some(index)
+                        }
                 })
+                .map(|(index, _)| index)
                 .collect();
             visit(
                 PathBuf::from(row.get::<_, String>(1)?),
                 row.get(2)?,
                 candidates,
             );
-        }
-        Ok(())
-    }
-}
-
-/// Merge the ordered posting lists against the page scan. Each cursor retains one
-/// in-scope row ID, even if the predicate matches every page.
-#[derive(Default)]
-struct ScopedPostings<'a> {
-    scope: HashMap<i64, bool>,
-    cursors: Vec<PostingCursor<'a>>,
-    pending: BinaryHeap<Reverse<(i64, usize)>>,
-}
-
-struct PostingCursor<'a> {
-    predicate: usize,
-    include_sources: bool,
-    rows: rusqlite::Rows<'a>,
-}
-
-impl<'a> ScopedPostings<'a> {
-    fn new(
-        connection: &Connection,
-        include_sources: bool,
-        read: &crate::ReadControl,
-    ) -> Result<Self, VaultError> {
-        let sql = if include_sources {
-            "SELECT id, knowledge FROM pages"
-        } else {
-            "SELECT id, knowledge FROM pages WHERE knowledge = 1"
-        };
-        let mut statement = connection.prepare(sql)?;
-        let mut scope = HashMap::new();
-        for row in statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))? {
-            read.check()?;
-            let (id, knowledge) = row?;
-            scope.insert(id, knowledge);
-        }
-        Ok(Self {
-            scope,
-            cursors: Vec::new(),
-            pending: BinaryHeap::new(),
-        })
-    }
-
-    fn push(
-        &mut self,
-        predicate: usize,
-        include_sources: bool,
-        rows: rusqlite::Rows<'a>,
-        read: &crate::ReadControl,
-    ) -> Result<(), VaultError> {
-        let cursor = self.cursors.len();
-        self.cursors.push(PostingCursor {
-            predicate,
-            include_sources,
-            rows,
-        });
-        self.advance(cursor, read)
-    }
-
-    fn advance(&mut self, cursor: usize, read: &crate::ReadControl) -> Result<(), VaultError> {
-        let current = &mut self.cursors[cursor];
-        while let Some(row) = current.rows.next()? {
-            read.check()?;
-            let id = row.get(0)?;
-            if self
-                .scope
-                .get(&id)
-                .is_some_and(|&knowledge| knowledge || current.include_sources)
-            {
-                self.pending.push(Reverse((id, cursor)));
-                break;
-            }
-        }
-        Ok(())
-    }
-
-    fn mark(
-        &mut self,
-        row: i64,
-        present: &mut [bool],
-        read: &crate::ReadControl,
-    ) -> Result<(), VaultError> {
-        while let Some(&Reverse((id, cursor))) = self.pending.peek() {
-            if id != row {
-                break;
-            }
-            self.pending.pop();
-            present[self.cursors[cursor].predicate] = true;
-            self.advance(cursor, read)?;
         }
         Ok(())
     }
@@ -1654,51 +1565,6 @@ pub(super) fn visit_body_pages(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn posting_merge_retains_only_scoped_heads_even_for_dense_matches() {
-        let connection = Connection::open_in_memory().unwrap();
-        connection
-            .execute_batch(
-                "CREATE TABLE pages(id INTEGER PRIMARY KEY, knowledge INTEGER NOT NULL);
-             CREATE VIRTUAL TABLE terms USING fts5(text, tokenize='trigram case_sensitive 1');
-             WITH RECURSIVE ids(id) AS (SELECT 1 UNION ALL SELECT id+1 FROM ids WHERE id<42)
-             INSERT INTO pages SELECT id, id % 7 = 0 FROM ids;
-             INSERT INTO terms(rowid, text) SELECT id,
-                CASE WHEN knowledge THEN 'common' ELSE 'common onlysource' END FROM pages;",
-            )
-            .unwrap();
-        let read = crate::ReadControl::default();
-        for include_sources in [false, true] {
-            let sql = "SELECT rowid FROM terms WHERE terms MATCH ?1 ORDER BY 1";
-            let mut knowledge = connection.prepare(sql).unwrap();
-            let mut mixed = connection.prepare(sql).unwrap();
-            let mut sources = connection.prepare(sql).unwrap();
-            let mut postings = ScopedPostings::new(&connection, include_sources, &read).unwrap();
-            postings
-                .push(0, false, knowledge.query(["common"]).unwrap(), &read)
-                .unwrap();
-            postings
-                .push(1, include_sources, mixed.query(["common"]).unwrap(), &read)
-                .unwrap();
-            postings
-                .push(2, false, sources.query(["onlysource"]).unwrap(), &read)
-                .unwrap();
-            for id in 1..=42 {
-                assert!(postings.pending.len() <= 2);
-                for &Reverse((pending, cursor)) in &postings.pending {
-                    assert!(postings.cursors[cursor].include_sources || pending % 7 == 0);
-                }
-                let knowledge_row = id % 7 == 0;
-                if include_sources || knowledge_row {
-                    let mut present = [false; 3];
-                    postings.mark(id, &mut present, &read).unwrap();
-                    assert_eq!(present, [knowledge_row, true, false]);
-                }
-            }
-            assert!(postings.pending.is_empty());
-        }
-    }
 
     #[test]
     fn substring_scan_checks_cancellation_preserves_chunk_matches_and_stops_when_complete() {

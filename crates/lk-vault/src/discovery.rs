@@ -2858,7 +2858,7 @@ mod tests {
         crate::prepare_search(&session, &dirs).unwrap();
         let database =
             rusqlite::Connection::open(root.path().join(crate::search_index::INDEX_PATH)).unwrap();
-        database.execute_batch("DROP TABLE terms").unwrap();
+        database.execute_batch("DROP TABLE stems").unwrap();
         drop(database);
         assert!(
             indexed_queries(
