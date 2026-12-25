@@ -230,6 +230,7 @@ pub(in crate::commands) fn pending_holds(root: &Path) -> miette::Result<Vec<Pend
                 engine: Some(failure.engine()),
                 scope,
                 host: failure.host().cloned(),
+                refusal: failure.refusal(),
                 request,
             });
         }

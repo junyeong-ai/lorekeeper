@@ -10,6 +10,8 @@ For the `--json` report of `lore run daily`, `lore run process` and `lore run kn
 - `halt_kind: fault`: something needs repair, and the scheduled operation pauses until it is resumed.
 - `stages` names each step and its detail. A skipped `synthesis review refused` stage loses nothing: the synthesis was
   staged without the review it proposed.
+- `host_failure.refusal` says why the agent CLI was turned away. Repair that login, access or model; its requests then
+  resume by themselves.
 - `host_failure.stderr_tail` is the agent CLI's own error. Read it first when a host failed. The failed request is
   held, and its reason names the command that asks again.
 - `queue_deferred` lists waiting targets with every reason. `queue_application.applied` counts what was published.

@@ -255,6 +255,7 @@ pub(in crate::commands::work) fn pending_holds(root: &Path) -> miette::Result<Ve
                     cache_hash: rejections.cache_hash.clone(),
                 },
                 host: hold.failure.host().cloned(),
+                refusal: hold.failure.refusal(),
                 request: HeldRequest::Screening,
             });
         }

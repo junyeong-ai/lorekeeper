@@ -3,6 +3,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::{ChildResult, ChildTermination, StdoutCapture};
+use crate::commands::work::state::HostRefusal;
 
 #[derive(Debug, Clone, Copy, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -86,6 +87,9 @@ pub(in crate::commands) struct HostFailure {
     status: Option<JsonField>,
     is_error: Option<bool>,
     is_error_type: Option<JsonType>,
+    /// The HTTP status of the API error that ended the host, as it reported it.
+    api_error_status: Option<u64>,
+    refusal: Option<HostRefusal>,
     error: Option<JsonField>,
     errors: Option<JsonField>,
     result: Option<JsonField>,
@@ -161,6 +165,11 @@ impl HostFailure {
             status: field("status", &["complete", "needs-action", "needs-discovery"]),
             is_error: is_error.and_then(Value::as_bool),
             is_error_type: is_error.map(JsonType::from_value),
+            api_error_status: value
+                .as_ref()
+                .and_then(|value| value.get("api_error_status"))
+                .and_then(Value::as_u64),
+            refusal: super::observation::refusal(engine, bytes),
             error: field("error", &[]),
             errors: field("errors", &[]),
             result: field("result", &[]),

@@ -26,7 +26,7 @@ mod retention;
 pub(crate) use attempts::AttemptUpdate;
 #[cfg(unix)]
 pub(in crate::commands) use attempts::pending_holds as pending_inspection_holds;
-pub(crate) use attempts::{HostEnd, InvocationFailure};
+pub(crate) use attempts::{HostEnd, HostRefusal, InvocationFailure};
 pub(in crate::commands) use compaction::MAX_CONDENSATIONS;
 pub(crate) use evidence::ObservationEvidenceError;
 use evidence::validate_output_evidence;

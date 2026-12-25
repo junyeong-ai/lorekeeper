@@ -682,6 +682,28 @@ pub(in crate::commands) fn is_answerless(engine: AgentEngine, bytes: &[u8]) -> b
             })
 }
 
+/// Why Claude Code was refused, from the result it ended with: `api_error_status` is the HTTP
+/// status of the API error that ended it, and `api_error` names a missing login, which it meets
+/// before it sends anything. Its documentation lists only the first; an end neither explains
+/// stays an unclassified exit.
+pub(in crate::commands) fn refusal(
+    engine: AgentEngine,
+    bytes: &[u8],
+) -> Option<crate::commands::work::state::HostRefusal> {
+    use crate::commands::work::state::HostRefusal;
+    if engine != AgentEngine::ClaudeCode {
+        return None;
+    }
+    let result = lk_core::json::decode_object(bytes).ok()?;
+    match result["api_error_status"].as_u64() {
+        Some(401) => Some(HostRefusal::SignIn),
+        Some(403) => Some(HostRefusal::Access),
+        Some(404) => Some(HostRefusal::Model),
+        Some(_) => None,
+        None => (result["api_error"] == "no_credential").then_some(HostRefusal::SignIn),
+    }
+}
+
 /// The invocation failure a host output that could not be used records.
 pub(in crate::commands) fn response_failure(
     engine: AgentEngine,
@@ -778,6 +800,29 @@ pub(in crate::commands) fn validate_evidence_response(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_is_read_from_the_hosts_status_fields_alone() {
+        use crate::commands::work::state::HostRefusal;
+        for (status, error, expected) in [
+            (None, Some("no_credential"), Some(HostRefusal::SignIn)),
+            (Some(401), None, Some(HostRefusal::SignIn)),
+            (Some(403), None, Some(HostRefusal::Access)),
+            (Some(404), None, Some(HostRefusal::Model)),
+            (Some(529), None, None),
+            (None, None, None),
+        ] {
+            let raw = json!({
+                "type": "result", "subtype": "success", "is_error": true,
+                "api_error_status": status, "api_error": error,
+                "result": "Not logged in · API Error: 403"
+            })
+            .to_string();
+            let read = |engine| refusal(engine, raw.as_bytes());
+            assert_eq!(read(AgentEngine::ClaudeCode), expected, "{raw}");
+            assert_eq!(read(AgentEngine::Codex), None);
+        }
+    }
 
     #[test]
     fn only_output_without_an_answer_is_answerless() {

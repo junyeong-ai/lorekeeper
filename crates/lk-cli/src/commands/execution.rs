@@ -49,9 +49,9 @@ pub(super) struct ChildResult {
 
 impl ChildResult {
     /// The failure an invocation that ended without its answer holds its request by: a
-    /// confirmed session timeout, a numeric nonzero exit or a signal Lore did not send, such
-    /// as an upgrade replacing the host or the system reclaiming memory. A cancelled, failed
-    /// or unclean supervision holds nothing.
+    /// confirmed session timeout, a refused host, a numeric nonzero exit or a signal Lore did
+    /// not send, such as an upgrade replacing the host or the system reclaiming memory. A
+    /// cancelled, failed or unclean supervision holds nothing.
     #[cfg(unix)]
     pub(super) fn invocation_failure(
         &self,
@@ -64,7 +64,16 @@ impl ChildResult {
         match self.termination {
             ChildTermination::TimedOut => Some(InvocationFailure::TimedOut { engine, host }),
             ChildTermination::Exited => match (self.exit_code, self.signal) {
-                (Some(code @ 1..=255), _) => Some(InvocationFailure::Exited { engine, code, host }),
+                (Some(code @ 1..=255), _) => {
+                    Some(match observation::refusal(engine, &self.stdout) {
+                        Some(refusal) => InvocationFailure::Refused {
+                            engine,
+                            refusal,
+                            host,
+                        },
+                        None => InvocationFailure::Exited { engine, code, host },
+                    })
+                }
                 (None, Some(signal)) => Some(InvocationFailure::Signaled {
                     engine,
                     signal,

@@ -1,10 +1,11 @@
 //! Whether a request whose invocation ended without an answer is still held.
 //!
-//! An unanswered failure (an exit, a timeout or a missing result) cannot tell a host fault
-//! from a request the host cannot serve. Its hold therefore lasts only until the host
-//! configuration that served it (its execution profile) answers a later request: that answer
-//! shows the host serves requests, so the held request is retried once. Failing again after
-//! that answer exhausts it until an explicit retry. While no answer comes, a run with no
+//! An unanswered failure (an exit, a timeout or a missing result) cannot tell a host fault from
+//! a request the host cannot serve, unless the host was refused as it would be for any request:
+//! such a failure never counts against its request. Its hold therefore lasts only until the
+//! host configuration that served it (its execution profile) answers a later request: that
+//! answer shows the host serves requests, so the held request is retried once. Failing again
+//! after that answer exhausts it until an explicit retry. While no answer comes, a run with no
 //! admissible work releases the latest pending hold as the probe an operator would send; a
 //! probe that fails again only renews its hold. A probe goes to the profile its stage routes to
 //! now: when that is another profile and it answers, the requests the failed host held are
@@ -20,7 +21,7 @@ use lk_core::execution::AgentEngine;
 use miette::IntoDiagnostic;
 use serde::{Deserialize, Serialize};
 
-use super::state::{HostEnd, InvocationFailure};
+use super::state::{HostEnd, HostRefusal, InvocationFailure};
 
 /// One target's hold record that does not read as its store writes it. It holds only that
 /// target's request, named with the record, until an operator repairs or removes the record:
@@ -500,6 +501,7 @@ pub(in crate::commands) struct PendingHold {
     pub scope: HoldScope,
     /// The host that ended the failed request, if it was recorded.
     pub host: Option<HostEnd>,
+    pub refusal: Option<HostRefusal>,
     pub request: HeldRequest,
 }
 
@@ -673,7 +675,8 @@ impl HostAnswers {
     /// re-judgment came due: a failure that needs diagnosis again (unusable, or unanswered after
     /// an exhausted hold) records one more re-judgment, which spaces the next one. A prior hold
     /// released because another profile served its peers says nothing about the host that failed
-    /// now, so that failure is a first one.
+    /// now, so that failure is a first one. A host-wide failure
+    /// neither exhausts a request nor counts as an earlier failure of it.
     #[cfg(unix)]
     pub(in crate::commands) fn settle(
         &self,
@@ -684,7 +687,7 @@ impl HostAnswers {
             return false;
         };
         if !prior.is_unanswered() || prior_exhausted {
-            let exhausted = prior_exhausted && failure.is_unanswered();
+            let exhausted = prior_exhausted && failure.is_unanswered() && !failure.is_host_wide();
             if (exhausted || !failure.is_unanswered())
                 && let Some(host) = failure.host_mut()
             {
@@ -696,7 +699,9 @@ impl HostAnswers {
             return exhausted;
         }
         let released = self.answered_since(Some(prior.engine()), host_key(prior.host()));
-        if !released && self.served_elsewhere_since(host_key(prior.host())) {
+        if !released && self.served_elsewhere_since(host_key(prior.host()))
+            || released && prior.is_host_wide()
+        {
             return false;
         }
         self.settle_renewal(failure, released, prior.host())
@@ -721,7 +726,7 @@ impl HostAnswers {
             return false;
         }
         if released {
-            return true;
+            return !failure.is_host_wide();
         }
         let renewed = prior
             .map_or(0, |host| host.probe_failures)
@@ -903,6 +908,13 @@ pub(in crate::commands) struct Outage {
     pub profile: String,
     /// The host's last answer, if the vault recorded one.
     pub answered_at: Option<Timestamp>,
+    /// Why the host refused the request that failed last, if it did.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<HostRefusal>,
+    /// When the host first refused a request as it would any other: one such failure is an
+    /// outage.
+    #[serde(skip)]
+    refused_at: Option<Timestamp>,
     /// When each request it holds last failed, oldest first.
     #[serde(rename = "failed_at")]
     pub failures: Vec<Timestamp>,
@@ -912,7 +924,8 @@ pub(in crate::commands) struct Outage {
 impl Outage {
     /// Whether this outage already stood before `moment`.
     pub(in crate::commands) fn stood_before(&self, moment: Timestamp) -> bool {
-        self.failures.iter().filter(|at| **at < moment).count() >= HOST_FAILURE_LIMIT
+        self.refused_at.is_some_and(|at| at < moment)
+            || self.failures.iter().filter(|at| **at < moment).count() >= HOST_FAILURE_LIMIT
     }
 
     /// The outage as an operator reads it, in the vault's `zone`.
@@ -926,20 +939,23 @@ impl Outage {
                 )
             },
         );
+        let refusal = self
+            .refusal
+            .map_or_else(String::new, |refusal| format!(" · {refusal}"));
         format!(
-            "{} {since} · {} request(s) held",
+            "{} {since}{refusal} · {} request(s) held",
             self.profile,
             self.failures.len()
         )
     }
 }
 
-/// The host configurations out now, by profile: each holds at least `HOST_FAILURE_LIMIT`
-/// requests no answer has released.
+/// The host configurations out now, by profile: no answer has released the requests each holds,
+/// which are at least `HOST_FAILURE_LIMIT` or include one the host refused as it would any other.
 #[cfg(unix)]
 pub(in crate::commands) fn outages(root: &Path) -> miette::Result<Vec<Outage>> {
     let answers = HostAnswers::load(root)?;
-    let mut failures = BTreeMap::<String, Vec<Timestamp>>::new();
+    let mut failures = BTreeMap::<String, Vec<(Timestamp, Option<HostRefusal>)>>::new();
     for hold in pending_holds(root)? {
         if let Some(host) = &hold.host
             && !answers.is_released(hold.engine, host_key(Some(host)))
@@ -947,22 +963,27 @@ pub(in crate::commands) fn outages(root: &Path) -> miette::Result<Vec<Outage>> {
             failures
                 .entry(host.profile.clone())
                 .or_default()
-                .push(host.at);
+                .push((host.at, hold.refusal));
         }
     }
     Ok(failures
         .into_iter()
-        .filter(|(_, failures)| failures.len() >= HOST_FAILURE_LIMIT)
-        .map(|(profile, mut failures)| {
-            failures.sort();
-            Outage {
+        .filter_map(|(profile, mut failures)| {
+            failures.sort_by_key(|(at, _)| *at);
+            let refused_at = failures
+                .iter()
+                .find(|(_, refusal)| refusal.is_some_and(HostRefusal::covers_every_request))
+                .map(|(at, _)| *at);
+            (refused_at.is_some() || failures.len() >= HOST_FAILURE_LIMIT).then(|| Outage {
                 answered_at: answers
                     .profiles
                     .get(&ProfileKey::from_profile(&profile))
                     .copied(),
                 profile,
-                failures,
-            }
+                refusal: failures.last().and_then(|(_, refusal)| *refusal),
+                refused_at,
+                failures: failures.into_iter().map(|(at, _)| at).collect(),
+            })
         })
         .collect())
 }
@@ -1289,6 +1310,7 @@ mod tests {
                     subject_revision: "0".repeat(32),
                 },
                 host: host("synthesis", seconds),
+                refusal: None,
                 request: HeldRequest::Finalization {
                     work_id: "w".repeat(64),
                 },
@@ -1371,6 +1393,50 @@ mod tests {
         );
     }
 
+    /// A login that lapses and returns while a run goes on would otherwise postpone every request
+    /// it met twice by a day.
+    #[cfg(unix)]
+    #[test]
+    fn a_failure_that_is_host_wide_never_counts_against_its_request() {
+        let mut answers = HostAnswers::default();
+        answers
+            .profiles
+            .insert(ProfileKey::from_profile("synthesis"), at(20).unwrap());
+        let refused = |refusal, seconds| InvocationFailure::Refused {
+            engine: AgentEngine::ClaudeCode,
+            refusal,
+            host: host("synthesis", seconds),
+        };
+        let failed = |seconds| exited(host("synthesis", seconds));
+        let settle = |mut failure: InvocationFailure, prior: InvocationFailure, exhausted| {
+            answers.settle(&mut failure, Some((&prior, exhausted)))
+        };
+        let signed_out = |seconds| refused(HostRefusal::SignIn, seconds);
+        assert!(!settle(signed_out(30), signed_out(10), false));
+        assert!(!settle(signed_out(30), failed(10), false));
+        assert!(!settle(signed_out(30), failed(10), true));
+        assert!(
+            !settle(failed(30), signed_out(10), false),
+            "the first failure of the request's own"
+        );
+        assert!(settle(failed(30), failed(10), false));
+        assert!(
+            settle(
+                refused(HostRefusal::Access, 30),
+                refused(HostRefusal::Access, 10),
+                false
+            ),
+            "a gateway may deny one request for what it holds"
+        );
+        let mut probed = signed_out(30);
+        assert!(!answers.settle(&mut probed, Some((&signed_out(25), false))));
+        assert_eq!(
+            probed.host().unwrap().probe_failures,
+            1,
+            "a probe refused again still spaces the next one"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn probe_candidates_are_current_reachable_unreached_due_and_latest_first() {
@@ -1389,6 +1455,7 @@ mod tests {
                 subject_revision: subject_revision.into(),
             },
             host: host(profile, seconds),
+            refusal: None,
             request: HeldRequest::Node {
                 work_id: "w".repeat(64),
                 node_id: "n".repeat(64),

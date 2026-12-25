@@ -39,6 +39,40 @@ fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
+/// Why a host turned an invocation away before any model read it, from the status its provider
+/// answered with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(crate) enum HostRefusal {
+    /// The host holds no login the provider accepts.
+    SignIn,
+    /// The provider, or a gateway before it, does not admit the account or this request.
+    Access,
+    /// The provider does not serve the selected model to the account.
+    Model,
+}
+
+impl HostRefusal {
+    /// Whether the host would refuse any other request alike. A gateway may deny access to one
+    /// request for what it holds, so that refusal alone says nothing about the next.
+    pub(crate) fn covers_every_request(self) -> bool {
+        match self {
+            Self::SignIn | Self::Model => true,
+            Self::Access => false,
+        }
+    }
+}
+
+impl std::fmt::Display for HostRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::SignIn => "the host is not signed in",
+            Self::Access => "the provider or a gateway denied access (HTTP 403)",
+            Self::Model => "the provider does not serve the selected model (HTTP 404)",
+        })
+    }
+}
+
 /// How a host invocation failed, and which host ended it when. Failures recorded before the
 /// host was kept have none.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -52,6 +86,13 @@ pub(crate) enum InvocationFailure {
     Exited {
         engine: lk_core::execution::AgentEngine,
         code: i32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<HostEnd>,
+    },
+    /// Ended because the host was refused.
+    Refused {
+        engine: lk_core::execution::AgentEngine,
+        refusal: HostRefusal,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<HostEnd>,
     },
@@ -98,10 +139,25 @@ impl InvocationFailure {
         match self {
             Self::TimedOut { engine, .. }
             | Self::Exited { engine, .. }
+            | Self::Refused { engine, .. }
             | Self::Signaled { engine, .. }
             | Self::InvalidResponse { engine, .. }
             | Self::MissingResponse { engine, .. } => *engine,
         }
+    }
+
+    /// Why the host was refused, if it was.
+    pub(crate) fn refusal(&self) -> Option<HostRefusal> {
+        match self {
+            Self::Refused { refusal, .. } => Some(*refusal),
+            _ => None,
+        }
+    }
+
+    /// Whether any other request would have failed alike, so this one is not at fault.
+    pub(crate) fn is_host_wide(&self) -> bool {
+        self.refusal()
+            .is_some_and(HostRefusal::covers_every_request)
     }
 
     /// The host that ended the failed invocation and when, if that was recorded.
@@ -109,6 +165,7 @@ impl InvocationFailure {
         match self {
             Self::TimedOut { host, .. }
             | Self::Exited { host, .. }
+            | Self::Refused { host, .. }
             | Self::Signaled { host, .. }
             | Self::InvalidResponse { host, .. }
             | Self::MissingResponse { host, .. } => host.as_ref(),
@@ -119,6 +176,7 @@ impl InvocationFailure {
         match self {
             Self::TimedOut { host, .. }
             | Self::Exited { host, .. }
+            | Self::Refused { host, .. }
             | Self::Signaled { host, .. }
             | Self::InvalidResponse { host, .. }
             | Self::MissingResponse { host, .. } => host.as_mut(),
@@ -134,6 +192,9 @@ impl std::fmt::Display for InvocationFailure {
                 f,
                 "native invocation exited with status {code}; no provider cause was classified"
             ),
+            Self::Refused { refusal, .. } => {
+                write!(f, "native invocation was refused: {refusal}")
+            }
             Self::Signaled { signal, .. } => write!(
                 f,
                 "native invocation was ended by signal {signal}, which Lore did not send"
@@ -219,17 +280,17 @@ pub(super) fn path(work: &Work) -> miette::Result<PathBuf> {
 }
 
 impl Attempt {
-    /// The engine and host of an unanswered hold a probe may release, as one exact selector
-    /// for the probe scan, admission and request preparation: an unexhausted unanswered failure
-    /// with what it recorded, or a legacy timeout, which kept neither.
-    fn pending_hold(&self) -> Option<(Option<lk_core::execution::AgentEngine>, Option<&HostEnd>)> {
+    /// The failure of an unanswered hold a probe may release, as one exact selector for the
+    /// probe scan, admission and request preparation: an unexhausted unanswered failure, or
+    /// `None` within for a legacy timeout, which kept nothing of it.
+    fn pending_hold(&self) -> Option<Option<&InvocationFailure>> {
         match self {
             Self::Failed {
                 failure,
                 exhausted: false,
                 ..
-            } if failure.is_unanswered() => Some((Some(failure.engine()), failure.host())),
-            Self::Timeout { .. } => Some((None, None)),
+            } if failure.is_unanswered() => Some(Some(failure)),
+            Self::Timeout { .. } => Some(None),
             _ => None,
         }
     }
@@ -356,7 +417,7 @@ impl InspectionAttempts {
     /// The node whose unanswered failure is the vault's released probe, if this Work holds it.
     pub(super) fn released_probe(&self, answers: &HostAnswers) -> Option<&str> {
         self.entries.iter().find_map(|(id, entry)| {
-            let (_, host) = entry.pending_hold()?;
+            let host = entry.pending_hold()?.and_then(InvocationFailure::host);
             answers
                 .is_probe(
                     &HoldIdentity::Inspection {
@@ -468,14 +529,13 @@ pub(in crate::commands) fn pending_holds(root: &Path) -> miette::Result<Vec<Pend
         let pending = match stored {
             StoredAttempts::Timeouts { entries, .. } => entries
                 .into_keys()
-                .map(|node_id| (node_id, None, None))
+                .map(|node_id| (node_id, None))
                 .collect::<Vec<_>>(),
             StoredAttempts::Attempts { entries, .. } => entries
                 .into_iter()
                 .filter_map(|(node_id, entry)| {
-                    let (engine, host) = entry.pending_hold()?;
-                    let host = host.cloned();
-                    Some((node_id, engine, host))
+                    let failure = entry.pending_hold()?.cloned();
+                    Some((node_id, failure))
                 })
                 .collect(),
         };
@@ -521,7 +581,7 @@ pub(in crate::commands) fn pending_holds(root: &Path) -> miette::Result<Vec<Pend
             Err(error) if DamagedHold::reason(&error).is_some() => continue,
             reobserved => reobserved?,
         };
-        for (node_id, engine, host) in pending {
+        for (node_id, failure) in pending {
             // A node whose observation is recorded settled its request, whichever host
             // answered it; its retained attempt releases nothing. An observation a compaction
             // or a re-observation replaces answers it no longer.
@@ -537,9 +597,10 @@ pub(in crate::commands) fn pending_holds(root: &Path) -> miette::Result<Vec<Pend
                     work_id: work_id.into(),
                     node_id: node_id.clone(),
                 },
-                engine,
+                engine: failure.as_ref().map(InvocationFailure::engine),
                 scope: scope.clone(),
-                host,
+                host: failure.as_ref().and_then(InvocationFailure::host).cloned(),
+                refusal: failure.as_ref().and_then(InvocationFailure::refusal),
                 request: HeldRequest::Node {
                     work_id: work_id.into(),
                     node_id,
