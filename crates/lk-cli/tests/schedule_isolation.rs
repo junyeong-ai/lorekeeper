@@ -9,7 +9,7 @@ use std::process::Output;
 fn workspace() -> tempfile::TempDir {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("config.yaml"),
-        "execution:\n  default_profile: primary\n  profiles:\n    primary: {engine: claude-code, timeout_seconds: 60}\nvault:\n  root: vault\nidentity:\n  name: Test\n  email: test@example.invalid\nsources:\n  notes:\n    type: manual\n    params: {inbox_dir: inbox}\ningest:\n  schedule: '0 9 * * *'\n",
+        "execution:\n  default_profile: primary\n  profiles:\n    primary: {engine: claude-code, timeout_seconds: 60}\nvault:\n  root: vault\nidentity:\n  name: Test\n  email: test@example.invalid\nsources:\n  notes:\n    type: manual\n    params: {inbox_dir: inbox}\ningest:\n  schedule: '0 9 * * *'\nmaintenance:\n  schedule: '0 6 * * 0'\n",
     ).unwrap();
     root
 }
@@ -54,6 +54,14 @@ fn custom_launchd_namespace_and_xml_log_path_do_not_reuse_default_identity() {
     assert!(text.contains("<key>Label</key><string>org.example.fixture-1.ingest</string>"));
     assert!(text.contains("/org.example.fixture-1.ingest.plist"));
     assert!(text.contains("logs &amp; &lt;fixture&gt;/ingest.log</string>"));
+    let directory = log_dir.to_str().unwrap().replace('&', "&amp;");
+    let directory = directory.replace('<', "&lt;").replace('>', "&gt;");
+    assert!(
+        text.contains(&format!(
+            "<string>--log-dir</string>\n    <string>{directory}</string>"
+        )),
+        "{text}"
+    );
     assert!(!text.contains("com.lorekeeper."));
     assert!(
         !log_dir.exists(),

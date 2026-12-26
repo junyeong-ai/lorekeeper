@@ -11,6 +11,7 @@ lore schedule --format launchd --bin /absolute/path/to/lore
 - cron: merge the lines with `crontab -e`. `crontab -` replaces every other job.
 - launchd: create the log directory, then load each plist. Page dates use the vault timezone, calendar triggers the
   host's.
+- launchd never shortens a job's log. The maintenance job moves a log over 10 MiB to `.log.1`, over the copy before it.
 - Before you change the configuration, `--namespace` or switch between cron and launchd, unload the old jobs. Nothing
   else removes them, and both sets would run. Uninstalling Lorekeeper does not unregister them either.
 - After a change to a schedule, to `execution` or to an account directory, print the definitions again and replace the

@@ -53,14 +53,20 @@ enum When {
 /// machine slept costs lateness rather than the reminder.
 const REMIND_EVERY_MINUTES: u32 = 5;
 
+const MAINTENANCE_JOB: &str = "maintenance";
+
 struct Job {
     /// Suffix of the launchd label / identity in comments (`ingest`, `synthesis-weekly`, …).
     name: String,
     schedule: When,
-    /// Program to run. `None` = the `--bin` lore binary; `Some` = a pipeline script, which
-    /// uses the captured job environment to find its own tools.
     /// Arguments after the program.
     args: Vec<String>,
+}
+
+impl Job {
+    fn log_file(&self) -> String {
+        format!("{}.log", self.name)
+    }
 }
 
 fn job_env(
@@ -214,7 +220,7 @@ pub async fn run(
     let installation = lk_dist::Installation::detect().map_err(|e| miette::miette!("{e}"))?;
     let data_dir = std::path::absolute(installation.data_dir())
         .map_err(|e| miette::miette!("scheduled data directory: {e}"))?;
-    let jobs = build_jobs(&config, &flags);
+    let mut jobs = build_jobs(&config, &flags);
     let mut engines = Vec::new();
     for (enabled, operation) in [
         (
@@ -268,7 +274,15 @@ pub async fn run(
     }
     match format {
         Format::Cron => print_cron(bin, &cwd, &jobs, &env)?,
-        Format::Launchd => print_launchd(bin, &cwd, &jobs, &env, namespace, log_dir)?,
+        Format::Launchd => {
+            let log_dir = launchd_log_dir(namespace, log_dir)?;
+            // launchd appends to a job's log and never shortens it.
+            if let Some(job) = jobs.iter_mut().find(|job| job.name == MAINTENANCE_JOB) {
+                job.args
+                    .extend(["--log-dir".into(), log_dir.display().to_string()]);
+            }
+            print_launchd(bin, &cwd, &jobs, &env, namespace, &log_dir)?
+        }
     }
     Ok(())
 }
@@ -303,6 +317,38 @@ fn knowledge_schedule(config: &lk_core::config::Config) -> Option<&str> {
         .as_ref()
         .and_then(|automation| automation.knowledge_schedule.as_deref())
         .or(config.graph.audit.schedule.as_deref())
+}
+
+/// The file each scheduled job's output goes to, inside its log directory.
+pub(super) fn log_files(config: &lk_core::config::Config) -> Vec<String> {
+    build_jobs(config, &[]).iter().map(Job::log_file).collect()
+}
+
+fn launchd_log_dir(
+    namespace: &str,
+    log_dir: Option<&std::path::Path>,
+) -> miette::Result<std::path::PathBuf> {
+    if let Some(path) = log_dir {
+        return Ok(path.to_path_buf());
+    }
+    let name = if namespace == DEFAULT_NAMESPACE {
+        "lorekeeper"
+    } else {
+        namespace
+    };
+    Ok(std::path::Path::new(&launchd_home()?)
+        .join("Library/Logs")
+        .join(name))
+}
+
+fn launchd_home() -> miette::Result<String> {
+    std::env::var("HOME").map_err(|_| {
+        miette::miette!(
+            "HOME is unset, so the absolute log and LaunchAgents paths a plist needs \
+             cannot be resolved.\nRun `lore schedule --format launchd` from a normal \
+             user session."
+        )
+    })
 }
 
 fn build_jobs(config: &lk_core::config::Config, flags: &[String]) -> Vec<Job> {
@@ -382,7 +428,7 @@ fn build_jobs(config: &lk_core::config::Config, flags: &[String]) -> Vec<Job> {
 
     if let Some(schedule) = &config.maintenance.schedule {
         jobs.push(lore_job(
-            "maintenance",
+            MAINTENANCE_JOB,
             schedule,
             &["maintenance", "--prune-queue", "--wait-for-vault"],
         ));
@@ -474,7 +520,7 @@ fn print_launchd(
     jobs: &[Job],
     env: &[(String, String)],
     namespace: &str,
-    log_dir: Option<&std::path::Path>,
+    log_dir: &std::path::Path,
 ) -> miette::Result<()> {
     validate_xml_text("binary", bin)?;
     validate_xml_text("working directory", &cwd.display().to_string())?;
@@ -520,31 +566,13 @@ fn print_launchd(
              Re-run with: lore schedule --format launchd --bin \"{absolute}\""
         ));
     }
-    let home = std::env::var("HOME").map_err(|_| {
-        miette::miette!(
-            "HOME is unset, so the absolute log and LaunchAgents paths a plist needs \
-             cannot be resolved.\nRun `lore schedule --format launchd` from a normal \
-             user session."
-        )
-    })?;
-    let default_log_dir =
-        std::path::Path::new(&home)
-            .join("Library/Logs")
-            .join(if namespace == DEFAULT_NAMESPACE {
-                "lorekeeper"
-            } else {
-                namespace
-            });
-    let log_dir = log_dir.unwrap_or(&default_log_dir);
+    let home = launchd_home()?;
     validate_xml_text("HOME", &home)?;
     validate_xml_text("log directory", &log_dir.display().to_string())?;
     for job in jobs {
         validate_xml_text(
             "job log path",
-            &log_dir
-                .join(format!("{}.log", job.name))
-                .display()
-                .to_string(),
+            &log_dir.join(job.log_file()).display().to_string(),
         )?;
     }
     println!("# lorekeeper scheduled tasks (launchd)");
@@ -629,21 +657,11 @@ fn print_launchd(
         }
         println!(
             "  <key>StandardOutPath</key><string>{}</string>",
-            xml_escape(
-                &log_dir
-                    .join(format!("{}.log", job.name))
-                    .display()
-                    .to_string()
-            )
+            xml_escape(&log_dir.join(job.log_file()).display().to_string())
         );
         println!(
             "  <key>StandardErrorPath</key><string>{}</string>",
-            xml_escape(
-                &log_dir
-                    .join(format!("{}.log", job.name))
-                    .display()
-                    .to_string()
-            )
+            xml_escape(&log_dir.join(job.log_file()).display().to_string())
         );
         println!("  <key>RunAtLoad</key><false/>");
         println!("</dict>");
@@ -1003,7 +1021,7 @@ mod tests {
         let cwd = std::path::Path::new("/vault");
         for bin in ["lore", "./lore", "target/release/lore", "../bin/lore"] {
             assert!(
-                print_launchd(bin, cwd, &jobs, &[], DEFAULT_NAMESPACE, None).is_err(),
+                print_launchd(bin, cwd, &jobs, &[], DEFAULT_NAMESPACE, cwd).is_err(),
                 "`{bin}` is not something launchd can exec"
             );
         }

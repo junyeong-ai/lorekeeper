@@ -193,6 +193,10 @@ pub enum Command {
         /// retention or failing while another workflow or writer holds them
         #[arg(long)]
         wait_for_vault: bool,
+        /// Also start a new log for each scheduled job whose log in this directory passed 10 MiB,
+        /// and keep the full one as `.log.1` in place of the one before it
+        #[arg(long, value_name = "DIR")]
+        log_dir: Option<PathBuf>,
         /// Report what would be pruned, and delete nothing
         #[arg(long)]
         dry_run: bool,
@@ -409,12 +413,14 @@ async fn dispatch(
             dry_run,
             wait_for_vault,
             prune_queue,
+            log_dir,
         } => {
             Box::pin(commands::maintenance::run(
                 &opts,
                 dry_run,
                 wait_for_vault,
                 prune_queue,
+                log_dir.as_deref(),
             ))
             .await
         }

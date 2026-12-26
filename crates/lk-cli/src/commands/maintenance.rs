@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use super::find_config;
 
 mod drafts;
+mod logs;
 
 /// Seconds-since-epoch cutoff for pruning: entries with `seen_at`/mtime older than this
 /// are removed. Clamped at 0 so a retention horizon exceeding the time since the Unix
@@ -57,9 +58,19 @@ pub async fn run(
     dry_run: bool,
     wait_for_vault: bool,
     prune_queue: bool,
+    log_dir: Option<&std::path::Path>,
 ) -> miette::Result<()> {
     let config_path = find_config(opts)?;
     let (config, config_revision) = super::load_config_with_revision(&config_path)?;
+    let prefix = if dry_run { "[dry-run] " } else { "" };
+    if let Some(directory) = log_dir {
+        for log in logs::rotate(directory, &super::schedule::log_files(&config), dry_run)? {
+            eprintln!(
+                "{prefix}job log: kept {} as its earlier copy.",
+                log.display()
+            );
+        }
+    }
     let vault_root = lk_core::fs::canonical_prefix(&config.vault.root_path());
     let work_present = lk_core::fs::try_exists(vault_root.join(".lorekeeper/work"))
         .map_err(|error| miette::miette!("inspect work store: {error}"))?;
@@ -153,7 +164,6 @@ pub async fn run(
     let retention_days = config.maintenance.retention_days;
     let log_path = vault_root.join(".lorekeeper").join("ingest.jsonl");
     let cutoff_secs = prune_cutoff_secs(jiff::Timestamp::now().as_second(), retention_days);
-    let prefix = if dry_run { "[dry-run] " } else { "" };
 
     let mut damaged = super::work::host::DamagedRecords::default();
     let mut selection_references = std::collections::BTreeSet::new();
