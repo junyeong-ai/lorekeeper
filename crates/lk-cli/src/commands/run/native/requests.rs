@@ -45,6 +45,27 @@ pub(super) fn unsent_outcome(standings: &[Standing]) -> WorkOutcome {
 }
 
 impl Runner<'_> {
+    /// How each of these evidence requests stands (`work::inspection_standings`). Reading their
+    /// Works again counts as the run's evidence revalidation, as it does before a reply is
+    /// recorded.
+    pub(super) fn evidence_standings<'r>(
+        &mut self,
+        session: &lk_vault::MutationSession,
+        requests: impl Iterator<Item = (&'r str, &'r serde_json::Value)>,
+    ) -> miette::Result<Vec<Standing>> {
+        let started = std::time::Instant::now();
+        let standings = crate::commands::work::inspection_standings(
+            session,
+            &self.config,
+            &self.config_revision,
+            requests,
+            self.supervisor.read_control(),
+        );
+        self.result.work_telemetry.evidence_revalidation_duration_ms +=
+            started.elapsed().as_millis() as u64;
+        standings
+    }
+
     /// How each part of `request` stands under `session`: the judgment that reserves its call,
     /// records its reply and holds its failure.
     pub(super) fn standings(
@@ -58,13 +79,7 @@ impl Runner<'_> {
         match request {
             PendingRequest::Evidence(request) => {
                 let id = request["work_id"].as_str().expect("prepared work identity");
-                work::inspection_standings(
-                    session,
-                    config,
-                    revision,
-                    std::iter::once((id, *request)),
-                    read,
-                )
+                self.evidence_standings(session, std::iter::once((id, *request)))
             }
             PendingRequest::Result { id, result } => {
                 work::result_standing(session, config, revision, id, result, read)

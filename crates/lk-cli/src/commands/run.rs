@@ -3980,32 +3980,27 @@ mod native {
                 QueueReadTurn::Evidence(turn) => Some((turn.work_id.as_str(), &turn.request)),
                 QueueReadTurn::Screening(_) => None,
             });
-            let judged = crate::commands::work::inspection_standings(
-                session,
-                &self.config,
-                &self.config_revision,
-                evidence,
-                self.supervisor.read_control(),
-            )
-            .and_then(|inspections| {
-                let mut inspections = inspections.into_iter();
-                turns
-                    .iter()
-                    .map(|(_, turn)| match turn {
-                        QueueReadTurn::Evidence(_) => {
-                            Ok(inspections.next().expect("one standing per evidence turn"))
-                        }
-                        QueueReadTurn::Screening(turn) => {
-                            crate::commands::work::screening_standing(
-                                session,
-                                &turn.task_id,
-                                &turn.request,
-                                self.supervisor.read_control(),
-                            )
-                        }
-                    })
-                    .collect()
-            });
+            let judged = self
+                .evidence_standings(session, evidence)
+                .and_then(|inspections| {
+                    let mut inspections = inspections.into_iter();
+                    turns
+                        .iter()
+                        .map(|(_, turn)| match turn {
+                            QueueReadTurn::Evidence(_) => {
+                                Ok(inspections.next().expect("one standing per evidence turn"))
+                            }
+                            QueueReadTurn::Screening(turn) => {
+                                crate::commands::work::screening_standing(
+                                    session,
+                                    &turn.task_id,
+                                    &turn.request,
+                                    self.supervisor.read_control(),
+                                )
+                            }
+                        })
+                        .collect()
+                });
             match judged {
                 Ok(standings) => Some(standings),
                 Err(error) => {
@@ -4349,14 +4344,7 @@ mod native {
                 let pending = turns
                     .iter()
                     .map(|turn| (turn.work_id.as_str(), &turn.request));
-                let standings = crate::commands::work::inspection_standings(
-                    &session,
-                    &self.config,
-                    &self.config_revision,
-                    pending,
-                    self.supervisor.read_control(),
-                );
-                let standings = match standings {
+                let standings = match self.evidence_standings(&session, pending) {
                     Ok(standings) => standings,
                     Err(error) => {
                         self.record_uninvoked_observations(turns);
