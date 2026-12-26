@@ -93,6 +93,8 @@ pub use self::neighbors::{
 pub use self::provenance::{
     ProvenanceDirection, ProvenanceOptions, ProvenanceReport, inspect_provenance,
 };
+#[cfg(unix)]
+pub use self::read::settled_file_states;
 pub use self::read::{ReadControl, VerifiedFileRevision};
 pub use self::review::{
     EvidenceReport, KnowledgeReview, ReviewEffectiveState, ReviewHealth, ReviewInventory,

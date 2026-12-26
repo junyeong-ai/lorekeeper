@@ -4,6 +4,8 @@ use serde::Serialize;
 #[cfg(unix)]
 pub(super) mod automation;
 #[cfg(unix)]
+mod reconciled;
+#[cfg(unix)]
 mod scheduler;
 
 #[derive(clap::Args)]
@@ -102,7 +104,7 @@ mod native {
     use requests::{PendingRequest, unsent_outcome};
 
     use super::*;
-    use super::{automation, scheduler};
+    use super::{automation, reconciled, scheduler};
     use crate::commands::audit::{CandidateReadiness, DeferredAudit, InputAvailability};
     use crate::commands::drift::FailureKind;
     use crate::commands::queue::application::{is_semantic_context_changed, is_work_input_changed};
@@ -8245,6 +8247,10 @@ mod native {
             if self.result.yield_reason.is_some() {
                 return;
             }
+            if self.skip_reconciled() {
+                self.check_queue("queue completion");
+                return;
+            }
             self.native("schema", &["schema"]).await;
             self.native("queue apply", &["queue", "apply"]).await;
             self.backlinks_sync("backlinks-sync").await;
@@ -8254,10 +8260,68 @@ mod native {
                 return;
             }
             self.native("queue apply", &["queue", "apply"]).await;
+            let vault = self.vault_state();
+            let stages = self.result.stages.len();
             self.backlinks_sync("backlinks-sync").await;
             self.native("wiki refresh", &["wiki", "refresh"]).await;
             self.graph_lint("graph lint");
+            if let Some(vault) = vault
+                && !self.result.is_halted()
+                && self.result.stages[stages..]
+                    .iter()
+                    .all(|stage| matches!(stage.state, StageState::Completed))
+                && let Err(error) = reconciled::save(&self.root, &vault)
+            {
+                self.record(
+                    "reconciliation record",
+                    StageState::Failed,
+                    Some(error.to_string()),
+                );
+            }
             self.native("queue completion", &["queue", "check"]).await;
+        }
+
+        /// The pages of the vault, the configuration and the version that reconcile them, as one
+        /// digest. `None` outside a scheduled run and while a page is too recently written to
+        /// tell a later change.
+        fn vault_state(&self) -> Option<String> {
+            self.automation.as_ref()?;
+            let pages = lk_graph::scan::settled_page_states(
+                &self.root,
+                self.config.graph.scope.follow_links,
+                self.supervisor.read_control(),
+            )
+            .ok()??;
+            Some(lk_core::concept::file_revision(&format!(
+                "{}\n{}\n{pages}",
+                env!("CARGO_PKG_VERSION"),
+                self.config_revision
+            )))
+        }
+
+        /// Whether reconciling would repeat what the last complete reconciliation did: this run
+        /// can send no call, no result waits to be applied, and no page changed since. Anything
+        /// else that changed asks for a model call, which waits for the allowance as well.
+        fn skip_reconciled(&mut self) -> bool {
+            if self.result.is_halted()
+                || self.result.cancelled
+                || !self.call_allowance_declined()
+                || !self
+                    .vault_state()
+                    .is_some_and(|vault| reconciled::load(&self.root).as_ref() == Some(&vault))
+                || !crate::commands::queue::check::inspect_for_selection(
+                    &self.root,
+                    self.supervisor.read_control(),
+                )
+                .is_ok_and(|queue| queue.staged_results.is_empty() && !queue.pending_mutation)
+            {
+                return false;
+            }
+            self.record(
+                "reconciliation",
+                StageState::Skipped,
+                Some("the call allowance is spent and no page changed since the vault was last reconciled".into()),
+            )
         }
 
         /// Queue retirement inside the run, so planning and every later queue read pay for the
@@ -10085,6 +10149,9 @@ mod native {
         }
 
         async fn reconcile_audit_inputs(&mut self) {
+            if self.skip_reconciled() {
+                return;
+            }
             if self.native("schema", &["schema"]).await
                 && self.native("queue apply", &["queue", "apply"]).await
                 && self.backlinks_sync("backlinks-sync").await

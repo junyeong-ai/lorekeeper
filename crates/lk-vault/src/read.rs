@@ -511,6 +511,24 @@ const PAGE_BUDGET: usize = 128 << 20;
 /// Three times the 84 MB pending queue of a vault holding 1,300 tasks.
 const FILE_BUDGET: usize = 256 << 20;
 
+/// The address of each of `files` with the stamp its file carries, without opening one. `None`
+/// when a file has no stamp or changed within `UNSETTLED`, since a later write could then leave
+/// the same stamps.
+#[cfg(unix)]
+pub fn settled_file_states(files: &[PathBuf]) -> Option<String> {
+    let now = SystemTime::now();
+    let states = files
+        .iter()
+        .map(|path| {
+            FileStamp::of(path)
+                .filter(|stamp| stamp.settled_before(now, UNSETTLED))
+                .map(|stamp| (path, stamp))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let states = serde_json::to_string(&states).ok()?;
+    Some(lk_core::concept::file_revision(&states))
+}
+
 /// The status-change time cannot be set by `utimes`, so it bounds the last write even
 /// when the modification time was rewound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

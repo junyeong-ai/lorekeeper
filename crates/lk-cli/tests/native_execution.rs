@@ -141,7 +141,7 @@ impl Fixture {
         );
     }
 
-    fn settle_sections_for_interactive_contract(&self) {
+    fn stage_summaries(&self) {
         let vault = self.root().join("vault");
         let queue = vault.join(".lorekeeper/queue");
         let results = queue.join("results");
@@ -175,6 +175,10 @@ impl Fixture {
                 .unwrap();
             }
         }
+    }
+
+    fn settle_sections_for_interactive_contract(&self) {
+        self.stage_summaries();
         let output = self.command().args(["queue", "apply"]).output().unwrap();
         assert!(
             output.status.success(),

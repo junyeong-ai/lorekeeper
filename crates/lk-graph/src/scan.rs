@@ -291,6 +291,21 @@ pub(crate) fn scan_file_paths(
     Ok(file_paths)
 }
 
+/// The state of every page file a scan would read (`lk_vault::settled_file_states`), so a caller
+/// can tell an unchanged vault without reading it.
+#[cfg(unix)]
+pub fn settled_page_states(
+    root: &Path,
+    follow_links: bool,
+    read: &lk_vault::ReadControl,
+) -> Result<Option<String>, GraphError> {
+    Ok(lk_vault::settled_file_states(&scan_file_paths(
+        root,
+        follow_links,
+        read,
+    )?))
+}
+
 fn scan_pages<T: std::ops::Deref<Target = str>>(
     root: &Path,
     follow_links: bool,

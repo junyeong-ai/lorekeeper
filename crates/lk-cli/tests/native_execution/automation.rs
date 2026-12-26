@@ -1938,6 +1938,68 @@ fn scheduled_jobs_share_allowance_across_restarts_and_operations() {
 }
 
 #[test]
+fn a_spent_run_reconciles_again_only_for_a_changed_page_or_a_staged_result() {
+    fn state<'a>(report: &'a serde_json::Value, name: &str) -> Option<&'a str> {
+        report["runs"][0]["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rfind(|stage| stage["name"] == name)
+            .map(|stage| stage["state"].as_str().unwrap())
+    }
+    let fixture = Fixture::new("codex", 30, RECORD_AUDIT);
+    configure(&fixture, Some(1), 60);
+    write_audit_concept(&fixture, "first");
+    let vault = fixture.root().join("vault");
+    let citing = vault.join("wiki/documents/citing.md");
+    std::fs::create_dir_all(citing.parent().unwrap()).unwrap();
+    std::fs::write(
+        &citing,
+        "---\ntype: document\ntitle: Citing\n---\n# Citing\n\n[first](../concepts/first.md)\n",
+    )
+    .unwrap();
+    fixture.ingest();
+    assert_eq!(calls(&run(&fixture, "knowledge", false)), 1);
+    let assert_cited = |count: usize| {
+        let concept = std::fs::read_to_string(vault.join("wiki/concepts/first.md")).unwrap();
+        assert!(
+            concept.contains(&format!("source_count: {count}")),
+            "{concept}"
+        );
+    };
+    assert_cited(1);
+
+    // A page written moments ago cannot be told from a later write, so the first runs reconcile.
+    let assert_settles = |operation: &str| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let report = run(&fixture, operation, false);
+            if state(&report, "reconciliation") == Some("skipped") {
+                assert_eq!(state(&report, "backlinks-sync"), None, "{report}");
+                assert_eq!(state(&report, "queue completion"), Some("failed"));
+                assert_eq!(report["stop_reason"], "automation-limit", "{report}");
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "{report}");
+        }
+    };
+    assert_settles("process");
+    assert_settles("knowledge");
+
+    std::fs::remove_file(citing).unwrap();
+    run(&fixture, "process", false);
+    assert_cited(0);
+    assert_settles("process");
+
+    fixture.stage_summaries();
+    let report = run(&fixture, "process", false);
+    assert_ne!(
+        report["runs"][0]["queue_application"]["applied"], 0,
+        "{report}"
+    );
+}
+
+#[test]
 fn a_single_knowledge_batch_with_an_unreviewed_subject_exits_incomplete() {
     let fixture = Fixture::new("codex", 30, RECORD_AUDIT);
     let config = std::fs::read_to_string(&fixture.config).unwrap()
