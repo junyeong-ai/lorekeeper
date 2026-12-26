@@ -547,9 +547,9 @@ mod tests {
             msg("2", "U2", "first answer"),
             msg("3", "U1", "thanks <@U2>"),
         ];
-        let body = render_thread(&thread, "쓰레드 답글", &users).unwrap();
+        let body = render_thread(&thread, "스레드 답글", &users).unwrap();
         assert!(body.starts_with("root question"));
-        assert!(body.contains("--- 쓰레드 답글 2 ---"));
+        assert!(body.contains("--- 스레드 답글 2 ---"));
         assert!(body.contains("@Bob: first answer"));
         assert!(body.contains("@Alice: thanks @Bob")); // slack mention + user resolved
     }
@@ -558,7 +558,7 @@ mod tests {
     fn render_single_message_is_just_body() {
         let thread = vec![msg("1", "U1", "solo <@U2> ping")];
         assert_eq!(
-            render_thread(&thread, "쓰레드 답글", &no_users()).unwrap(),
+            render_thread(&thread, "스레드 답글", &no_users()).unwrap(),
             "solo @U2 ping"
         );
     }
