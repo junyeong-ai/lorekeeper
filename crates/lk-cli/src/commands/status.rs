@@ -312,7 +312,7 @@ fn automation_row(
                     next: if status.paused.is_empty() {
                         "lore schedule"
                     } else {
-                        "lore run OPERATION --scheduled --resume --json"
+                        "/lore-process"
                     },
                 },
                 serde_json::json!({"state":"available","usage":status}),
