@@ -2259,7 +2259,29 @@ fn load_unsettled(
     id: &str,
     read: &lk_vault::ReadControl,
 ) -> miette::Result<(Work, Prepared)> {
-    let (work, prepared) = load_controlled(root, config, config_revision, id, read)?;
+    read.check().into_diagnostic()?;
+    refresh_unsettled(
+        root,
+        config,
+        config_revision,
+        Work::load(root, id)?,
+        &resources::SubjectInputs::default(),
+        read,
+    )
+}
+
+#[cfg(unix)]
+fn refresh_unsettled(
+    root: &Path,
+    config: &lk_core::config::Config,
+    config_revision: &str,
+    work: Work,
+    inputs: &resources::SubjectInputs,
+    read: &lk_vault::ReadControl,
+) -> miette::Result<(Work, Prepared)> {
+    let prepared =
+        resources::refresh_with_inputs(root, config, config_revision, &work.context, inputs, read)?;
+    let (work, prepared) = validate_loaded_work(root, config, config_revision, work, prepared)?;
     if prepared.is_assessed {
         return Err(publication_rejection(
             RejectionKind::SemanticContextChanged,
@@ -3653,14 +3675,25 @@ fn load_inspection_works(
     read: &lk_vault::ReadControl,
 ) -> miette::Result<InspectionWorks> {
     let started = std::time::Instant::now();
-    let mut works = std::collections::BTreeMap::new();
+    let mut planned = std::collections::BTreeMap::new();
     for id in ids {
         read.check().into_diagnostic()?;
-        if works.contains_key(*id) {
-            continue;
-        }
-        let loaded = load_unsettled(root, config, config_revision, id, read);
-        works.insert((*id).to_owned(), loaded);
+        planned
+            .entry((*id).to_owned())
+            .or_insert_with(|| Work::load(root, id));
+    }
+    let inputs = resources::SubjectInputs::load(
+        root,
+        config,
+        planned.values().flatten().map(|work| &work.context),
+        read,
+    )?;
+    let mut works = std::collections::BTreeMap::new();
+    for (id, work) in planned {
+        read.check().into_diagnostic()?;
+        let loaded = work
+            .and_then(|work| refresh_unsettled(root, config, config_revision, work, &inputs, read));
+        works.insert(id, loaded);
     }
     Ok(InspectionWorks {
         works,

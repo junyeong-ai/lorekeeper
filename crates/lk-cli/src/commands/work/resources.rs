@@ -1553,23 +1553,121 @@ fn load_audit_candidate_controlled(
 ) -> miette::Result<lk_graph::audit::AuditCandidate> {
     let pages = lk_graph::scan::scan_vault_controlled(root, config.graph.scope.follow_links, read)
         .map_err(subject_error)?;
+    audit_candidates_controlled(root, config, &pages, &[path.to_owned()], read)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| miette::miette!("audit subject not found: {path}"))
+}
+
+fn audit_candidates_controlled(
+    root: &Path,
+    config: &Config,
+    pages: &[lk_graph::scan::ScannedPage],
+    paths: &[String],
+    read: &lk_vault::ReadControl,
+) -> miette::Result<Vec<lk_graph::audit::AuditCandidate>> {
     let plan = lk_graph::audit::plan_selected_controlled(
         root,
         &config.vault.dirs,
         lk_graph::audit::AuditCorpus::from(&config.graph.audit),
-        &pages,
-        1,
-        &[path.to_owned()],
+        pages,
+        paths.len(),
+        paths,
         u64::MAX,
         read,
     )
     .map_err(subject_error)?;
-    let candidate = plan
-        .candidates
-        .into_iter()
-        .next()
-        .ok_or_else(|| miette::miette!("audit subject not found: {path}"))?;
-    Ok(candidate)
+    Ok(plan.candidates)
+}
+
+/// What the subjects of Works loaded together derive from the whole vault: their citations,
+/// links, scoped reviews and discovery. One pass over the vault derives them for every subject
+/// it holds; each Work still reads the pages these name and refuses a revision that differs.
+#[derive(Default)]
+pub(super) struct SubjectInputs {
+    syntheses: BTreeMap<String, lk_graph::audit::AuditCandidate>,
+    audits: BTreeMap<String, lk_graph::audit::AuditCandidate>,
+}
+
+#[cfg(any(unix, test))]
+impl SubjectInputs {
+    /// The inputs of the syntheses and audits among `contexts`. A subject it leaves out is
+    /// derived by its own Work: a lone one, a synthesis that is held, and every subject when one
+    /// of them fails the shared derivation, so each Work reports its own failure and a peer's
+    /// never becomes its own.
+    pub(super) fn load<'a>(
+        root: &Path,
+        config: &Config,
+        contexts: impl Iterator<Item = &'a Value>,
+        read: &lk_vault::ReadControl,
+    ) -> miette::Result<Self> {
+        let synthesis = json!(lk_queue::TaskKind::SynthesizeConcept);
+        let mut syntheses = BTreeSet::new();
+        let mut audits = BTreeSet::new();
+        for context in contexts {
+            match context_subject(context) {
+                Ok(Subject::Queue { target, .. })
+                    if context["purpose"]["task_kind"] == synthesis =>
+                {
+                    syntheses.insert(target);
+                }
+                Ok(Subject::Audit { path, .. }) => {
+                    audits.insert(path);
+                }
+                Ok(Subject::Queue { .. }) | Err(_) => {}
+            }
+        }
+        if syntheses.len() + audits.len() < 2 {
+            return Ok(Self::default());
+        }
+        let derived = Self::derive(
+            root,
+            config,
+            &syntheses.into_iter().collect::<Vec<_>>(),
+            &audits.into_iter().collect::<Vec<_>>(),
+            read,
+        );
+        read.check().into_diagnostic()?;
+        Ok(derived.unwrap_or_default())
+    }
+
+    fn derive(
+        root: &Path,
+        config: &Config,
+        syntheses: &[String],
+        audits: &[String],
+        read: &lk_vault::ReadControl,
+    ) -> miette::Result<Self> {
+        let by_path = |candidates: Vec<lk_graph::audit::AuditCandidate>| {
+            candidates
+                .into_iter()
+                .map(|candidate| (candidate.path.clone(), candidate))
+                .collect()
+        };
+        let pages =
+            lk_graph::scan::scan_vault_controlled(root, config.graph.scope.follow_links, read)
+                .map_err(subject_error)?;
+        let mut inputs = Self::default();
+        if !syntheses.is_empty() {
+            inputs.syntheses = by_path(
+                lk_graph::audit::load_synthesis_inputs_controlled(
+                    root,
+                    &config.vault.dirs,
+                    &pages,
+                    syntheses,
+                    read,
+                )
+                .map_err(subject_error)?
+                .candidates,
+            );
+        }
+        if !audits.is_empty() {
+            inputs.audits = by_path(audit_candidates_controlled(
+                root, config, &pages, audits, read,
+            )?);
+        }
+        Ok(inputs)
+    }
 }
 
 /// A synthesis reads its citations and direct links in full, and of its discovery matches
@@ -1713,16 +1811,41 @@ pub(super) fn refresh_controlled(
     context: &Value,
     read: &lk_vault::ReadControl,
 ) -> miette::Result<Prepared> {
-    read.check().into_diagnostic()?;
-    let subject: Subject = serde_json::from_value(
+    refresh_with_inputs(
+        root,
+        config,
+        config_revision,
+        context,
+        &SubjectInputs::default(),
+        read,
+    )
+}
+
+fn context_subject(context: &Value) -> miette::Result<Subject> {
+    serde_json::from_value(
         context
             .get("subject")
             .cloned()
             .ok_or_else(|| miette::miette!("semantic work has no subject"))?,
     )
-    .into_diagnostic()?;
+    .into_diagnostic()
+}
+
+/// `refresh_controlled` reading the subject's derived inputs from `inputs` where they hold it.
+pub(super) fn refresh_with_inputs(
+    root: &Path,
+    config: &Config,
+    config_revision: &str,
+    context: &Value,
+    inputs: &SubjectInputs,
+    read: &lk_vault::ReadControl,
+) -> miette::Result<Prepared> {
+    read.check().into_diagnostic()?;
+    let subject = context_subject(context)?;
     let prepared = match &subject {
-        Subject::Queue { task_id, .. } => {
+        Subject::Queue {
+            task_id, target, ..
+        } => {
             if context["purpose"]["extraction_scope"]["policy"] == "source-proposals-v1" {
                 source_task_controlled(root, config, task_id, read)?
             } else if is_screened(context) {
@@ -1740,7 +1863,13 @@ pub(super) fn refresh_controlled(
                     serde_json::from_value(discovery["queries"].clone()).into_diagnostic()?;
                 task_with_discovery_controlled(root, config, task_id, &queries, read)?
             } else {
-                task_controlled(root, config, task_id, read)?
+                task_with_audit_controlled(
+                    root,
+                    config,
+                    task_id,
+                    inputs.syntheses.get(target),
+                    read,
+                )?
             }
         }
         Subject::Audit {
@@ -1748,7 +1877,14 @@ pub(super) fn refresh_controlled(
             file_revision,
             input_revision,
         } => {
-            let candidate = load_audit_candidate_controlled(root, config, path, read)?;
+            let loaded;
+            let candidate = match inputs.audits.get(path) {
+                Some(candidate) => candidate,
+                None => {
+                    loaded = load_audit_candidate_controlled(root, config, path, read)?;
+                    &loaded
+                }
+            };
             if candidate.file_revision != *file_revision
                 || candidate.input_revision != *input_revision
             {
@@ -1757,7 +1893,7 @@ pub(super) fn refresh_controlled(
                     "audit subject inputs changed; replan and reread its current scope",
                 ));
             }
-            audit_candidate_controlled(root, config, &candidate, read)?
+            audit_candidate_controlled(root, config, candidate, read)?
         }
     };
     read.check().into_diagnostic()?;
@@ -3163,6 +3299,46 @@ mod tests {
             read_matches(&task_with_audit(&root, &config, &task.task_id, None).unwrap()),
             discovered[..limit - 1]
         );
+    }
+
+    #[test]
+    fn subjects_derived_together_read_as_each_derived_alone() {
+        let (directory, config, tasks, _) = synthesis_batch_fixture();
+        let root = directory.path().canonicalize().unwrap();
+        let read = lk_vault::ReadControl::default();
+        let contexts = tasks
+            .iter()
+            .flat_map(|task| {
+                [
+                    task_with_audit(&root, &config, &task.task_id, None).unwrap(),
+                    audit(&root, &config, &task.target.vault_path).unwrap(),
+                ]
+            })
+            .map(|prepared| prepared.context)
+            .collect::<Vec<_>>();
+        let load = || SubjectInputs::load(&root, &config, contexts.iter(), &read).unwrap();
+        let together = |inputs: &SubjectInputs, context: &Value| {
+            refresh_with_inputs(&root, &config, "policy", context, inputs, &read)
+        };
+        let alone = |context: &Value| refresh(&root, &config, "policy", context);
+
+        let inputs = load();
+        assert_eq!((inputs.syntheses.len(), inputs.audits.len()), (2, 2));
+        for context in &contexts {
+            assert_same_prepared(
+                &alone(context).unwrap(),
+                &together(&inputs, context).unwrap(),
+            );
+        }
+
+        // A subject that cannot be read fails the shared derivation, and only its own Works.
+        let broken = &tasks[1].target.vault_path;
+        write(&root, broken, "---\ntype: concept\ntitle: [\n---\n");
+        let inputs = load();
+        assert_eq!((inputs.syntheses.len(), inputs.audits.len()), (0, 0));
+        for (index, context) in contexts.iter().enumerate() {
+            assert_eq!(together(&inputs, context).is_ok(), index < 2, "{context}");
+        }
     }
 
     #[test]
