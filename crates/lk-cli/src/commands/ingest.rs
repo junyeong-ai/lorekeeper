@@ -571,6 +571,25 @@ async fn publish(collection: Collection) -> miette::Result<()> {
     // a cron or CI run must be able to detect a partial failure, not see exit 0.
     let mut had_failure = false;
     let mut observations = std::collections::BTreeMap::new();
+    // Unfinished tasks are named rather than silently left. In queue mode an identical request
+    // reuses them; under any other provider this run creates none, so they fill no page until
+    // the provider changes back. Counting reads every target, so it precedes the vault claim.
+    let waiting = super::queue::check::inspect(&vault_root)?.current;
+    if waiting > 0 {
+        if config.llm.provider == lk_core::config::LlmProvider::Queue {
+            eprintln!(
+                "! {waiting} task(s) waiting for an LLM session. Run /lore-process to complete \
+                 them; identical requests of this run reuse them."
+            );
+        } else {
+            eprintln!(
+                "! {waiting} task(s) waiting for an LLM session will be STRANDED: \
+                 provider is not `queue`, so this run creates no tasks to fill their target pages. \
+                 Switch to `llm.provider: queue` and run /lore-process to drain them first."
+            );
+        }
+    }
+
     let _mutation = if dry_run {
         None
     } else {
@@ -594,30 +613,6 @@ async fn publish(collection: Collection) -> miette::Result<()> {
     };
 
     ensure_config_current(&config_path, &config_revision)?;
-
-    // Surface pending (undrained) queue files — never silently ignore them. The risk
-    // differs by provider, so the message does too:
-    //   - queue mode: exact requests reuse pending work; changed requests still need a drain.
-    //   - any non-queue provider (e.g. noop): this run writes the pages but produces no
-    //     tasks to fill the empty sections, so the pending tasks are stranded — a stronger
-    //     warning, since draining means switching back to queue.
-    let pending = pending_queue_count(&vault_root)?;
-    if pending > 0 {
-        if config.llm.provider == lk_core::config::LlmProvider::Queue {
-            eprintln!(
-                "! {pending} pending queue file(s) under {}/.lorekeeper/queue/. Run \
-                 /lore-process to complete semantic work; identical pending requests are reused.",
-                vault_root.display(),
-            );
-        } else {
-            eprintln!(
-                "! {pending} pending queue file(s) under {}/.lorekeeper/queue/ will be STRANDED: \
-                 provider is not `queue`, so this run creates no tasks to fill their target pages. \
-                 Switch to `llm.provider: queue` and run /lore-process to drain them first.",
-                vault_root.display(),
-            );
-        }
-    }
 
     // Sweep stranded `.jsonl.tmp` files from previous crashed runs. The queue
     // flush is sub-second, so any tmp older than an hour is from a process that
@@ -1225,23 +1220,6 @@ async fn sweep_stale_tmps(vault_root: &std::path::Path) -> miette::Result<()> {
         }
     }
     Ok(())
-}
-
-fn pending_queue_count(vault_root: &std::path::Path) -> miette::Result<usize> {
-    let dir = vault_root.join(".lorekeeper").join("queue");
-    if !lk_core::fs::exists(&dir) {
-        return Ok(0);
-    }
-    let entries = std::fs::read_dir(&dir).map_err(|e| miette::miette!("read queue dir: {e}"))?;
-    let mut n = 0;
-    for entry in entries {
-        let entry = entry.map_err(|e| miette::miette!("queue entry: {e}"))?;
-        let path = entry.path();
-        if lk_core::fs::is_file(&path) && path.extension().is_some_and(|ext| ext == "jsonl") {
-            n += 1;
-        }
-    }
-    Ok(n)
 }
 
 /// Append one ingest-log entry, surfacing a write failure as a run failure instead of

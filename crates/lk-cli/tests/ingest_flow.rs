@@ -377,7 +377,7 @@ fn rerun_with_empty_inbox_is_a_clean_noop() {
     let queue_before = files_under(&ws.vault().join(".lorekeeper/queue")).len();
 
     // The inbox was archived, so the re-run has nothing to do. It must still
-    // exit 0 (warning about the pending queue file, not failing on it) and
+    // exit 0 (warning about the unfinished tasks, not failing on them) and
     // leave the materialized page byte-identical.
     let out = ws.run(&["ingest"]);
     assert!(
@@ -386,7 +386,7 @@ fn rerun_with_empty_inbox_is_a_clean_noop() {
         stderr_of(&out)
     );
     assert!(
-        stderr_of(&out).contains("pending queue file"),
+        stderr_of(&out).contains("task(s) waiting for an LLM session"),
         "undrained queue must be surfaced, never silently ignored"
     );
 
