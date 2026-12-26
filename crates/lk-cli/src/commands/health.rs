@@ -21,8 +21,7 @@ pub(crate) struct Freshness {
 pub(crate) struct SourceFreshness {
     pub id: String,
     pub source_type: SourceType,
-    /// `None` for a source that has never been collected — which a first install has, and a
-    /// permanently broken one is indistinguishable from without `--strict`.
+    /// `None` for a source that has never been collected.
     pub last: Option<jiff::Timestamp>,
     pub latest_attempt: Option<lk_vault::LogEntry>,
     pub stale: bool,
@@ -31,6 +30,12 @@ pub(crate) struct SourceFreshness {
 }
 
 impl SourceFreshness {
+    fn failed(&self) -> bool {
+        self.latest_attempt
+            .as_ref()
+            .is_some_and(|entry| entry.status == lk_vault::LogStatus::Failed)
+    }
+
     pub fn hours_ago(&self, now: jiff::Timestamp) -> Option<i64> {
         self.last
             .map(|last| (now.as_second() - last.as_second()) / 3600)
@@ -63,18 +68,16 @@ impl Freshness {
 
     /// Sources whose latest attempt failed, whatever their currency still says.
     pub fn failed(&self) -> usize {
-        self.collectable()
-            .filter(|s| {
-                s.latest_attempt
-                    .as_ref()
-                    .is_some_and(|entry| entry.status == lk_vault::LogStatus::Failed)
-            })
-            .count()
+        self.collectable().filter(|s| s.failed()).count()
     }
 
-    /// Whether no source is late or refused.
+    /// Whether no source is late, refused or failing since its first attempt. A source that
+    /// was collected before keeps its schedule's grace for a failure; one that never was has none.
     pub fn ok(&self) -> bool {
-        self.stale() == 0 && self.refused() == 0
+        self.refused() == 0
+            && !self
+                .collectable()
+                .any(|s| s.stale || (s.last.is_none() && s.failed()))
     }
 }
 

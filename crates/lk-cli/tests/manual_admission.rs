@@ -525,6 +525,20 @@ fn a_source_whose_inbox_moved_is_refused_and_reported_until_it_is_bound_again() 
 }
 
 #[test]
+fn a_source_that_has_only_ever_failed_is_unhealthy_and_an_untried_one_is_not() {
+    let root = tempfile::tempdir().unwrap();
+    let config = setup(root.path(), 1, false);
+    std::fs::remove_dir_all(root.path().join("vault/inbox")).unwrap();
+    let healthy = || {
+        let output = command(&config).arg("health").output().unwrap();
+        output.status.success()
+    };
+    assert!(healthy());
+    assert!(!run(&config, false).status.success());
+    assert!(!healthy());
+}
+
+#[test]
 fn individually_oversized_normalized_first_entry_cannot_starve_a_later_fit() {
     let root = tempfile::tempdir().unwrap();
     let config = setup(root.path(), 2048, true);
