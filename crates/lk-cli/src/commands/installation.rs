@@ -613,6 +613,13 @@ async fn update(
     );
 
     eprintln!("\nlore {running} → {to}");
+    // launchd reports the refusal only to its own log, so nothing later would tell the operator.
+    if cfg!(target_os = "macos") {
+        eprintln!(
+            "note: launchd can refuse to start a job registered before this update — \
+             `launchctl bootout` each Lore job, then `launchctl bootstrap` its plist again"
+        );
+    }
     Ok(())
 }
 

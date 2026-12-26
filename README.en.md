@@ -225,8 +225,8 @@ If the cause is unclear, ask the `lore-process` skill to diagnose it. An update 
 
 | Task | Command | Note |
 |---|---|---|
-| Update | `lore self update` | Refuses while work is queued |
-| Check the installation | `lore self status` | On macOS you may need to [register scheduled jobs again](skills/lore-ingest/references/scheduling.md#a-job-that-fails) |
+| Update | `lore self update` | Refuses while work is queued. On macOS, [register scheduled jobs again](skills/lore-ingest/references/scheduling.md#schedules) afterwards |
+| Check the installation | `lore self status` | Compares the deployed skills and templates with the binary |
 | Check the decoder | `lore input check` | If versions differ, install it again in a new folder |
 | Back up | `lore self snapshot -- BACKUP_COMMAND` | Close your editors. Keep the whole vault, hidden folders included, together with `config.yaml` |
 

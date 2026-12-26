@@ -225,8 +225,8 @@ flowchart TD
 
 | 작업 | 명령 | 주의 |
 |---|---|---|
-| 업데이트 | `lore self update` | 큐에 작업이 남아 있으면 거부합니다 |
-| 설치 확인 | `lore self status` | macOS에서는 [예약 작업을 다시 등록](skills/lore-ingest/references/scheduling.md#a-job-that-fails)해야 할 수 있습니다 |
+| 업데이트 | `lore self update` | 큐에 작업이 남아 있으면 거부합니다. macOS에서는 끝난 뒤 [예약 작업을 다시 등록](skills/lore-ingest/references/scheduling.md#schedules)합니다 |
+| 설치 확인 | `lore self status` | 배포된 스킬과 템플릿이 실행 파일과 같은지 확인합니다 |
 | 디코더 확인 | `lore input check` | 버전이 다르면 새 폴더에 다시 설치합니다 |
 | 백업 | `lore self snapshot -- 백업명령` | 편집기를 닫고, 숨김 폴더를 포함한 볼트 전체와 `config.yaml`을 함께 보관합니다 |
 

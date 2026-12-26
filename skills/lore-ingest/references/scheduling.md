@@ -17,6 +17,9 @@ lore schedule --format launchd --bin /absolute/path/to/lore
 - After a change to a schedule, to `execution` or to an account directory, print the definitions again and replace the
   registered jobs. A registered job keeps its old flags: a new daily call allowance does not reach it, and nothing
   reports that.
+- After every binary update on macOS, when no job is running, boot each job out and bootstrap its plist again. launchd
+  can refuse to start a job registered before the update, and the job's own log stays silent: `launchctl print` shows
+  `OS_REASON_CODESIGNING`, or `spawn failed` with exit code 78.
 - Confirm a registration with `launchctl print` and one real launch.
 
 ## A job that fails
@@ -25,8 +28,6 @@ lore schedule --format launchd --bin /absolute/path/to/lore
   assignments). A terminal can succeed where the job fails.
 - After a binary update, macOS can ask again for access to a protected folder, and approval given to a terminal does not
   count. The job waits on a prompt nobody sees.
-- `OS_REASON_CODESIGNING` in `launchctl print` after an update: when no job is running, boot each job out and bootstrap
-  its plist again.
 - A pause, a hold or a report: `/lore-process`.
 - Unreadable usage accounting: restore `.lorekeeper/automation-usage.json` from a backup. Removing it also erases every
   recorded pause, so read those first.
