@@ -5,7 +5,7 @@ description: Processes pending Lorekeeper semantic queue tasks after ingestion o
   then verifies publication and evidence consistency. Also explains a run's report, and
   diagnoses held requests and paused scheduled jobs. Does not collect remote sources.
 metadata:
-  version: 0.199.0
+  version: 0.199.1
 ---
 
 # Lorekeeper semantic processing
