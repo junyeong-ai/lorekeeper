@@ -6,7 +6,7 @@ exit: 0
 --- stdout ---
 # lorekeeper scheduled tasks
 # Paste into your crontab: crontab -e
-# Requires: lore in PATH (cargo install --path crates/lk-cli)
+# Requires: lore in PATH
 # Working dir: <staged>
 #
 # On macOS prefer `lore schedule --format launchd`: cron SKIPS a job whose time

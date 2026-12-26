@@ -461,13 +461,15 @@ fn print_cron(
     let mut out: Vec<String> = vec![
         "# lorekeeper scheduled tasks".into(),
         "# Paste into your crontab: crontab -e".into(),
-        format!("# Requires: {bin_escaped} in PATH (cargo install --path crates/lk-cli)"),
         format!("# Working dir: {}", cwd.display()),
         "#".into(),
         "# On macOS prefer `lore schedule --format launchd`: cron SKIPS a job whose time".into(),
         "# passed while the machine was asleep, which silently drops a day's ingest.".into(),
         String::new(),
     ];
+    if !bin.contains(std::path::MAIN_SEPARATOR) {
+        out.insert(2, format!("# Requires: {bin_escaped} in PATH"));
+    }
 
     // cron gives a job almost no environment. Assignment lines apply to every entry below
     // them, which is crontab's own way of saying this — and keeps the job lines readable
