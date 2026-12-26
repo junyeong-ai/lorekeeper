@@ -6,4 +6,4 @@ exit: 0
 --- stdout ---
 --- stderr ---
 
-0 fresh, 0 stale, 0 never
+0 fresh, 0 stale, 0 never, 0 refused

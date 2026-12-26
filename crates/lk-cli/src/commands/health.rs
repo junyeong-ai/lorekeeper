@@ -26,6 +26,8 @@ pub(crate) struct SourceFreshness {
     pub last: Option<jiff::Timestamp>,
     pub latest_attempt: Option<lk_vault::LogEntry>,
     pub stale: bool,
+    /// Why every collection of this source is refused until an operator acts.
+    pub refused: Option<String>,
 }
 
 impl SourceFreshness {
@@ -36,19 +38,43 @@ impl SourceFreshness {
 }
 
 impl Freshness {
+    /// The sources a collection would run: each is fresh, stale or never collected.
+    fn collectable(&self) -> impl Iterator<Item = &SourceFreshness> {
+        self.sources.iter().filter(|s| s.refused.is_none())
+    }
+
     pub fn fresh(&self) -> usize {
-        self.sources
-            .iter()
+        self.collectable()
             .filter(|s| s.last.is_some() && !s.stale)
             .count()
     }
 
     pub fn stale(&self) -> usize {
-        self.sources.iter().filter(|s| s.stale).count()
+        self.collectable().filter(|s| s.stale).count()
     }
 
     pub fn never(&self) -> usize {
-        self.sources.iter().filter(|s| s.last.is_none()).count()
+        self.collectable().filter(|s| s.last.is_none()).count()
+    }
+
+    pub fn refused(&self) -> usize {
+        self.sources.len() - self.collectable().count()
+    }
+
+    /// Sources whose latest attempt failed, whatever their currency still says.
+    pub fn failed(&self) -> usize {
+        self.collectable()
+            .filter(|s| {
+                s.latest_attempt
+                    .as_ref()
+                    .is_some_and(|entry| entry.status == lk_vault::LogStatus::Failed)
+            })
+            .count()
+    }
+
+    /// Whether no source is late or refused.
+    pub fn ok(&self) -> bool {
+        self.stale() == 0 && self.refused() == 0
     }
 }
 
@@ -89,6 +115,12 @@ pub(crate) async fn freshness(
             stale: last.is_some_and(is_stale),
             last,
             latest_attempt: state.latest_attempt,
+            refused: (sc.source_type == SourceType::Manual)
+                .then(|| {
+                    super::ingest::manual::check_binding(id, sc, vault_root, &config.vault.dirs)
+                })
+                .and_then(|checked| checked.err())
+                .map(|error| error.to_string()),
         });
     }
     Ok(Freshness { sources })
@@ -104,7 +136,7 @@ impl Freshness {
     /// reads the JSON still learns the verdict from the code, and one that reads neither still
     /// fails its pipeline.
     fn verdict(&self, strict: bool) -> miette::Result<()> {
-        if self.stale() > 0 || (strict && self.never() > 0) {
+        if !self.ok() || (strict && self.never() > 0) {
             std::process::exit(1);
         }
         Ok(())
@@ -115,12 +147,14 @@ impl Freshness {
             "fresh": self.fresh(),
             "stale": self.stale(),
             "never": self.never(),
+            "refused": self.refused(),
             "sources": self.sources.iter().map(|source| serde_json::json!({
                 "id": source.id,
                 "type": source.source_type.to_string(),
                 "last": source.last.map(|at| at.to_string()),
                 "hours_ago": source.hours_ago(now),
                 "stale": source.stale,
+                "refused": source.refused,
                 "latest_attempt": source.latest_attempt.as_ref().map(|entry| serde_json::json!({
                     "timestamp": entry.timestamp.to_string(),
                     "hours_ago": (now.as_second() - entry.timestamp.as_second()) / 3600,
@@ -148,16 +182,13 @@ pub async fn run(opts: &super::GlobalOptions, strict: bool, json: bool) -> miett
     }
 
     for source in &report.sources {
-        match source.hours_ago(now) {
-            Some(hours) if source.stale => {
-                eprintln!(
-                    "⚠ {} ({}) — {hours}h ago, STALE",
-                    source.id, source.source_type
-                );
-            }
-            Some(hours) => eprintln!("✓ {} ({}) — {hours}h ago", source.id, source.source_type),
-            None => eprintln!("✗ {} ({}) — never ingested", source.id, source.source_type),
-        }
+        let (mark, state) = match (&source.refused, source.hours_ago(now)) {
+            (Some(reason), _) => ("✗", format!("refused: {reason}")),
+            (None, Some(hours)) if source.stale => ("⚠", format!("{hours}h ago, STALE")),
+            (None, Some(hours)) => ("✓", format!("{hours}h ago")),
+            (None, None) => ("✗", "never ingested".to_string()),
+        };
+        eprintln!("{mark} {} ({}) — {state}", source.id, source.source_type);
         if let Some(attempt) = &source.latest_attempt {
             let observation = match attempt.observation {
                 Some(lk_core::event::ObservationOutcome::Observed) => "observed",
@@ -177,7 +208,12 @@ pub async fn run(opts: &super::GlobalOptions, strict: bool, json: bool) -> miett
         }
     }
 
-    let (fresh, stale, never) = (report.fresh(), report.stale(), report.never());
-    eprintln!("\n{fresh} fresh, {stale} stale, {never} never");
+    eprintln!(
+        "\n{} fresh, {} stale, {} never, {} refused",
+        report.fresh(),
+        report.stale(),
+        report.never(),
+        report.refused()
+    );
     report.verdict(strict)
 }

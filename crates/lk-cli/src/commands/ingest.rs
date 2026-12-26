@@ -4,7 +4,7 @@ use super::{build_llm_client, find_config, load_config_with_revision, parse_date
 
 mod capture;
 mod cursor;
-mod manual;
+pub(in crate::commands) mod manual;
 pub mod recovery;
 
 /// The number of events the page states about itself, as ` (N events)`.

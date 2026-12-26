@@ -456,6 +456,49 @@ fn state_paths(id: &str, inbox: &Path) -> (PathBuf, PathBuf, String) {
     )
 }
 
+/// The admission state an inbox starts from, as its two records hold it: none for a new source.
+/// Entry names and page ownership both rest on the inbox's path, so a source whose marker names
+/// another inbox is refused rather than bound to this one.
+fn bound_state(
+    id: &str,
+    inbox: &Path,
+    state: Option<&str>,
+    known: Option<&str>,
+    marker: &str,
+) -> Result<ManualAdmission, SourceError> {
+    match (state, known) {
+        (None, None) => Ok(ManualAdmission::new(inbox.to_owned())),
+        (Some(raw), Some(known)) if known == marker => ManualAdmission::decode(raw, inbox),
+        (_, Some(known)) if known != marker => {
+            let bound = serde_json::from_str::<serde_json::Value>(known)
+                .ok()
+                .and_then(|marker| Some(marker.get("inbox")?.as_str()?.to_owned()))
+                .ok_or_else(|| error("the source's initialization marker cannot be read; restore `.lorekeeper` from a backup"))?;
+            Err(error(format!(
+                "source `{id}` is bound to the inbox at {bound}, not {}. Put the vault or inbox back at that path, or rename the source's id in config.yaml to start a new binding here: published documents stay, and one of their notes dropped again becomes a new document",
+                inbox.display()
+            )))
+        }
+        _ => Err(error(
+            "the source's admission state or its initialization marker is missing; restore `.lorekeeper` from a backup",
+        )),
+    }
+}
+
+/// Whether collection would accept this source's inbox binding, without changing anything.
+pub(in crate::commands) fn check_binding(
+    id: &str,
+    source: &SourceConfig,
+    root: &Path,
+    dirs: &lk_core::config::VaultDirs,
+) -> Result<(), SourceError> {
+    let inbox = lk_source::manual_inbox_dir(&source.params, root, dirs)?;
+    let (path, marker_path, marker) = state_paths(id, &inbox);
+    let state = read(root, &path)?;
+    let known = read(root, &marker_path)?;
+    bound_state(id, &inbox, state.as_deref(), known.as_deref(), &marker).map(|_| ())
+}
+
 async fn decoder(
     source: &SourceConfig,
     context: &ExtractContext,
@@ -504,15 +547,7 @@ pub(super) async fn acquire(
     }
     let entry_inventory = lk_source::manual_entry_inventory(&source.params, context)?;
     let entries = entry_inventory.eligible;
-    let mut state = match (&before, &known) {
-        (None, None) => ManualAdmission::new(inbox.clone()),
-        (Some(raw), Some(existing)) if existing == &marker => ManualAdmission::decode(raw, &inbox)?,
-        _ => {
-            return Err(error(
-                "known admission state or initialization marker is missing or inconsistent; restore state before retrying",
-            ));
-        }
-    };
+    let mut state = bound_state(id, &inbox, before.as_deref(), known.as_deref(), &marker)?;
     let mut decoders = BTreeMap::new();
     let mut verified = BTreeSet::new();
     let mut manifests = Vec::new();

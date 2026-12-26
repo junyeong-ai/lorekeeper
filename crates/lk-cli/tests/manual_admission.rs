@@ -2,19 +2,22 @@
 mod home;
 
 use std::path::{Path, PathBuf};
-use std::process::Output;
+use std::process::{Command, Output};
 
-fn run(config: &Path, dry_run: bool) -> Output {
+fn command(config: &Path) -> Command {
     let mut command = home::lore_command();
     for (key, _) in std::env::vars() {
         if key.starts_with("LORE_") {
             command.env_remove(key);
         }
     }
+    command.arg("--config").arg(config);
     command
-        .arg("--config")
-        .arg(config)
-        .args(["ingest", "notes"]);
+}
+
+fn run(config: &Path, dry_run: bool) -> Output {
+    let mut command = command(config);
+    command.args(["ingest", "notes"]);
     if dry_run {
         command.arg("--dry-run");
     }
@@ -476,7 +479,7 @@ fn decoder_refusal_does_not_starve_later_text_or_new_entries() {
 }
 
 #[test]
-fn changing_canonical_inbox_under_known_source_refuses_instead_of_bootstrapping() {
+fn a_source_whose_inbox_moved_is_refused_and_reported_until_it_is_bound_again() {
     let root = tempfile::tempdir().unwrap();
     let config = setup(root.path(), 1, false);
     note(root.path(), "alpha.md", "# alpha\n\nOriginal.\n");
@@ -493,14 +496,32 @@ fn changing_canonical_inbox_under_known_source_refuses_instead_of_bootstrapping(
     for preview in [true, false] {
         let output = run(&config, preview);
         assert!(!output.status.success(), "{}", stderr(&output));
+        let bound = lk_core::fs::canonicalize(root.path().join("vault/inbox")).unwrap();
         assert!(
-            stderr(&output).contains("initialization marker"),
+            stderr(&output).contains(&format!("bound to the inbox at {}", bound.display())),
             "{}",
             stderr(&output)
         );
         assert!(!root.path().join("vault/wiki/documents/bravo.md").exists());
         assert_eq!(std::fs::read(state_path(root.path())).unwrap(), before);
     }
+    let health = || {
+        let output = command(&config)
+            .args(["health", "--json"])
+            .output()
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        (output.status.success(), report["refused"].clone())
+    };
+    assert_eq!(health(), (false, serde_json::json!(1)));
+
+    let raw = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(&config, raw.replace("  notes:\n", "  moved:\n")).unwrap();
+    let output = command(&config).args(["ingest", "moved"]).output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(root.path().join("vault/wiki/documents/alpha.md").exists());
+    assert!(root.path().join("vault/wiki/documents/bravo.md").exists());
+    assert_eq!(health(), (true, serde_json::json!(0)));
 }
 
 #[test]

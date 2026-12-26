@@ -128,7 +128,8 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Check pipeline health (warn if a source is overdue vs ingest.schedule; 48h fallback when unscheduled)
+    /// Check pipeline health: warn if a source is overdue against ingest.schedule (48h when
+    /// unscheduled) or its collection is refused
     Health {
         /// Treat first-install (all "never") as failure as well
         #[arg(long)]

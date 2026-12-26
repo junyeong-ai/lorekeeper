@@ -39,8 +39,10 @@ Never reset an existing vault to make an installation check pass.
 - Restore to a separate location with the same release, and change `vault.root` and external paths in the copied
   configuration first: an unchanged absolute root writes into the original vault. Credential files need mode `0600`.
   Check `lore status`, `lore queue check` and `lore wiki reviews` before anything writes.
-- A manual inbox is bound to its source id and path. After a move restore that binding. Deleting the state does not reset
-  it.
+- A manual inbox is bound to its source id and absolute path, so a moved or restored vault refuses it, and `lore status`
+  marks the source. Put the vault back at the old path, or rename the source's id in `config.yaml` to start a new
+  binding: published documents stay, and one of their notes dropped again becomes a new document. Deleting the state
+  does not reset it.
 - Git holds Markdown history, not a backup. Keep `.lorekeeper/` and credentials out of commits.
 
 ## State and removal

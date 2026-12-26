@@ -55,17 +55,20 @@ pub async fn run(opts: &super::GlobalOptions, json: bool) -> miette::Result<()> 
     }
 
     let freshness = super::health::freshness(&config, &vault_root, now).await?;
-    let (fresh, stale, never) = (freshness.fresh(), freshness.stale(), freshness.never());
-    let mut currency = format!("{fresh} fresh");
-    if stale > 0 {
-        let _ = write!(currency, " · {stale} stale");
-    }
-    if never > 0 {
-        let _ = write!(currency, " · {never} never ingested");
+    let mut currency = format!("{} fresh", freshness.fresh());
+    for (count, state) in [
+        (freshness.stale(), "stale"),
+        (freshness.never(), "never ingested"),
+        (freshness.refused(), "refused"),
+        (freshness.failed(), "failed last time"),
+    ] {
+        if count > 0 {
+            let _ = write!(currency, " · {count} {state}");
+        }
     }
     subsystems.push(Subsystem {
         name: "sources",
-        ok: stale == 0,
+        ok: freshness.ok(),
         state: currency,
         next: "lore health",
     });

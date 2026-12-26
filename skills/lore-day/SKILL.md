@@ -30,8 +30,8 @@ Report committed, woken and due work first. Give proposals one line with their c
 ## Brief
 
 `lore brief --date yesterday --json` for the morning (the default is today). `learned` are new concepts and `revisited`
-known ones; `named_by` lists the pages that met them. Check `lore health --json` and name stale sources: a thin brief can
-mean that collection failed. For a follow-up use `/lore-wiki query`.
+known ones; `named_by` lists the pages that met them. Check `lore health --json` and name stale and refused sources: a
+thin brief can mean that collection failed. For a follow-up use `/lore-wiki query`.
 
 ## Change the board
 
