@@ -34,6 +34,51 @@ fn run(root: &Path, args: &[&str]) -> Output {
 }
 
 #[test]
+fn only_the_schema_command_starts_a_vault_where_none_is() {
+    let dir = fixture();
+    let vault = dir.path().join("vault");
+    std::fs::rename(&vault, dir.path().join("moved")).unwrap();
+    let mut commands = vec![
+        vec!["ingest"],
+        vec!["ingest", "--dry-run"],
+        vec!["fetch", "http://127.0.0.1:9/article"],
+        vec!["maintenance"],
+        vec!["synthesis", "weekly"],
+        vec!["wiki", "refresh"],
+        vec!["health"],
+        vec!["doctor"],
+    ];
+    #[cfg(unix)]
+    commands.extend([
+        vec!["run", "daily"],
+        vec!["run", "process"],
+        vec!["workflow", "--", "/usr/bin/true"],
+    ]);
+    for args in commands {
+        let out = run(dir.path(), &args);
+        assert!(!out.status.success(), "{args:?} accepted an absent vault");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("no vault at"),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(!vault.exists(), "{args:?} started a vault");
+    }
+    let rows = || {
+        let out = run(dir.path(), &["status", "--json"]);
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        report["data"]["subsystems"].as_array().unwrap().clone()
+    };
+    assert_eq!(rows().last().unwrap()["name"], "vault");
+    assert_eq!(rows().last().unwrap()["ok"], false);
+    assert!(!vault.exists());
+
+    assert!(run(dir.path(), &["schema"]).status.success());
+    assert!(vault.join("wiki/AGENTS.md").exists());
+    assert!(rows().iter().all(|row| row["name"] != "vault"));
+}
+
+#[test]
 fn all_page_writer_entrypoints_refuse_another_processes_vault_lease() {
     let dir = fixture();
     let vault = dir.path().join("vault");

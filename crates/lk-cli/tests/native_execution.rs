@@ -8229,6 +8229,7 @@ fn native_collection_publication_preserves_bootstrap_and_independent_drain_after
         };
         std::fs::write(&fixture.config, config).unwrap();
         std::fs::remove_dir_all(fixture.root().join("vault")).unwrap();
+        std::fs::create_dir(fixture.root().join("vault")).unwrap();
         let (output, report) = fixture.run("daily");
         assert_eq!(report["halted"], false, "{report}");
         assert_eq!(output.status.success(), !failed_source, "{report}");

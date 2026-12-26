@@ -179,24 +179,29 @@ fn installation(data_dir: Option<PathBuf>) -> miette::Result<Installation> {
 
 /// What `<wiki>/AGENTS.md` says generated it, for the vault this machine is configured for.
 ///
-/// A machine with no config is not behind on a contract it does not have — the page is written
-/// into a vault, and until one is configured there is no vault. A config that will not load is
-/// the same answer for the same reason, and `lore validate` is what reports that.
-fn schema_state(opts: &GlobalOptions) -> SchemaState {
-    let Ok(config) = find_config(opts).and_then(|path| load_config(&path)) else {
-        return SchemaState::Unconfigured;
-    };
-    let page = config
-        .vault
-        .root_path()
+/// The page is written into a vault, so a configured root that holds none is not behind on it.
+pub(super) fn schema_state(config: &lk_core::config::Config) -> SchemaState {
+    let root = config.vault.root_path();
+    if !super::vault_exists(&root) {
+        return SchemaState::NoVault;
+    }
+    let page = root
         .join(&config.vault.dirs.wiki)
         .join(lk_core::vault_path::SCHEMA_FILE);
     SchemaState::read(&page, &super::schema::generator())
 }
 
+/// [`schema_state`] where a config may be missing or fail to load: either is no vault here, and
+/// `lore validate` is what reports it.
+fn selected_schema_state(opts: &GlobalOptions) -> SchemaState {
+    find_config(opts)
+        .and_then(|path| load_config(&path))
+        .map_or(SchemaState::NoVault, |config| schema_state(&config))
+}
+
 fn status(opts: &GlobalOptions, json: bool, data_dir: Option<PathBuf>) -> miette::Result<()> {
     let installation = installation(data_dir)?;
-    let report = InstallationReport::build(&installation, schema_state(opts));
+    let report = InstallationReport::build(&installation, selected_schema_state(opts));
 
     if json {
         println!(
@@ -239,7 +244,7 @@ fn print_report(report: &InstallationReport) {
     push_group(&mut rows, "config", &report.config);
 
     rows.push(match &report.schema {
-        SchemaState::Unconfigured => Row::new("schema", "no vault configured", None),
+        SchemaState::NoVault => Row::new("schema", "no vault", None),
         SchemaState::Current { path } => Row::new("schema", "current", Some(path)),
         SchemaState::Missing { path } => Row::new("schema", "never generated", Some(path)),
         SchemaState::Unavailable { path } => Row::new("schema", "unavailable", Some(path)),

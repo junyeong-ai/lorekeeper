@@ -1,6 +1,7 @@
 #[path = "support/home.rs"]
 mod home;
 
+use std::path::Path;
 use std::process::Output;
 
 #[path = "support/task_history.rs"]
@@ -29,6 +30,7 @@ fn source_recovery_does_not_authenticate_without_eligible_closed_days() {
     let today = jiff::Timestamp::now()
         .to_zoned_datetime(jiff::tz::TimeZone::UTC)
         .date();
+    std::fs::create_dir(temp.path().join("vault")).unwrap();
     let config = temp.path().join("config.yaml");
     std::fs::write(&config, format!(
         "vault: {{root: vault, timezone: UTC}}\nidentity: {{name: Test, email: test@example.invalid}}\ncredentials: {{file: credentials.json}}\ningest:\n  recovery: {{start_date: '{today}'}}\nsources:\n  mail: {{type: gmail, params: {{include_queries: ['in:anywhere']}}}}\n"
@@ -42,8 +44,13 @@ fn source_recovery_does_not_authenticate_without_eligible_closed_days() {
             String::from_utf8_lossy(&result.stderr)
         );
         assert!(String::from_utf8_lossy(&result.stderr).contains("0 source-day"));
-        assert!(!temp.path().join("vault").exists());
+        assert_vault_untouched(temp.path());
     }
+}
+
+fn assert_vault_untouched(root: &Path) {
+    let mut entries = std::fs::read_dir(root.join("vault")).unwrap();
+    assert!(entries.next().is_none(), "the vault was written to");
 }
 
 fn credential_failure_fixture(include_mail: bool) -> (tempfile::TempDir, std::path::PathBuf) {
@@ -53,6 +60,7 @@ fn credential_failure_fixture(include_mail: bool) -> (tempfile::TempDir, std::pa
         .date()
         .yesterday()
         .unwrap();
+    std::fs::create_dir(temp.path().join("vault")).unwrap();
     let config = temp.path().join("config.yaml");
     let mail = if include_mail {
         "  mail: {type: gmail, params: {include_queries: ['from:test@example.invalid']}}\n"
@@ -106,7 +114,7 @@ fn tasks_ingest_and_recovery_do_not_require_unused_malformed_credentials() {
                 b"malformed credential fixture"
             );
             if invocation == &preview_args {
-                assert!(!temp.path().join("vault").exists());
+                assert_vault_untouched(temp.path());
             }
         }
         assert_tasks_collection_receipt(temp.path());
@@ -131,7 +139,7 @@ fn malformed_credentials_fail_authenticated_sources_without_blocking_tasks() {
                 b"malformed credential fixture"
             );
             if invocation == &preview_args {
-                assert!(!temp.path().join("vault").exists());
+                assert_vault_untouched(temp.path());
             }
         }
         assert_tasks_collection_receipt(temp.path());
@@ -364,6 +372,7 @@ fn failed_source_does_not_prevent_independent_coverage_and_unsupported_sources_a
         .to_zoned_datetime(jiff::tz::TimeZone::UTC)
         .date();
     let start = today.yesterday().unwrap();
+    std::fs::create_dir(temp.path().join("vault")).unwrap();
     let config = temp.path().join("config.yaml");
     std::fs::write(&config, format!("vault: {{root: vault, timezone: UTC}}\nidentity: {{name: Test, email: test@example.invalid}}\nllm: {{provider: noop}}\npersonal: {{tasks: {{}}}}\ningest:\n  recovery: {{start_date: '{start}', max_days_per_source_per_run: 1}}\nsources:\n  mail: {{type: gmail, params: {{include_queries: ['from:test@example.invalid']}}}}\n  tasks: {{type: tasks}}\n  news: {{type: rss, params: {{feeds: [{{id: example, url: 'https://example.invalid/feed'}}]}}}}\n")).unwrap();
     let output = invoke(&config, &["--recover"]);
@@ -398,6 +407,7 @@ fn historical_ingest_does_not_write_current_intent_snapshots_but_today_still_doe
         .to_zoned_datetime(jiff::tz::TimeZone::UTC)
         .date();
     let past = today.yesterday().unwrap().to_string();
+    std::fs::create_dir(temp.path().join("vault")).unwrap();
     let config = temp.path().join("config.yaml");
     std::fs::write(&config, "vault: {root: vault, timezone: UTC}\nidentity: {name: Test, email: test@example.invalid}\nllm: {provider: noop}\npersonal:\n  tasks: {}\nsources:\n  tasks: {type: tasks}\n").unwrap();
     let snapshot = temp.path().join("vault/.lorekeeper/proposals/tasks.jsonl");

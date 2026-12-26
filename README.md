@@ -66,7 +66,7 @@ ${EDITOR:-vi} "$LORE_CONFIG_DIR/config.yaml"
 
 ```bash
 lore validate                                # 설정 확인
-lore schema                                  # 페이지 작성 규칙을 wiki/AGENTS.md에 생성
+lore schema                                  # 볼트와 페이지 작성 규칙(wiki/AGENTS.md) 생성
 mkdir -p "$(lore config vault-root)/inbox"
 ```
 

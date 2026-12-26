@@ -273,7 +273,7 @@ impl Control {
     }
 
     pub fn preflight(&mut self, root: &Path) -> miette::Result<bool> {
-        if self.resume || !lk_core::fs::try_exists(root).into_diagnostic()? {
+        if self.resume {
             return Ok(true);
         }
         let pin = crate::commands::workflow::VaultRootPin::capture(root, root)?;

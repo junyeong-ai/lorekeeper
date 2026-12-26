@@ -512,7 +512,7 @@ impl IntentPlane {
         let mut unheld = None;
         match exclusive {
             true => {
-                std::fs::create_dir_all(&vault_root).map_err(|e| miette::miette!("{e}"))?;
+                super::require_vault(&vault_root)?;
                 let claim = lk_vault::MutationClaim::acquire_waiting(&vault_root)
                     .map_err(|e| miette::miette!("{e}"))?;
                 vault_root = claim.root().to_path_buf();

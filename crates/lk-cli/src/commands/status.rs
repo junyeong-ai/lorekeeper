@@ -26,10 +26,7 @@ pub async fn run(opts: &super::GlobalOptions, json: bool) -> miette::Result<()> 
     let mut subsystems = Vec::new();
 
     let installation = lk_dist::Installation::detect().map_err(|e| miette::miette!("{e}"))?;
-    let agents = vault_root
-        .join(&config.vault.dirs.wiki)
-        .join(lk_core::vault_path::SCHEMA_FILE);
-    let schema = lk_dist::SchemaState::read(&agents, &super::schema::generator());
+    let schema = super::installation::schema_state(&config);
     let install = lk_dist::InstallationReport::build(&installation, schema);
     subsystems.push(Subsystem {
         name: "install",
@@ -41,6 +38,18 @@ pub async fn run(opts: &super::GlobalOptions, json: bool) -> miette::Result<()> 
         },
         next: install.repair(),
     });
+
+    // Every row below reads the vault, and over an absent one each would call an empty plane
+    // healthy or unreadable.
+    if !super::vault_exists(&vault_root) {
+        subsystems.push(Subsystem {
+            name: "vault",
+            ok: false,
+            state: "not at this path".into(),
+            next: "vault.root in config.yaml if it moved, or lore schema for a new vault",
+        });
+        return report(json, &vault_root, &subsystems, serde_json::Map::new());
+    }
 
     // `lore agenda` is a view that always succeeds, so this row's mark is the board's own
     // judgment that a person has something to do: a page a write cannot land on, or tasks no
@@ -226,45 +235,61 @@ pub async fn run(opts: &super::GlobalOptions, json: bool) -> miette::Result<()> 
         }),
     }
 
+    let mut detail = serde_json::Map::new();
+    if let Some(automation) = automation {
+        detail.insert("automation".into(), automation);
+    }
+    #[cfg(unix)]
+    if let Some(hosts) = &hosts {
+        detail.insert(
+            "host_outages".into(),
+            serde_json::to_value(hosts).map_err(|e| miette::miette!("{e}"))?,
+        );
+    }
+    if let Ok(coverage) = &coverage {
+        detail.insert(
+            "audit".into(),
+            serde_json::to_value(coverage).map_err(|e| miette::miette!("{e}"))?,
+        );
+    }
+    report(json, &vault_root, &subsystems, detail)
+}
+
+/// Prints the rows, with `detail` beside them in the JSON form.
+fn report(
+    json: bool,
+    vault_root: &std::path::Path,
+    subsystems: &[Subsystem],
+    detail: serde_json::Map<String, serde_json::Value>,
+) -> miette::Result<()> {
     if json {
-        let mut envelope = serde_json::json!({
-            "ok": true,
-            "data": {
-                "version": env!("CARGO_PKG_VERSION"),
-                "vault": vault_root.display().to_string(),
-                "subsystems": subsystems,
-            }
+        let mut data = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "vault": vault_root.display().to_string(),
+            "subsystems": subsystems,
         });
-        if let Some(automation) = automation {
-            envelope["data"]["automation"] = automation;
-        }
-        #[cfg(unix)]
-        if let Some(hosts) = &hosts {
-            envelope["data"]["host_outages"] =
-                serde_json::to_value(hosts).map_err(|e| miette::miette!("{e}"))?;
-        }
-        if let Ok(coverage) = &coverage {
-            envelope["data"]["audit"] =
-                serde_json::to_value(coverage).map_err(|e| miette::miette!("{e}"))?;
-        }
+        data.as_object_mut()
+            .expect("an object literal")
+            .extend(detail);
         println!(
             "{}",
-            serde_json::to_string_pretty(&envelope).map_err(|e| miette::miette!("{e}"))?
+            serde_json::to_string_pretty(&serde_json::json!({"ok": true, "data": data}))
+                .map_err(|e| miette::miette!("{e}"))?
         );
-    } else {
-        eprintln!(
-            "lore {}  {}",
-            env!("CARGO_PKG_VERSION"),
-            vault_root.display()
-        );
-        let name_width = subsystems
-            .iter()
-            .map(|subsystem| unicode_width::UnicodeWidthStr::width(subsystem.name))
-            .max()
-            .unwrap_or_default();
-        for subsystem in &subsystems {
-            eprintln!("{}", line(subsystem, name_width));
-        }
+        return Ok(());
+    }
+    eprintln!(
+        "lore {}  {}",
+        env!("CARGO_PKG_VERSION"),
+        vault_root.display()
+    );
+    let name_width = subsystems
+        .iter()
+        .map(|subsystem| unicode_width::UnicodeWidthStr::width(subsystem.name))
+        .max()
+        .unwrap_or_default();
+    for subsystem in subsystems {
+        eprintln!("{}", line(subsystem, name_width));
     }
     Ok(())
 }

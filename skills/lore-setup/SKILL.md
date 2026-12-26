@@ -24,7 +24,8 @@ limits. It matches the installed binary, so copy from it, not from another versi
    source. Fill in the real vault path, timezone, locale and identity: the sample identity validates, and then no
    work is recognized as the user's own.
 3. Leave `personal:` out unless requested. Its presence alone turns on work logs and reviews.
-4. Run `lore validate`, then `lore schema` if it reports a missing or outdated page guide. `lore schema` replaces
+4. Run `lore validate`, then `lore schema` if it reports a missing or outdated page guide, or no vault for a new one. No
+   other command starts a vault, so for one that moved correct `vault.root` instead. `lore schema` replaces
    `wiki/AGENTS.md`, so save additions made by hand first.
 
 Discover IDs with the CLI the user has (`slack-cli`, `atlassian-cli`, `gws`) and confirm them with the user. That CLI's

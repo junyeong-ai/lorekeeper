@@ -76,7 +76,7 @@ fn every_top_level_command_can_render_help() {
 }
 
 #[test]
-fn fresh_vault_reads_leave_it_absent_and_first_task_write_creates_it() {
+fn neither_a_read_nor_a_task_write_starts_an_absent_vault() {
     let tmp = tempfile::tempdir().unwrap();
     let config = vault(tmp.path());
     let root = tmp.path().join("vault");
@@ -84,10 +84,9 @@ fn fresh_vault_reads_leave_it_absent_and_first_task_write_creates_it() {
     assert!(run(&config, &["task", "list"]).status.success());
     assert!(!root.exists());
     let output = run(&config, &["task", "add", "First task"]);
-    assert!(output.status.success(), "{}", said(&output));
-    let output = run(&config, &["task", "list", "--json"]);
-    assert!(output.status.success(), "{}", said(&output));
-    assert!(String::from_utf8_lossy(&output.stdout).contains("First task"));
+    assert!(!output.status.success());
+    assert!(said(&output).contains("no vault at"), "{}", said(&output));
+    assert!(!root.exists());
 }
 
 #[test]

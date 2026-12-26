@@ -25,10 +25,16 @@ pub async fn credentials(
         ));
     }
 
-    let store_path = match vault_override {
-        Some(v) => Credentials::path(&v),
-        None => load_config(&find_config(opts)?)?.credentials_path(),
+    let (vault, store_path) = match vault_override {
+        Some(vault) => (vault.clone(), Credentials::path(&vault)),
+        None => {
+            let config = load_config(&find_config(opts)?)?;
+            (config.vault.root_path(), config.credentials_path())
+        }
     };
+    if store_path.starts_with(&vault) {
+        super::require_vault(&vault)?;
+    }
     let store = CredentialStore::new(&store_path).map_err(|e| miette::miette!("{e}"))?;
     eprintln!(
         "Waiting for exclusive credential-store access; the wizard holds it until saved or cancelled."

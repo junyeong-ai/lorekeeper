@@ -18,6 +18,7 @@ use super::{GlobalOptions, find_config, load_config};
 pub async fn run(opts: &GlobalOptions, url: &str, source: Option<String>) -> miette::Result<()> {
     let config_path = find_config(opts)?;
     let config = load_config(&config_path)?;
+    super::require_vault(&config.vault.root_path())?;
     let (source_id, inbox) = resolve_inbox(&config, source.as_deref())?;
 
     let http = lk_source::build_http_client().map_err(|e| miette::miette!("{e}"))?;
@@ -212,6 +213,7 @@ mod tests {
                 stream.shutdown().await.unwrap();
             });
             let temp = tempfile::tempdir().unwrap();
+            std::fs::create_dir(temp.path().join("vault")).unwrap();
             let config = temp.path().join("config.yaml");
             std::fs::write(&config, "vault: {root: vault}\nidentity: {name: Test, email: test@example.invalid}\nsources:\n  notes:\n    type: manual\n    params: {inbox_dir: inbox}\n").unwrap();
             let opts = GlobalOptions {

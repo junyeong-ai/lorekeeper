@@ -81,8 +81,9 @@ impl DeployedGroup {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "state", rename_all = "kebab-case")]
 pub enum SchemaState {
-    /// No vault is configured, so there is no contract to be behind.
-    Unconfigured,
+    /// No vault is configured, or none is at the configured root, so there is no contract to be
+    /// behind.
+    NoVault,
     Missing {
         path: PathBuf,
     },
@@ -101,10 +102,7 @@ pub enum SchemaState {
 
 impl SchemaState {
     pub fn is_current(&self) -> bool {
-        matches!(
-            self,
-            SchemaState::Unconfigured | SchemaState::Current { .. }
-        )
+        matches!(self, SchemaState::NoVault | SchemaState::Current { .. })
     }
 
     /// Read `path` and decide against `expected`, the generator line this binary writes.
@@ -568,7 +566,7 @@ mod tests {
             installation.data_dir().join("skills"),
         ] {
             std::fs::remove_dir_all(path).unwrap();
-            let report = InstallationReport::build(&installation, SchemaState::Unconfigured);
+            let report = InstallationReport::build(&installation, SchemaState::NoVault);
             let process = report
                 .runtime_skills
                 .iter()
@@ -797,7 +795,7 @@ mod tests {
         assert_eq!(only_schema.stale(), 1);
         assert_eq!(only_schema.repair(), "lore schema");
 
-        let nothing_differs = InstallationReport::build(&installation, SchemaState::Unconfigured);
+        let nothing_differs = InstallationReport::build(&installation, SchemaState::NoVault);
         assert_eq!(nothing_differs.stale(), 0);
         assert_eq!(nothing_differs.repair(), "lore self deploy");
     }
@@ -826,8 +824,8 @@ mod tests {
     }
 
     #[test]
-    fn an_unconfigured_vault_has_no_contract_to_be_behind() {
-        assert!(SchemaState::Unconfigured.is_current());
+    fn an_absent_vault_has_no_contract_to_be_behind() {
+        assert!(SchemaState::NoVault.is_current());
     }
 }
 

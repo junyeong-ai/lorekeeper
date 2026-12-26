@@ -48,6 +48,7 @@ fn changed() -> miette::Report {
 
 impl VaultRootPin {
     pub(in crate::commands) fn capture(selected: &Path, expected: &Path) -> miette::Result<Self> {
+        crate::commands::require_vault(expected)?;
         let root = lk_core::fs::canonicalize(expected)
             .map_err(|error| miette::miette!("resolve workflow vault: {error}"))?;
         let pin = Self {

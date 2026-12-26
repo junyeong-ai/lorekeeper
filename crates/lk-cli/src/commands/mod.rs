@@ -247,6 +247,25 @@ pub(crate) fn resolve_root_config(
     Ok(RootConfig { root, config, pin })
 }
 
+/// Whether a vault is there to read. A path that cannot be examined is reported by the command
+/// that reads it.
+pub(crate) fn vault_exists(root: &Path) -> bool {
+    lk_core::fs::try_exists(root).unwrap_or(true)
+}
+
+/// Refuse a vault that is not there. Only `lore schema` starts one: any other command that did
+/// would answer a moved vault or an unmounted volume with an empty one, and collect and pay for
+/// everything again.
+pub(crate) fn require_vault(root: &Path) -> miette::Result<()> {
+    if vault_exists(root) {
+        return Ok(());
+    }
+    Err(miette::miette!(
+        "no vault at {}. If it moved, set `vault.root` in config.yaml to its folder; run `lore schema` only to start a new vault there",
+        root.display()
+    ))
+}
+
 /// Spell a `--root` the way `vault.root` is spelled, against the process CWD.
 ///
 /// The flag is typed in a shell, so it arrives with a shell's conventions and none of them

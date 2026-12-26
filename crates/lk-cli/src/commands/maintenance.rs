@@ -72,6 +72,7 @@ pub async fn run(
         }
     }
     let vault_root = lk_core::fs::canonical_prefix(&config.vault.root_path());
+    super::require_vault(&vault_root)?;
     let work_present = lk_core::fs::try_exists(vault_root.join(".lorekeeper/work"))
         .map_err(|error| miette::miette!("inspect work store: {error}"))?;
     let audit_actions_present = super::audit::action::present(&vault_root)?;
@@ -127,9 +128,6 @@ pub async fn run(
     let work_available = dry_run || work_lease.is_some();
     #[cfg(not(unix))]
     let work_available = { dry_run };
-    if !dry_run {
-        std::fs::create_dir_all(&vault_root).map_err(|e| miette::miette!("create vault: {e}"))?;
-    }
     #[cfg(unix)]
     let root_pin = if dry_run {
         None

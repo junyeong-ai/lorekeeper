@@ -127,6 +127,7 @@ fn assert_success(output: &Output) {
 fn source_recovery_binds_observed_site_and_principal_instead_of_rotating_credentials() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("vault");
+    std::fs::create_dir(&root).unwrap();
     let config = temp.path().join("config.yaml");
     let credentials = temp.path().join("credentials.json");
     let principal = Arc::new(AtomicUsize::new(1));
@@ -310,6 +311,7 @@ fn disabled_extraction_retains_document_and_rss_evidence_until_reactivated() {
     for rss in [false, true] {
         let temp = tempfile::TempDir::new().unwrap();
         let vault = temp.path().join("vault");
+        std::fs::create_dir(&vault).unwrap();
         let config = temp.path().join("config.yaml");
         let at: jiff::Timestamp = "2020-01-02T12:00:00Z".parse().unwrap();
         let date = at
@@ -522,6 +524,7 @@ fn disabled_extraction_retains_document_and_rss_evidence_until_reactivated() {
 fn incomplete_confluence_projection_preserves_published_pages_and_requests() {
     let temp = tempfile::TempDir::new().unwrap();
     let vault = temp.path().join("vault");
+    std::fs::create_dir(&vault).unwrap();
     let config = temp.path().join("config.yaml");
     let credentials = temp.path().join("credentials.json");
     let at = jiff::Timestamp::now();
@@ -620,6 +623,7 @@ fn incomplete_confluence_projection_preserves_published_pages_and_requests() {
 fn partial_daily_refetch_preserves_pages_queue_and_work_observations() {
     let temp = tempfile::TempDir::new().unwrap();
     let vault = temp.path().join("vault");
+    std::fs::create_dir(&vault).unwrap();
     let config = temp.path().join("config.yaml");
     let credentials = temp.path().join("credentials.json");
     let at = jiff::Timestamp::now();
@@ -763,6 +767,7 @@ fn partial_daily_refetch_preserves_pages_queue_and_work_observations() {
 fn partial_streaming_refetch_accumulates_new_events_without_dropping_retained_ones() {
     let temp = tempfile::TempDir::new().unwrap();
     let vault = temp.path().join("vault");
+    std::fs::create_dir(&vault).unwrap();
     let config = temp.path().join("config.yaml");
     let at = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(1);
     let date = at

@@ -30,6 +30,7 @@ use super::{find_config, load_config};
 pub async fn run(opts: &super::GlobalOptions) -> miette::Result<()> {
     let config = load_config(&find_config(opts)?)?;
     let vault_root = config.vault.root_path();
+    super::require_vault(&vault_root)?;
     // A section a pending task can still fill is work in flight, not a defect — and the queue
     // is the only thing that knows which. Asking it is what separates "nobody is going to do
     // this" from "the drain has not run yet", and the remediation below is destructive if

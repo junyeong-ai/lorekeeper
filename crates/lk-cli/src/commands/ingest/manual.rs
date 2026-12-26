@@ -527,7 +527,6 @@ pub(super) async fn acquire(
 ) -> Result<super::SourceCapture, SourceError> {
     let root = &context.vault_root;
     if !dry_run {
-        std::fs::create_dir_all(root).map_err(error)?;
         let _session = super::super::publication::acquire_mutation_checked(
             root,
             wait,

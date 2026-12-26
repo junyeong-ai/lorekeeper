@@ -10686,6 +10686,7 @@ mod native {
         let config_path = crate::commands::find_config(opts)?;
         let (mut config, config_revision) =
             crate::commands::load_config_with_revision(&config_path)?;
+        crate::commands::require_vault(&config.vault.root_path())?;
         let explicit = profile
             .as_deref()
             .or(config.execution.selected_profile())

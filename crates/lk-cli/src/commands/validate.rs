@@ -68,7 +68,9 @@ pub async fn run(opts: &super::GlobalOptions) -> miette::Result<()> {
         );
     }
 
-    if agents_md_needs_regen(&config).await {
+    if let Err(absent) = super::require_vault(&config.vault.root_path()) {
+        eprintln!("  warning: {absent}");
+    } else if agents_md_needs_regen(&config).await {
         eprintln!(
             "  warning: {}/AGENTS.md is missing or out of date; run `lore schema` to regenerate",
             config.vault.dirs.wiki

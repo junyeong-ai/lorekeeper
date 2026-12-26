@@ -1318,7 +1318,7 @@ pub async fn run_refresh_with_wait(
         .as_ref()
         .map(|config| config.vault.dirs.clone())
         .unwrap_or_default();
-    std::fs::create_dir_all(&root).map_err(|error| miette::miette!("create vault: {error}"))?;
+    super::require_vault(&root)?;
     let session = super::publication::acquire_mutation(&root, wait_for_vault, &pin).await?;
     let plan = lk_vault::plan_navigation_entry(session.root(), locale, &dirs)
         .map_err(|error| miette::miette!("validate navigation entry: {error}"))?;

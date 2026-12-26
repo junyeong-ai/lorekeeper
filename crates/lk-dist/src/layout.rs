@@ -1151,8 +1151,7 @@ mod boundary_tests {
         std::os::unix::fs::symlink(temporary.path().join("missing"), root.join("lore-process"))
             .unwrap();
         assert_eq!(installation.deployed_skill_levels(), vec![SkillLevel::User]);
-        let report =
-            crate::InstallationReport::build(&installation, crate::SchemaState::Unconfigured);
+        let report = crate::InstallationReport::build(&installation, crate::SchemaState::NoVault);
         let artifact = report.skills[0]
             .1
             .artifacts

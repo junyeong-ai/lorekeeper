@@ -172,6 +172,7 @@ impl Freshness {
 
 pub async fn run(opts: &super::GlobalOptions, strict: bool, json: bool) -> miette::Result<()> {
     let config = load_config(&find_config(opts)?)?;
+    super::require_vault(&config.vault.root_path())?;
     let now = jiff::Timestamp::now();
     let report = freshness(&config, &config.vault.root_path(), now).await?;
 

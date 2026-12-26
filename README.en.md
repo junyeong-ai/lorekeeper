@@ -66,7 +66,7 @@ ${EDITOR:-vi} "$LORE_CONFIG_DIR/config.yaml"
 
 ```bash
 lore validate                                # check the configuration
-lore schema                                  # write the page rules to wiki/AGENTS.md
+lore schema                                  # create the vault and its page rules (wiki/AGENTS.md)
 mkdir -p "$(lore config vault-root)/inbox"
 ```
 

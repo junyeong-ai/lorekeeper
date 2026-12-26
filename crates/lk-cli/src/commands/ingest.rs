@@ -198,6 +198,7 @@ async fn collect(
         ));
     }
     let vault_root = lk_core::fs::canonical_prefix(&config.vault.root_path());
+    super::require_vault(&vault_root)?;
 
     // Dry-run must NOT mutate filesystem. In queue mode the LLM client buffers tasks
     // during planning and writes a queue file on `flush()`; rather than thread dry-run
@@ -474,10 +475,6 @@ async fn collect(
     }
 
     ensure_config_current(&config_path, &config_revision)?;
-    if !dry_run {
-        std::fs::create_dir_all(&vault_root)
-            .map_err(|error| miette::miette!("create vault: {error}"))?;
-    }
     #[cfg(unix)]
     let root_pin = (!dry_run)
         .then(|| super::workflow::VaultRootPin::capture(&config.vault.root_path(), &vault_root))

@@ -97,9 +97,9 @@ pub async fn run(
         return pending::report(&vault_root, *json);
     }
 
+    super::require_vault(&vault_root)?;
     // Hold the shared vault writer lease before reading evidence or existing pages.
     // External editors do not participate; publication still validates its own inputs.
-    std::fs::create_dir_all(&vault_root).map_err(|e| miette::miette!("create vault: {e}"))?;
     let _mutation = super::publication::acquire_mutation(&vault_root, wait_for_vault, &pin).await?;
     let vault_root = _mutation.root().to_path_buf();
     if let Period::Pending {
