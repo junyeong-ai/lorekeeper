@@ -287,6 +287,11 @@ impl Control {
         Ok(true)
     }
 
+    /// Whether this run still has a pause to clear, which only a turn it enters does.
+    pub fn resuming(&self) -> bool {
+        self.resume
+    }
+
     pub fn wait_deadline(&mut self) -> miette::Result<Option<Instant>> {
         if !self.can_enter_workflow(today()) {
             return Ok(None);

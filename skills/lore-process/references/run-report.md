@@ -24,7 +24,9 @@ For the `--json` report of `lore run daily`, `lore run process` and `lore run kn
 1. `lore status` names the paused operation and stage, and `lore status --json` the recorded detail.
 2. Repair that cause first. A pause can mean damaged evidence, and resuming without a repair pauses again or works past
    the damage. `repeated input drift` means three runs in a row met edits before any progress: find what keeps writing.
-3. Resume with `lore run OPERATION --scheduled --resume`. This clears the pause, not holds or the day's usage.
+3. Resume with `lore run OPERATION --scheduled --resume`. This clears the pause, not holds or the day's usage. It needs
+   the vault's workflow, which a `lore workflow` session holds until it ends: from inside one, give the operator the
+   command to run afterwards.
 
 A manual `lore run` without `--scheduled` ignores the daily allowance and any pause. Use it only when the operator wants
 that.

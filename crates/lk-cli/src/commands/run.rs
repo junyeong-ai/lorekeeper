@@ -2918,16 +2918,17 @@ mod native {
                     StageState::Cancelled,
                     Some("cancelled while waiting".into()),
                 ),
-                Err(error)
-                    if self.automation.is_some()
-                        && error.downcast_ref::<workflow::WorkflowBusy>().is_some() =>
-                {
-                    self.deferred(
-                        "workflow lease",
-                        "busy; retained for a later scheduled invocation",
-                    )
-                }
-                Err(error) => self.failure("workflow lease", error),
+                Err(error) => match &self.automation {
+                    Some(control) if error.downcast_ref::<workflow::WorkflowBusy>().is_some() => {
+                        let detail = if control.resuming() {
+                            "busy; the operation stays paused: resume it after the workflow session or job that holds the vault ends"
+                        } else {
+                            "busy; retained for a later scheduled invocation"
+                        };
+                        self.deferred("workflow lease", detail)
+                    }
+                    _ => self.failure("workflow lease", error),
+                },
             }
         }
 
