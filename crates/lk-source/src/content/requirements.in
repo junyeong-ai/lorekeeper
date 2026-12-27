@@ -1,5 +1,5 @@
 xberg==1.5.5
-pypdfium2==5.15.2
+pypdfium2==5.16.0
 openpyxl==3.1.5
 defusedxml==0.7.1
 Pillow==13.0.0
