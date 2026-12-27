@@ -1942,7 +1942,7 @@ fn match_term_fields(
 /// A boundary alone would also refuse English inflection: `retry` would never reach a page
 /// that only says `retries`. A term that is one ASCII word therefore also matches any ASCII
 /// word with its Snowball stem — the standard English lexical-search trade-off, which can join
-/// words a reader keeps apart (`organ`, `organization`).
+/// words a reader keeps apart (`emergence`, `emergency`).
 fn contains_term(text: &str, term: &str) -> bool {
     MatchText::new(Cow::Borrowed(text)).contains(term)
 }
