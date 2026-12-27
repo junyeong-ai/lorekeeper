@@ -46,6 +46,9 @@ if mode=='host-down': raise SystemExit(7)
 if mode=='host-signed-out':
     print(json.dumps({'type':'result','subtype':'success','is_error':True,'api_error':'no_credential','api_error_status':None,'result':'PRIVATE_CANARY'}))
     raise SystemExit(1)
+if mode=='host-declines-target' and request.get('schema') in ['native-selected-results-v4','native-finalize-results-v5','native-finalize-frontier-v5'] and 'concepts/declined' in raw:
+    print(json.dumps({'type':'result','subtype':'success','is_error':True,'api_error_status':None,'stop_reason':'refusal','result':'PRIVATE_CANARY'}))
+    raise SystemExit(1)
 if mode in ['host-failure','host-envelope-error']:
     print(json.dumps({'type':'result','subtype':'error_during_execution','is_error':True,'errors':['PRIVATE_CANARY_ERROR']}))
     raise SystemExit(1 if mode=='host-failure' else 0)
@@ -643,6 +646,56 @@ fn consecutive_unanswered_finalizers_end_the_run(mode: &str) {
         "the second consecutive unanswered finalizer ends the run ({mode}): {report}"
     );
     assert_eq!(count("host failures"), 1, "{mode}: {report}");
+}
+
+#[test]
+fn a_request_the_models_safeguards_declined_is_held_alone_and_asked_once() {
+    let fixture = Fixture::new("claude-code");
+    let config = std::fs::read_to_string(&fixture.config).unwrap();
+    std::fs::write(
+        &fixture.config,
+        config.replace("max_calls: 6", "max_calls: 64"),
+    )
+    .unwrap();
+    let add = |name| {
+        fixture
+            .add(name, lk_queue::TaskKind::SynthesizeConcept, true)
+            .0
+    };
+    let declined = ["declined-first", "declined-second"].map(add);
+    let steady = add("steady");
+    std::fs::write(fixture.root().join("mode"), "host-declines-target").unwrap();
+    let report = fixture.run();
+    let held = |name: &str| {
+        report["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|stage| stage["name"] == name)
+            .map(|stage| stage["detail"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        fixture.done(&steady),
+        "declined requests in a row are no host failure: {report}"
+    );
+    assert!(declined.iter().all(|task| !fixture.done(task)), "{report}");
+    assert!(held("host failures").is_empty(), "{report}");
+    let reasons = held("native result invocation held");
+    assert_eq!(
+        reasons.len(),
+        2,
+        "an answer to another request does not ask a declined one again: {report}"
+    );
+    assert!(
+        reasons
+            .iter()
+            .all(|reason| reason.contains("safeguards declined")),
+        "{reasons:?}"
+    );
+    assert!(!report.to_string().contains("PRIVATE_CANARY"));
+    let again = fixture.run();
+    assert_eq!(again["semantic_calls"], 0, "{again}");
 }
 
 #[test]

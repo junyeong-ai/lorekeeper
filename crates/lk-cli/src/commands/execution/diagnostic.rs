@@ -85,6 +85,7 @@ pub(in crate::commands) struct HostFailure {
     message_type: Option<JsonField>,
     subtype: Option<JsonField>,
     status: Option<JsonField>,
+    stop_reason: Option<JsonField>,
     is_error: Option<bool>,
     is_error_type: Option<JsonType>,
     /// The HTTP status of the API error that ended the host, as it reported it.
@@ -167,6 +168,18 @@ impl HostFailure {
                 ],
             ),
             status: field("status", &["complete", "needs-action", "needs-discovery"]),
+            stop_reason: field(
+                "stop_reason",
+                &[
+                    "end_turn",
+                    "max_tokens",
+                    "stop_sequence",
+                    "tool_use",
+                    "pause_turn",
+                    "refusal",
+                    "model_context_window_exceeded",
+                ],
+            ),
             is_error: is_error.and_then(Value::as_bool),
             is_error_type: is_error.map(JsonType::from_value),
             api_error_status: value
@@ -237,7 +250,7 @@ mod tests {
             b"\"SECRET\"",
             b"[\"SECRET\"]",
             b"",
-            br#"{"type":"SECRET","subtype":"SECRET","status":"SECRET","is_error":"SECRET"}"#,
+            br#"{"type":"SECRET","subtype":"SECRET","status":"SECRET","stop_reason":"SECRET","is_error":"SECRET"}"#,
         ] {
             let out = summary(raw);
             assert!(!serde_json::to_string(&out).unwrap().contains("SECRET"));

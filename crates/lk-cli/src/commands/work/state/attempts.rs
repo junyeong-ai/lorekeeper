@@ -28,9 +28,9 @@ pub(crate) struct HostEnd {
     /// was no probe.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub probe_failures: u32,
-    /// How many times in a row this request, held for diagnosis (an unusable reply, or a
-    /// failure after its host answered others), was asked again once that hold came due and
-    /// held again; it spaces the next re-judgment (`work::rejudgment::interval`).
+    /// How many times in a row this request, held for diagnosis (an unusable reply, a
+    /// declined request, or a failure after its host answered others), was asked again once that
+    /// hold came due and held again; it spaces the next re-judgment (`work::rejudgment::interval`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rejudgments: u32,
 }
@@ -96,6 +96,13 @@ pub(crate) enum InvocationFailure {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<HostEnd>,
     },
+    /// Ended because the model or its provider's safeguards declined this request: an answer to it,
+    /// which says nothing against the host.
+    Declined {
+        engine: lk_core::execution::AgentEngine,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<HostEnd>,
+    },
     /// Ended by a signal Lore did not send.
     Signaled {
         engine: lk_core::execution::AgentEngine,
@@ -130,9 +137,9 @@ impl InvocationFailure {
     }
 
     /// Whether the host ended without any answer, as distinct from answering with an unusable
-    /// one.
+    /// one or declining the request.
     pub(crate) fn is_unanswered(&self) -> bool {
-        !matches!(self, Self::InvalidResponse { .. })
+        !matches!(self, Self::InvalidResponse { .. } | Self::Declined { .. })
     }
 
     pub(crate) fn engine(&self) -> lk_core::execution::AgentEngine {
@@ -140,6 +147,7 @@ impl InvocationFailure {
             Self::TimedOut { engine, .. }
             | Self::Exited { engine, .. }
             | Self::Refused { engine, .. }
+            | Self::Declined { engine, .. }
             | Self::Signaled { engine, .. }
             | Self::InvalidResponse { engine, .. }
             | Self::MissingResponse { engine, .. } => *engine,
@@ -166,6 +174,7 @@ impl InvocationFailure {
             Self::TimedOut { host, .. }
             | Self::Exited { host, .. }
             | Self::Refused { host, .. }
+            | Self::Declined { host, .. }
             | Self::Signaled { host, .. }
             | Self::InvalidResponse { host, .. }
             | Self::MissingResponse { host, .. } => host.as_ref(),
@@ -177,6 +186,7 @@ impl InvocationFailure {
             Self::TimedOut { host, .. }
             | Self::Exited { host, .. }
             | Self::Refused { host, .. }
+            | Self::Declined { host, .. }
             | Self::Signaled { host, .. }
             | Self::InvalidResponse { host, .. }
             | Self::MissingResponse { host, .. } => host.as_mut(),
@@ -194,6 +204,9 @@ impl std::fmt::Display for InvocationFailure {
             ),
             Self::Refused { refusal, .. } => {
                 write!(f, "native invocation was refused: {refusal}")
+            }
+            Self::Declined { .. } => {
+                f.write_str("the model or its provider's safeguards declined this request")
             }
             Self::Signaled { signal, .. } => write!(
                 f,

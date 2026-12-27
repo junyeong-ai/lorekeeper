@@ -177,7 +177,8 @@ mod native {
         #[serde(skip)]
         channel: HostChannel,
         /// The host ended without an answer (a timeout, a failed exit, empty output or a missing
-        /// terminal result), as distinct from answering with an unusable one.
+        /// terminal result), as distinct from answering with an unusable one or declining the
+        /// request.
         #[serde(skip)]
         unanswered: bool,
         /// The host configuration that ended this step's invocation, and when.
@@ -992,6 +993,12 @@ mod native {
                     .as_ref()
                     .map(|execution| execution.profile.clone()),
             )
+        }
+
+        /// Records whether the host answered before the invocation ended in `failure`.
+        fn ended_by(&mut self, failure: &crate::commands::work::state::InvocationFailure) {
+            self.unanswered = failure.is_unanswered();
+            self.answered = !self.unanswered;
         }
     }
 
@@ -3401,7 +3408,7 @@ mod native {
                     && self.configuration_is_current()
                 {
                     metrics.outcome = WorkOutcome::Failed;
-                    metrics.unanswered = true;
+                    metrics.ended_by(&failure);
                     metrics.host_failure = Some(execution::diagnostic::HostFailure::from_child(
                         invocation.engine,
                         execution::diagnostic::Phase::Invocation,
@@ -4444,7 +4451,7 @@ mod native {
                         turn.metrics.outcome = WorkOutcome::Failed;
                         match child.invocation_failure(engine, turn.metrics.host_end.clone()) {
                             Some(failure) => {
-                                turn.metrics.unanswered = true;
+                                turn.metrics.ended_by(&failure);
                                 replies.push(crate::commands::work::InspectionReply {
                                     work_id: turn.work_id.clone(),
                                     node_id: turn.node_id.clone(),
@@ -4868,7 +4875,7 @@ mod native {
                 ));
                 let engine = self.agent_profile(metrics).engine();
                 if let Some(failure) = child.invocation_failure(engine, metrics.host_end.clone()) {
-                    metrics.unanswered = true;
+                    metrics.ended_by(&failure);
                     return Some(ResultReply::InvocationFailed(failure));
                 }
                 self.failure(
@@ -4905,7 +4912,7 @@ mod native {
                         &child,
                     ));
                     if let execution::result::ResponseError::Remote { failure, .. } = &error {
-                        metrics.answered = !failure.is_unanswered();
+                        metrics.ended_by(failure);
                     }
                     if let execution::result::ResponseError::Remote { failure, .. } = &error
                         && (matches!(
@@ -4913,7 +4920,6 @@ mod native {
                             execution::AgentAccess::ReadOnly
                         ) || failure.is_unanswered())
                     {
-                        metrics.unanswered = failure.is_unanswered();
                         return Some(ResultReply::InvocationFailed(failure.clone()));
                     }
                     match error {
@@ -5607,8 +5613,7 @@ mod native {
                                 bytes,
                                 metrics.host_end.clone(),
                             );
-                            metrics.unanswered = failure.is_unanswered();
-                            metrics.answered = !metrics.unanswered;
+                            metrics.ended_by(&failure);
                             Err(failure)
                         }
                     }
@@ -6895,7 +6900,7 @@ mod native {
                                 ));
                             match child.invocation_failure(engine, host_end.clone()) {
                                 Some(failure) => {
-                                    step.unanswered = true;
+                                    step.ended_by(&failure);
                                     Some(failed_reply(failure))
                                 }
                                 None => {
