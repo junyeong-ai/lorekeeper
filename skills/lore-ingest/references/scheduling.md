@@ -14,9 +14,11 @@ lore schedule --format launchd --bin /absolute/path/to/lore
 - launchd never shortens a job's log. The maintenance job moves a log over 10 MiB to `.log.1`, over the copy before it.
 - Before you change the configuration, `--namespace` or switch between cron and launchd, unload the old jobs. Nothing
   else removes them, and both sets would run. Uninstalling Lorekeeper does not unregister them either.
-- After a change to a schedule, to `execution` or to an account directory, print the definitions again and replace the
-  registered jobs. A registered job keeps its old flags: a new daily call allowance does not reach it, and nothing
-  reports that.
+- After a change to a schedule, an account directory or the agent a profile runs, and after adding or removing
+  `execution.automation`, print the definitions again and replace the registered jobs. Nothing reports that they differ.
+- Every start reads the rest of the configuration: a new daily call limit applies without registering again, and so does
+  `execution.automation.knowledge_hours`, the hours in which scheduled audits may start. Edit between runs: a run in
+  progress ends when the configuration changes, and the replies it waits for are lost.
 - After every binary update on macOS, when no job is running, boot each job out and bootstrap its plist again. launchd
   can refuse to start a job registered before the update, and the job's own log stays silent: `launchctl print` shows
   `OS_REASON_CODESIGNING`, or `spawn failed` with exit code 78.

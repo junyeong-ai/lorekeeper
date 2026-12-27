@@ -171,7 +171,7 @@ Both use the allowance of the CLI account you are logged in to. **The limits bel
 | `execution.work.max_calls` | 64 | Calls in one batch of a run; `--batches N` allows more batches |
 | `execution.work.max_parallel` | 1 | Calls at the same time |
 | `execution.work.max_input_bytes`, `max_result_bytes` | 262144, 32768 | Size of a request and of a result |
-| `execution.automation` | Off | Daily call limit and run time of scheduled jobs |
+| `execution.automation` | Off | Daily call limit and run time of scheduled jobs, and the hours in which audits may start |
 | `graph.audit` | Concepts only | What automatic audits cover |
 
 - The profile comes from `--profile`, then `execution.operations`, then `execution.default_profile`. A failure never switches to another CLI.

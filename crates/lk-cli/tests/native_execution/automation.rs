@@ -1867,6 +1867,40 @@ fn status(fixture: &Fixture) -> serde_json::Value {
 }
 
 #[test]
+fn a_scheduled_audit_outside_its_hours_ends_before_the_vault_and_a_resume_runs() {
+    let fixture = Fixture::new("codex", 30, RECORD_AUDIT);
+    let config = std::fs::read_to_string(&fixture.config).unwrap()
+        + "graph:\n  audit:\n    batch_size: 1\n    subjects: [concept, document]\n";
+    std::fs::write(&fixture.config, config).unwrap();
+    write_audit_concept(&fixture, "first");
+    record_discovery(&fixture, "wiki/concepts/first.md");
+    configure(&fixture, Some(256), 60);
+    let later = |hours: i64| {
+        (jiff::Timestamp::now() + jiff::SignedDuration::from_hours(hours))
+            .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+            .strftime("%H:%M")
+            .to_string()
+    };
+    let config = std::fs::read_to_string(&fixture.config)
+        .unwrap()
+        .replace(
+            "automation: {",
+            &format!(
+                "automation: {{knowledge_hours: '{}-{}', ",
+                later(2),
+                later(3)
+            ),
+        )
+        .replace("vault:\n", "vault:\n  timezone: UTC\n");
+    std::fs::write(&fixture.config, config).unwrap();
+    let closed = run(&fixture, "knowledge", false);
+    assert_eq!(closed["stop_reason"], "outside-hours", "{closed}");
+    assert_eq!(closed["ok"], true, "{closed}");
+    assert_eq!(closed["runs"], serde_json::json!([]));
+    assert_eq!(calls(&run(&fixture, "knowledge", true)), 1);
+}
+
+#[test]
 fn scheduled_invocation_limit_survives_completed_audit_batch_boundaries() {
     for daily_limit in [Some(256), None] {
         let fixture = Fixture::new("codex", 30, RECORD_AUDIT);

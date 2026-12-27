@@ -567,6 +567,7 @@ execution:
   # automation:
   #   process_schedule: "0,15,30,45 * * * *"
   #   knowledge_schedule: "5,20,35,50 * * * *" # optional; otherwise graph.audit.schedule
+  #   knowledge_hours: "19:00-09:00" # optional; scheduled audits start no batch outside these hours. Read at every start: no new registration
   #   max_calls_per_day: 256   # null removes only the shared daily cap; this field is required
   #   max_run_seconds: 900       # stop admitting new calls; retain returned results
   #   max_wait_seconds: 900      # semantic workflow acquisition; defaults to max_run_seconds

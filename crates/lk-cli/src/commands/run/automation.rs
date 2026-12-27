@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use jiff::civil::Date;
-use lk_core::execution::{AutomationConfig, ExecutionOperation};
+use lk_core::execution::{AutomationConfig, DailyHours, ExecutionOperation};
 use miette::IntoDiagnostic;
 use serde::{Deserialize, Serialize};
 
@@ -290,6 +290,13 @@ impl Control {
     /// Whether this run still has a pause to clear, which only a turn it enters does.
     pub fn resuming(&self) -> bool {
         self.resume
+    }
+
+    /// The hours this run may start a batch in; a resume is an operator's request for now.
+    pub fn hours(&self) -> Option<DailyHours> {
+        self.policy
+            .knowledge_hours
+            .filter(|_| !self.resume && matches!(self.operation, ExecutionOperation::Knowledge))
     }
 
     pub fn wait_deadline(&mut self) -> miette::Result<Option<Instant>> {
@@ -583,6 +590,7 @@ mod tests {
         AutomationConfig {
             process_schedule: "0,15,30,45 * * * *".into(),
             knowledge_schedule: None,
+            knowledge_hours: None,
             max_calls_per_day: Some(limit.try_into().unwrap()),
             max_run_seconds: 60.try_into().unwrap(),
             max_wait_seconds: None,

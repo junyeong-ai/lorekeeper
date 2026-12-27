@@ -1111,6 +1111,8 @@ mod native {
         InputsChanged,
         Cancelled,
         AutomationLimit,
+        /// The clock left `execution.automation.knowledge_hours`.
+        OutsideHours,
         Yielded,
         HostFault,
     }
@@ -10738,6 +10740,20 @@ mod native {
             finalization_replans: FinalizationReplans::default(),
             audit_deferrals: AuditDeferrals::default(),
         };
+        let timezone = config.vault.timezone();
+        let hours = campaign
+            .automation
+            .as_ref()
+            .and_then(automation::Control::hours);
+        let is_outside_hours = || {
+            hours.is_some_and(|hours| {
+                !hours.contains(
+                    jiff::Timestamp::now()
+                        .to_zoned_datetime(timezone.clone())
+                        .time(),
+                )
+            })
+        };
         let mut outcomes = Vec::new();
         let mut stop_reason = CampaignStop::BatchLimit;
         let batch_limit = if scheduled && !matches!(operation, Operation::Daily) {
@@ -10746,6 +10762,10 @@ mod native {
             batches
         };
         for _ in 0..batch_limit {
+            if is_outside_hours() {
+                stop_reason = CampaignStop::OutsideHours;
+                break;
+            }
             let result = execute(
                 &options,
                 installation,
@@ -10764,7 +10784,8 @@ mod native {
                 break;
             }
         }
-        let ok = campaign_succeeded(&outcomes);
+        let ok = campaign_succeeded(&outcomes)
+            || outcomes.is_empty() && stop_reason == CampaignStop::OutsideHours;
         if json {
             let value = if batch_limit == 1 {
                 outcomes[0].ok = ok;

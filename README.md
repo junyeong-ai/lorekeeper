@@ -171,7 +171,7 @@ lore wiki read wiki/concepts/retry-policy.md       # 목차와 본문 읽기
 | `execution.work.max_calls` | 64 | 실행 한 배치의 호출 수. `--batches N`으로 배치를 늘림 |
 | `execution.work.max_parallel` | 1 | 동시 호출 수 |
 | `execution.work.max_input_bytes`, `max_result_bytes` | 262144, 32768 | 요청과 결과의 크기 |
-| `execution.automation` | 꺼짐 | 예약 작업의 하루 호출 한도와 실행 시간 |
+| `execution.automation` | 꺼짐 | 예약 작업의 하루 호출 한도와 실행 시간, 지식 감사를 시작할 시간대 |
 | `graph.audit` | 개념만 | 자동 감사의 대상과 범위 |
 
 - 프로필은 `--profile`, `execution.operations`, `execution.default_profile` 순으로 고릅니다. 실패해도 다른 CLI로 자동 전환하지 않습니다.

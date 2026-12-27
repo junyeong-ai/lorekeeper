@@ -133,6 +133,11 @@ pub struct ExecutionConfig {
 pub struct AutomationConfig {
     pub process_schedule: String,
     pub knowledge_schedule: Option<String>,
+    /// When scheduled knowledge jobs may start a batch, in the vault's timezone; absent, always.
+    /// The job stays registered as `knowledge_schedule` says and reads this at every start, so a
+    /// change needs no new registration.
+    #[serde(default)]
+    pub knowledge_hours: Option<DailyHours>,
     #[serde(deserialize_with = "required_daily_call_limit")]
     pub max_calls_per_day: Option<NonZeroUsize>,
     pub max_run_seconds: NonZeroU64,
@@ -144,6 +149,40 @@ pub struct AutomationConfig {
     /// collection publishes at the first checkpoint whatever this is.
     #[serde(default = "default_yield_after_seconds")]
     pub yield_after_seconds: u64,
+}
+
+/// Hours of every day, written `19:00-09:00`: the start is inside, the end is not, and an end
+/// before the start falls on the next day.
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "String")]
+pub struct DailyHours {
+    start: jiff::civil::Time,
+    end: jiff::civil::Time,
+}
+
+impl DailyHours {
+    pub fn contains(&self, time: jiff::civil::Time) -> bool {
+        if self.start < self.end {
+            self.start <= time && time < self.end
+        } else {
+            self.start <= time || time < self.end
+        }
+    }
+}
+
+impl TryFrom<String> for DailyHours {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        let invalid = || format!("`{text}` is not two different times such as `19:00-09:00`");
+        let time = |text: &str| jiff::civil::Time::strptime("%H:%M", text).map_err(|_| invalid());
+        let (start, end) = text.split_once('-').ok_or_else(invalid)?;
+        let (start, end) = (time(start)?, time(end)?);
+        if start == end {
+            return Err(invalid());
+        }
+        Ok(Self { start, end })
+    }
 }
 
 fn default_yield_after_seconds() -> u64 {
@@ -597,6 +636,33 @@ impl ExecutionProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn daily_hours_exclude_their_end_and_run_past_midnight() {
+        let hours = |text: &str| DailyHours::try_from(text.to_owned());
+        let time = |hour, minute| jiff::civil::time(hour, minute, 0, 0);
+        let night = hours("19:00-09:00").unwrap();
+        for (inside, moment) in [
+            (true, time(19, 0)),
+            (true, time(0, 0)),
+            (true, time(8, 59)),
+            (false, time(9, 0)),
+            (false, time(18, 59)),
+        ] {
+            assert_eq!(night.contains(moment), inside, "{moment}");
+        }
+        let day = hours("09:30-12:00").unwrap();
+        assert!(day.contains(time(9, 30)) && !day.contains(time(12, 0)));
+        for refused in [
+            "19:00",
+            "19-9",
+            "24:00-09:00",
+            "09:00-09:00",
+            "19:00-09:00-10:00",
+        ] {
+            assert!(hours(refused).is_err(), "accepted {refused}");
+        }
+    }
 
     #[test]
     fn automation_policy_requires_a_declared_daily_limit_and_positive_run_duration() {

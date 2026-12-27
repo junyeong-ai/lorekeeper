@@ -868,6 +868,7 @@ mod tests {
         config.execution.automation = Some(lk_core::execution::AutomationConfig {
             process_schedule: "0,15,30,45 * * * *".into(),
             knowledge_schedule: Some("5,20,35,50 * * * *".into()),
+            knowledge_hours: None,
             max_calls_per_day: Some(256.try_into().unwrap()),
             max_run_seconds: 900.try_into().unwrap(),
             max_wait_seconds: None,
