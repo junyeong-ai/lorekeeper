@@ -205,7 +205,7 @@ pub fn find_rss_evidence_binding(
 impl KnowledgeReview {
     /// The automation that published `page`, this review's page, when the page is still exactly
     /// its publication.
-    fn unedited_publisher(&self, page: &crate::VaultPage) -> Option<ReviewPublisher> {
+    pub fn unedited_publisher(&self, page: &crate::VaultPage) -> Option<ReviewPublisher> {
         if self.publication_digest.as_deref() != Some(publication_digest(page).as_str()) {
             None
         } else if self.judged_input_digest.is_some() {

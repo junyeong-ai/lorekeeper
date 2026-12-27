@@ -1984,6 +1984,8 @@ pub struct SynthesisReviewScope {
     pub dependencies: BTreeMap<String, Vec<AuditReviewDependency>>,
     /// Open review owners recorded by a follow-up against the concept's current file revision.
     pub follow_up_reviews: BTreeMap<String, BTreeSet<String>>,
+    /// Among them, those that follow-up named as left open by the text it read.
+    pub left_open_reviews: BTreeMap<String, BTreeSet<String>>,
     /// Concepts whose own audit records cannot be read, with the reason; their synthesis is
     /// held until the records are repaired.
     pub held: BTreeMap<String, String>,
@@ -2035,15 +2037,21 @@ pub fn synthesis_review_dependencies_controlled(
         };
         let reviews = scoped_reviews(root, Path::new(path), &page, &mut index, &receipts)?;
         if let Some(receipt) = follow_up {
-            let recorded = receipt.reviews.iter().collect::<BTreeSet<_>>();
-            let open_owners = reviews
-                .iter()
-                .filter(|review| {
-                    review.state == AuditReviewState::Open && recorded.contains(&review.path)
-                })
-                .filter_map(|review| review.owner.clone())
-                .collect();
-            scope.follow_up_reviews.insert(path.clone(), open_owners);
+            let open_owners = |listed: &[String]| {
+                reviews
+                    .iter()
+                    .filter(|review| {
+                        review.state == AuditReviewState::Open && listed.contains(&review.path)
+                    })
+                    .filter_map(|review| review.owner.clone())
+                    .collect()
+            };
+            scope
+                .follow_up_reviews
+                .insert(path.clone(), open_owners(&receipt.reviews));
+            scope
+                .left_open_reviews
+                .insert(path.clone(), open_owners(&receipt.review_refs));
         }
         scope.dependencies.insert(path.clone(), reviews);
     }

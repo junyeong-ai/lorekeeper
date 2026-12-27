@@ -116,6 +116,9 @@ Reviews:
 - `review_refs` lists each open review in scope whose question the synthesis leaves open. `gap_claims`
   lists the defining claims an evidence-gap review names that the citations still do not support, one
   line each. Publication renders the callouts from both, so never write a callout in `synthesis`.
+- An open review marked `correction` is a defect an audit found in the current text, not a question.
+  Correct the text, leave the review out of `review_refs` and say nothing about it in the prose: the
+  next audit closes it. List it only when the citations cannot settle it.
 
 The `related` body, for `input.related_anchor` (a task without one has no such section):
 

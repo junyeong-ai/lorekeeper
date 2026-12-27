@@ -376,7 +376,9 @@ pub(crate) struct ReviewCallouts {
 
 /// Requests a resynthesis of every concept whose published synthesis owes the open reviews
 /// naming it an update (`work::published_state`): a review opened, revised or retyped since, or
-/// a referenced one closed. A concept without a publication record owes one while an open review
+/// a referenced one closed. So does one that left a review unreferenced as settled when the
+/// follow-up recorded against the page exactly as it is names that review as still open. A
+/// concept without a publication record owes one while an open review
 /// naming it is in the scope of a follow-up recorded against the page exactly as it is. Open
 /// reviews are read as a synthesis capture reads them: review dependencies, then `work::open_reviews`,
 /// so a synthesis published from a capture is current against it. One review inventory serves
@@ -479,7 +481,12 @@ fn review_callouts(
             .follow_up_reviews
             .get(&address)
             .is_some_and(|owners| open.iter().any(|review| owners.contains(&review.path)));
+        let uncorrected = scope
+            .left_open_reviews
+            .get(&address)
+            .is_some_and(|owners| !owners.is_disjoint(&super::work::left_unreferenced(&raw)));
         match super::work::published_state(&raw, &open) {
+            super::work::PublishedState::Current if uncorrected => owed.push(path),
             super::work::PublishedState::Current => {}
             super::work::PublishedState::Unrecorded if followed_up => owed.push(path),
             super::work::PublishedState::Unrecorded if raw.contains(super::work::GAP_CALLOUT) => {
@@ -1223,6 +1230,42 @@ mod tests {
         );
         write_review(root, FINDING, "open");
         assert_eq!(sweep(&config).requested, [PathBuf::from(TARGET)]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_correction_its_audit_found_missing_is_owed_again() {
+        let (root, mut config) = fixture();
+        config.llm.provider = lk_core::config::LlmProvider::Queue;
+        let root = root.path();
+        write_review(root, FINDING, "open");
+        let review = std::fs::read_to_string(root.join(FINDING)).unwrap();
+        let revision = lk_core::concept::source_revision(&lk_vault::parse_page(&review).unwrap());
+        let original = std::fs::read_to_string(root.join(TARGET)).unwrap();
+        let requested = |referenced: bool, left_open: bool| {
+            let record = serde_json::json!({(FINDING):
+                {"kind":"conflict","revision":revision,"referenced":referenced}});
+            let raw = original.replace(
+                "llm_inputs:\n",
+                &format!(
+                    "llm_inputs:\n  synthesis_reviews: {}\n",
+                    lk_core::concept::yaml_scalar(&record.to_string())
+                ),
+            );
+            std::fs::write(root.join(TARGET), &raw).unwrap();
+            let mut receipt = follow_up(&lk_core::concept::file_revision(&raw), FINDING);
+            if left_open {
+                receipt["review_refs"] = serde_json::json!([FINDING]);
+            }
+            write_audit_receipts(root, serde_json::json!({(TARGET):receipt}));
+            sweep(&config).requested
+        };
+        assert!(
+            requested(true, true).is_empty(),
+            "the page already says the question is open"
+        );
+        assert!(requested(false, false).is_empty());
+        assert_eq!(requested(false, true), [PathBuf::from(TARGET)]);
     }
 
     #[cfg(unix)]
