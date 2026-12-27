@@ -365,6 +365,11 @@ fn selected_task_value(
         "max_result_bytes":work.plan.max_result_bytes,
         "max_response_bytes":super::generation::response_limit(task, captured.subject, &binding, &work.plan.subject_revision, captured.owners, work.plan.max_result_bytes)?,
     });
+    if let Some(current) =
+        super::generation::current_text(task, captured.context, captured.resources)?
+    {
+        selected["current"] = current;
+    }
     disclose_roster(&mut selected, captured.roster)?;
     Ok(selected)
 }
@@ -596,6 +601,28 @@ fn rss_evidence_bindings(task: &QueueTask, work: &Work) -> miette::Result<Value>
         .map(Value::Array)
 }
 
+/// What a bounded finalizer's request takes from its Work's capture beside the observations.
+pub(super) struct FinalizerScope<'a> {
+    pub owners: super::generation::Owners,
+    pub roster: Option<&'a super::selection::RosterBinding>,
+    /// The text a synthesis revises (`generation::current_text`).
+    pub current: Option<Value>,
+}
+
+impl<'a> FinalizerScope<'a> {
+    pub fn build(
+        config: &Config,
+        task: &QueueTask,
+        prepared: &'a Prepared,
+    ) -> miette::Result<Self> {
+        Ok(Self {
+            owners: super::generation::Owners::build(config, prepared)?,
+            roster: prepared.roster.as_ref(),
+            current: super::generation::current_text(task, &prepared.context, &prepared.resources)?,
+        })
+    }
+}
+
 /// A bounded finalizer route: the reduced root's completed observation, or the current
 /// frontier read in its place.
 #[derive(Clone, Copy)]
@@ -634,17 +661,20 @@ impl BoundedRoute {
 const OBSERVED: &str = "`inspected_resources` lists every resource they cover, `evidence_resources` those a finding cites, and `source_read` how to read a detail they leave out. A resource supports a claim only through what was observed or read in it, not by being listed. `rss_evidence_bindings` gives each article's event_id and revision with its resource index: copy the pair of an article that supports the concept, and build none yourself.";
 
 /// The request `route` sends for `work` around `view`, as every bounded finalizer builds it.
-#[allow(clippy::too_many_arguments)]
 fn bounded_request(
     config: &Config,
     task: &QueueTask,
     work: &Work,
-    owners: &super::generation::Owners,
-    roster: Option<&super::selection::RosterBinding>,
+    scope: &FinalizerScope<'_>,
     context_revision: &str,
     route: BoundedRoute,
     view: FinalizationView,
 ) -> miette::Result<Value> {
+    let FinalizerScope {
+        owners,
+        roster,
+        current,
+    } = scope;
     let purpose = &work.context["purpose"];
     let kind: TaskKind = serde_json::from_value(purpose["task_kind"].clone()).into_diagnostic()?;
     let target: TaskTarget = serde_json::from_value(purpose["target"].clone()).into_diagnostic()?;
@@ -652,7 +682,7 @@ fn bounded_request(
         crate::commands::execution::finalization::generation_contracts(config, kind, target.kind)?;
     let subject: Subject =
         serde_json::from_value(work.context["subject"].clone()).into_diagnostic()?;
-    let binding = super::resources::ResultBinding::build(&work.context, roster)?;
+    let binding = super::resources::ResultBinding::build(&work.context, *roster)?;
     let mut request = json!({
         "schema":route.schema(), "context_revision":context_revision, "contracts":contracts,
         "inspected_resources":view.resources, "owners":owners.presentation(),
@@ -664,6 +694,10 @@ fn bounded_request(
         "instructions":format!("{} {OBSERVED} {}", route.instructions(), super::generation::instruction([kind])),
     });
     request[route.observation()] = view.observation;
+    if let Some(current) = current {
+        request["current"] = current.clone();
+    }
+    disclose_roster(&mut request, *roster)?;
     Ok(request)
 }
 
@@ -678,13 +712,11 @@ fn finalizes_knowledge(work: &Work) -> miette::Result<bool> {
     ) && purpose["extraction_scope"]["policy"] != "source-proposals-v1")
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn finalization_request(
     config: &Config,
     task: &QueueTask,
     work: &Work,
-    owners: &super::generation::Owners,
-    roster: Option<&super::selection::RosterBinding>,
+    scope: &FinalizerScope<'_>,
     context_revision: &str,
     completed: &Value,
 ) -> miette::Result<Value> {
@@ -706,26 +738,22 @@ pub(super) fn finalization_request(
             "source observations cannot finalize knowledge extraction"
         ));
     }
-    let mut request = bounded_request(
+    bounded_request(
         config,
         task,
         work,
-        owners,
-        roster,
+        scope,
         context_revision,
         BoundedRoute::Root,
         FinalizationView::build(work, completed)?,
-    )?;
-    disclose_roster(&mut request, roster)?;
-    Ok(request)
+    )
 }
 
 pub(super) fn frontier_request(
     config: &Config,
     task: &QueueTask,
     work: &Work,
-    owners: &super::generation::Owners,
-    roster: Option<&super::selection::RosterBinding>,
+    scope: &FinalizerScope<'_>,
     frontier: &Value,
 ) -> miette::Result<Value> {
     if frontier["kind"] != "finalize-frontier"
@@ -745,18 +773,15 @@ pub(super) fn frontier_request(
             "this Work cannot use native frontier finalization"
         ));
     }
-    let mut request = bounded_request(
+    bounded_request(
         config,
         task,
         work,
-        owners,
-        roster,
+        scope,
         &work.plan.subject_revision,
         BoundedRoute::Frontier,
         FinalizationView::build(work, frontier)?,
-    )?;
-    disclose_roster(&mut request, roster)?;
-    Ok(request)
+    )
 }
 
 /// The bytes every finalizer request of a `kind` task carries, whatever its route: its
@@ -783,8 +808,7 @@ pub(super) fn bounded_floor(
     config: &Config,
     task: &QueueTask,
     work: &Work,
-    owners: &super::generation::Owners,
-    roster: Option<&super::selection::RosterBinding>,
+    scope: &FinalizerScope<'_>,
 ) -> miette::Result<Option<usize>> {
     if !finalizes_knowledge(work)? {
         return Ok(None);
@@ -795,17 +819,15 @@ pub(super) fn bounded_floor(
         (BoundedRoute::Root, root),
         (BoundedRoute::Frontier, frontier),
     ] {
-        let mut request = bounded_request(
+        let request = bounded_request(
             config,
             task,
             work,
-            owners,
-            roster,
+            scope,
             &work.plan.subject_revision,
             route,
             FinalizationView::build(work, &completion)?,
         )?;
-        disclose_roster(&mut request, roster)?;
         floor = floor.min(serde_json::to_vec(&request).into_diagnostic()?.len());
     }
     Ok(Some(floor))
@@ -818,6 +840,14 @@ mod tests {
 
     fn config() -> Config {
         lk_core::yaml::from_str(include_str!("../../../../../config.starter.yaml")).unwrap()
+    }
+
+    fn scope() -> FinalizerScope<'static> {
+        FinalizerScope {
+            owners: super::super::generation::Owners::default(),
+            roster: None,
+            current: None,
+        }
     }
 
     fn canonical_observation(work: &Work, request: &Value, field: &str) -> Value {
@@ -1109,16 +1139,8 @@ mod tests {
     fn finalizer_keeps_root_and_publication_guards_distinct_without_source_bodies() {
         let (task, _, context, resources, work, _) = fixture();
         let completed = json!({"kind":"finalize","work_id":work.plan.id,"context":context,"input_revision":"root-input","output":{"summary":"Pinned finding","source_questions":[{"id":"question"}]},"evidence":work.inspection_guards().unwrap()});
-        let request = finalization_request(
-            &config(),
-            &task,
-            &work,
-            &super::super::generation::Owners::default(),
-            None,
-            "scope",
-            &completed,
-        )
-        .unwrap();
+        let request =
+            finalization_request(&config(), &task, &work, &scope(), "scope", &completed).unwrap();
         assert_eq!(
             canonical_observation(&work, &request, "completed"),
             completed
@@ -1140,8 +1162,7 @@ mod tests {
                 &config(),
                 &task,
                 &work,
-                &super::super::generation::Owners::default(),
-                None,
+                &scope(),
                 "another-scope",
                 &completed,
             )
@@ -1190,34 +1211,13 @@ mod tests {
         let frontier = json!({"kind":"finalize-frontier","work_id":work.plan.id,
             "context":context,"input_revision":"frontier-input","observations":[],
             "evidence":work.inspection_guards().unwrap()});
-        let root = finalization_request(
-            &config(),
-            &task,
-            &work,
-            &super::super::generation::Owners::default(),
-            None,
-            "scope",
-            &completed,
-        )
-        .unwrap();
-        let frontier_request = frontier_request(
-            &config(),
-            &task,
-            &work,
-            &super::super::generation::Owners::default(),
-            None,
-            &frontier,
-        )
-        .unwrap();
-        let floor = bounded_floor(
-            &config(),
-            &task,
-            &work,
-            &super::super::generation::Owners::default(),
-            None,
-        )
-        .unwrap()
-        .unwrap();
+        let root =
+            finalization_request(&config(), &task, &work, &scope(), "scope", &completed).unwrap();
+        let frontier_request =
+            frontier_request(&config(), &task, &work, &scope(), &frontier).unwrap();
+        let floor = bounded_floor(&config(), &task, &work, &scope())
+            .unwrap()
+            .unwrap();
         for request in [&root, &frontier_request] {
             assert_eq!(request["rss_evidence_bindings"], expected);
             assert!(!serde_json::to_string(request).unwrap().contains(text));
@@ -1228,8 +1228,7 @@ mod tests {
             &config(),
             &task,
             &work,
-            &super::super::generation::Owners::default(),
-            None,
+            &scope(),
             &work.plan.subject_revision,
             BoundedRoute::Root,
             FinalizationView::build(&work, &observed).unwrap(),
@@ -1247,60 +1246,28 @@ mod tests {
         let mut changed = task.clone();
         changed.input.remove("rss_original");
         assert!(
-            finalization_request(
-                &config(),
-                &changed,
-                &work,
-                &super::super::generation::Owners::default(),
-                None,
-                "scope",
-                &completed,
-            )
-            .is_err()
+            finalization_request(&config(), &changed, &work, &scope(), "scope", &completed,)
+                .is_err()
         );
         let mut changed = task.clone();
         changed.input.get_mut("rss_original").unwrap()["events"][0]["revision"] =
             "f".repeat(64).into();
         assert!(
-            finalization_request(
-                &config(),
-                &changed,
-                &work,
-                &super::super::generation::Owners::default(),
-                None,
-                "scope",
-                &completed,
-            )
-            .is_err()
+            finalization_request(&config(), &changed, &work, &scope(), "scope", &completed,)
+                .is_err()
         );
         let mut changed = work.clone();
         changed.plan.resources[1].authority = SemanticAuthority::Page;
         assert!(
-            finalization_request(
-                &config(),
-                &task,
-                &changed,
-                &super::super::generation::Owners::default(),
-                None,
-                "scope",
-                &completed,
-            )
-            .is_err()
+            finalization_request(&config(), &task, &changed, &scope(), "scope", &completed,)
+                .is_err()
         );
         let (legacy, _, context, _, work, _) = fixture();
         let completed = json!({"kind":"finalize","work_id":work.plan.id,
             "context":context,"input_revision":"root-input","output":{"summary":"Legacy page only"},
             "evidence":work.inspection_guards().unwrap()});
-        let legacy = finalization_request(
-            &config(),
-            &legacy,
-            &work,
-            &super::super::generation::Owners::default(),
-            None,
-            "scope",
-            &completed,
-        )
-        .unwrap();
+        let legacy =
+            finalization_request(&config(), &legacy, &work, &scope(), "scope", &completed).unwrap();
         assert_eq!(legacy["rss_evidence_bindings"], json!([]));
     }
 
@@ -1424,15 +1391,7 @@ mod tests {
             .unwrap();
         let canonical = completed.result();
         let before = canonical.clone();
-        let request = frontier_request(
-            &config(),
-            &task,
-            &work,
-            &super::super::generation::Owners::default(),
-            None,
-            canonical,
-        )
-        .unwrap();
+        let request = frontier_request(&config(), &task, &work, &scope(), canonical).unwrap();
         let canonical_bytes = serde_json::to_vec(canonical).unwrap().len();
         let request_bytes = serde_json::to_vec(&request).unwrap().len();
         assert!(canonical_bytes <= work.max_input_bytes);

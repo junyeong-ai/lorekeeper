@@ -17,6 +17,8 @@ use serde::{Deserialize, Serialize};
 
 /// The opening of the callout a synthesis writes for the evidence-gap reviews it references.
 pub(in crate::commands) const GAP_CALLOUT: &str = "> [!gap] ";
+/// The opening of the callout it writes for every other review it references.
+const QUESTION_CALLOUT: &str = "> [!question] ";
 
 /// An open review naming the synthesized concept: its address, title, kind and authored
 /// revision (`lk_core::concept::source_revision`), and whether the concept's citations changed
@@ -214,13 +216,27 @@ pub(super) fn render(
     }
     let others = referenced.iter().filter(|review| !review.is_gap());
     if others.clone().next().is_some() {
-        let mut callout = format!("> [!question] {}\n", strings.open_review_lead);
+        let mut callout = format!("{QUESTION_CALLOUT}{}\n", strings.open_review_lead);
         for review in others {
             callout.push_str(&reference(strings.open_review, review));
         }
         callouts.push(callout);
     }
     (!callouts.is_empty()).then(|| callouts.join("\n"))
+}
+
+/// A published synthesis `body` without the callouts `render` put beneath its prose.
+pub(super) fn prose(locale: Locale, body: &str) -> &str {
+    let strings = locale.strings();
+    [
+        format!("{GAP_CALLOUT}{}\n", strings.evidence_gap_lead),
+        format!("{QUESTION_CALLOUT}{}\n", strings.open_review_lead),
+    ]
+    .iter()
+    .filter_map(|opening| body.find(&format!("\n\n{opening}")))
+    .min()
+    .map_or(body, |end| &body[..end])
+    .trim()
 }
 
 /// What a synthesis publication adds for its referenced reviews: the callouts beneath its body,

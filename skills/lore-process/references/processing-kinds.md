@@ -69,9 +69,9 @@ a blank line and its description.
 
 ## `kind: synthesize-concept`
 
-Rewrite one concept page's synthesis and relations from the pages that currently cite it.
+Revise one concept page's synthesis and relations to match the pages that currently cite it.
 `input.citations` lists each source's `path` and `revision`: exactly those are the evidence. The
-concept's previous synthesis is not a source. For an RSS event citation the selected immutable
+page's current text, `current` in a native request, is what you revise, never a source. For an RSS event citation the selected immutable
 article is the evidence, and the daily that cites it is an interpretation: where the request does
 not supply the article, read it with `lore wiki original ORIGIN --evidence-concept CONCEPT`, then
 `--event EVENT_ID --revision REVISION`, following `next_offset`.
@@ -79,7 +79,11 @@ not supply the article, read it with `lore wiki original ORIGIN --evidence-conce
 The `synthesis` body, for `target.anchor`:
 
 - State what the vault now knows. Lead with the definition, the boundary and the rules that decide
-  use. Replace the section, never append to it: a reading the evidence has moved past goes.
+  use. Return the whole section: a reading the evidence has moved past goes.
+- Keep each current sentence the evidence still supports word for word. Change what the evidence or
+  an open review contradicts, and work what a source adds into the passage it belongs to. Every
+  sentence you reword must be checked against the sources again, so reorganize only when the current
+  order no longer serves the reader.
 - Write in the language of the page's existing prose. A page without prose uses `input.locale`.
 - Every claim traces to a cited page. Write nothing from background knowledge: a concept page is
   what the vault observed, not what is generally true.
@@ -116,7 +120,7 @@ Reviews:
 The `related` body, for `input.related_anchor` (a task without one has no such section):
 
 - **A relation is a claim the evidence supports, never a co-occurrence.** Write nothing rather than
-  fill the section. Replace it like the synthesis.
+  fill the section. Revise it like the synthesis.
 - One line per relation: the link, what the relationship is and the source that supports it.
 
   ```

@@ -547,6 +547,32 @@ pub(super) fn response_limit(
     }
 }
 
+/// The text a synthesis task revises: each section it answers as the captured page holds it, under
+/// its reply field, without the callouts Rust renders. `None` for another kind and for a page whose
+/// synthesis is empty.
+pub(super) fn current_text(
+    task: &QueueTask,
+    context: &Value,
+    resources: &[lk_core::semantic::SemanticResource],
+) -> miette::Result<Option<Value>> {
+    if task.kind != TaskKind::SynthesizeConcept {
+        return Ok(None);
+    }
+    let page = resources
+        .iter()
+        .find(|resource| resource.authority == lk_core::semantic::SemanticAuthority::Subject)
+        .ok_or_else(|| miette::miette!("a synthesis capture holds its page"))?;
+    let locale = super::open_review::locale(context)?;
+    let mut current = serde_json::Map::new();
+    for (field, anchor) in ["synthesis", "related"].into_iter().zip(task.anchors()) {
+        let body = lk_vault::section_body(&page.text, anchor.trim_start_matches("## "))
+            .map(|body| super::open_review::prose(locale, body))
+            .unwrap_or_default();
+        current.insert(field.into(), body.into());
+    }
+    Ok((current["synthesis"] != "").then(|| current.into()))
+}
+
 /// Appended to a finalizer's instructions when its request discloses a candidate roster.
 pub(super) const ROSTER_INSTRUCTION: &str = "`discovery` lists each recorded query with the pages whose name, alias or text matched it, and how many of them the candidate roster carried. The search covers every page, so a name that matched none has no owner. Matches beyond the roster were not examined: that calls for another search only when a candidate's own subject may be among them.";
 
@@ -557,7 +583,7 @@ const NEEDS_ACTION: &str = "needs-action is only for evidence the answer cannot 
 const EXTRACTION_REPLY: &str = "An extraction's value is {concepts}, each with name, category, aliases, synthesis, rss_evidence and admission: {decision: new}, or {decision: reuse, owner_ref} naming one of the task's `owners` whose subject and scope the evidence shows to be the same. Rust refuses a new concept whose name or alias a page owns, so look up the names that no unmatched `discovery` query settles, all in one `lore resolve NAME... --json`. Leave out a candidate whose identity stays uncertain and return the others; an empty list is valid when nothing qualifies. When a candidate's owner may lie beyond the search, or context.purpose.discovery and `discovery` record no query for a task with a candidate, return {status: needs-discovery, value: {queries: [{query, phrase: boolean, spacing: boolean}]}, reason} with 1 to 16 queries: they replace the recorded ones, so repeat those still needed.";
 
 /// The synthesis-only reply contract.
-const SYNTHESIS_REPLY: &str = "A synthesis's value is {synthesis}, with `related` when the request gives a related_anchor. Dropping a prior claim the citations do not support completes the synthesis, never needs-action. When context.purpose.parameters.open_reviews names open reviews of this concept, review_refs lists by exact path each one whose question the synthesis leaves open, and the prose states where that question stands; an empty list answers that the citations now settle every one. A review recorded with citations_changed: false was judged against these exact citations, so it stays listed. When an evidence-gap review is among them, gap_claims gives the defining claims each listed one names that the citations still do not support, one line each, and is empty when none is listed. Rust writes the callouts for every listed review, so never write one in synthesis. When the synthesis contract requires a durable review that no open review already records, return {status: needs-review, value: {kind: conflict|evidence-gap, title, body, evidence: [resource_index], distinct_from: [{review: path, difference}], synthesis}, reason}. body is the review's Markdown judgment and never links a concept page; evidence indexes the resources it rests on. distinct_from states how its question differs from each open review of its kind naming this concept, omitting none. synthesis is the complete value you would return without the review, referencing only existing reviews: Rust publishes it when it refuses the proposal, as it does when the only inputs changed since a synthesis published an open review are such unedited reviews. An admitted review is published first, and the next finalization writes the synthesis against it.";
+const SYNTHESIS_REPLY: &str = "A synthesis's value is {synthesis}, with `related` when the request gives a related_anchor. `current`, when given, is the text to revise, under the same fields. Dropping a prior claim the citations do not support completes the synthesis, never needs-action. When context.purpose.parameters.open_reviews names open reviews of this concept, review_refs lists by exact path each one whose question the synthesis leaves open, and the prose states where that question stands; an empty list answers that the citations now settle every one. A review recorded with citations_changed: false was judged against these exact citations, so it stays listed. When an evidence-gap review is among them, gap_claims gives the defining claims each listed one names that the citations still do not support, one line each, and is empty when none is listed. Rust writes the callouts for every listed review, so never write one in synthesis. When the synthesis contract requires a durable review that no open review already records, return {status: needs-review, value: {kind: conflict|evidence-gap, title, body, evidence: [resource_index], distinct_from: [{review: path, difference}], synthesis}, reason}. body is the review's Markdown judgment and never links a concept page; evidence indexes the resources it rests on. distinct_from states how its question differs from each open review of its kind naming this concept, omitting none. synthesis is the complete value you would return without the review, referencing only existing reviews: Rust publishes it when it refuses the proposal, as it does when the only inputs changed since a synthesis published an open review are such unedited reviews. An admitted review is published first, and the next finalization writes the synthesis against it.";
 
 pub(super) fn instruction(kinds: impl IntoIterator<Item = TaskKind>) -> String {
     let kinds = kinds.into_iter().collect::<Vec<_>>();
@@ -962,6 +988,49 @@ mod tests {
             .is_some()
         };
         assert!(related(true) && !related(false));
+    }
+
+    #[test]
+    fn a_synthesis_revises_its_pages_prose_without_the_callouts_rust_renders() {
+        let task: QueueTask = serde_json::from_value(json!({
+            "task_id":"task", "created_at":"2026-10-24T00:00:00Z", "kind":"synthesize-concept",
+            "cache_hash":"a".repeat(32), "input":{"related_anchor":"## Related"},
+            "target":{"vault_path":"wiki/concepts/subject.md","kind":"concept-synthesis","anchor":"## Synthesis"},
+        }))
+        .unwrap();
+        let gap = super::super::open_review::OpenReview {
+            path: "wiki/explorations/gap.md".into(),
+            title: "Gap".into(),
+            kind: Some(lk_vault::ReviewKind::EvidenceGap),
+            revision: "b".repeat(32),
+            citations_changed: false,
+        };
+        let callout = super::super::open_review::render(
+            lk_core::i18n::Locale::En,
+            "wiki/concepts/subject.md",
+            std::slice::from_ref(&gap),
+            std::slice::from_ref(&gap.path),
+            &["A claim.".into()],
+        )
+        .unwrap();
+        let context = json!({"purpose":{"parameters":{"locale":"en"}}});
+        let current = |synthesis: &str| {
+            let resource = lk_core::semantic::SemanticResource {
+                address: "wiki/concepts/subject.md".into(),
+                revision: "revision".into(),
+                authority: lk_core::semantic::SemanticAuthority::Subject,
+                text: format!(
+                    "---\ntype: concept\n---\n# Subject\n\n## Synthesis\n\n{synthesis}\n\n## Related\n\n- [Other](other.md)\n"
+                ),
+            };
+            current_text(&task, &context, &[resource]).unwrap()
+        };
+        let prose = "First claim.\n\n> A quoted source line.";
+        assert_eq!(
+            current(&format!("{prose}\n\n{callout}")),
+            Some(json!({"synthesis":prose,"related":"- [Other](other.md)"}))
+        );
+        assert_eq!(current(""), None);
     }
 
     #[test]

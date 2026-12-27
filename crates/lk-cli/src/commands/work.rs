@@ -2525,8 +2525,7 @@ fn current_result_finalization(
                     config,
                     &task,
                     work,
-                    &generation::Owners::build(config, prepared)?,
-                    prepared.roster.as_ref(),
+                    &native::FinalizerScope::build(config, &task, prepared)?,
                     &work.plan.subject_revision,
                     completed,
                 )?,
@@ -2534,8 +2533,7 @@ fn current_result_finalization(
                     config,
                     &task,
                     work,
-                    &generation::Owners::build(config, prepared)?,
-                    prepared.roster.as_ref(),
+                    &native::FinalizerScope::build(config, &task, prepared)?,
                     completed,
                 )?,
             }
@@ -4162,8 +4160,7 @@ fn frontier_result(
         config,
         task,
         work,
-        &generation::Owners::build(config, prepared)?,
-        prepared.roster.as_ref(),
+        &native::FinalizerScope::build(config, task, prepared)?,
         &completed,
     ) {
         Ok(request) => request,
@@ -4508,8 +4505,7 @@ fn bounded_floor_reason(
             config,
             task,
             work,
-            &generation::Owners::build(config, prepared)?,
-            prepared.roster.as_ref(),
+            &native::FinalizerScope::build(config, task, prepared)?,
         )
     };
     let floor = match floor {
@@ -4738,8 +4734,7 @@ fn prepare_finalization_from_capture(
             config,
             &task,
             work,
-            &generation::Owners::build(config, prepared)?,
-            prepared.roster.as_ref(),
+            &native::FinalizerScope::build(config, &task, prepared)?,
             &work.plan.subject_revision,
             &completed,
         ) {
@@ -9500,8 +9495,7 @@ mod tests {
             &config,
             &task,
             &work,
-            &generation::Owners::build(&config, &prepared).unwrap(),
-            None,
+            &native::FinalizerScope::build(&config, &task, &prepared).unwrap(),
             &work.plan.subject_revision,
             &completed,
         )
