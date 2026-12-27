@@ -1932,7 +1932,7 @@ BOUNDED
 const BOUNDED_INPUT_BYTES: u64 = 11008;
 
 /// The Work input bound that forces reduction before any assessment reads the inspections.
-const BELOW_INSPECTION_FRONTIER_BYTES: u64 = 9600;
+const BELOW_INSPECTION_FRONTIER_BYTES: u64 = 9728;
 
 fn bounded_audit_fixture(engine: &str, max_calls: usize, behavior: &str) -> Fixture {
     let fixture = Fixture::new(engine, 30, behavior);

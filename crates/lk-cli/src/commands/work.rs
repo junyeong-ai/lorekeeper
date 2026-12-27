@@ -7219,7 +7219,7 @@ mod tests {
                 "A source-scoped observation.\n\n".repeat(500)
             ),
         );
-        bounded_config(root, 8192, 2048)
+        bounded_config(root, 8448, 2048)
     }
 
     #[cfg(unix)]

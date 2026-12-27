@@ -121,7 +121,8 @@ defect you leave unrepaired (a misattributed claim, an omitted condition, an ali
 - Any other open review the subject satisfies stays open for its owner and does not hold the assessment.
 
 When no open review naming this subject records a `follow-up`'s conflict or evidence gap, propose one in `review`, and never
-write it with a tool. `body` is its Markdown judgment and links no concept. `evidence` is a nonempty subset of the subject's
+write it with a tool. `body` is its Markdown judgment and links no concept. It lists every defect this reading found, each
+with the correction the evidence supports: one left out waits for another complete reading. `evidence` is a nonempty subset of the subject's
 `review_evidence`; without one the result is `needs-action`. `distinct_from` states how it differs from each open review of
 its kind naming this subject.
 
