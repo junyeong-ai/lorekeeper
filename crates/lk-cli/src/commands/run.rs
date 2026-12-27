@@ -8915,7 +8915,7 @@ mod native {
                         candidate
                             .discovery
                             .as_ref()
-                            .and_then(|discovery| discovery.selection.as_ref())
+                            .map(|discovery| &discovery.selection)
                             .is_some_and(|progress| !progress.is_ready())
                     })
                     .map(|(index, _)| index)

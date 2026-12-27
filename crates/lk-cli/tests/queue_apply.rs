@@ -2712,7 +2712,7 @@ fn a_staged_result_whose_target_became_unreadable_is_held_until_its_repair() {
 }
 
 #[test]
-fn a_synthesis_with_an_unreadable_own_audit_recipe_is_held_while_others_publish() {
+fn a_synthesis_with_an_unreadable_own_audit_record_is_held_while_others_publish() {
     let ws = Workspace::new();
     let mut staged = Vec::new();
     for name in ["alpha", "beta", "gamma"] {
@@ -2743,15 +2743,14 @@ fn a_synthesis_with_an_unreadable_own_audit_recipe_is_held_while_others_publish(
         ws.write(&path, &result.to_string());
         staged.push((target, path, result.to_string()));
     }
-    let store = |recipe: serde_json::Value| {
-        serde_json::json!({"entries":{},"pending":[],"next_class":"changed","discovery":recipe})
-            .to_string()
+    let store = |entries: serde_json::Value| {
+        serde_json::json!({"entries":entries,"pending":[],"next_class":"changed"}).to_string()
     };
     ws.write(
         ".lorekeeper/knowledge-audit.json",
         &store(serde_json::json!({
-            "wiki/concepts/alpha.md":{"queries":"unreadable"},
-            "wiki/concepts/gamma.md":{"queries":"unreadable"},
+            "wiki/concepts/alpha.md":{"disposition":"unreadable"},
+            "wiki/concepts/gamma.md":{"disposition":"unreadable"},
         })),
     );
     let output = ws.run(&["queue", "apply", "--json"]);

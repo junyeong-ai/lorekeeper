@@ -11,7 +11,7 @@ fn an_audit_screens_only_its_bounded_roster_of_each_query() {
         "matches beyond the per-query roster are neither screened nor read"
     );
     assert_eq!(
-        discovery.selection.as_ref().unwrap().unknown,
+        discovery.selection.unknown,
         crate::audit::AUDIT_CANDIDATES_PER_QUERY
     );
     assert_eq!(
@@ -47,7 +47,7 @@ fn a_recipe_stored_without_screening_state_screens_its_bounded_roster() {
         crate::audit::AUDIT_CANDIDATES_PER_QUERY
     );
     assert_eq!(
-        discovery.selection.as_ref().unwrap().unknown,
+        discovery.selection.unknown,
         crate::audit::AUDIT_CANDIDATES_PER_QUERY
     );
     assert!(candidate.related_pages.is_empty());
@@ -110,14 +110,7 @@ fn a_new_match_keeps_a_screened_receipt_current_and_waits_for_its_screening() {
     assert_eq!(matched.reason, crate::audit::AuditReason::Current);
     assert_ne!(matched.input_revision, screened.input_revision);
     assert_eq!(
-        matched
-            .discovery
-            .as_ref()
-            .unwrap()
-            .selection
-            .as_ref()
-            .unwrap()
-            .unknown,
+        matched.discovery.as_ref().unwrap().selection.unknown,
         1,
         "the new match is a candidate to screen the next time the subject is audited"
     );
@@ -178,7 +171,7 @@ fn an_owner_matched_through_two_spellings_is_one_candidate_of_every_query_it_mat
             .collect::<Vec<_>>(),
         ["wiki/documents/owner.md"]
     );
-    let row = &discovery.selection.as_ref().unwrap().rows[0];
+    let row = &discovery.selection.rows[0];
     assert_eq!(row.input.path, "wiki/documents/owner.md");
     assert_eq!(
         row.input.queries, queries,
@@ -198,15 +191,7 @@ fn an_owner_matched_through_two_spellings_is_one_candidate_of_every_query_it_mat
             .record(output(&packet, ScreeningDecision::Inspect))
             .unwrap()
     );
-    assert!(
-        fixture
-            .candidate()
-            .discovery
-            .unwrap()
-            .selection
-            .unwrap()
-            .is_ready()
-    );
+    assert!(fixture.candidate().discovery.unwrap().selection.is_ready());
 }
 
 #[test]
@@ -848,16 +833,7 @@ fn candidate_decisions_resume_without_repeating_unchanged_inputs() {
             .unwrap()
     );
     let current = fixture.candidate();
-    assert!(
-        current
-            .discovery
-            .as_ref()
-            .unwrap()
-            .selection
-            .as_ref()
-            .unwrap()
-            .is_ready()
-    );
+    assert!(current.discovery.as_ref().unwrap().selection.is_ready());
     assert_eq!(current.discovery.as_ref().unwrap().matches.len(), 7);
     assert_eq!(
         current.related_pages.len(),
@@ -960,15 +936,10 @@ fn decisions_bind_the_read_subject_not_its_evidence_or_other_queries() {
     let cited = subject();
     assert_eq!(cited.evidence.len(), 2);
     assert_ne!(cited.input_revision, decided.input_revision);
-    let progress = cited.discovery.unwrap().selection.unwrap();
+    let progress = cited.discovery.unwrap().selection;
     assert_eq!(
         progress.purpose_revision,
-        decided
-            .discovery
-            .unwrap()
-            .selection
-            .unwrap()
-            .purpose_revision
+        decided.discovery.unwrap().selection.purpose_revision
     );
     assert!(
         progress.is_ready(),

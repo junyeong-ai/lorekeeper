@@ -438,7 +438,6 @@ fn review_callouts(
     let scope = lk_graph::audit::synthesis_review_dependencies_controlled(
         &rc.root,
         &rc.vault_dirs,
-        &pages,
         &subjects,
         read,
     )

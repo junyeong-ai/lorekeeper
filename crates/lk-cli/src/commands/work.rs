@@ -3355,7 +3355,7 @@ pub(super) fn audit_processing_hold_controlled(
     if let Some(progress) = candidate
         .discovery
         .as_ref()
-        .and_then(|discovery| discovery.selection.as_ref())
+        .map(|discovery| &discovery.selection)
         && !progress.is_ready()
     {
         if let Some(hold) = damaged_action()? {

@@ -1432,7 +1432,14 @@ fn capture_task_with_audit_controlled(
             }
         };
         graph_citations = Some(lk_core::concept::citation_digest(&candidate.evidence));
-        let scoped = knowledge_candidate_controlled(root, config, candidate, read)?;
+        let scoped = capture_audit_scope_controlled(
+            root,
+            config,
+            candidate,
+            &candidate.linked_pages,
+            None,
+            read,
+        )?;
         captured.strict_reads.extend(scoped.strict_reads);
         captured.absent.extend(scoped.absent);
         for resource in scoped.resources {
@@ -1668,31 +1675,6 @@ impl SubjectInputs {
         }
         Ok(inputs)
     }
-}
-
-/// A synthesis reads its citations and direct links in full, and of its discovery matches
-/// the ranked roster `lk_graph::audit::SYNTHESIS_CANDIDATES_PER_QUERY` bounds.
-fn knowledge_candidate_controlled(
-    root: &Path,
-    config: &Config,
-    candidate: &lk_graph::audit::AuditCandidate,
-    read: &lk_vault::ReadControl,
-) -> miette::Result<Prepared> {
-    let mut related = candidate.linked_pages.clone();
-    if let Some(discovery) = &candidate.discovery {
-        let ranked = discovery.ranked.as_ref().ok_or_else(|| {
-            miette::miette!("synthesis discovery was loaded without its ranked roster")
-        })?;
-        related.extend(
-            ranked
-                .iter()
-                .flat_map(|(_, roster)| roster)
-                .map(|matched| matched.citation.clone()),
-        );
-    }
-    related.sort();
-    related.dedup();
-    capture_audit_scope_controlled(root, config, candidate, &related, None, read)
 }
 
 /// Preliminary capture from the controller's selected plan; publication rederives scope.
@@ -3216,92 +3198,6 @@ mod tests {
     }
 
     #[test]
-    fn a_review_a_synthesis_published_takes_no_place_in_the_next_synthesis_roster() {
-        let (directory, config, tasks, candidates) = synthesis_batch_fixture();
-        let root = directory.path().canonicalize().unwrap();
-        let task = &tasks[0];
-        let path = task.target.vault_path.as_str();
-        let limit = lk_graph::audit::SYNTHESIS_CANDIDATES_PER_QUERY;
-        let discovered = (0..limit)
-            .map(|index| format!("wiki/documents/match-{index:03}.md"))
-            .collect::<Vec<_>>();
-        for (index, address) in discovered.iter().enumerate() {
-            write(
-                &root,
-                address,
-                &format!(
-                    "---\ntype: document\ntitle: Match {index}\n---\nScreen candidate {index}.\n"
-                ),
-            );
-        }
-        let pages = lk_graph::scan::scan_vault(&root, false).unwrap();
-        let raw = std::fs::read_to_string(root.join(path)).unwrap();
-        lk_graph::audit::record_discovery(
-            &lk_vault::MutationSession::acquire(&root).unwrap(),
-            &config.vault.dirs,
-            &pages,
-            lk_graph::audit::AuditDiscoveryRequest {
-                path: path.into(),
-                file_revision: file_revision(&raw),
-                queries: vec![lk_core::discovery::DiscoveryQuery {
-                    query: "screen candidate".into(),
-                    phrase: true,
-                    spacing: false,
-                }],
-            },
-        )
-        .unwrap();
-        let read_matches = |prepared: &Prepared| {
-            discovered
-                .iter()
-                .filter(|address| {
-                    prepared
-                        .resources
-                        .iter()
-                        .any(|resource| &resource.address == *address)
-                })
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            read_matches(&task_with_audit(&root, &config, &task.task_id, None).unwrap()),
-            discovered
-        );
-
-        // The review's title matches the query, so it ranks ahead of every page in the roster.
-        let review = "wiki/explorations/published.md";
-        let metadata = json!({"status":"open","kind":"evidence-gap","subjects":[path],
-            "evidence":[{"path":"daily/source.md","revision":candidates[0].evidence[0].revision}],
-            "resolution":null,"judged_input_digest":"0".repeat(32)});
-        let render = |metadata: &serde_json::Value, extra: &str| {
-            format!(
-                "---\ntype: exploration\ntitle: Screen candidate gap\nreview: {metadata}\n---\nAn open question.{extra}\n"
-            )
-        };
-        let mut published = metadata.clone();
-        published["publication_digest"] =
-            lk_vault::publication_digest(&lk_vault::parse_page(&render(&metadata, "")).unwrap())
-                .into();
-        write(&root, review, &render(&published, ""));
-        let prepared = task_with_audit(&root, &config, &task.task_id, None).unwrap();
-        assert_eq!(read_matches(&prepared), discovered);
-        assert!(
-            prepared
-                .resources
-                .iter()
-                .any(|resource| resource.address == review),
-            "the publication is still read as the concept's review"
-        );
-
-        // Edited, it is an ordinary input and ranks like any other page.
-        write(&root, review, &render(&published, " Edited."));
-        assert_eq!(
-            read_matches(&task_with_audit(&root, &config, &task.task_id, None).unwrap()),
-            discovered[..limit - 1]
-        );
-    }
-
-    #[test]
     fn subjects_derived_together_read_as_each_derived_alone() {
         let (directory, config, tasks, _) = synthesis_batch_fixture();
         let root = directory.path().canonicalize().unwrap();
@@ -3342,69 +3238,15 @@ mod tests {
     }
 
     #[test]
-    fn synthesis_reads_a_fixed_ranked_roster_and_only_its_own_audit_records() {
+    fn a_synthesis_reads_only_its_own_audit_record() {
         let (directory, config, tasks, _) = synthesis_batch_fixture();
         let root = directory.path().canonicalize().unwrap();
         let task = &tasks[0];
         let path = task.target.vault_path.as_str();
-        let limit = lk_graph::audit::SYNTHESIS_CANDIDATES_PER_QUERY;
-        let discovered = (0..limit + 2)
-            .map(|index| format!("wiki/documents/match-{index:03}.md"))
-            .collect::<Vec<_>>();
-        for (index, address) in discovered.iter().enumerate() {
-            write(
-                &root,
-                address,
-                &format!(
-                    "---\ntype: document\ntitle: Match {index}\n---\nScreen candidate {index}.\n"
-                ),
-            );
-        }
-        let pages = lk_graph::scan::scan_vault(&root, false).unwrap();
-        let raw = std::fs::read_to_string(root.join(path)).unwrap();
-        lk_graph::audit::record_discovery(
-            &lk_vault::MutationSession::acquire(&root).unwrap(),
-            &config.vault.dirs,
-            &pages,
-            lk_graph::audit::AuditDiscoveryRequest {
-                path: path.into(),
-                file_revision: file_revision(&raw),
-                queries: vec![lk_core::discovery::DiscoveryQuery {
-                    query: "screen candidate".into(),
-                    phrase: true,
-                    spacing: false,
-                }],
-            },
-        )
-        .unwrap();
         let prepared = task_with_audit(&root, &config, &task.task_id, None).unwrap();
-        let read = discovered
-            .iter()
-            .filter(|address| {
-                prepared
-                    .resources
-                    .iter()
-                    .any(|resource| &resource.address == *address)
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(read, discovered[..limit].iter().collect::<Vec<_>>());
-
-        let config_path = root.join("config.yaml");
-        let yaml = std::fs::read_to_string(&config_path).unwrap();
-        std::fs::write(
-            &config_path,
-            format!("{yaml}execution:\n  work: {{max_query_candidates: 1}}\n"),
-        )
-        .unwrap();
-        let paced = Config::load(&config_path).unwrap();
-        assert_same_prepared(
-            &prepared,
-            &task_with_audit(&root, &paced, &task.task_id, None).unwrap(),
-        );
-
+        let pages = lk_graph::scan::scan_vault(&root, false).unwrap();
         let store = root.join(".lorekeeper/knowledge-audit.json");
-        let mut audit: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&store).unwrap()).unwrap();
+        let mut audit = json!({"entries":{}, "pending":[], "next_class":"changed"});
         audit["entries"]["wiki/concepts/unrelated.md"] = json!({"unreadable": true});
         std::fs::write(&store, audit.to_string()).unwrap();
         assert!(
@@ -3422,13 +3264,7 @@ mod tests {
             &task_with_audit(&root, &config, &task.task_id, None).unwrap(),
         );
 
-        let recipe = audit["discovery"]
-            .as_object_mut()
-            .unwrap()
-            .values_mut()
-            .next()
-            .unwrap();
-        recipe["queries"] = json!([]);
+        audit["entries"][path] = json!({"unreadable": true});
         std::fs::write(&store, audit.to_string()).unwrap();
         let inputs = lk_graph::audit::load_synthesis_inputs_controlled(
             &root,
@@ -3439,36 +3275,13 @@ mod tests {
         )
         .unwrap();
         assert!(inputs.candidates.is_empty());
-        assert!(inputs.unavailable[path].contains("discovery recipe"));
+        assert!(inputs.unavailable[path].contains("assessment record"));
         assert!(
             graph_citation_digest(&root, &config, path, &lk_vault::ReadControl::default())
                 .unwrap_err()
                 .downcast_ref::<super::super::super::queue::SynthesisHeld>()
                 .is_some()
         );
-
-        let recipe = audit["discovery"]
-            .as_object_mut()
-            .unwrap()
-            .values_mut()
-            .next()
-            .unwrap();
-        recipe["subject_revision"] = json!("an earlier revision");
-        recipe["queries"] = json!("unreadable");
-        std::fs::write(&store, audit.to_string()).unwrap();
-        let inputs = lk_graph::audit::load_synthesis_inputs_controlled(
-            &root,
-            &config.vault.dirs,
-            &pages,
-            &[path.to_owned()],
-            &lk_vault::ReadControl::default(),
-        )
-        .unwrap();
-        assert!(
-            inputs.unavailable.is_empty(),
-            "a recipe for an earlier revision is not read"
-        );
-        assert_eq!(inputs.candidates.len(), 1);
 
         let raw = std::fs::read_to_string(&store).unwrap();
         std::fs::write(&store, raw.replacen("{", "{\"pending\":[],", 1)).unwrap();
@@ -3486,7 +3299,7 @@ mod tests {
     }
 
     #[test]
-    fn synthesis_reads_discovery_context_without_audit_screening_state() {
+    fn a_synthesis_reads_neither_an_audits_discovery_nor_its_screening_state() {
         let (directory, config, tasks, _) = synthesis_batch_fixture();
         let root = directory.path().canonicalize().unwrap();
         let task = &tasks[0];
@@ -3534,17 +3347,7 @@ mod tests {
         )
         .unwrap();
         let pending = candidate();
-        assert_eq!(
-            pending
-                .discovery
-                .as_ref()
-                .unwrap()
-                .selection
-                .as_ref()
-                .unwrap()
-                .unknown,
-            1
-        );
+        assert_eq!(pending.discovery.as_ref().unwrap().selection.unknown, 1);
         assert!(audit_candidate(&root, &config, &pending).is_err());
         let mut readiness = crate::commands::audit::InputAvailability::load_controlled(
             &root,
@@ -3561,13 +3364,7 @@ mod tests {
             &before,
             &task_with_audit(&root, &config, &task.task_id, None).unwrap(),
         );
-        assert!(
-            before
-                .resources
-                .iter()
-                .any(|resource| resource.address == discovered)
-        );
-        assert_eq!(before.pages[Path::new(discovered)].raw, discovered_raw);
+        assert!(!before.pages.contains_key(Path::new(discovered)));
         assert!(
             before.context["purpose"]["parameters"]["knowledge_scope"]
                 .get("audit_selection")
@@ -3649,10 +3446,9 @@ mod tests {
             discovered,
             &(discovered_raw.to_owned() + "\nA changed condition.\n"),
         );
-        let changed = task_with_audit(&root, &config, &task.task_id, None).unwrap();
-        assert_ne!(
-            before.revision("policy").unwrap(),
-            changed.revision("policy").unwrap()
+        assert_same_prepared(
+            &before,
+            &task_with_audit(&root, &config, &task.task_id, None).unwrap(),
         );
         let error = refresh_controlled(
             &root,

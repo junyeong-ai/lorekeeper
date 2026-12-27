@@ -326,12 +326,7 @@ pub struct AuditDiscoveryRequest {
 pub struct AuditDiscovery {
     pub queries: Vec<lk_vault::DiscoveryQuery>,
     pub matches: Vec<Citation>,
-    /// For a synthesis, each query's `matches` in the shared search order, one per verified
-    /// owner, as a ranked roster reads them. An audit does not load it.
-    #[serde(skip)]
-    pub ranked: Option<Vec<(lk_vault::DiscoveryQuery, Vec<lk_vault::RankedMatch>)>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub selection: Option<selection::SelectionProgress>,
+    pub selection: selection::SelectionProgress,
 }
 
 pub fn record_discovery(
@@ -682,7 +677,7 @@ pub fn resolve_batch_subjects_controlled(
         return Ok(paths.iter().map(|_| BatchSubject::Removed).collect());
     }
     let scope = Scope::Selection(paths.iter().flatten().map(String::as_str).collect());
-    let inputs = inputs_controlled(root, dirs, pages, &receipts, InputUse::Audit, &scope, read)?;
+    let inputs = inputs_controlled(root, dirs, pages, &receipts, &scope, read)?;
     let candidates = inputs
         .candidates
         .into_iter()
@@ -749,7 +744,7 @@ pub fn verify_batch_with_readiness_controlled(
         read,
     )?;
     let scope = Scope::Selection(paths.iter().flatten().map(String::as_str).collect());
-    let inputs = inputs_controlled(root, dirs, pages, &receipts, InputUse::Audit, &scope, read)?;
+    let inputs = inputs_controlled(root, dirs, pages, &receipts, &scope, read)?;
     let candidates = inputs
         .candidates
         .into_iter()
@@ -1766,25 +1761,6 @@ impl<'a> ReviewDependencyIndex<'a> {
         })
     }
 
-    /// The reviews naming the subject owned at `owner` that are unedited synthesis
-    /// publications (`lk_vault::ReviewReport::unedited_publisher`).
-    fn unedited_synthesis_publications(&self, owner: &str) -> BTreeSet<String> {
-        let synthesis = Some(lk_vault::ReviewPublisher::Synthesis);
-        let naming = self.by_subject.get(owner).into_iter().flatten();
-        match &self.reports {
-            ReviewReports::Scoped { inventory, .. } => naming
-                .filter(|path| inventory.unedited_publisher(path) == synthesis)
-                .cloned()
-                .collect(),
-            ReviewReports::Evaluated(reports) => reports
-                .values()
-                .filter(|report| report.unedited_publisher() == synthesis)
-                .map(|report| report.path.clone())
-                .filter(|path| naming.clone().any(|named| named == path))
-                .collect(),
-        }
-    }
-
     fn dependency(
         &mut self,
         root: &Path,
@@ -1996,7 +1972,6 @@ pub struct SynthesisReviewScope {
 pub fn synthesis_review_dependencies_controlled(
     root: &Path,
     dirs: &VaultDirs,
-    scanned: &[ScannedPage],
     subjects: &BTreeMap<String, SynthesisReviewSubject<'_>>,
     read: &lk_vault::ReadControl,
 ) -> Result<SynthesisReviewScope, GraphError> {
@@ -2004,7 +1979,7 @@ pub fn synthesis_review_dependencies_controlled(
         return Ok(SynthesisReviewScope::default());
     }
     let concepts = subjects.keys().cloned().collect::<Vec<_>>();
-    let (receipts, held) = load_synthesis_receipts(root, scanned, &concepts, read)?;
+    let (receipts, held) = load_synthesis_receipts(root, &concepts, read)?;
     let mut scope = SynthesisReviewScope {
         held,
         ..SynthesisReviewScope::default()
@@ -2781,13 +2756,9 @@ fn subject_kinds(pages: &[ScannedPage], dirs: &VaultDirs) -> BTreeMap<PathBuf, A
         .collect()
 }
 
-/// Discovery matches a synthesis reads per query besides its identity matches. A fixed
-/// semantic policy, so every run and profile reconstructs the same read scope for a result.
-pub const SYNTHESIS_CANDIDATES_PER_QUERY: usize = 50;
-
 /// Discovery matches an audit screens per query besides its identity matches, in search order.
-/// A fixed policy like `SYNTHESIS_CANDIDATES_PER_QUERY`, so the screened inventory and the
-/// receipt's stated scope do not depend on the execution profile.
+/// A fixed semantic policy, so the screened inventory and the receipt's stated scope do not
+/// depend on the execution profile.
 pub const AUDIT_CANDIDATES_PER_QUERY: usize = 10;
 /// `AUDIT_CANDIDATES_PER_QUERY` as the card capture's ranked roster.
 const AUDIT_ROSTER: std::num::NonZeroUsize =
@@ -2805,8 +2776,8 @@ pub const AUDIT_CONTEXT_PAGES: usize = 4;
 /// is read through its preferred spelling among all of them
 /// (`lk_vault::DiscoveryCandidate::preferred_path`: its own address when a query matched it).
 struct RankedRoster {
-    /// Each query's rostered owners in search order, with whether the query names the owner.
-    queries: Vec<(lk_vault::DiscoveryQuery, Vec<(PathBuf, bool)>)>,
+    /// Each query's rostered owners in search order.
+    queries: Vec<(lk_vault::DiscoveryQuery, Vec<PathBuf>)>,
     owners: BTreeMap<PathBuf, RosteredOwner>,
 }
 
@@ -2816,31 +2787,14 @@ struct RosteredOwner {
 }
 
 impl RankedRoster {
-    /// Each query's roster as ranked matches through each owner's preferred spelling.
-    fn ranked(&self) -> Vec<(lk_vault::DiscoveryQuery, Vec<lk_vault::RankedMatch>)> {
-        self.queries
-            .iter()
-            .map(|(query, roster)| {
-                let roster = roster
-                    .iter()
-                    .map(|(owner, identity)| lk_vault::RankedMatch {
-                        citation: self.owners[owner].citation.clone(),
-                        identity: *identity,
-                    })
-                    .collect();
-                (query.clone(), roster)
-            })
-            .collect()
-    }
-
     /// The rostered owners' preferred spellings in roster order, each once.
     fn ordered(&self) -> Vec<Citation> {
         let mut seen = BTreeSet::new();
         self.queries
             .iter()
             .flat_map(|(_, roster)| roster)
-            .filter(|(owner, _)| seen.insert(owner))
-            .map(|(owner, _)| self.owners[owner].citation.clone())
+            .filter(|owner| seen.insert(*owner))
+            .map(|owner| self.owners[owner].citation.clone())
             .collect()
     }
 }
@@ -2961,11 +2915,10 @@ impl<'a> DiscoveryOwners<'a> {
         }))
     }
 
-    /// The subject and its own unedited synthesis publications take no roster place.
+    /// The subject takes no roster place.
     fn ranked_roster(
         &self,
         subject: &Path,
-        published: &BTreeSet<String>,
         queries: &[lk_vault::DiscoveryQuery],
         per_query: usize,
         read: &lk_vault::ReadControl,
@@ -2975,9 +2928,6 @@ impl<'a> DiscoveryOwners<'a> {
             .ranked
             .as_ref()
             .expect("ranked discovery was requested");
-        let excluded = |owner: &Path| {
-            owner == subject || (!published.is_empty() && published.contains(&page_address(owner)))
-        };
         let mut rostered = BTreeSet::new();
         let mut orders = Vec::with_capacity(queries.len());
         for query in queries {
@@ -2992,12 +2942,12 @@ impl<'a> DiscoveryOwners<'a> {
                     break;
                 }
                 let owner = &self.by_path[candidate.citation.path.as_str()];
-                if excluded(owner) || !seen.insert(owner) {
+                if owner == subject || !seen.insert(owner) {
                     continue;
                 }
                 places -= usize::from(!candidate.identity);
                 rostered.insert(owner);
-                order.push((owner.clone(), candidate.identity));
+                order.push(owner.clone());
             }
             orders.push((query.clone(), order));
         }
@@ -3013,7 +2963,7 @@ impl<'a> DiscoveryOwners<'a> {
         for owner in self
             .aliases
             .keys()
-            .filter(|owner| !owners.contains_key(*owner) && !excluded(owner))
+            .filter(|owner| !owners.contains_key(*owner) && owner.as_path() != subject)
         {
             read.check().map_err(GraphError::from)?;
             self.matching_owner(owner, queries)?;
@@ -3023,14 +2973,6 @@ impl<'a> DiscoveryOwners<'a> {
             owners,
         })
     }
-}
-
-/// Who reads the inputs. Screening state belongs to the audit; a synthesis shares the
-/// citations, direct links and discovery matches without loading or validating it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum InputUse {
-    Audit,
-    Synthesis,
 }
 
 #[cfg(test)]
@@ -3045,7 +2987,6 @@ fn inputs(
         dirs,
         pages,
         receipts,
-        InputUse::Audit,
         &Scope::corpus(AuditCorpus {
             kinds: &BTreeSet::from(SUBJECT_KINDS),
             min_sources: 0,
@@ -3086,7 +3027,6 @@ fn inputs_controlled(
     dirs: &VaultDirs,
     pages: &[ScannedPage],
     receipts: &Receipts,
-    input_use: InputUse,
     scope: &Scope<'_>,
     read: &lk_vault::ReadControl,
 ) -> Result<ScopedInputs, GraphError> {
@@ -3111,7 +3051,6 @@ fn inputs_controlled(
         dirs,
         pages,
         receipts,
-        input_use,
         scope,
         &existence,
         &evidence,
@@ -3154,7 +3093,6 @@ fn inputs_from_evidence(
     dirs: &VaultDirs,
     pages: &[ScannedPage],
     receipts: &Receipts,
-    input_use: InputUse,
     scope: &Scope<'_>,
     existence: &crate::scan::VaultExistence,
     evidence: &crate::backlinks::DerivedEvidence,
@@ -3194,7 +3132,6 @@ fn inputs_from_evidence(
         }
         queries.extend(plan.queries.clone());
     }
-    // Both readers bound discovery by a ranked roster, so both need the search order.
     let discovered = discover(root, dirs, &queries, read).map_err(GraphError::from)?;
     let mut discovery_owners = DiscoveryOwners::new(&discovered);
     let mut result = Vec::new();
@@ -3272,104 +3209,70 @@ fn inputs_from_evidence(
         {
             let subject_owner = lk_vault::resolve_page_owner(root, &page.path).map_err(error)?;
             discovery_owners.resolve_queries(root, &plan.queries, read)?;
-            let (matches, ranked, selection) = match input_use {
-                // A synthesis reads the complete matches through its ranked roster.
-                InputUse::Synthesis => {
-                    let roster = discovery_owners.ranked_roster(
-                        &subject_owner,
-                        &review_index
-                            .unedited_synthesis_publications(&page_address(&subject_owner)),
-                        &plan.queries,
-                        SYNTHESIS_CANDIDATES_PER_QUERY,
-                        read,
-                    )?;
-                    let address = page_address(&page.path);
-                    let mut matches = plan
-                        .queries
-                        .iter()
-                        .flat_map(|query| &discovered.matches[query])
-                        .filter(|citation| citation.path != address)
-                        .collect::<Vec<_>>();
-                    matches.sort_unstable();
-                    matches.dedup();
-                    (
-                        matches.into_iter().cloned().collect(),
-                        Some(roster.ranked()),
-                        None,
-                    )
-                }
-                // An audit screens only its bounded roster, which already excludes the
-                // subject's owner, in roster order.
-                InputUse::Audit => {
-                    let roster = discovery_owners.ranked_roster(
-                        &subject_owner,
-                        &BTreeSet::new(),
-                        &plan.queries,
-                        AUDIT_CANDIDATES_PER_QUERY,
-                        read,
-                    )?;
-                    let mut matches = roster.ordered();
-                    matches.sort();
-                    screened = Some(matches.len());
-                    let progress = selection::project(
-                        root,
-                        selection::SelectionInputs {
-                            subject: &page_address(&page.path),
-                            subject_revision: &revision,
-                            roster: &roster,
-                        },
-                        &plan.selection,
-                        &discovered,
-                        &mut review_index,
-                        read,
-                    )?;
-                    // Selected owners in roster order that the audit does not already read as
-                    // a citation or direct link: the first `AUDIT_CONTEXT_PAGES` are read in
-                    // full, the rest are cards.
-                    let selected = progress.selected_owners()?;
-                    let mut owner_of = |path: &str| {
-                        discovery_owners
-                            .resolve_owner(root, Cow::Owned(path.to_owned()))
-                            .cloned()
-                    };
-                    let read_in_full = citations
-                        .iter()
-                        .chain(&related_pages)
-                        .map(|citation| owner_of(&citation.path))
-                        .collect::<Result<BTreeSet<_>, _>>()?;
-                    let mut chosen = Vec::new();
-                    for citation in &roster.ordered() {
-                        let owner = owner_of(&citation.path)?;
-                        if !read_in_full.contains(&owner)
-                            && selected.contains(&page_address(&owner))
-                        {
-                            chosen.push(citation.clone());
-                        }
-                    }
-                    let cards = chosen.split_off(chosen.len().min(AUDIT_CONTEXT_PAGES));
-                    related_pages.extend(chosen);
-                    context_cards = cards
-                        .into_iter()
-                        .map(|citation| {
-                            let page = by_path.get(Path::new(&citation.path)).ok_or_else(|| {
-                                error("audit discovery matched a page its scan did not read")
-                            })?;
-                            Ok(AuditContextCard {
-                                title: page.title.clone(),
-                                path: citation.path,
-                            })
-                        })
-                        .collect::<Result<_, GraphError>>()?;
-                    (matches, None, Some(progress))
-                }
+            // An audit screens only its bounded roster, which already excludes the
+            // subject's owner, in roster order.
+            let roster = discovery_owners.ranked_roster(
+                &subject_owner,
+                &plan.queries,
+                AUDIT_CANDIDATES_PER_QUERY,
+                read,
+            )?;
+            let mut matches = roster.ordered();
+            matches.sort();
+            screened = Some(matches.len());
+            let progress = selection::project(
+                root,
+                selection::SelectionInputs {
+                    subject: &page_address(&page.path),
+                    subject_revision: &revision,
+                    roster: &roster,
+                },
+                &plan.selection,
+                &discovered,
+                &mut review_index,
+                read,
+            )?;
+            // Selected owners in roster order that the audit does not already read as
+            // a citation or direct link: the first `AUDIT_CONTEXT_PAGES` are read in
+            // full, the rest are cards.
+            let selected = progress.selected_owners()?;
+            let mut owner_of = |path: &str| {
+                discovery_owners
+                    .resolve_owner(root, Cow::Owned(path.to_owned()))
+                    .cloned()
             };
+            let read_in_full = citations
+                .iter()
+                .chain(&related_pages)
+                .map(|citation| owner_of(&citation.path))
+                .collect::<Result<BTreeSet<_>, _>>()?;
+            let mut chosen = Vec::new();
+            for citation in &roster.ordered() {
+                let owner = owner_of(&citation.path)?;
+                if !read_in_full.contains(&owner) && selected.contains(&page_address(&owner)) {
+                    chosen.push(citation.clone());
+                }
+            }
+            let cards = chosen.split_off(chosen.len().min(AUDIT_CONTEXT_PAGES));
+            related_pages.extend(chosen);
+            context_cards = cards
+                .into_iter()
+                .map(|citation| {
+                    let page = by_path.get(Path::new(&citation.path)).ok_or_else(|| {
+                        error("audit discovery matched a page its scan did not read")
+                    })?;
+                    Ok(AuditContextCard {
+                        title: page.title.clone(),
+                        path: citation.path,
+                    })
+                })
+                .collect::<Result<_, GraphError>>()?;
             related_pages.sort();
             related_pages.dedup();
             Some(AuditDiscovery {
                 queries: plan.queries.clone(),
                 matches,
-                ranked,
-                selection,
+                selection: progress,
             })
         } else {
             None
@@ -3503,16 +3406,7 @@ pub fn load_selected_inputs_controlled(
 ) -> Result<Vec<AuditCandidate>, GraphError> {
     read.check().map_err(GraphError::from)?;
     let (_, receipts) = load_controlled(root, read)?;
-    let selected = load_inputs(
-        root,
-        dirs,
-        pages,
-        selection,
-        InputUse::Audit,
-        &receipts,
-        read,
-    )?
-    .into_selected()?;
+    let selected = load_inputs(root, dirs, pages, selection, &receipts, read)?.into_selected()?;
     measure_inputs_controlled(root, &selected, u64::MAX, read)?;
     Ok(selected)
 }
@@ -3525,8 +3419,9 @@ pub struct SynthesisInputs {
     pub unavailable: BTreeMap<String, String>,
 }
 
-/// Synthesis inputs for exact concepts: citations, direct links and current discovery with
-/// its ranked roster, without the audit's screening state or unrelated audit records.
+/// Synthesis inputs for exact concepts: citations, direct links and reviews. An audit's discovery
+/// stays the audit's: only citations are evidence for a synthesis, and what it reads must not grow
+/// because its page was audited.
 pub fn load_synthesis_inputs_controlled(
     root: &Path,
     dirs: &VaultDirs,
@@ -3534,7 +3429,7 @@ pub fn load_synthesis_inputs_controlled(
     concepts: &[String],
     read: &lk_vault::ReadControl,
 ) -> Result<SynthesisInputs, GraphError> {
-    let (receipts, mut unavailable) = load_synthesis_receipts(root, pages, concepts, read)?;
+    let (receipts, mut unavailable) = load_synthesis_receipts(root, concepts, read)?;
     let scope = Scope::Selection(concepts.iter().map(String::as_str).collect());
     require_readable_subjects(pages, dirs, &scope)?;
     let kinds = subject_kinds(pages, dirs);
@@ -3550,15 +3445,8 @@ pub fn load_synthesis_inputs_controlled(
         .filter(|concept| !unavailable.contains_key(*concept))
         .cloned()
         .collect::<Vec<_>>();
-    let ScopedInputs { candidates, held } = load_inputs(
-        root,
-        dirs,
-        pages,
-        &available,
-        InputUse::Synthesis,
-        &receipts,
-        read,
-    )?;
+    let ScopedInputs { candidates, held } =
+        load_inputs(root, dirs, pages, &available, &receipts, read)?;
     for (concept, holds) in held {
         let reason = GraphError::EvidenceHeld {
             subject: concept.clone().into(),
@@ -3573,13 +3461,10 @@ pub fn load_synthesis_inputs_controlled(
     })
 }
 
-/// The audit records a synthesis of `concepts` reads: each concept's latest assessment and its
-/// discovery recipe for the current page revision, decoded one by one. The store's shape is
-/// checked as a whole; every other record, a recipe for an earlier revision and the audit-only
-/// screening state inside a recipe stay the audit's to validate.
+/// The audit records a synthesis of `concepts` reads: each concept's latest assessment, decoded one
+/// by one. The store's shape is checked as a whole; every other record stays the audit's to validate.
 fn load_synthesis_receipts(
     root: &Path,
-    pages: &[ScannedPage],
     concepts: &[String],
     read: &lk_vault::ReadControl,
 ) -> Result<(Receipts, BTreeMap<String, String>), GraphError> {
@@ -3591,8 +3476,8 @@ fn load_synthesis_receipts(
         _pending: Vec<serde::de::IgnoredAny>,
         #[serde(rename = "next_class")]
         _next_class: AuditClass,
-        #[serde(default)]
-        discovery: serde_json::Map<String, serde_json::Value>,
+        #[serde(default, rename = "discovery")]
+        _discovery: Option<serde::de::IgnoredAny>,
         #[serde(default, rename = "last_merges")]
         _last_merges: Option<serde::de::IgnoredAny>,
         #[serde(default, rename = "selection_assessments")]
@@ -3602,76 +3487,26 @@ fn load_synthesis_receipts(
         #[serde(default, rename = "currency")]
         _currency: Option<serde::de::IgnoredAny>,
     }
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Recipe {
-        subject_revision: String,
-        queries: Vec<lk_vault::DiscoveryQuery>,
-        #[serde(default, rename = "selection")]
-        _selection: Option<serde::de::IgnoredAny>,
-    }
     let mut receipts = Receipts::default();
     let mut unavailable = BTreeMap::new();
     let Some(raw) = load_controlled_raw(root, read)? else {
         return Ok((receipts, unavailable));
     };
     let store = decode_state::<Store>(&raw)?;
-    let revisions = pages
-        .iter()
-        .map(|page| (page_address(&page.path), page.revision.as_deref()))
-        .collect::<BTreeMap<_, _>>();
     for concept in concepts {
         read.check().map_err(GraphError::from)?;
         let address = page_address(Path::new(concept));
-        let entry = store
-            .entries
-            .get(&address)
-            .map(|value| serde_json::from_value::<AuditAssessment>(value.clone()))
-            .transpose()
-            .map_err(|failure| format!("assessment record: {failure}"));
-        let current = revisions.get(&address).copied().flatten();
-        let recipe = store
-            .discovery
-            .get(&address)
-            .filter(|value| {
-                value
-                    .get("subject_revision")
-                    .and_then(serde_json::Value::as_str)
-                    .is_none_or(|revision| Some(revision) == current)
-            })
-            .map(|value| serde_json::from_value::<Recipe>(value.clone()))
-            .transpose()
-            .map_err(|failure| format!("discovery recipe: {failure}"))
-            .and_then(|recipe| match recipe {
-                Some(recipe)
-                    if recipe.queries.is_empty()
-                        || recipe.queries.len() > 16
-                        || recipe.queries.iter().any(|query| query.validate().is_err()) =>
-                {
-                    Err("discovery recipe: requires 1..16 valid queries".to_owned())
-                }
-                recipe => Ok(recipe),
-            });
-        match (entry, recipe) {
-            (Ok(entry), Ok(recipe)) => {
-                if let Some(entry) = entry {
-                    receipts.entries.insert(address.clone(), entry);
-                }
-                if let Some(recipe) = recipe {
-                    receipts.discovery.insert(
-                        address,
-                        DiscoveryPlan {
-                            subject_revision: recipe.subject_revision,
-                            queries: recipe.queries,
-                            selection: selection::SelectionPlan::default(),
-                        },
-                    );
-                }
+        let Some(value) = store.entries.get(&address) else {
+            continue;
+        };
+        match serde_json::from_value::<AuditAssessment>(value.clone()) {
+            Ok(entry) => {
+                receipts.entries.insert(address, entry);
             }
-            (Err(failure), _) | (_, Err(failure)) => {
+            Err(failure) => {
                 unavailable.insert(
                     concept.clone(),
-                    format!("unreadable audit {failure}; repair {STATE}"),
+                    format!("unreadable audit assessment record: {failure}; repair {STATE}"),
                 );
             }
         }
@@ -3684,7 +3519,6 @@ fn load_inputs(
     dirs: &VaultDirs,
     pages: &[ScannedPage],
     selection: &[String],
-    input_use: InputUse,
     receipts: &Receipts,
     read: &lk_vault::ReadControl,
 ) -> Result<ScopedInputs, GraphError> {
@@ -3702,15 +3536,7 @@ fn load_inputs(
             held: BTreeMap::new(),
         });
     }
-    let inputs = inputs_controlled(
-        root,
-        dirs,
-        pages,
-        receipts,
-        input_use,
-        &Scope::Selection(unique),
-        read,
-    )?;
+    let inputs = inputs_controlled(root, dirs, pages, receipts, &Scope::Selection(unique), read)?;
     let derived = selection
         .iter()
         .filter(|path| !inputs.held.contains_key(*path))
@@ -3837,7 +3663,6 @@ pub fn coverage(
             dirs,
             pages,
             &receipts,
-            InputUse::Audit,
             &Scope::Selection(assessed.clone()),
             existence,
             &evidence,
@@ -3930,7 +3755,7 @@ pub fn coverage_with_readiness(
     let (_, receipts) = load_controlled(root, read)?;
     let scope = Scope::corpus(corpus);
     let ScopedInputs { candidates, held } =
-        inputs_controlled(root, dirs, pages, &receipts, InputUse::Audit, &scope, read)?;
+        inputs_controlled(root, dirs, pages, &receipts, &scope, read)?;
     for candidate in &candidates {
         read.check().map_err(GraphError::from)?;
         check(candidate)?;
@@ -4263,7 +4088,7 @@ fn plan_selected_inner(
     } else {
         Scope::Selection(unique)
     };
-    let inputs = inputs_controlled(root, dirs, pages, &receipts, InputUse::Audit, &scope, read)?;
+    let inputs = inputs_controlled(root, dirs, pages, &receipts, &scope, read)?;
     if !selection.is_empty() {
         inputs.require_derived()?;
     }
@@ -4601,7 +4426,7 @@ fn guard_candidate_controlled(
     if let Some(progress) = candidate
         .discovery
         .as_ref()
-        .and_then(|discovery| discovery.selection.as_ref())
+        .map(|discovery| &discovery.selection)
     {
         for (path, raw) in &progress.guards {
             plan.require(path, raw.as_ref().clone(), lk_vault::Pin::Retained);
@@ -4792,12 +4617,11 @@ pub fn record_with_guard_controlled(
             .map(|assessment| assessment.path.as_str())
             .collect(),
     );
-    let candidates: BTreeMap<_, _> =
-        inputs_controlled(root, dirs, pages, &receipts, InputUse::Audit, &scope, read)?
-            .into_selected()?
-            .into_iter()
-            .map(|candidate| (candidate.path.clone(), candidate))
-            .collect();
+    let candidates: BTreeMap<_, _> = inputs_controlled(root, dirs, pages, &receipts, &scope, read)?
+        .into_selected()?
+        .into_iter()
+        .map(|candidate| (candidate.path.clone(), candidate))
+        .collect();
     let selected = results
         .assessments
         .iter()
@@ -5102,14 +4926,14 @@ mod tests {
     }
 
     #[test]
-    fn short_query_rosters_bound_context_and_preserve_complete_synthesis_matches() {
+    fn a_short_querys_roster_keeps_its_identity_matches_and_a_fixed_bound() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let dirs = VaultDirs::default();
         let read = lk_vault::ReadControl::default();
         let subject = "wiki/concepts/대상.md";
         let identity = "wiki/concepts/규정.md";
-        let tied = (0..SYNTHESIS_CANDIDATES_PER_QUERY + 2)
+        let tied = (0..AUDIT_CANDIDATES_PER_QUERY + 2)
             .map(|i| format!("wiki/documents/{i:03}/문서.md"))
             .collect::<Vec<_>>();
         for path in [subject, identity] {
@@ -5127,12 +4951,11 @@ mod tests {
             );
         }
         let pages = scan(root);
-        let query = lk_vault::DiscoveryQuery {
+        let queries = vec![lk_vault::DiscoveryQuery {
             query: "정책".into(),
             phrase: false,
             spacing: false,
-        };
-        let queries = vec![query.clone()];
+        }];
         let session = MutationSession::acquire(root).unwrap();
         record_discovery(
             &session,
@@ -5146,48 +4969,6 @@ mod tests {
         )
         .unwrap();
         let selected = [subject.to_string()];
-        let synthesis = |pages: &[ScannedPage]| {
-            load_synthesis_inputs_controlled(root, &dirs, pages, &selected, &read)
-                .unwrap()
-                .candidates
-                .remove(0)
-        };
-        let live = synthesis(&pages);
-        lk_vault::prepare_search(&session, &dirs).unwrap();
-        let indexed = synthesis(&pages);
-        assert_eq!(indexed.input_revision, live.input_revision);
-        assert_eq!(indexed.currency_revision, live.currency_revision);
-        let discovery = indexed.discovery.unwrap();
-        let live_discovery = live.discovery.unwrap();
-        assert_eq!(discovery.matches, live_discovery.matches);
-        assert_eq!(discovery.ranked, live_discovery.ranked);
-        assert_eq!(
-            discovery
-                .matches
-                .iter()
-                .map(|c| c.path.as_str())
-                .collect::<Vec<_>>(),
-            std::iter::once(identity)
-                .chain(tied.iter().map(String::as_str))
-                .collect::<Vec<_>>()
-        );
-        let ranked = discovery.ranked.unwrap();
-        assert_eq!(ranked[0].0, query);
-        assert_eq!(
-            ranked[0]
-                .1
-                .iter()
-                .map(|m| (m.citation.path.as_str(), m.identity))
-                .collect::<Vec<_>>(),
-            std::iter::once((identity, true))
-                .chain(
-                    tied[..SYNTHESIS_CANDIDATES_PER_QUERY]
-                        .iter()
-                        .map(|path| (path.as_str(), false))
-                )
-                .collect::<Vec<_>>()
-        );
-
         let audit = load_selected_inputs_controlled(root, &dirs, &pages, &selected, &read)
             .unwrap()
             .remove(0);
@@ -5205,28 +4986,6 @@ mod tests {
                         .iter()
                         .map(String::as_str)
                 )
-                .collect::<Vec<_>>()
-        );
-        let outside_roster = &tied[SYNTHESIS_CANDIDATES_PER_QUERY];
-        write(
-            root,
-            outside_roster,
-            "---\ntype: document\n---\n## 요약\n정책을 검토한다. 추가 설명.\n",
-        );
-        let changed = synthesis(&scan(root));
-        assert_ne!(changed.input_revision, indexed.input_revision);
-        let changed_discovery = changed.discovery.unwrap();
-        assert_eq!(changed_discovery.ranked.unwrap(), ranked);
-        assert_eq!(
-            changed_discovery
-                .matches
-                .iter()
-                .map(|citation| &citation.path)
-                .collect::<Vec<_>>(),
-            discovery
-                .matches
-                .iter()
-                .map(|citation| &citation.path)
                 .collect::<Vec<_>>()
         );
     }
@@ -9173,7 +8932,6 @@ mod tests {
             &dirs,
             &pages,
             &receipts,
-            InputUse::Synthesis,
             &Scope::Selection(BTreeSet::from([held, peer])),
             &existence,
             &evidence,

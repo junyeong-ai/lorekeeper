@@ -965,6 +965,6 @@ fn screening_reopened(candidate: &lk_graph::audit::AuditCandidate) -> bool {
     candidate
         .discovery
         .as_ref()
-        .and_then(|discovery| discovery.selection.as_ref())
+        .map(|discovery| &discovery.selection)
         .is_some_and(|progress| !progress.is_ready())
 }

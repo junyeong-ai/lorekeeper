@@ -680,7 +680,6 @@ fn capture_cards(
     let discovery = candidate
         .discovery
         .as_ref()
-        .filter(|discovery| discovery.selection.is_some())
         .ok_or_else(|| error("audit screening needs screened discovery"))?;
     // The audit's bounded roster (`AUDIT_CANDIDATES_PER_QUERY`), the one its rows screen.
     let recipe = lk_vault::DiscoveryRecipe {
@@ -715,7 +714,7 @@ fn cards_from_capture(
     let progress = candidate
         .discovery
         .as_ref()
-        .and_then(|discovery| discovery.selection.as_ref())
+        .map(|discovery| &discovery.selection)
         .expect("a screened subject's recipe");
     let mut cards = BTreeMap::new();
     for card in &capture.candidates {
@@ -768,7 +767,7 @@ fn request_for_rows(
     let progress = candidate
         .discovery
         .as_ref()
-        .and_then(|discovery| discovery.selection.as_ref())
+        .map(|discovery| &discovery.selection)
         .ok_or_else(|| error("audit selection is unavailable"))?;
     let candidates = rows
         .iter()
@@ -913,7 +912,7 @@ pub fn prepare_candidate_packet_measured(
     let progress = candidate
         .discovery
         .as_ref()
-        .and_then(|discovery| discovery.selection.as_ref())
+        .map(|discovery| &discovery.selection)
         .ok_or_else(|| error("audit subject needs screened discovery"))?;
     let needs_cards = progress.unknown != 0 || reassess && progress.deferred != 0;
     let (request, planned_batches, discovery_io) = if needs_cards {
@@ -994,7 +993,7 @@ pub fn state_reference(candidate: &AuditCandidate) -> Result<Option<StateReferen
     let Some(progress) = candidate
         .discovery
         .as_ref()
-        .and_then(|discovery| discovery.selection.as_ref())
+        .map(|discovery| &discovery.selection)
     else {
         return Ok(None);
     };
@@ -1134,7 +1133,7 @@ pub fn guard_packet(
     let Some(progress) = candidate
         .discovery
         .as_ref()
-        .and_then(|discovery| discovery.selection.as_ref())
+        .map(|discovery| &discovery.selection)
     else {
         return Ok(PacketStatus::Changed);
     };
@@ -1221,7 +1220,7 @@ pub fn guard_ready(
     let progress = candidate
         .discovery
         .as_ref()
-        .and_then(|discovery| discovery.selection.as_ref())
+        .map(|discovery| &discovery.selection)
         .expect("screened discovery");
     for (path, raw) in &progress.guards {
         mutation.require(path, raw.as_ref().clone(), lk_vault::Pin::Editable);
@@ -1272,7 +1271,6 @@ pub fn record_with_guard(
         dirs,
         pages,
         &receipts,
-        super::InputUse::Audit,
         &super::Scope::Selection(BTreeSet::from([path.as_str()])),
         read,
     )?
@@ -1287,7 +1285,7 @@ pub fn record_with_guard(
     let progress = candidate
         .discovery
         .as_ref()
-        .and_then(|discovery| discovery.selection.as_ref())
+        .map(|discovery| &discovery.selection)
         .ok_or(GraphError::AuditScreeningChanged)?;
     if supplied_purpose != &progress.purpose_revision {
         return Err(GraphError::AuditScreeningChanged);
