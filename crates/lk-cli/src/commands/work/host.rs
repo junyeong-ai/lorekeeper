@@ -351,7 +351,8 @@ pub(in crate::commands) enum Standing {
     Released,
     /// No answer yet shows the host serves requests; the request is retried once one does.
     AwaitingAnswer,
-    /// The host answered and the request failed again, or the host answered unusably.
+    /// The host answered and the request failed again, or the host answered it unusably or
+    /// declined it.
     NeedsDiagnosis { repeated: bool },
 }
 
@@ -379,7 +380,7 @@ impl Standing {
                 next_rejudgment(failure.host())
             )),
             Self::NeedsDiagnosis { repeated: false } => Some(format!(
-                "{failure}; asked again automatically after {}, or diagnose the host, then use {retry}",
+                "{failure}; asked again automatically after {}; {retry} asks it now",
                 next_rejudgment(failure.host())
             )),
         }

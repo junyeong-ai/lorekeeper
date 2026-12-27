@@ -682,6 +682,15 @@ pub(in crate::commands) fn is_answerless(engine: AgentEngine, bytes: &[u8]) -> b
             })
 }
 
+/// Whether Claude Code ended because its request was declined: its result carries the stop reason
+/// that the Messages API gives a response the model or a safety classifier declined. Claude Code
+/// documents no such field, so an end without it stays an unclassified exit.
+pub(in crate::commands) fn is_declined(engine: AgentEngine, bytes: &[u8]) -> bool {
+    engine == AgentEngine::ClaudeCode
+        && lk_core::json::decode_object(bytes)
+            .is_ok_and(|result| result["is_error"] == true && result["stop_reason"] == "refusal")
+}
+
 /// Why Claude Code was refused, from the result it ended with: `api_error_status` is the HTTP
 /// status of the API error that ended it, and `api_error` names a missing login, which it meets
 /// before it sends anything. Its documentation lists only the first; an end neither explains
