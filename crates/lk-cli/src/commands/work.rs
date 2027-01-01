@@ -607,8 +607,10 @@ pub(super) fn guard_queue(
     task_id: &str,
     result: Value,
     mutation: &mut lk_vault::MutationPlan,
+    read: &lk_vault::ReadControl,
 ) -> miette::Result<PublishedReviews> {
-    let mut guard = prepare_queue_publication(root, config, config_revision, task_id, result)?;
+    let mut guard =
+        prepare_queue_publication(root, config, config_revision, task_id, result, read)?;
     let reviews = std::mem::take(&mut guard.reviews);
     let owned = guard
         .pages
@@ -660,16 +662,9 @@ pub(super) fn prepare_queue_publication(
     config_revision: &str,
     task_id: &str,
     result: Value,
+    read: &lk_vault::ReadControl,
 ) -> miette::Result<QueuePublicationGuard> {
-    prepare_queue_publication_controlled(
-        root,
-        config,
-        config_revision,
-        task_id,
-        result,
-        None,
-        &lk_vault::ReadControl::default(),
-    )
+    prepare_queue_publication_controlled(root, config, config_revision, task_id, result, None, read)
 }
 
 /// The review callouts a synthesis result publishes beneath its synthesis and their record,
@@ -8160,7 +8155,14 @@ mod tests {
             .unwrap()
         };
         let apply = |result| {
-            prepare_queue_publication(&root, &config, &config_revision, &task.task_id, result)
+            prepare_queue_publication(
+                &root,
+                &config,
+                &config_revision,
+                &task.task_id,
+                result,
+                &lk_vault::ReadControl::default(),
+            )
         };
         let semantic =
             resources::task_with_discovery(&root, &config, &task.task_id, &discovery).unwrap();
@@ -10590,6 +10592,7 @@ mod tests {
                         &config_revision,
                         &task.task_id,
                         serde_json::to_value(result).unwrap(),
+                        &lk_vault::ReadControl::default(),
                     )
                     .unwrap(),
                 );

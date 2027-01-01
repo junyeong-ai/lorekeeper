@@ -540,9 +540,9 @@ mod tests {
                     &root.join(".lorekeeper/queue"),
                     &config,
                     &revision,
-                    false,
                     Some(&session),
                     &Default::default(),
+                    &lk_vault::ReadControl::default(),
                 )
                 .unwrap();
                 assert_eq!(applied.applied, 1);

@@ -387,18 +387,7 @@ impl Supervisor {
         capture: bool,
         output: ChildOutput,
     ) -> miette::Result<ChildResult> {
-        self.run_with_output(command, timeout, capture.then_some(16384), output)
-            .await
-    }
-
-    pub async fn run_with_output(
-        &mut self,
-        command: tokio::process::Command,
-        timeout: Option<Duration>,
-        capture_limit: Option<usize>,
-        output: ChildOutput,
-    ) -> miette::Result<ChildResult> {
-        self.run_request(command, timeout, capture_limit, None, output)
+        self.run_request(command, timeout, capture.then_some(16384), None, output)
             .await
     }
 

@@ -7,8 +7,6 @@ use super::{TaskStatus, classify_task, read_pending_tasks, resolve_target_path};
 
 pub(super) use lk_core::concept::file_revision as revision;
 
-/// Apply staged synthesis under the queue's writer lock. Sources and the target are
-/// validated again at publication; failed results stay available for diagnosis.
 #[derive(Default)]
 pub(super) struct ApplyResult {
     pub applied: usize,
@@ -19,15 +17,18 @@ pub(super) struct ApplyResult {
     pub report: super::application::Report,
 }
 
+/// Apply staged synthesis under the queue's writer lock, or preview it without a session. Sources
+/// and the target are validated again at publication; failed results stay available for diagnosis.
 pub(super) fn apply(
     root: &Path,
     queue: &Path,
     config: &lk_core::config::Config,
     config_revision: &str,
-    dry_run: bool,
     session: Option<&lk_vault::MutationSession>,
     orphaned: &std::collections::BTreeSet<(String, String)>,
+    read: &lk_vault::ReadControl,
 ) -> miette::Result<ApplyResult> {
+    let dry_run = session.is_none();
     let dir = queue.join(lk_queue::RESULTS_SUBDIR);
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
@@ -273,6 +274,7 @@ pub(super) fn apply(
                 &result.task_id,
                 value,
                 &mut plan,
+                read,
             )?;
             let published = reviews
                 .callout

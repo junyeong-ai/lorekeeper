@@ -695,6 +695,7 @@ mod tests {
             &revision,
             &task.task_id,
             value.clone(),
+            &lk_vault::ReadControl::default(),
         )
         .unwrap();
         std::fs::create_dir_all(root.join("wiki/explorations")).unwrap();
@@ -706,6 +707,7 @@ mod tests {
             &revision,
             &task.task_id,
             value,
+            &lk_vault::ReadControl::default(),
         )
         .err()
         .expect("changed review scope refuses");

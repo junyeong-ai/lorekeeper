@@ -2497,9 +2497,6 @@ mod native {
             {
                 return false;
             }
-            if args == ["queue", "apply"] {
-                return self.apply_queue(name).await;
-            }
             if args == ["queue", "check"] {
                 return self.check_queue(name);
             }
@@ -2771,54 +2768,29 @@ mod native {
         }
 
         async fn apply_queue(&mut self, name: &str) -> bool {
-            let mut command = match execution::lore_command(
-                self.opts,
-                &["queue", "apply", "--json", "--wait-for-vault"],
-            ) {
-                Ok(command) => command,
-                Err(error) => return self.failure(name, error),
-            };
-            self.configure_child(&mut command);
-            let started_at = Instant::now();
-            self.result.queue_application.attempts += 1;
-            let outcome = self
-                .supervisor
-                .run_with_output(
-                    command,
-                    None,
-                    Some(8 * 1024 * 1024),
-                    execution::ChildOutput::Forward,
-                )
-                .await;
-            self.result.queue_application.duration_ms += started_at.elapsed().as_millis() as u64;
-            let outcome = match outcome {
-                Ok(outcome) => outcome,
-                Err(error) => return self.failure(name, error),
-            };
-            if outcome.cancelled {
-                self.record(name, StageState::Cancelled, outcome.detail);
+            let Some((session, _)) = self.mutation_session(name).await else {
                 return false;
+            };
+            self.result.queue_application.attempts += 1;
+            let started_at = Instant::now();
+            let report = crate::commands::queue::apply_staged(
+                self.opts,
+                &self.config,
+                &self.config_revision,
+                session.root(),
+                Some(&session),
+                self.supervisor.read_control(),
+            )
+            .await;
+            drop(session);
+            self.result.queue_application.duration_ms += started_at.elapsed().as_millis() as u64;
+            if let Some(fatal) = &report.fatal
+                && self.supervisor.is_cancelled()
+            {
+                return self.record(name, StageState::Cancelled, Some(fatal.detail.clone()));
             }
             if !self.configuration_is_current() {
                 return false;
-            }
-            let report: crate::commands::queue::application::Report =
-                match serde_json::from_slice(&outcome.stdout) {
-                    Ok(report) => report,
-                    Err(error) => {
-                        return self.failure(
-                            name,
-                            miette::miette!(
-                                "queue application report is unavailable or invalid: {error}"
-                            ),
-                        );
-                    }
-                };
-            if outcome.success != report.ok || outcome.exit_code != Some(i32::from(!report.ok)) {
-                return self.failure(
-                    name,
-                    miette::miette!("queue application report disagrees with its process exit"),
-                );
             }
             let can_continue = report.can_continue();
             self.result.queue_application.applied += report.applied;
@@ -7026,10 +6998,7 @@ mod native {
             if !ends.iter().any(|end| end.is_staged) {
                 return true;
             }
-            if !self
-                .native("selected queue apply", &["queue", "apply"])
-                .await
-            {
+            if !self.apply_queue("selected queue apply").await {
                 return false;
             }
             // A page other than a concept cites concepts, so its publication moves their evidence.
@@ -7185,10 +7154,7 @@ mod native {
             // What a reading holds stands until a later reading or plan reads the queue again.
             self.report_queue_deferrals(&std::collections::BTreeMap::new(), &state.held);
             let state = if !state.staged_results.is_empty() || state.pending_mutation {
-                if !self
-                    .native("pending queue apply", &["queue", "apply"])
-                    .await
-                {
+                if !self.apply_queue("pending queue apply").await {
                     return false;
                 }
                 let state = match crate::commands::queue::check::inspect_for_selection(
@@ -7240,7 +7206,7 @@ mod native {
             let is_settled = self.skip_reconciled();
             if !is_settled {
                 self.native("schema", &["schema"]).await;
-                self.native("queue apply", &["queue", "apply"]).await;
+                self.apply_queue("queue apply").await;
                 self.backlinks_sync("backlinks-sync").await;
                 self.retire_queue("queue retirement").await;
             }
@@ -7249,7 +7215,7 @@ mod native {
                 return;
             }
             if !is_settled || !self.is_reconciled() {
-                self.native("queue apply", &["queue", "apply"]).await;
+                self.apply_queue("queue apply").await;
                 let vault = self.vault_state();
                 let stages = self.result.stages.len();
                 self.backlinks_sync("backlinks-sync").await;
@@ -7439,8 +7405,7 @@ mod native {
                     return;
                 }
                 self.drain().await;
-                self.native(&format!("period apply {stage}"), &["queue", "apply"])
-                    .await;
+                self.apply_queue(&format!("period apply {stage}")).await;
                 if stopped(self) {
                     return;
                 }
@@ -9143,7 +9108,7 @@ mod native {
                 return;
             }
             if self.native("schema", &["schema"]).await
-                && self.native("queue apply", &["queue", "apply"]).await
+                && self.apply_queue("queue apply").await
                 && self.backlinks_sync("backlinks-sync").await
                 && self.native("wiki refresh", &["wiki", "refresh"]).await
             {

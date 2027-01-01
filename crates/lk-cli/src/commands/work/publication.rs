@@ -664,6 +664,7 @@ mod tests {
                 &fixture.config_revision,
                 &fixture.task.task_id,
                 serde_json::to_value(&result).unwrap(),
+                &lk_vault::ReadControl::default(),
             )
         };
         let error = apply().err().unwrap();

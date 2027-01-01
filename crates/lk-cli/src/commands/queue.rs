@@ -1029,26 +1029,30 @@ async fn apply(
     json: bool,
     wait_for_vault: bool,
 ) -> miette::Result<()> {
-    let mut report = application::Report::new(dry_run);
-    if let Err(error) = apply_into(opts, root, dry_run, wait_for_vault, &mut report).await {
-        report.fail(error);
-    }
+    let report = match open_application(opts, root, dry_run, wait_for_vault).await {
+        Ok((root, mutation, config, config_revision)) => {
+            apply_staged(
+                opts,
+                &config,
+                &config_revision,
+                &root,
+                mutation.as_ref(),
+                &lk_vault::ReadControl::default().with_page_reuse(),
+            )
+            .await
+        }
+        Err(error) => {
+            let mut report = application::Report::new(dry_run);
+            report.fail(error);
+            report
+        }
+    };
     if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&report).map_err(|error| miette::miette!("{error}"))?
         );
     }
-    eprintln!(
-        "queue apply: {} applied, {} dropped, {} failed, {} orphaned, {} superseded, {} held{}",
-        report.applied,
-        report.dropped,
-        report.rejected + usize::from(report.fatal.is_some()),
-        report.orphaned,
-        report.superseded,
-        report.held,
-        if dry_run { " (dry-run)" } else { "" }
-    );
     if report.ok {
         Ok(())
     } else if let Some(fatal) = &report.fatal {
@@ -1063,32 +1067,87 @@ async fn apply(
     }
 }
 
-async fn apply_into(
+/// The vault and configuration an application runs under, with the writer session a dry run
+/// does without.
+async fn open_application(
     opts: &super::GlobalOptions,
     root: Option<PathBuf>,
     dry_run: bool,
     wait_for_vault: bool,
-    report: &mut application::Report,
-) -> miette::Result<()> {
+) -> miette::Result<(
+    PathBuf,
+    Option<lk_vault::MutationSession>,
+    lk_core::config::Config,
+    String,
+)> {
     let config_path = find_config(opts)?;
     let (config, config_revision) = load_config_with_revision(&config_path)?;
     let pin = super::ConfigurationPin::from_loaded(config_path, config_revision.clone());
     let vault_root = super::workflow::bind_root(root.unwrap_or_else(|| config.vault.root_path()))?;
+    if dry_run {
+        return Ok((vault_root, None, config, config_revision));
+    }
+    let session = super::publication::acquire_mutation(&vault_root, wait_for_vault, &pin).await?;
+    Ok((
+        session.root().to_path_buf(),
+        Some(session),
+        config,
+        config_revision,
+    ))
+}
 
-    // Global vault claim precedes narrower queue claims everywhere. Recovery runs
-    // before deriving writes. Vault waiting is explicit; the narrow queue claim refuses contention.
-    let mutation = if dry_run {
-        None
-    } else {
-        Some(super::publication::acquire_mutation(&vault_root, wait_for_vault, &pin).await?)
-    };
-    let vault_root = mutation
-        .as_ref()
-        .map(|session| session.root().to_path_buf())
-        .unwrap_or(vault_root);
+/// Applies every staged result under `mutation`, or previews it without one. Each result selects
+/// its evidence from the whole vault through `read` and guards the current bytes of what it
+/// selected, so pages no result changed are read once for all of them.
+pub(super) async fn apply_staged(
+    opts: &super::GlobalOptions,
+    config: &lk_core::config::Config,
+    config_revision: &str,
+    vault_root: &Path,
+    mutation: Option<&lk_vault::MutationSession>,
+    read: &lk_vault::ReadControl,
+) -> application::Report {
+    let dry_run = mutation.is_none();
+    let mut report = application::Report::new(dry_run);
+    if let Err(error) = apply_into(
+        opts,
+        config,
+        config_revision,
+        vault_root,
+        mutation,
+        read,
+        &mut report,
+    )
+    .await
+    {
+        report.fail(error);
+    }
+    eprintln!(
+        "queue apply: {} applied, {} dropped, {} failed, {} orphaned, {} superseded, {} held{}",
+        report.applied,
+        report.dropped,
+        report.rejected + usize::from(report.fatal.is_some()),
+        report.orphaned,
+        report.superseded,
+        report.held,
+        if dry_run { " (dry-run)" } else { "" }
+    );
+    report
+}
+
+async fn apply_into(
+    opts: &super::GlobalOptions,
+    config: &lk_core::config::Config,
+    config_revision: &str,
+    vault_root: &Path,
+    mutation: Option<&lk_vault::MutationSession>,
+    read: &lk_vault::ReadControl,
+    report: &mut application::Report,
+) -> miette::Result<()> {
+    let dry_run = mutation.is_none();
     let queue_dir = vault_root.join(".lorekeeper").join("queue");
     let _claim = claim_writer(&queue_dir, dry_run)?;
-    rejections::require_store(&vault_root)?;
+    rejections::require_store(vault_root)?;
 
     let pending = read_pending_tasks(&queue_dir)?;
     if pending.unparseable != 0 {
@@ -1096,11 +1155,10 @@ async fn apply_into(
             "repair unparseable queue lines before applying staged results"
         ));
     }
-    let staged = rejections::load_proposals(&vault_root)?;
+    let staged = rejections::load_proposals(vault_root)?;
     if !staged.unreadable.is_empty() {
         report.unreadable += staged.unreadable.len();
-        report.quarantined +=
-            quarantine(&vault_root, &corrupt_store(), &staged.unreadable, dry_run);
+        report.quarantined += quarantine(vault_root, &corrupt_store(), &staged.unreadable, dry_run);
         report.fail(miette::miette!(
             "unreadable staged result payloads have unknown task identities"
         ));
@@ -1112,7 +1170,7 @@ async fn apply_into(
 
     if !batch.unreadable.is_empty() {
         report.unreadable += batch.unreadable.len();
-        report.quarantined += quarantine(&vault_root, &corrupt_store(), &batch.unreadable, dry_run);
+        report.quarantined += quarantine(vault_root, &corrupt_store(), &batch.unreadable, dry_run);
         report.fail(miette::miette!(
             "unreadable extraction result payloads have unknown targets"
         ));
@@ -1128,12 +1186,12 @@ async fn apply_into(
             continue;
         }
         if let Err(error) = application::quarantine_group(
-            &vault_root,
+            vault_root,
             application::ResultStore::Orphaned,
             proposals,
             synthesis::ORPHANED,
             lk_vault::MutationPlan::default(),
-            mutation.as_ref(),
+            mutation,
         ) {
             report.fail(error);
             return Ok(());
@@ -1152,13 +1210,13 @@ async fn apply_into(
     }
 
     let synthesis_result = synthesis::apply(
-        &vault_root,
+        vault_root,
         &queue_dir,
-        &config,
-        &config_revision,
-        dry_run,
-        mutation.as_ref(),
+        config,
+        config_revision,
+        mutation,
         &orphaned,
+        read,
     )?;
 
     let synthesis_fatal = synthesis_result.report.fatal.is_some();
@@ -1183,11 +1241,11 @@ async fn apply_into(
         lk_pipeline::PipelineContext::build(
             opts.template_dir.as_deref(),
             std::sync::Arc::new(lk_queue::NoopLlmClient),
-            &config,
+            config,
         )
         .map_err(|e| miette::miette!("{e}"))?,
     );
-    let mut pipeline = lk_pipeline::Pipeline::new(&vault_root, ctx);
+    let mut pipeline = lk_pipeline::Pipeline::new(vault_root, ctx);
     let (mut applied, mut dropped, mut failed) = (
         synthesis_result.applied,
         synthesis_result.dropped,
@@ -1221,7 +1279,7 @@ async fn apply_into(
     // validation and IO failures retain the batch and stop at this boundary.
     for group in &proposals {
         let result = &group[0].1;
-        let snapshots = application::capture_group(&vault_root, group)?;
+        let snapshots = application::capture_group(vault_root, group)?;
         let paths = group
             .iter()
             .map(|(path, _)| path.clone())
@@ -1250,12 +1308,12 @@ async fn apply_into(
                 return Ok(());
             }
             if let Err(error) = application::quarantine_group(
-                &vault_root,
+                vault_root,
                 application::ResultStore::Orphaned,
                 &snapshots,
                 synthesis::ORPHANED,
                 lk_vault::MutationPlan::default(),
-                mutation.as_ref(),
+                mutation,
             ) {
                 report.fail(error);
                 return Ok(());
@@ -1272,7 +1330,7 @@ async fn apply_into(
         };
         if task.validate_retained_input().is_err() || task.generation_policy().is_err() {
             let held = ResultHeld::of(task, TaskStatus::InvalidRequest).expect("a held status");
-            hold_extraction(report, &vault_root, task, result, &snapshots, held)?;
+            hold_extraction(report, vault_root, task, result, &snapshots, held)?;
             continue;
         }
         if group.iter().any(|(_, proposal)| {
@@ -1295,31 +1353,25 @@ async fn apply_into(
             let message = error.to_string();
             application::reject_group(
                 report,
-                &vault_root,
-                &config,
-                &config_revision,
+                vault_root,
+                config,
+                config_revision,
                 task,
                 &snapshots,
                 error,
-                mutation.as_ref(),
+                mutation,
             )?;
             fail(message);
             failed += 1;
             continue;
         }
-        let classification = classification::capture_result(&vault_root, task)?;
+        let classification = classification::capture_result(vault_root, task)?;
         // Every proposal is now bound to the same retained target. Dead work can
         // retire together without choosing among answers that cannot be published.
         let Some(rel_path) = resolve_target_path(&task.target.vault_path) else {
             drop_dead("target path escapes the vault root");
             dropped += 1;
-            application::retire_group(
-                &vault_root,
-                task,
-                &snapshots,
-                classification,
-                mutation.as_ref(),
-            )?;
+            application::retire_group(vault_root, task, &snapshots, classification, mutation)?;
             report.outcome(
                 None,
                 &snapshots,
@@ -1332,13 +1384,7 @@ async fn apply_into(
         if classification.has_superseded_policy(task)? {
             drop_dead("superseded generation policy");
             dropped += 1;
-            application::retire_group(
-                &vault_root,
-                task,
-                &snapshots,
-                classification,
-                mutation.as_ref(),
-            )?;
+            application::retire_group(vault_root, task, &snapshots, classification, mutation)?;
             report.outcome(
                 None,
                 &snapshots,
@@ -1356,7 +1402,7 @@ async fn apply_into(
             // spend that answer on a page that could not receive it.
             status @ (TaskStatus::Unreadable | TaskStatus::InvalidRequest) => {
                 let held = ResultHeld::of(task, status).expect("a held status");
-                hold_extraction(report, &vault_root, task, result, &snapshots, held)?;
+                hold_extraction(report, vault_root, task, result, &snapshots, held)?;
                 continue;
             }
             status @ (TaskStatus::Done
@@ -1365,13 +1411,7 @@ async fn apply_into(
             | TaskStatus::InvalidTarget) => {
                 drop_dead(status.as_str());
                 dropped += 1;
-                application::retire_group(
-                    &vault_root,
-                    task,
-                    &snapshots,
-                    classification,
-                    mutation.as_ref(),
-                )?;
+                application::retire_group(vault_root, task, &snapshots, classification, mutation)?;
                 report.outcome(
                     None,
                     &snapshots,
@@ -1387,7 +1427,7 @@ async fn apply_into(
             None if classification.task_status() == TaskStatus::Done => {
                 classification.target_raw(task)?.to_owned()
             }
-            None => match read_page(&vault_root, &rel_path) {
+            None => match read_page(vault_root, &rel_path) {
                 Ok(c) => c,
                 Err(e) => {
                     return Err(miette::miette!("read {}: {e}", rel_path.display()));
@@ -1406,11 +1446,11 @@ async fn apply_into(
             drop_dead("already materialized");
             dropped += 1;
             application::retire_group(
-                &vault_root,
+                vault_root,
                 task,
                 &snapshots,
                 classification.into_completed_task()?,
-                mutation.as_ref(),
+                mutation,
             )?;
             report.outcome(
                 None,
@@ -1439,13 +1479,13 @@ async fn apply_into(
             let message = error.to_string();
             application::reject_group(
                 report,
-                &vault_root,
-                &config,
-                &config_revision,
+                vault_root,
+                config,
+                config_revision,
                 task,
                 &snapshots,
                 error,
-                mutation.as_ref(),
+                mutation,
             )?;
             fail(message);
             failed += 1;
@@ -1459,24 +1499,25 @@ async fn apply_into(
             let message = error.to_string();
             application::reject_group(
                 report,
-                &vault_root,
-                &config,
-                &config_revision,
+                vault_root,
+                config,
+                config_revision,
                 task,
                 &snapshots,
                 error,
-                mutation.as_ref(),
+                mutation,
             )?;
             fail(message);
             failed += 1;
             continue;
         }
         let guarded = super::work::prepare_queue_publication(
-            &vault_root,
-            &config,
-            &config_revision,
+            vault_root,
+            config,
+            config_revision,
             &result.task_id,
             serde_json::to_value(result).map_err(|e| miette::miette!("{e}"))?,
+            read,
         );
         let result_guards = match guarded {
             Ok(guards) => guards,
@@ -1484,13 +1525,13 @@ async fn apply_into(
                 let message = error.to_string();
                 application::reject_group(
                     report,
-                    &vault_root,
-                    &config,
-                    &config_revision,
+                    vault_root,
+                    config,
+                    config_revision,
                     task,
                     &snapshots,
                     error,
-                    mutation.as_ref(),
+                    mutation,
                 )?;
                 fail(message);
                 failed += 1;
@@ -1520,7 +1561,7 @@ async fn apply_into(
                 completed_tasks.insert((result.task_id.clone(), result.cache_hash.clone()));
                 work_guards.push(result_guards);
                 applied_groups.push((
-                    application::TaskIdentity::capture(&vault_root, task)?,
+                    application::TaskIdentity::capture(vault_root, task)?,
                     task.clone(),
                     snapshots,
                 ));
@@ -1530,7 +1571,7 @@ async fn apply_into(
                 lk_vault::VaultError::RetainedCaptureChanged(_),
             )) => {
                 let held = ResultHeld::lost_capture(task);
-                hold_extraction(report, &vault_root, task, result, &snapshots, held)?;
+                hold_extraction(report, vault_root, task, result, &snapshots, held)?;
             }
             Err(lk_pipeline::PipelineError::RejectedResult(detail)) => {
                 let error =
@@ -1538,13 +1579,13 @@ async fn apply_into(
                 let message = error.to_string();
                 application::reject_group(
                     report,
-                    &vault_root,
-                    &config,
-                    &config_revision,
+                    vault_root,
+                    config,
+                    config_revision,
                     task,
                     &snapshots,
                     error,
-                    mutation.as_ref(),
+                    mutation,
                 )?;
                 fail(message);
                 failed += 1;
@@ -1559,7 +1600,7 @@ async fn apply_into(
         .map_err(|e| miette::miette!("{e}"))?;
 
     for (path, expected) in &origin_revisions {
-        let current = read_page(&vault_root, path)
+        let current = read_page(vault_root, path)
             .map_err(|error| miette::miette!("read {}: {error}", path.display()))?;
         if synthesis::revision(&current) != *expected {
             return Err(miette::Report::new(
@@ -1576,10 +1617,10 @@ async fn apply_into(
     let mut publications = lk_vault::MutationPlan::default();
     let mut owned = BTreeMap::new();
     for page in &concept_pages {
-        page.plan_publication(&mut publications, &vault_root)
+        page.plan_publication(&mut publications, vault_root)
             .map_err(|e| miette::miette!("prepare {}: {e}", page.path))?;
         if let Some(Some(original)) = &page.expected_original {
-            register_publication_owner(&vault_root, &mut owned, page.path.as_ref(), original)?;
+            register_publication_owner(vault_root, &mut owned, page.path.as_ref(), original)?;
         }
         if page.expected_original.as_ref().and_then(Option::as_ref) == Some(&page.content) {
             publications.require(
@@ -1591,14 +1632,14 @@ async fn apply_into(
     }
     let mut committed_results = Vec::new();
     for (rel_path, (content, results)) in &origin_pages {
-        let current = read_page(&vault_root, rel_path);
+        let current = read_page(vault_root, rel_path);
         match current {
             Ok(current) if synthesis::revision(&current) == origin_revisions[rel_path] => {
                 // This content is derived from this exact page and parsed before staging;
                 // keep its expected original bytes rather than capturing a newer version.
-                lk_vault::guard_rss_evidence(&mut publications, &vault_root, rel_path, content)
+                lk_vault::guard_rss_evidence(&mut publications, vault_root, rel_path, content)
                     .map_err(|e| miette::miette!("RSS evidence: {e}"))?;
-                register_publication_owner(&vault_root, &mut owned, rel_path, &current)?;
+                register_publication_owner(vault_root, &mut owned, rel_path, &current)?;
                 if current == *content {
                     publications.require(rel_path.clone(), current, lk_vault::Pin::Editable);
                 } else {
@@ -1626,13 +1667,13 @@ async fn apply_into(
     }
     plan.extend(publications);
     for (_, task, snapshots) in &applied_groups {
-        rejections::remove_matching(&vault_root, task, &mut plan)?;
+        rejections::remove_matching(vault_root, task, &mut plan)?;
         for snapshot in snapshots {
             plan.remove(&snapshot.proposal.path, snapshot.raw.clone());
         }
     }
     if dry_run {
-        plan.validate_addresses(&vault_root)
+        plan.validate_addresses(vault_root)
             .map_err(|error| miette::miette!("validate extraction addresses: {error}"))?;
         for page in &concept_pages {
             super::report_refusals(page, true);
@@ -1652,7 +1693,7 @@ async fn apply_into(
         return Ok(());
     }
     for identity in completed_tasks {
-        super::work::retire_discovery(&vault_root, &pending.tasks[&identity], &mut plan)?;
+        super::work::retire_discovery(vault_root, &pending.tasks[&identity], &mut plan)?;
     }
     mutation
         .as_ref()
@@ -3222,9 +3263,9 @@ mod tests {
                 &queue,
                 &config,
                 "config-revision",
-                true,
                 None,
-                &Default::default()
+                &Default::default(),
+                &lk_vault::ReadControl::default(),
             )
             .is_ok()
         );
@@ -3240,9 +3281,9 @@ mod tests {
                 &queue,
                 &config,
                 "config-revision",
-                true,
                 None,
-                &Default::default()
+                &Default::default(),
+                &lk_vault::ReadControl::default(),
             )
             .is_err()
         );

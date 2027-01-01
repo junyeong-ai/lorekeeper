@@ -232,8 +232,8 @@ pub(super) fn proposal_snapshot(root: &Path, path: &Path) -> miette::Result<Prop
     })
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "outcome", rename_all = "kebab-case", deny_unknown_fields)]
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "outcome", rename_all = "kebab-case")]
 pub(in crate::commands) enum Outcome {
     Applied,
     Dropped {
@@ -271,107 +271,14 @@ pub(in crate::commands) struct Group {
     pub outcome: Outcome,
 }
 
-impl<'de> Deserialize<'de> for Group {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(tag = "outcome", rename_all = "kebab-case", deny_unknown_fields)]
-        enum Wire {
-            Applied {
-                identity: Option<TaskIdentity>,
-                proposals: Vec<Proposal>,
-            },
-            Dropped {
-                identity: Option<TaskIdentity>,
-                proposals: Vec<Proposal>,
-                reason: String,
-            },
-            Orphaned {
-                identity: Option<TaskIdentity>,
-                proposals: Vec<Proposal>,
-                reason: String,
-            },
-            Superseded {
-                identity: Option<TaskIdentity>,
-                proposals: Vec<Proposal>,
-                kind: RejectionKind,
-                detail: String,
-            },
-            Held {
-                identity: Option<TaskIdentity>,
-                proposals: Vec<Proposal>,
-                detail: String,
-            },
-            Rejected {
-                identity: Option<TaskIdentity>,
-                proposals: Vec<Proposal>,
-                kind: RejectionKind,
-                detail: String,
-                scope: RejectionScope,
-                receipt: Option<String>,
-            },
-        }
-        let (identity, proposals, outcome) = match Wire::deserialize(deserializer)? {
-            Wire::Applied {
-                identity,
-                proposals,
-            } => (identity, proposals, Outcome::Applied),
-            Wire::Dropped {
-                identity,
-                proposals,
-                reason,
-            } => (identity, proposals, Outcome::Dropped { reason }),
-            Wire::Orphaned {
-                identity,
-                proposals,
-                reason,
-            } => (identity, proposals, Outcome::Orphaned { reason }),
-            Wire::Superseded {
-                identity,
-                proposals,
-                kind,
-                detail,
-            } => (identity, proposals, Outcome::Superseded { kind, detail }),
-            Wire::Held {
-                identity,
-                proposals,
-                detail,
-            } => (identity, proposals, Outcome::Held { detail }),
-            Wire::Rejected {
-                identity,
-                proposals,
-                kind,
-                detail,
-                scope,
-                receipt,
-            } => (
-                identity,
-                proposals,
-                Outcome::Rejected {
-                    kind,
-                    detail,
-                    scope,
-                    receipt,
-                },
-            ),
-        };
-        Ok(Self {
-            identity,
-            proposals,
-            outcome,
-        })
-    }
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, Debug, Serialize)]
 pub(in crate::commands) struct Fatal {
     /// Whether the failure is input drift a later run plans around, or a fault.
     pub kind: crate::commands::drift::FailureKind,
     pub detail: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Serialize)]
 pub(in crate::commands) struct Report {
     pub ok: bool,
     pub dry_run: bool,
@@ -449,68 +356,6 @@ impl Report {
                     &group.outcome,
                     Outcome::Rejected { kind, .. } if kind.cause() == RejectionCause::Integrity
                 )
-            })
-            && self.applied
-                == self
-                    .groups
-                    .iter()
-                    .filter(|group| matches!(group.outcome, Outcome::Applied))
-                    .count()
-            && self.dropped
-                == self
-                    .groups
-                    .iter()
-                    .filter(|group| matches!(group.outcome, Outcome::Dropped { .. }))
-                    .count()
-            && self.rejected
-                == self
-                    .groups
-                    .iter()
-                    .filter(|group| matches!(group.outcome, Outcome::Rejected { .. }))
-                    .count()
-            && self.orphaned
-                == self
-                    .groups
-                    .iter()
-                    .filter(|group| matches!(group.outcome, Outcome::Orphaned { .. }))
-                    .count()
-            && self.superseded
-                == self
-                    .groups
-                    .iter()
-                    .filter(|group| matches!(group.outcome, Outcome::Superseded { .. }))
-                    .count()
-            && self.held
-                == self
-                    .groups
-                    .iter()
-                    .filter(|group| matches!(group.outcome, Outcome::Held { .. }))
-                    .count()
-            && self.ok
-                == (self.fatal.is_none()
-                    && self.rejected == 0
-                    && self.orphaned == 0
-                    && self.superseded == 0
-                    && self.held == 0)
-            && self.groups.iter().all(|group| match &group.outcome {
-                Outcome::Rejected { receipt, scope, .. } => {
-                    group.identity.as_ref().is_some_and(TaskIdentity::is_valid)
-                        && scope.is_valid()
-                        && !group.proposals.is_empty()
-                        && group.proposals.iter().all(|proposal| {
-                            Path::new(&proposal.path).parent()
-                                == Some(Path::new(".lorekeeper/queue/results"))
-                                && proposal.revision.len() == 64
-                                && proposal.revision.bytes().all(|byte| {
-                                    byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase()
-                                })
-                        })
-                        && receipt.as_ref().is_some_and(|path| {
-                            Path::new(path).parent()
-                                == Some(Path::new(".lorekeeper/queue/rejections"))
-                        })
-                }
-                _ => true,
             })
     }
 
@@ -1219,46 +1064,13 @@ mod tests {
     }
 
     #[test]
-    fn application_report_roundtrips_every_outcome_and_rejects_unknown_fields() {
-        let mut report = rejected();
-        report.outcome(Some(identity()), &snapshots(), Outcome::Applied);
-        report.outcome(
-            None,
-            &snapshots(),
-            Outcome::Dropped {
-                reason: "stale".into(),
-            },
-        );
-        let value = serde_json::to_value(&report).unwrap();
-        let decoded: Report = serde_json::from_value(value.clone()).unwrap();
-        assert_eq!(serde_json::to_value(decoded).unwrap(), value);
-        for index in 0..3 {
-            let mut invalid = value.clone();
-            invalid["groups"][index]["unknown"] = true.into();
-            assert!(serde_json::from_value::<Report>(invalid).is_err());
-        }
-        let mut invalid = value;
-        invalid["unknown"] = true.into();
-        assert!(serde_json::from_value::<Report>(invalid).is_err());
-    }
-
-    #[test]
-    fn application_report_continues_only_with_complete_trusted_rejection_metadata() {
+    fn a_report_continues_past_rejected_work_but_not_past_damage_or_a_preview() {
         assert!(Report::new(false).can_continue());
         assert!(rejected().can_continue());
-        let mutations: [fn(&mut Report); 10] = [
-            |report| report.groups[0].identity = None,
-            |report| report.groups[0].identity.as_mut().unwrap().owner = "../outside.md".into(),
-            |report| report.groups[0].identity.as_mut().unwrap().task_id.clear(),
-            |report| report.groups[0].proposals.clear(),
-            |report| report.groups[0].proposals[0].revision.clear(),
-            |report| {
-                if let Outcome::Rejected { receipt, .. } = &mut report.groups[0].outcome {
-                    *receipt = None
-                }
-            },
-            |report| report.rejected += 1,
+        let stops: [fn(&mut Report); 5] = [
             |report| report.dry_run = true,
+            |report| report.unreadable = 1,
+            |report| report.quarantined = 1,
             |report| report.fail(miette::miette!("IO failure")),
             |report| {
                 if let Outcome::Rejected { kind, .. } = &mut report.groups[0].outcome {
@@ -1266,9 +1078,9 @@ mod tests {
                 }
             },
         ];
-        for mutate in mutations {
+        for stop in stops {
             let mut report = rejected();
-            mutate(&mut report);
+            stop(&mut report);
             assert!(!report.can_continue());
             assert_eq!(
                 report.failure_kind(),
