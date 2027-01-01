@@ -41,8 +41,7 @@ Rule out a pause and holds first, then read the `automation` object of the last 
   `max_calls_per_day` or `max_run_seconds` of `execution.automation`. Raise the one it met.
 - `stop: wait-duration`, or `workflow_wait_ms` near `duration_ms`: another job or session held the vault. Find the one
   that holds it longest.
-- `semantic_duration_ms` no longer than `duration_ms`: calls went out one at a time. Raise
-  `execution.work.max_parallel`.
+- `execution.work.max_parallel` is 1: calls go out one at a time. Raise it.
 
 ## Several batches
 
