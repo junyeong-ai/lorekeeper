@@ -50,6 +50,14 @@ impl VaultRoot {
         }
         Ok(resolved)
     }
+
+    /// [`resolve_page_owner`] below this root.
+    pub fn owner(&self, relative: &Path) -> std::io::Result<PathBuf> {
+        self.destination(relative)?
+            .strip_prefix(&self.canonical)
+            .map(Path::to_path_buf)
+            .map_err(std::io::Error::other)
+    }
 }
 
 /// Whether a link at `relative` or at one of its ancestors names an entry whose destination is
@@ -89,13 +97,6 @@ pub fn canonical_page(root: &Path, relative: &Path) -> Result<PathBuf, VaultErro
         let named = format!("{}: {failure}", relative.display());
         page_read_failure(root, relative, std::io::Error::new(failure.kind(), named))
     })
-}
-
-/// The canonical root and the address's destination beneath it.
-fn page_destination(root: &Path, relative: &Path) -> std::io::Result<(PathBuf, PathBuf)> {
-    let root = VaultRoot::new(root)?;
-    let resolved = root.destination(relative)?;
-    Ok((root.canonical, resolved))
 }
 
 /// Page publication must not replace a symlink with a different directory entry.
@@ -156,11 +157,7 @@ impl ExistingEntryResolver {
 /// Resolve a page's direct owner without conflating distinct hard-link entries.
 /// Missing descendants retain their exact address; invalid/dangling ancestors fail.
 pub fn resolve_page_owner(root: &Path, path: &Path) -> Result<PathBuf, VaultError> {
-    let (canonical_root, resolved) = page_destination(root, path)?;
-    resolved
-        .strip_prefix(canonical_root)
-        .map(Path::to_path_buf)
-        .map_err(|error| VaultError::Io(std::io::Error::other(error.to_string())))
+    Ok(VaultRoot::new(root)?.owner(path)?)
 }
 
 /// Find an existing page's owner; missing or dangling entries establish no owner.
@@ -282,62 +279,37 @@ impl PlannedAddressResolver {
 pub struct ExistingPageResolver {
     root: PathBuf,
     canonical_root: PathBuf,
-    /// Each known page's address and the file it reaches.
-    entries: BTreeMap<PathBuf, PathBuf>,
+    known: BTreeSet<PathBuf>,
+    /// The known addresses of each file they reach.
     canonical: BTreeMap<PathBuf, BTreeSet<PathBuf>>,
     cached: BTreeMap<PathBuf, Option<PathBuf>>,
 }
 
 impl ExistingPageResolver {
     pub fn new(root: &Path, paths: impl IntoIterator<Item = PathBuf>) -> Result<Self, VaultError> {
-        let mut resolver = Self {
-            root: root.to_path_buf(),
-            canonical_root: lk_core::fs::canonicalize(root)?,
-            entries: BTreeMap::new(),
-            canonical: BTreeMap::new(),
-            cached: BTreeMap::new(),
-        };
+        let canonical_root = lk_core::fs::canonicalize(root)?;
+        let mut known = BTreeSet::new();
+        let mut canonical = BTreeMap::<PathBuf, BTreeSet<PathBuf>>::new();
         for path in paths {
             // A page disappearing after enumeration invalidates this scan. Do
             // not retain its exact address while silently omitting its identity.
-            let canonical = lk_core::fs::canonicalize(root.join(&path))
+            let file = lk_core::fs::canonicalize(root.join(&path))
                 .map_err(|failure| page_read_failure(root, &path, failure))?;
-            resolver.insert(path, canonical);
+            canonical.entry(file).or_default().insert(path.clone());
+            known.insert(path);
         }
-        Ok(resolver)
-    }
-
-    fn insert(&mut self, path: PathBuf, canonical: PathBuf) {
-        self.canonical
-            .entry(canonical.clone())
-            .or_default()
-            .insert(path.clone());
-        self.entries.insert(path, canonical);
-    }
-
-    /// The file the known page at `path` reaches.
-    pub fn entry(&self, path: &Path) -> Option<&Path> {
-        self.entries.get(path).map(PathBuf::as_path)
-    }
-
-    /// The known page at `path`'s owner, as `resolve_page_owner` answers it, from the file its
-    /// address reached when this resolver was built.
-    pub fn owner(&self, path: &Path) -> Result<PathBuf, VaultError> {
-        let entry = self.entry(path).ok_or_else(|| {
-            std::io::Error::other(format!("not a known page: {}", path.display()))
-        })?;
-        entry
-            .strip_prefix(&self.canonical_root)
-            .map(Path::to_path_buf)
-            .map_err(|_| {
-                std::io::Error::other(format!("page address escapes vault: {}", path.display()))
-                    .into()
-            })
+        Ok(Self {
+            root: root.to_path_buf(),
+            canonical_root,
+            known,
+            canonical,
+            cached: BTreeMap::new(),
+        })
     }
 
     /// Return the known page's actual address, not the requested alias spelling.
     pub fn resolve(&mut self, path: &Path) -> Result<Option<PathBuf>, VaultError> {
-        if self.entries.contains_key(path) {
+        if self.known.contains(path) {
             return Ok(Some(path.to_path_buf()));
         }
         if let Some(result) = self.cached.get(path) {
@@ -349,18 +321,23 @@ impl ExistingPageResolver {
             Err(error) => return Err(error.into()),
         };
         let result = canonical.and_then(|canonical| {
-            let owners = self.canonical.get(&canonical)?;
-            let actual = canonical.strip_prefix(&self.canonical_root).ok();
-            // Canonical target wins over a scanned symlink alias. If no unique
-            // owner exists, guessing would change which authored page is read.
-            actual
-                .filter(|actual| owners.contains(*actual))
-                .map(Path::to_path_buf)
-                .or_else(|| (owners.len() == 1).then(|| owners.first().unwrap().clone()))
+            let addresses = self.canonical.get(&canonical)?;
+            let owner = canonical.strip_prefix(&self.canonical_root);
+            known_address(owner.unwrap_or(&canonical), addresses)
         });
         self.cached.insert(path.to_path_buf(), result.clone());
         Ok(result)
     }
+}
+
+/// The one of `addresses` that names the file they all reach: its own address, `owner`, before a
+/// symlink spelling. Several spellings without it name none, since guessing would change which
+/// authored page is read.
+pub fn known_address(owner: &Path, addresses: &BTreeSet<PathBuf>) -> Option<PathBuf> {
+    if addresses.contains(owner) {
+        return Some(owner.to_path_buf());
+    }
+    (addresses.len() == 1).then(|| addresses.first().unwrap().clone())
 }
 
 #[cfg(test)]

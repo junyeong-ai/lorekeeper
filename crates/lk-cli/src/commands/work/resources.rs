@@ -1569,7 +1569,7 @@ fn load_audit_candidate_controlled(
 fn audit_candidates_controlled(
     root: &Path,
     config: &Config,
-    pages: &[lk_graph::scan::ScannedPage],
+    pages: &lk_graph::scan::VaultPages,
     paths: &[String],
     read: &lk_vault::ReadControl,
 ) -> miette::Result<Vec<lk_graph::audit::AuditCandidate>> {

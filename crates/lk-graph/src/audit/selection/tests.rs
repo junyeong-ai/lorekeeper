@@ -723,7 +723,7 @@ impl Fixture {
         std::fs::create_dir_all(full.parent().unwrap()).unwrap();
         std::fs::write(full, raw).unwrap();
     }
-    fn pages(&self) -> Vec<crate::scan::ScannedPage> {
+    fn pages(&self) -> std::sync::Arc<crate::scan::VaultPages> {
         crate::scan::scan_vault(&self.root, true).unwrap()
     }
     fn limits(&self) -> ScreeningLimits {

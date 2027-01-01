@@ -770,7 +770,7 @@ impl VaultConfig {
 /// `weekly`, `monthly`, `quarterly`, and `annual` are time-period names used as
 /// subdirectories within both `personal` (e.g. `me/weekly/`) and `synthesis`
 /// (e.g. `synthesis/weekly/`).
-#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct VaultDirs {
     pub daily: String,

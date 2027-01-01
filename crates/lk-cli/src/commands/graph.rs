@@ -347,12 +347,10 @@ pub(super) fn reconcile_backlinks_in_session(
     read: &lk_vault::ReadControl,
 ) -> miette::Result<(output::BacklinksSyncReport, ReviewCallouts)> {
     let rc = ResolvedConfig::from_config(session.root().to_path_buf(), Some(config));
-    let mut scan = scan::GraphScan::default();
-    let views =
-        scan::VaultViews::resolve_reusing(&rc.root, &rc.graph, &rc.vault_dirs, read, &mut scan)
-            .map_err(super::typed_error)?;
+    let views = scan::VaultViews::resolve(&rc.root, &rc.graph, &rc.vault_dirs, read)
+        .map_err(super::typed_error)?;
     let report = synchronize_backlinks(&rc, &views.scanned, false, Some(session), read)?;
-    let reviews = review_callouts(&rc, session, read, &mut scan)?;
+    let reviews = review_callouts(&rc, session, read)?;
     Ok((report, reviews))
 }
 
@@ -389,14 +387,12 @@ fn review_callouts(
     rc: &ResolvedConfig,
     session: &lk_vault::MutationSession,
     read: &lk_vault::ReadControl,
-    scan: &mut scan::GraphScan,
 ) -> miette::Result<ReviewCallouts> {
     let mut callouts = ReviewCallouts::default();
     if rc.llm.provider != lk_core::config::LlmProvider::Queue {
         return Ok(callouts);
     }
-    let pages = scan
-        .scan(&rc.root, rc.graph.scope.follow_links, read)
+    let pages = scan::scan_vault_controlled(&rc.root, rc.graph.scope.follow_links, read)
         .map_err(super::typed_error)?;
     let read_failure = |path: &Path, error: lk_vault::VaultError| match lk_vault::page_read_failure(
         &rc.root, path, error,
@@ -405,7 +401,7 @@ fn review_callouts(
         error => super::typed_error(error),
     };
     let mut concepts = Vec::new();
-    for page in &pages {
+    for page in pages.iter() {
         if page.format.as_deref() != Some("concept")
             || !lk_core::vault_path::is_concept_page(&page.path, &rc.vault_dirs)
         {
@@ -972,7 +968,7 @@ fn rename_suggestions(renames: &[normalize::Rename]) -> Vec<output::RenameSugges
 
 fn synchronize_backlinks(
     rc: &ResolvedConfig,
-    pages: &[scan::ScannedPage],
+    pages: &scan::VaultPages,
     dry_run: bool,
     session: Option<&lk_vault::MutationSession>,
     read: &lk_vault::ReadControl,
@@ -1012,7 +1008,7 @@ fn synchronize_backlinks(
 
 fn plan_backlinks_publication(
     rc: &ResolvedConfig,
-    pages: &[scan::ScannedPage],
+    pages: &scan::VaultPages,
     policy: backlinks::SynthesisPolicy,
     read: &lk_vault::ReadControl,
 ) -> miette::Result<(lk_vault::MutationPlan, output::BacklinksSyncReport)> {
@@ -1133,7 +1129,7 @@ mod tests {
         (root, config)
     }
 
-    fn pages(config: &ResolvedConfig) -> Vec<scan::ScannedPage> {
+    fn pages(config: &ResolvedConfig) -> std::sync::Arc<scan::VaultPages> {
         scan::scan_vault(&config.root, false).unwrap()
     }
 
@@ -1175,13 +1171,7 @@ mod tests {
     #[cfg(unix)]
     fn sweep(config: &ResolvedConfig) -> ReviewCallouts {
         let session = lk_vault::MutationSession::acquire(&config.root).unwrap();
-        review_callouts(
-            config,
-            &session,
-            &lk_vault::ReadControl::default(),
-            &mut scan::GraphScan::default(),
-        )
-        .unwrap()
+        review_callouts(config, &session, &lk_vault::ReadControl::default()).unwrap()
     }
 
     /// A synthesis without a publication record is redone for a finding its audit recorded
@@ -1312,13 +1302,7 @@ mod tests {
         };
         let sweep = || {
             let session = lk_vault::MutationSession::acquire(&config.root).unwrap();
-            review_callouts(
-                &config,
-                &session,
-                &lk_vault::ReadControl::default(),
-                &mut scan::GraphScan::default(),
-            )
-            .unwrap()
+            review_callouts(&config, &session, &lk_vault::ReadControl::default()).unwrap()
         };
 
         write("");

@@ -471,11 +471,11 @@ mod native {
     struct ScreeningReplan {
         batch_changed: bool,
         screened: Vec<String>,
-        pages: Option<Vec<lk_graph::scan::ScannedPage>>,
+        pages: Option<std::sync::Arc<lk_graph::scan::VaultPages>>,
     }
 
     impl ScreeningReplan {
-        fn reload(&mut self, path: &str, pages: Vec<lk_graph::scan::ScannedPage>) {
+        fn reload(&mut self, path: &str, pages: std::sync::Arc<lk_graph::scan::VaultPages>) {
             self.screened.push(path.to_owned());
             self.pages = Some(pages);
         }
@@ -8924,7 +8924,7 @@ mod native {
 
         fn verify_audit(
             &mut self,
-            pages: &[lk_graph::scan::ScannedPage],
+            pages: &lk_graph::scan::VaultPages,
             batch: &[lk_graph::audit::AuditCandidate],
         ) -> miette::Result<(Vec<lk_graph::audit::AuditCompletion>, StageState)> {
             let workflow = self

@@ -229,7 +229,7 @@ pub(super) fn record_controlled(
 pub(super) fn record_discovery_controlled(
     session: &lk_vault::MutationSession,
     dirs: &lk_core::config::VaultDirs,
-    pages: &[lk_graph::scan::ScannedPage],
+    pages: &lk_graph::scan::VaultPages,
     request: lk_graph::audit::AuditDiscoveryRequest,
     write: lk_graph::audit::DiscoveryWrite,
     read: &lk_vault::ReadControl,
@@ -262,7 +262,7 @@ pub(super) fn record_discovery_controlled(
 pub(super) fn record_screening_controlled(
     session: &lk_vault::MutationSession,
     dirs: &lk_core::config::VaultDirs,
-    pages: &[lk_graph::scan::ScannedPage],
+    pages: &lk_graph::scan::VaultPages,
     output: lk_graph::audit::selection::ScreeningOutput,
     limits: lk_graph::audit::selection::ScreeningLimits,
     read: &lk_vault::ReadControl,
@@ -443,7 +443,7 @@ impl From<&AuditCandidate> for ReadyAudit {
 pub(super) fn plan_ready(
     root: &Path,
     config: &lk_core::config::Config,
-    pages: &[lk_graph::scan::ScannedPage],
+    pages: &lk_graph::scan::VaultPages,
     limit: usize,
     paths: &[String],
 ) -> miette::Result<ReadyAuditPlan> {

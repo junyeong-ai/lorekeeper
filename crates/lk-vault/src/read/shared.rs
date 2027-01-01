@@ -356,6 +356,7 @@ impl ReadControl {
             socket: Mutex::new(SocketState::Ready(stream)),
             available: Condvar::new(),
         }));
+        self.derived = Some(Arc::default());
         self
     }
 

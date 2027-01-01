@@ -1,3 +1,4 @@
+use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -26,9 +27,13 @@ pub struct ReadControl {
     cancelled: Option<Arc<AtomicBool>>,
     page_texts: Option<Arc<Kept<PageText>>>,
     file_bytes: Option<Arc<Kept<Vec<u8>>>>,
+    derived: Option<Arc<Mutex<Derivations>>>,
     #[cfg(unix)]
     remote: Option<Arc<shared::Client>>,
 }
+
+/// The latest value of each type derived from what a control read.
+type Derivations = HashMap<TypeId, Arc<dyn Any + Send + Sync>>;
 
 /// Page bytes with a slot for a traversal's parsed representation when retained locally.
 pub(crate) struct PageText {
@@ -65,6 +70,7 @@ impl ReadControl {
     pub fn with_page_reuse(mut self) -> Self {
         self.page_texts = Some(Arc::new(Kept::new(UNSETTLED, PAGE_BUDGET)));
         self.file_bytes = Some(Arc::new(Kept::new(UNSETTLED, FILE_BUDGET)));
+        self.derived = Some(Arc::default());
         self
     }
 
@@ -97,6 +103,20 @@ impl ReadControl {
             Err(VaultError::Cancelled)
         } else {
             Ok(())
+        }
+    }
+
+    /// The `T` a traversal last derived under this control, when it keeps reuse. The traversal
+    /// compares it with what it reads now before answering from it: nothing here expires.
+    pub fn derived<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        let derived = self.derived.as_ref()?.lock().ok()?;
+        derived.get(&TypeId::of::<T>())?.clone().downcast().ok()
+    }
+
+    /// Keep `value` for the next traversal deriving a `T`.
+    pub fn keep_derived<T: Any + Send + Sync>(&self, value: Arc<T>) {
+        if let Some(Ok(mut derived)) = self.derived.as_ref().map(|derived| derived.lock()) {
+            derived.insert(TypeId::of::<T>(), value);
         }
     }
 
@@ -167,6 +187,7 @@ impl ReadControl {
     pub fn with_immediate_page_reuse(mut self) -> Self {
         self.page_texts = Some(Arc::new(Kept::new(Duration::ZERO, PAGE_BUDGET)));
         self.file_bytes = Some(Arc::new(Kept::new(Duration::ZERO, FILE_BUDGET)));
+        self.derived = Some(Arc::default());
         self
     }
 

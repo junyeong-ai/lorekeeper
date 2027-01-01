@@ -6,7 +6,7 @@ use super::ResolvedConfig;
 
 pub(super) fn request(
     config: &ResolvedConfig,
-    pages: &[lk_graph::scan::ScannedPage],
+    pages: &lk_graph::scan::VaultPages,
     path: &Path,
     dry_run: bool,
     session: Option<&lk_vault::MutationSession>,
@@ -133,7 +133,7 @@ mod tests {
         (dir, config)
     }
 
-    fn pages(config: &ResolvedConfig) -> Vec<lk_graph::scan::ScannedPage> {
+    fn pages(config: &ResolvedConfig) -> std::sync::Arc<lk_graph::scan::VaultPages> {
         lk_graph::scan::VaultViews::resolve(
             &config.root,
             &config.graph,

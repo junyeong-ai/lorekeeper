@@ -12,7 +12,10 @@ use lk_core::vault_path::address as page_address;
 use lk_vault::{MutationPlan, MutationSession};
 use serde::{Deserialize, Serialize};
 
-use crate::{GraphError, scan::ScannedPage};
+use crate::{
+    GraphError,
+    scan::{PageRelations, ScannedPage, VaultPages},
+};
 use lk_vault::EvidenceHold;
 
 /// What automatic plans and corpus coverage include: the subject kinds, and the fewest
@@ -332,7 +335,7 @@ pub struct AuditDiscovery {
 pub fn record_discovery(
     session: &MutationSession,
     dirs: &VaultDirs,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     request: AuditDiscoveryRequest,
 ) -> Result<(), GraphError> {
     record_discovery_guarded(
@@ -362,7 +365,7 @@ pub enum DiscoveryWrite {
 pub fn record_discovery_with_guard_controlled(
     session: &MutationSession,
     dirs: &VaultDirs,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     request: AuditDiscoveryRequest,
     write: DiscoveryWrite,
     guard: impl FnOnce(&mut MutationPlan) -> Result<(), GraphError>,
@@ -386,7 +389,7 @@ pub fn has_current_discovery(
 fn record_discovery_guarded(
     session: &MutationSession,
     dirs: &VaultDirs,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     request: AuditDiscoveryRequest,
     mode: DiscoveryWrite,
     guard: impl FnOnce(&mut MutationPlan) -> Result<(), GraphError>,
@@ -399,7 +402,7 @@ fn record_discovery_guarded(
         dirs,
         &Scope::Selection(BTreeSet::from([request.path.as_str()])),
     )?;
-    if !subject_kinds(pages, dirs).contains_key(Path::new(&request.path)) {
+    if !pages.subjects(dirs).contains_key(Path::new(&request.path)) {
         return Err(GraphError::AuditSubjectRemoved(request.path));
     }
     if request.queries.is_empty() || request.queries.len() > 16 {
@@ -533,7 +536,7 @@ pub(crate) fn record_merge(
 pub fn verify_batch(
     root: &Path,
     dirs: &VaultDirs,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     batch: &[AuditCandidate],
     workflow_id: &lk_core::execution::WorkflowId,
 ) -> Result<AuditVerification, GraphError> {
@@ -591,16 +594,12 @@ impl Receipts {
 /// left the vault.
 fn resolve_batch_paths(
     dirs: &VaultDirs,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     kinds: &BTreeMap<PathBuf, AuditSubjectKind>,
     merges: Option<&WorkflowMerges>,
     batch: &[AuditCandidate],
     read: &lk_vault::ReadControl,
 ) -> Result<Vec<Option<String>>, GraphError> {
-    let by_path = pages
-        .iter()
-        .map(|page| (page.path.as_path(), page))
-        .collect::<BTreeMap<_, _>>();
     batch
         .iter()
         .map(|original| {
@@ -609,7 +608,7 @@ fn resolve_batch_paths(
                 |path| {
                     let path = Path::new(path);
                     if is_subject_address(path, dirs)
-                        && let Some(page) = by_path.get(path)
+                        && let Some(page) = pages.at(path)
                     {
                         page.require_readable()?;
                     }
@@ -639,7 +638,7 @@ pub enum BatchSubject {
 pub fn resolve_batch_subjects(
     root: &Path,
     dirs: &VaultDirs,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     batch: &[AuditCandidate],
     workflow_id: &lk_core::execution::WorkflowId,
 ) -> Result<Vec<BatchSubject>, GraphError> {
@@ -656,14 +655,14 @@ pub fn resolve_batch_subjects(
 pub fn resolve_batch_subjects_controlled(
     root: &Path,
     dirs: &VaultDirs,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     batch: &[AuditCandidate],
     workflow_id: &lk_core::execution::WorkflowId,
     read: &lk_vault::ReadControl,
 ) -> Result<Vec<BatchSubject>, GraphError> {
     read.check().map_err(GraphError::from)?;
     let (_, receipts) = load_controlled(root, read)?;
-    let kinds = subject_kinds(pages, dirs);
+    let kinds = pages.subjects(dirs);
     let paths = resolve_batch_paths(
         dirs,
         pages,
@@ -705,7 +704,7 @@ pub fn resolve_batch_subjects_controlled(
 pub fn verify_batch_controlled(
     root: &Path,
     dirs: &VaultDirs,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     batch: &[AuditCandidate],
     workflow_id: &lk_core::execution::WorkflowId,
     read: &lk_vault::ReadControl,
@@ -726,7 +725,7 @@ pub fn verify_batch_controlled(
 pub fn verify_batch_with_readiness_controlled(
     root: &Path,
     dirs: &VaultDirs,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     batch: &[AuditCandidate],
     workflow_id: &lk_core::execution::WorkflowId,
     mut ready: impl FnMut(&AuditCandidate) -> Result<bool, GraphError>,
@@ -734,7 +733,7 @@ pub fn verify_batch_with_readiness_controlled(
 ) -> Result<AuditVerification, GraphError> {
     read.check().map_err(GraphError::from)?;
     let (_, receipts) = load_controlled(root, read)?;
-    let kinds = subject_kinds(pages, dirs);
+    let kinds = pages.subjects(dirs);
     let paths = resolve_batch_paths(
         dirs,
         pages,
@@ -2715,20 +2714,23 @@ impl<'a> Scope<'a> {
 }
 
 fn require_readable_subjects(
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     dirs: &VaultDirs,
     scope: &Scope<'_>,
 ) -> Result<(), GraphError> {
     for page in pages
         .iter()
-        .filter(|page| scope.may_contain(&page.path, dirs))
+        .filter(|page| page.read_error.is_some() && scope.may_contain(&page.path, dirs))
     {
         page.require_readable()?;
     }
     Ok(())
 }
 
-fn subject_kinds(pages: &[ScannedPage], dirs: &VaultDirs) -> BTreeMap<PathBuf, AuditSubjectKind> {
+pub(crate) fn subject_kinds(
+    pages: &[ScannedPage],
+    dirs: &VaultDirs,
+) -> BTreeMap<PathBuf, AuditSubjectKind> {
     let documents = lk_core::vault_path::documents_dir(dirs);
     pages
         .iter()
@@ -2979,7 +2981,7 @@ impl<'a> DiscoveryOwners<'a> {
 fn inputs(
     root: &Path,
     dirs: &VaultDirs,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     receipts: &Receipts,
 ) -> Result<Vec<AuditCandidate>, GraphError> {
     Ok(inputs_controlled(
@@ -3025,24 +3027,23 @@ impl ScopedInputs {
 fn inputs_controlled(
     root: &Path,
     dirs: &VaultDirs,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     receipts: &Receipts,
     scope: &Scope<'_>,
     read: &lk_vault::ReadControl,
 ) -> Result<ScopedInputs, GraphError> {
     read.check().map_err(GraphError::from)?;
-    let existence = crate::scan::VaultExistence::build_at(root, pages, dirs)?;
-    let kinds = subject_kinds(pages, dirs);
+    let relations = pages.relations(dirs)?;
+    let kinds = pages.subjects(dirs);
     let concepts = kinds
         .iter()
         .filter(|(path, kind)| **kind == AuditSubjectKind::Concept && scope.contains(path, **kind))
         .map(|(path, _)| path.as_path())
         .collect::<BTreeSet<_>>();
-    let evidence = crate::backlinks::concept_evidence_at(
+    let evidence = crate::backlinks::concept_evidence(
         pages,
         root,
         dirs,
-        &existence,
         crate::backlinks::ConceptScope::Only(&concepts),
         read,
     )?;
@@ -3052,7 +3053,7 @@ fn inputs_controlled(
         pages,
         receipts,
         scope,
-        &existence,
+        &relations,
         &evidence,
         read,
         lk_vault::discover_ranked_query_matches_controlled,
@@ -3091,10 +3092,10 @@ fn read_subject(
 fn inputs_from_evidence(
     root: &Path,
     dirs: &VaultDirs,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     receipts: &Receipts,
     scope: &Scope<'_>,
-    existence: &crate::scan::VaultExistence,
+    relations: &PageRelations,
     evidence: &crate::backlinks::DerivedEvidence,
     read: &lk_vault::ReadControl,
     discover: impl FnOnce(
@@ -3108,22 +3109,20 @@ fn inputs_from_evidence(
         lk_vault::ReviewInventory::load_controlled(root, dirs, read).map_err(GraphError::from)?;
     require_readable_subjects(pages, dirs, scope)?;
     let mut review_index = ReviewDependencyIndex::from_inventory(root, &mut inventory, read)?;
-    let kinds = subject_kinds(pages, dirs);
+    let existence = &relations.existence;
+    let kinds = pages.subjects(dirs);
     let selected = |path: &Path| {
         kinds
             .get(path)
             .is_some_and(|kind| scope.contains(path, *kind))
             && !evidence.held.contains_key(path)
     };
-    let by_id: BTreeMap<_, _> = pages.iter().map(|page| (page.id.as_str(), page)).collect();
-    let by_path = pages
-        .iter()
-        .map(|page| (page.path.as_path(), page))
-        .collect::<BTreeMap<_, _>>();
     let mut queries = Vec::new();
     for (path, plan) in &receipts.discovery {
         if !selected(Path::new(path))
-            || by_path[Path::new(path)].revision.as_deref() != Some(&plan.subject_revision)
+            || pages
+                .at(Path::new(path))
+                .is_none_or(|page| page.revision.as_deref() != Some(&plan.subject_revision))
         {
             continue;
         }
@@ -3154,7 +3153,7 @@ fn inputs_from_evidence(
             .outgoing
             .iter()
             .filter_map(|link| existence.reached(link))
-            .filter_map(|id| by_id.get(id))
+            .filter_map(|id| pages.by_id(id))
         {
             if is_subject_address(&related.path, dirs) {
                 related.require_readable()?;
@@ -3258,7 +3257,7 @@ fn inputs_from_evidence(
             context_cards = cards
                 .into_iter()
                 .map(|citation| {
-                    let page = by_path.get(Path::new(&citation.path)).ok_or_else(|| {
+                    let page = pages.at(Path::new(&citation.path)).ok_or_else(|| {
                         error("audit discovery matched a page its scan did not read")
                     })?;
                     Ok(AuditContextCard {
@@ -3385,7 +3384,7 @@ fn inputs_from_evidence(
 pub fn load_selected_inputs(
     root: &Path,
     dirs: &VaultDirs,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     selection: &[String],
 ) -> Result<Vec<AuditCandidate>, GraphError> {
     load_selected_inputs_controlled(
@@ -3400,7 +3399,7 @@ pub fn load_selected_inputs(
 pub fn load_selected_inputs_controlled(
     root: &Path,
     dirs: &VaultDirs,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     selection: &[String],
     read: &lk_vault::ReadControl,
 ) -> Result<Vec<AuditCandidate>, GraphError> {
@@ -3425,14 +3424,14 @@ pub struct SynthesisInputs {
 pub fn load_synthesis_inputs_controlled(
     root: &Path,
     dirs: &VaultDirs,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     concepts: &[String],
     read: &lk_vault::ReadControl,
 ) -> Result<SynthesisInputs, GraphError> {
     let (receipts, mut unavailable) = load_synthesis_receipts(root, concepts, read)?;
     let scope = Scope::Selection(concepts.iter().map(String::as_str).collect());
     require_readable_subjects(pages, dirs, &scope)?;
-    let kinds = subject_kinds(pages, dirs);
+    let kinds = pages.subjects(dirs);
     for concept in concepts {
         if kinds.get(Path::new(concept)) != Some(&AuditSubjectKind::Concept) {
             unavailable
@@ -3517,7 +3516,7 @@ fn load_synthesis_receipts(
 fn load_inputs(
     root: &Path,
     dirs: &VaultDirs,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     selection: &[String],
     receipts: &Receipts,
     read: &lk_vault::ReadControl,
@@ -3614,14 +3613,14 @@ pub fn coverage(
     root: &Path,
     dirs: &VaultDirs,
     corpus: AuditCorpus<'_>,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     read: &lk_vault::ReadControl,
 ) -> Result<AuditCoverage, GraphError> {
     read.check().map_err(GraphError::from)?;
     let (_, receipts) = load_controlled(root, read)?;
     let scope = Scope::corpus(corpus);
     require_readable_subjects(pages, dirs, &scope)?;
-    let kinds = subject_kinds(pages, dirs);
+    let kinds = pages.subjects(dirs);
     let assessed = receipts
         .entries
         .keys()
@@ -3638,41 +3637,37 @@ pub fn coverage(
         .map(|(path, _)| path.as_path())
         .collect::<BTreeSet<_>>();
     // Receipt holders' inputs, required standing and holds share one backlink derivation.
-    let existence = if assessed.is_empty() && concepts.is_empty() {
-        None
+    let evidence = if assessed.is_empty() && concepts.is_empty() {
+        crate::backlinks::DerivedEvidence::default()
     } else {
-        Some(crate::scan::VaultExistence::build_at(root, pages, dirs)?)
-    };
-    let evidence = match &existence {
-        Some(existence) => crate::backlinks::concept_evidence_at(
+        crate::backlinks::concept_evidence(
             pages,
             root,
             dirs,
-            existence,
             crate::backlinks::ConceptScope::Only(&concepts),
             read,
-        )?,
-        None => crate::backlinks::DerivedEvidence::default(),
+        )?
     };
     let ScopedInputs {
         candidates,
         mut held,
-    } = match &existence {
-        Some(existence) if !assessed.is_empty() => inputs_from_evidence(
+    } = if assessed.is_empty() {
+        ScopedInputs {
+            candidates: Vec::new(),
+            held: BTreeMap::new(),
+        }
+    } else {
+        inputs_from_evidence(
             root,
             dirs,
             pages,
             &receipts,
             &Scope::Selection(assessed.clone()),
-            existence,
+            pages.relations(dirs)?.as_ref(),
             &evidence,
             read,
             lk_vault::discover_ranked_query_matches_controlled,
-        )?,
-        _ => ScopedInputs {
-            candidates: Vec::new(),
-            held: BTreeMap::new(),
-        },
+        )?
     };
     for (path, holds) in &evidence.held {
         held.entry(page_address(path))
@@ -3748,7 +3743,7 @@ pub fn coverage_with_readiness(
     root: &Path,
     dirs: &VaultDirs,
     corpus: AuditCorpus<'_>,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     mut check: impl FnMut(&AuditCandidate) -> Result<(), GraphError>,
     read: &lk_vault::ReadControl,
 ) -> Result<AuditCoverage, GraphError> {
@@ -3763,7 +3758,7 @@ pub fn coverage_with_readiness(
     read.check().map_err(GraphError::from)?;
     Ok(AuditCoverage::build(
         scope.counts(&candidates),
-        scope.excluded(&subject_kinds(pages, dirs)),
+        scope.excluded(&pages.subjects(dirs)),
         (scope.min_sources(), scope.below_min_sources(&candidates)),
         held.len(),
         scope.coverage_scope(),
@@ -3778,7 +3773,7 @@ pub fn plan(
     root: &Path,
     dirs: &VaultDirs,
     corpus: AuditCorpus<'_>,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     limit: usize,
     max_input_bytes: u64,
 ) -> Result<AuditPlan, GraphError> {
@@ -3790,7 +3785,7 @@ pub fn plan_selected(
     root: &Path,
     dirs: &VaultDirs,
     corpus: AuditCorpus<'_>,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     limit: usize,
     selection: &[String],
     max_input_bytes: u64,
@@ -3812,7 +3807,7 @@ pub fn plan_selected_controlled(
     root: &Path,
     dirs: &VaultDirs,
     corpus: AuditCorpus<'_>,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     limit: usize,
     selection: &[String],
     max_input_bytes: u64,
@@ -3838,7 +3833,7 @@ pub fn plan_partitioned(
     root: &Path,
     dirs: &VaultDirs,
     corpus: AuditCorpus<'_>,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     limit: usize,
     max_input_bytes: u64,
 ) -> Result<AuditPlan, GraphError> {
@@ -3849,7 +3844,7 @@ pub fn plan_selected_partitioned(
     root: &Path,
     dirs: &VaultDirs,
     corpus: AuditCorpus<'_>,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     limit: usize,
     selection: &[String],
     max_input_bytes: u64,
@@ -3871,7 +3866,7 @@ pub fn plan_selected_partitioned_controlled(
     root: &Path,
     dirs: &VaultDirs,
     corpus: AuditCorpus<'_>,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     limit: usize,
     selection: &[String],
     max_input_bytes: u64,
@@ -3895,7 +3890,7 @@ pub fn plan_available_partitioned(
     root: &Path,
     dirs: &VaultDirs,
     corpus: AuditCorpus<'_>,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     limit: usize,
     max_input_bytes: u64,
     available: &mut dyn FnMut(&AuditCandidate) -> Result<bool, GraphError>,
@@ -3919,7 +3914,7 @@ pub fn plan_selected_available_partitioned(
     root: &Path,
     dirs: &VaultDirs,
     corpus: AuditCorpus<'_>,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     limit: usize,
     selection: &[String],
     max_input_bytes: u64,
@@ -3943,7 +3938,7 @@ pub fn plan_selected_available_partitioned_controlled(
     root: &Path,
     dirs: &VaultDirs,
     corpus: AuditCorpus<'_>,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     limit: usize,
     selection: &[String],
     max_input_bytes: u64,
@@ -3974,7 +3969,7 @@ pub fn admit_available_partitioned(
     session: &MutationSession,
     dirs: &VaultDirs,
     corpus: AuditCorpus<'_>,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     limit: usize,
     max_input_bytes: u64,
     available: &mut dyn FnMut(&AuditCandidate) -> Result<bool, GraphError>,
@@ -4000,7 +3995,7 @@ pub fn admit_available_partitioned_controlled(
     session: &MutationSession,
     dirs: &VaultDirs,
     corpus: AuditCorpus<'_>,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     limit: usize,
     max_input_bytes: u64,
     available: &mut dyn FnMut(&AuditCandidate) -> Result<bool, GraphError>,
@@ -4062,7 +4057,7 @@ fn plan_selected_inner(
     root: &Path,
     dirs: &VaultDirs,
     corpus: AuditCorpus<'_>,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     limit: usize,
     selection: &[String],
     max_input_bytes: u64,
@@ -4108,7 +4103,7 @@ fn plan_selected_inner(
     let total = candidates.len() - below_min_sources.total;
     let selected = select_candidates(&candidates, selection)?;
     let counts_by_kind = scope.counts(&candidates);
-    let excluded_by_kind = scope.excluded(&subject_kinds(pages, dirs));
+    let excluded_by_kind = scope.excluded(&pages.subjects(dirs));
     let pending = pending(candidates, &receipts);
     // A held subject keeps, or first takes, its place in first-discovery order for when it
     // derives again.
@@ -4489,7 +4484,7 @@ pub fn record(
     session: &MutationSession,
     dirs: &VaultDirs,
     corpus: AuditCorpus<'_>,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     results: AuditResults,
     max_input_bytes: u64,
 ) -> Result<AuditRecordResult, GraphError> {
@@ -4511,7 +4506,7 @@ pub fn record_with_guard(
     session: &MutationSession,
     dirs: &VaultDirs,
     corpus: AuditCorpus<'_>,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     results: AuditResults,
     max_input_bytes: u64,
     guard: impl FnMut(
@@ -4594,7 +4589,7 @@ pub fn record_with_guard_controlled(
     session: &MutationSession,
     dirs: &VaultDirs,
     corpus: AuditCorpus<'_>,
-    pages: &[ScannedPage],
+    pages: &VaultPages,
     results: AuditResults,
     max_input_bytes: u64,
     mut guard: impl FnMut(
@@ -4796,7 +4791,7 @@ pub fn record_with_guard_controlled(
     } else {
         measure_inputs_controlled(root, whole_inputs, max_input_bytes, read)?.ensure_ready()?;
     }
-    let kinds = subject_kinds(pages, dirs);
+    let kinds = pages.subjects(dirs);
     // A page the scan could not read may still hold a subject, so what is recorded for it stays.
     let unreadable = pages
         .iter()
@@ -4921,7 +4916,7 @@ mod tests {
         std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
         std::fs::write(destination, body).unwrap();
     }
-    fn scan(root: &Path) -> Vec<ScannedPage> {
+    fn scan(root: &Path) -> std::sync::Arc<VaultPages> {
         crate::scan::scan_vault(root, false).unwrap()
     }
 
@@ -7211,7 +7206,7 @@ mod tests {
                 std::fs::remove_dir_all(concepts).unwrap();
             }
             write(root.path(), path, raw);
-            let select = |pages: &[ScannedPage]| {
+            let select = |pages: &VaultPages| {
                 plan_selected(root.path(), &dirs, *ALL, pages, 1, &[path.into()], u64::MAX)
             };
             let planned = select(&scan(root.path())).unwrap().candidates;
@@ -7228,7 +7223,7 @@ mod tests {
             )
             .unwrap();
             assert!(synthesis.candidates.is_empty() && synthesis.unavailable.contains_key(path));
-            let discover = |pages: &[ScannedPage]| {
+            let discover = |pages: &VaultPages| {
                 let request = AuditDiscoveryRequest {
                     path: path.into(),
                     file_revision: planned[0].file_revision.clone(),
@@ -8489,7 +8484,7 @@ mod tests {
             "wiki/concepts/b.md",
             "---\ntype: concept\ntitle: B\n---\n## Synthesis\nAnother claim.\n",
         );
-        let admit = |pages: &[ScannedPage]| {
+        let admit = |pages: &VaultPages| {
             admit_available_partitioned(
                 &MutationSession::acquire(root.path()).unwrap(),
                 &dirs,
@@ -8522,12 +8517,18 @@ mod tests {
         )]);
         let pages = scan(root.path());
         assert_eq!(
-            crate::backlinks::concept_evidence(&pages, root.path(), &dirs)
-                .unwrap()
-                .held
-                .into_iter()
-                .map(|(path, holds)| (page_address(&path), holds))
-                .collect::<BTreeMap<_, _>>(),
+            crate::backlinks::concept_evidence(
+                &pages,
+                root.path(),
+                &dirs,
+                crate::backlinks::ConceptScope::All,
+                &lk_vault::ReadControl::default(),
+            )
+            .unwrap()
+            .held
+            .into_iter()
+            .map(|(path, holds)| (page_address(&path), holds))
+            .collect::<BTreeMap<_, _>>(),
             held
         );
         let before = pending();
@@ -8893,12 +8894,10 @@ mod tests {
         std::os::unix::fs::symlink("../../backing/report.md", root.join(alias)).unwrap();
 
         let pages = scan(root);
-        let existence = crate::scan::VaultExistence::build_at(root, &pages, &dirs).unwrap();
-        let evidence = crate::backlinks::concept_evidence_at(
+        let evidence = crate::backlinks::concept_evidence(
             &pages,
             root,
             &dirs,
-            &existence,
             crate::backlinks::ConceptScope::Only(&BTreeSet::from([
                 Path::new(held),
                 Path::new(peer),
@@ -8933,7 +8932,7 @@ mod tests {
             &pages,
             &receipts,
             &Scope::Selection(BTreeSet::from([held, peer])),
-            &existence,
+            pages.relations(&dirs).unwrap().as_ref(),
             &evidence,
             &read,
             |root, dirs, queries, read| {

@@ -5,8 +5,9 @@
 //! `link`). This module keeps only the I/O concerns: filesystem walking (walkdir +
 //! rayon) and assembling [`ScannedPage`]s.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use lk_core::config::{GraphConfig, VaultDirs};
@@ -38,7 +39,7 @@ pub struct ScannedPage {
 }
 
 /// A failed content read, retained separately from the page's address and parsed metadata.
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("{message}")]
 pub struct PageReadError {
     pub kind: std::io::ErrorKind,
@@ -99,44 +100,318 @@ impl Link {
 /// are questions about the result — [`VaultViews`] answers them by filtering — because a walk
 /// that had already dropped a page cannot tell "not there" from "not looked at", in whichever
 /// direction a caller happens to resolve it.
-pub fn scan_vault(root: &Path, follow_links: bool) -> Result<Vec<ScannedPage>, GraphError> {
-    Ok(scan_vault_with_revisions(root, follow_links)?.pages)
-}
-
-/// Exact input revisions accompany the same bytes used to parse the graph. An unreadable
-/// entry remains in the existence universe, with no invented content revision.
-pub(crate) struct ScannedVault {
-    pub pages: Vec<ScannedPage>,
-    pub file_revisions: BTreeMap<PathBuf, Option<String>>,
-}
-
-pub(crate) fn scan_vault_with_revisions(
-    root: &Path,
-    follow_links: bool,
-) -> Result<ScannedVault, GraphError> {
-    scan_vault_with_revisions_controlled(root, follow_links, &lk_vault::ReadControl::default())
-}
-
-/// [`scan_vault_with_revisions`] read through `read`, as [`scan_vault_controlled`] reads.
-pub(crate) fn scan_vault_with_revisions_controlled(
-    root: &Path,
-    follow_links: bool,
-    read: &lk_vault::ReadControl,
-) -> Result<ScannedVault, GraphError> {
-    scan_pages(root, follow_links, read, None, |path| {
-        Ok(read.page_text(path)?.0)
-    })
+pub fn scan_vault(root: &Path, follow_links: bool) -> Result<Arc<VaultPages>, GraphError> {
+    scan_vault_controlled(root, follow_links, &lk_vault::ReadControl::default())
 }
 
 /// [`scan_vault`] under a caller's cancellation. Pages are read with
 /// [`lk_vault::ReadControl::page_text`], so under a control that keeps page texts a page that
-/// keeps its stamp is not opened again; a caller publishing from the scan guards current bytes.
+/// keeps its stamp is not opened again, and while every page keeps its text and its owner the
+/// answer is the previous scan itself, with what was derived from it. A caller publishing from
+/// the scan guards current bytes.
 pub fn scan_vault_controlled(
     root: &Path,
     follow_links: bool,
     read: &lk_vault::ReadControl,
-) -> Result<Vec<ScannedPage>, GraphError> {
-    Ok(scan_vault_with_revisions_controlled(root, follow_links, read)?.pages)
+) -> Result<Arc<VaultPages>, GraphError> {
+    scan_pages(root, follow_links, read, |path| Ok(read.page_text(path)?.0))
+}
+
+/// The pages of one scan, by id, and what they establish together, derived once for every
+/// evaluation of that scan.
+#[derive(Debug)]
+pub struct VaultPages {
+    root: PathBuf,
+    follow_links: bool,
+    pages: Vec<ScannedPage>,
+    files: BTreeMap<PathBuf, PageFile>,
+    /// The linked addresses that are no scanned page's.
+    unscanned: OnceLock<Vec<String>>,
+    subjects: Mutex<Option<(VaultDirs, Arc<SubjectKinds>)>>,
+    relations: Mutex<Option<Arc<PageRelations>>>,
+}
+
+/// The audit subjects among the pages, by address.
+pub(crate) type SubjectKinds = BTreeMap<PathBuf, lk_core::config::AuditSubjectKind>;
+
+/// What a scan read at one page's address.
+#[derive(Debug)]
+struct PageFile {
+    /// The address of the file it reaches, shared by its symlink spellings but not by distinct
+    /// hard-link entries.
+    owner: PathBuf,
+    /// The bytes its page was parsed from; an unreadable entry has none.
+    text: Option<Arc<str>>,
+    revision: Option<String>,
+    page: usize,
+}
+
+impl std::ops::Deref for VaultPages {
+    type Target = [ScannedPage];
+
+    fn deref(&self) -> &[ScannedPage] {
+        &self.pages
+    }
+}
+
+impl VaultPages {
+    fn build(root: &Path, follow_links: bool, mut entries: Vec<(ScannedPage, PageFile)>) -> Self {
+        entries.sort_by(|a, b| a.0.id.cmp(&b.0.id));
+        let mut files = BTreeMap::new();
+        let mut pages = Vec::with_capacity(entries.len());
+        for (page, file) in entries {
+            files.insert(
+                page.path.clone(),
+                PageFile {
+                    page: pages.len(),
+                    ..file
+                },
+            );
+            pages.push(page);
+        }
+        Self {
+            root: root.to_path_buf(),
+            follow_links,
+            pages,
+            files,
+            unscanned: OnceLock::new(),
+            subjects: Mutex::new(None),
+            relations: Mutex::new(None),
+        }
+    }
+
+    /// The pages a fixture states, at the addresses it wrote.
+    #[cfg(test)]
+    pub(crate) fn stated(root: &Path, pages: &[ScannedPage]) -> Self {
+        let vault = lk_vault::VaultRoot::new(root).unwrap();
+        let entries = pages
+            .iter()
+            .map(|page| {
+                let file = PageFile {
+                    owner: vault.owner(&page.path).unwrap(),
+                    text: None,
+                    revision: None,
+                    page: 0,
+                };
+                (page.clone(), file)
+            })
+            .collect();
+        Self::build(root, false, entries)
+    }
+
+    /// The page whose id is exactly `id`.
+    pub(crate) fn by_id(&self, id: &str) -> Option<&ScannedPage> {
+        self.pages
+            .binary_search_by(|page| page.id.as_str().cmp(id))
+            .ok()
+            .map(|index| &self.pages[index])
+    }
+
+    /// The page at exactly `path`.
+    pub(crate) fn at(&self, path: &Path) -> Option<&ScannedPage> {
+        self.files.get(path).map(|file| &self.pages[file.page])
+    }
+
+    /// Exact revisions of the bytes each page was parsed from. An unreadable entry remains in
+    /// the existence universe, with no invented content revision.
+    pub(crate) fn file_revisions(&self) -> BTreeMap<PathBuf, Option<String>> {
+        self.files
+            .iter()
+            .map(|(path, file)| (path.clone(), file.revision.clone()))
+            .collect()
+    }
+
+    /// The audit subjects among these pages under `dirs`.
+    pub(crate) fn subjects(&self, dirs: &VaultDirs) -> Arc<SubjectKinds> {
+        let mut kept = self.subjects.lock().unwrap_or_else(PoisonError::into_inner);
+        match kept.as_ref().filter(|(kept, _)| kept == dirs) {
+            Some((_, subjects)) => subjects.clone(),
+            None => {
+                let subjects = Arc::new(crate::audit::subject_kinds(self, dirs));
+                *kept = Some((dirs.clone(), subjects.clone()));
+                subjects
+            }
+        }
+    }
+
+    /// What these pages establish together under `dirs`. Everything the pages do not show is
+    /// observed now, and only a difference there derives the rest again.
+    pub(crate) fn relations(&self, dirs: &VaultDirs) -> Result<Arc<PageRelations>, GraphError> {
+        let surroundings = Surroundings::observe(self, dirs)?;
+        let mut kept = self
+            .relations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(relations) = kept
+            .as_ref()
+            .filter(|kept| kept.dirs == *dirs && kept.surroundings == surroundings)
+        {
+            return Ok(relations.clone());
+        }
+        let relations = Arc::new(PageRelations {
+            existence: Arc::new(VaultExistence::resolve(self, dirs, &surroundings)),
+            dirs: dirs.clone(),
+            surroundings,
+            citations: Mutex::new(None),
+        });
+        *kept = Some(relations.clone());
+        Ok(relations)
+    }
+
+    /// Which addresses reach these pages, resolved against the filesystem that holds them: a
+    /// Linux case miss never becomes evidence of a page.
+    pub fn existence(&self, dirs: &VaultDirs) -> Result<Arc<VaultExistence>, GraphError> {
+        Ok(self.relations(dirs)?.existence.clone())
+    }
+
+    fn unscanned(&self) -> &[String] {
+        self.unscanned.get_or_init(|| {
+            let scanned = self
+                .pages
+                .iter()
+                .map(|page| address(&page.path))
+                .collect::<HashSet<_>>();
+            self.pages
+                .iter()
+                .flat_map(|page| &page.outgoing)
+                .filter(|link| link.id.is_some() && !scanned.contains(&link.dest))
+                .map(|link| link.dest.as_str())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(str::to_owned)
+                .collect()
+        })
+    }
+}
+
+/// What the pages of one scan establish together under one directory layout.
+#[derive(Debug)]
+pub(crate) struct PageRelations {
+    dirs: VaultDirs,
+    surroundings: Surroundings,
+    pub existence: Arc<VaultExistence>,
+    citations: Mutex<Option<Arc<crate::backlinks::CitationLinks>>>,
+}
+
+impl PageRelations {
+    /// The file each address these pages hold or link reaches, and each guide's, including the
+    /// missing ones. A linked address that leaves the vault is refused.
+    pub fn resolutions(
+        &self,
+        pages: &VaultPages,
+    ) -> Result<BTreeMap<PathBuf, Option<PathBuf>>, GraphError> {
+        let Surroundings {
+            root,
+            guides,
+            linked,
+        } = &self.surroundings;
+        let mut resolutions = lk_core::vault_path::RESERVED_WIKI_FILES
+            .iter()
+            .map(|name| {
+                let path = Path::new(&self.dirs.wiki).join(name);
+                let file = guides.get(&path).map(|owner| root.join(owner));
+                (path, file)
+            })
+            .collect::<BTreeMap<_, _>>();
+        for dest in pages.unscanned() {
+            let file = linked.get(dest).map(|linked| linked.canonical.clone());
+            if file.as_ref().is_some_and(|file| !file.starts_with(root)) {
+                return Err(GraphError::Io(format!(
+                    "page address escapes vault: {dest}"
+                )));
+            }
+            resolutions.insert(PathBuf::from(dest), file);
+        }
+        resolutions.extend(
+            pages
+                .files
+                .iter()
+                .map(|(path, file)| (path.clone(), Some(root.join(&file.owner)))),
+        );
+        Ok(resolutions)
+    }
+
+    pub fn citations(
+        &self,
+        pages: &VaultPages,
+    ) -> Result<Arc<crate::backlinks::CitationLinks>, GraphError> {
+        let mut kept = self
+            .citations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(citations) = kept.as_ref() {
+            return Ok(citations.clone());
+        }
+        let citations = Arc::new(crate::backlinks::CitationLinks::build(
+            pages,
+            &pages.root,
+            &self.dirs,
+            &self.existence,
+        )?);
+        *kept = Some(citations.clone());
+        Ok(citations)
+    }
+}
+
+/// What the filesystem answers about addresses no scan of pages settles.
+#[derive(Debug, PartialEq, Eq)]
+struct Surroundings {
+    /// The canonical vault root, which the files below are under unless a link leaves the vault.
+    root: PathBuf,
+    /// The owner of each guide file that exists. Guide names are addresses, not slugs: a
+    /// differently named page is reserved only when it actually reaches one of these files.
+    guides: BTreeMap<PathBuf, PathBuf>,
+    /// Each linked address that is no page's but reaches a file.
+    linked: BTreeMap<String, LinkedFile>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LinkedFile {
+    canonical: PathBuf,
+    /// A retained original, verified.
+    is_archive: bool,
+}
+
+impl Surroundings {
+    fn observe(pages: &VaultPages, dirs: &VaultDirs) -> Result<Self, GraphError> {
+        let root = &pages.root;
+        let mut guides = BTreeMap::new();
+        for name in lk_core::vault_path::RESERVED_WIKI_FILES {
+            let path = Path::new(&dirs.wiki).join(name);
+            if let Some(owner) = lk_vault::find_page_owner(root, &path)? {
+                guides.insert(path, owner);
+            }
+        }
+        let mut linked = BTreeMap::new();
+        for dest in pages.unscanned() {
+            let path = Path::new(dest);
+            let is_archive = lk_vault::is_archived_evidence(root, path)?
+                || lk_vault::is_manual_original(root, path)?;
+            match lk_core::fs::canonicalize(root.join(path)) {
+                Ok(canonical) => {
+                    linked.insert(
+                        dest.clone(),
+                        LinkedFile {
+                            canonical,
+                            is_archive,
+                        },
+                    );
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(lk_vault::VaultError::from(error).into()),
+            }
+        }
+        Ok(Self {
+            root: lk_core::fs::canonicalize(root).map_err(lk_vault::VaultError::from)?,
+            guides,
+            linked,
+        })
+    }
+
+    /// The vault address of the file another spelling reaches.
+    fn owner<'a>(&self, linked: &'a LinkedFile) -> Option<&'a Path> {
+        linked.canonical.strip_prefix(&self.root).ok()
+    }
 }
 
 /// A walk's failure: an entry a writer removed while the vault was enumerated, or a traversal that
@@ -156,85 +431,18 @@ fn walk_failure(root: &Path, failure: &walkdir::Error) -> GraphError {
     }
 }
 
-/// Parsed pages available to successive scans in one reconciliation or refresh.
-/// The inventory and existence resolution are still live on every use.
-#[derive(Clone, Default)]
-pub struct GraphScan {
-    pages: std::sync::Arc<BTreeMap<PathBuf, (String, ScannedPage)>>,
+/// A page file a walk found.
+struct ListedPage {
+    path: PathBuf,
+    relative: PathBuf,
+    owner: PathBuf,
 }
 
-impl GraphScan {
-    pub(crate) fn capture(
-        &mut self,
-        root: &Path,
-        follow_links: bool,
-        read: &lk_vault::ReadControl,
-    ) -> Result<ScannedVault, GraphError> {
-        let current = scan_pages(root, follow_links, read, Some(self), |path| {
-            Ok(read.page_text(path)?.0)
-        })?;
-        self.pages = std::sync::Arc::new(
-            current
-                .pages
-                .iter()
-                .filter_map(|page| {
-                    current.file_revisions[&page.path]
-                        .as_ref()
-                        .map(|revision| (page.path.clone(), (revision.clone(), page.clone())))
-                })
-                .collect(),
-        );
-        Ok(current)
-    }
-
-    /// Enumerate and read the current inventory, reusing only exact parsed revisions.
-    pub fn scan(
-        &mut self,
-        root: &Path,
-        follow_links: bool,
-        read: &lk_vault::ReadControl,
-    ) -> Result<Vec<ScannedPage>, GraphError> {
-        Ok(self.capture(root, follow_links, read)?.pages)
-    }
-}
-
-#[cfg(test)]
-mod graph_scan_tests {
-    use super::*;
-
-    #[test]
-    fn cached_parsing_checks_full_bytes_and_current_membership() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("source.md");
-        std::fs::write(&path, "[one](one.md)\n").unwrap();
-        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
-        let read = lk_vault::ReadControl::default().with_immediate_page_reuse();
-        let mut cache = GraphScan::default();
-        assert_eq!(
-            cache.scan(root.path(), false, &read).unwrap()[0].outgoing[0].dest,
-            "one.md"
-        );
-
-        std::fs::write(&path, "[two](two.md)\n").unwrap();
-        std::fs::File::open(&path)
-            .unwrap()
-            .set_times(std::fs::FileTimes::new().set_modified(time))
-            .unwrap();
-        let pages = cache.scan(root.path(), false, &read).unwrap();
-        assert_eq!(pages[0].outgoing[0].dest, "two.md");
-
-        std::fs::rename(path, root.path().join("moved.md")).unwrap();
-        let pages = cache.scan(root.path(), false, &read).unwrap();
-        assert_eq!(pages.len(), 1);
-        assert_eq!(pages[0].path, Path::new("moved.md"));
-    }
-}
-
-pub(crate) fn scan_file_paths(
+fn list_page_files(
     root: &Path,
     follow_links: bool,
     read: &lk_vault::ReadControl,
-) -> Result<Vec<PathBuf>, GraphError> {
+) -> Result<Vec<ListedPage>, GraphError> {
     read.check().map_err(GraphError::from)?;
     if !lk_core::fs::exists(root) {
         return Err(GraphError::ScanDirNotFound(root.to_path_buf()));
@@ -256,39 +464,59 @@ pub(crate) fn scan_file_paths(
 
     let vault = lk_vault::VaultRoot::new(root)
         .map_err(|e| GraphError::Io(format!("invalid vault root {}: {e}", root.display())))?;
-    let mut file_paths: Vec<PathBuf> = Vec::new();
+    let mut files = Vec::new();
+    // The owner of each directory above the current entry: a walk visits a directory before
+    // what it holds, and only a symlink reaches an address other than its own below its
+    // directory's.
+    let mut directories = vec![PathBuf::new()];
     for entry in walker {
         read.check().map_err(GraphError::from)?;
         let entry = match entry {
             Ok(e) => e,
             Err(e) => return Err(walk_failure(root, &e)),
         };
+        if entry.depth() == 0 {
+            continue;
+        }
         let path = entry.path();
-        if entry.depth() > 0
-            && (entry.file_type().is_dir() || path.extension().is_some_and(|ext| ext == "md"))
-        {
-            vault
-                .page_path(path.strip_prefix(root).unwrap_or(path))
-                .map_err(|e| {
-                    GraphError::Io(format!("invalid vault address {}: {e}", path.display()))
-                })?;
+        let is_directory = entry.file_type().is_dir();
+        if !is_directory && path.extension().is_none_or(|ext| ext != "md") {
+            continue;
         }
-        // `is_file` FOLLOWS the link, so a symlinked page is a page: it is readable at exactly
-        // this address, and a link to it resolves in every editor. `follow_links` decides
-        // whether the walk descends symlinked directories, which is a separate question.
-        if lk_core::fs::is_file(path) && path.extension().is_some_and(|ext| ext == "md") {
-            if path.strip_prefix(root).unwrap_or(path).to_str().is_none() {
-                return Err(GraphError::Io(format!(
-                    "page address is not UTF-8 and cannot be represented losslessly: {}",
-                    path.display()
-                )));
-            }
-            file_paths.push(path.to_path_buf());
+        let relative = path.strip_prefix(root).unwrap_or(path);
+        directories.truncate(entry.depth());
+        let owner = if entry.path_is_symlink() {
+            vault.owner(relative).map_err(|e| {
+                GraphError::Io(format!("invalid vault address {}: {e}", path.display()))
+            })?
+        } else {
+            directories[entry.depth() - 1].join(entry.file_name())
+        };
+        if is_directory {
+            directories.push(owner);
+            continue;
         }
+        // A symlinked page is a page: it is readable at exactly this address, and a link to it
+        // resolves in every editor. `follow_links` decides whether the walk descends symlinked
+        // directories, which is a separate question.
+        if !entry.file_type().is_file() && !lk_core::fs::is_file(path) {
+            continue;
+        }
+        if relative.to_str().is_none() {
+            return Err(GraphError::Io(format!(
+                "page address is not UTF-8 and cannot be represented losslessly: {}",
+                path.display()
+            )));
+        }
+        files.push(ListedPage {
+            path: path.to_path_buf(),
+            relative: relative.to_path_buf(),
+            owner,
+        });
     }
-    file_paths.sort();
+    files.sort_by(|a, b| a.path.cmp(&b.path));
 
-    Ok(file_paths)
+    Ok(files)
 }
 
 /// The state of every page file a scan would read (`lk_vault::settled_file_states`), so a caller
@@ -299,81 +527,130 @@ pub fn settled_page_states(
     follow_links: bool,
     read: &lk_vault::ReadControl,
 ) -> Result<Option<String>, GraphError> {
-    Ok(lk_vault::settled_file_states(&scan_file_paths(
-        root,
-        follow_links,
-        read,
-    )?))
+    let files = list_page_files(root, follow_links, read)?
+        .into_iter()
+        .map(|file| file.path)
+        .collect::<Vec<_>>();
+    Ok(lk_vault::settled_file_states(&files))
 }
 
-fn scan_pages<T: std::ops::Deref<Target = str>>(
+fn scan_pages(
     root: &Path,
     follow_links: bool,
     read: &lk_vault::ReadControl,
-    previous: Option<&GraphScan>,
-    page_text: impl Fn(&Path) -> Result<T, lk_vault::VaultError> + Sync,
-) -> Result<ScannedVault, GraphError> {
-    let file_paths = scan_file_paths(root, follow_links, read)?;
+    page_text: impl Fn(&Path) -> Result<Arc<str>, lk_vault::VaultError> + Sync,
+) -> Result<Arc<VaultPages>, GraphError> {
+    let files = list_page_files(root, follow_links, read)?;
+    let previous = read
+        .derived::<VaultPages>()
+        .filter(|kept| kept.root == root && kept.follow_links == follow_links);
     // A page that cannot be READ still EXISTS, and its id comes from the path rather than from
     // anything inside it — so it yields a page with no title and no links rather than vanishing.
     // Dropping it would make a link to a real file on disk read as broken, and leave it out of
     // every count of what the vault holds.
-    let captured: Vec<_> = file_paths
+    let texts = files
         .par_iter()
-        .map(|path| {
+        .map(|file| {
             read.check().map_err(GraphError::from)?;
-            let rel = path.strip_prefix(root).unwrap_or(path);
-            let (page, revision) = match page_text(path) {
-                Ok(raw) => {
-                    let revision = lk_core::concept::file_revision(&raw);
-                    let page = previous
-                        .and_then(|scan| scan.pages.get(rel))
-                        .filter(|(captured, _)| *captured == revision)
-                        .map(|(_, page)| page.clone())
-                        .unwrap_or_else(|| parse_content(path, root, &raw));
-                    (page, Some(revision))
-                }
-                Err(lk_vault::VaultError::Cancelled) => return Err(GraphError::Cancelled),
+            match page_text(&file.path) {
+                Ok(text) => Ok(Ok(text)),
+                Err(lk_vault::VaultError::Cancelled) => Err(GraphError::Cancelled),
                 Err(lk_vault::VaultError::Io(error)) => {
                     // A page removed since it was enumerated invalidates this scan: a write derived
                     // without it would miss what it holds once it is back.
-                    let error = match lk_vault::page_read_failure(root, rel, error) {
-                        lk_vault::VaultError::Io(error) => error,
-                        removed => return Err(GraphError::from(removed)),
-                    };
-                    (
-                        ScannedPage {
-                            read_error: Some(PageReadError {
-                                kind: error.kind(),
-                                message: error.to_string(),
-                            }),
-                            rss_evidence: false,
-                            revision: None,
-                            id: page_id(rel),
-                            path: rel.to_path_buf(),
-                            format: None,
-                            title: path
-                                .file_stem()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("untitled")
-                                .to_owned(),
-                            outgoing: Vec::new(),
-                        },
-                        None,
-                    )
+                    match lk_vault::page_read_failure(root, &file.relative, error) {
+                        lk_vault::VaultError::Io(error) => Ok(Err(PageReadError {
+                            kind: error.kind(),
+                            message: error.to_string(),
+                        })),
+                        removed => Err(GraphError::from(removed)),
+                    }
                 }
-                Err(error) => return Err(GraphError::from(error)),
-            };
-            Ok((page, (rel.to_path_buf(), revision)))
+                Err(error) => Err(GraphError::from(error)),
+            }
         })
-        .collect::<Result<_, GraphError>>()?;
-    let (mut pages, revisions): (Vec<_>, Vec<_>) = captured.into_iter().unzip();
-    pages.sort_by(|a, b| a.id.cmp(&b.id));
+        .collect::<Result<Vec<_>, GraphError>>()?;
+    let known = files
+        .iter()
+        .zip(&texts)
+        .map(|(file, text)| {
+            previous
+                .as_deref()
+                .and_then(|kept| kept.unchanged(file, text))
+        })
+        .collect::<Vec<_>>();
+    if let Some(previous) = &previous
+        && previous.pages.len() == files.len()
+        && known.iter().all(Option::is_some)
+    {
+        return Ok(previous.clone());
+    }
+    let entries = files
+        .into_par_iter()
+        .zip(texts)
+        .zip(known)
+        .map(|((file, text), known)| {
+            read.check().map_err(GraphError::from)?;
+            let (page, revision) = match (known, &text) {
+                (Some((page, revision)), _) => (page.clone(), revision.clone()),
+                (None, Ok(text)) => (
+                    parse_content(&file.path, root, text),
+                    Some(lk_core::concept::file_revision(text)),
+                ),
+                (None, Err(error)) => (unreadable_page(&file, error.clone()), None),
+            };
+            Ok((
+                page,
+                PageFile {
+                    owner: file.owner,
+                    text: text.ok(),
+                    revision,
+                    page: 0,
+                },
+            ))
+        })
+        .collect::<Result<Vec<_>, GraphError>>()?;
     read.check().map_err(GraphError::from)?;
-    Ok(ScannedVault {
-        pages,
-        file_revisions: revisions.into_iter().collect(),
-    })
+    let pages = Arc::new(VaultPages::build(root, follow_links, entries));
+    read.keep_derived(pages.clone());
+    Ok(pages)
+}
+
+impl VaultPages {
+    /// This scan's page and revision of `file`, when it read the same answer from the same owner.
+    fn unchanged(
+        &self,
+        file: &ListedPage,
+        text: &Result<Arc<str>, PageReadError>,
+    ) -> Option<(&ScannedPage, &Option<String>)> {
+        let kept = self.files.get(&file.relative)?;
+        let page = &self.pages[kept.page];
+        let same = kept.owner == file.owner
+            && match (&kept.text, text) {
+                (Some(kept), Ok(text)) => Arc::ptr_eq(kept, text) || kept == text,
+                (None, Err(error)) => page.read_error.as_ref() == Some(error),
+                _ => false,
+            };
+        same.then_some((page, &kept.revision))
+    }
+}
+
+fn unreadable_page(file: &ListedPage, error: PageReadError) -> ScannedPage {
+    ScannedPage {
+        read_error: Some(error),
+        rss_evidence: false,
+        revision: None,
+        id: page_id(&file.relative),
+        path: file.relative.clone(),
+        format: None,
+        title: file
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("untitled")
+            .to_owned(),
+        outgoing: Vec::new(),
+    }
 }
 
 /// ONE scan of the vault, partitioned into the three views that answer three different
@@ -382,8 +659,8 @@ pub struct VaultViews {
     /// Every page in the vault. The existence universe, and the view the mutating commands
     /// repoint links across — a citation of a renamed or merged page lives wherever it was
     /// written.
-    pub scanned: Vec<ScannedPage>,
-    pub existence: VaultExistence,
+    pub scanned: Arc<VaultPages>,
+    pub existence: Arc<VaultExistence>,
     /// The pages this tool writes and manages: the analysis scope ∪ every page directory. A
     /// vault also holds the user's own folders, and a stray link in a hand-written note is
     /// neither this tool's output nor something it can repair.
@@ -406,27 +683,6 @@ impl VaultViews {
         dirs: &VaultDirs,
         read: &lk_vault::ReadControl,
     ) -> Result<Self, GraphError> {
-        Self::resolve_inner(root, graph, dirs, read, None)
-    }
-
-    /// Resolve live scope and file owners while reusing parsing for exact page revisions.
-    pub fn resolve_reusing(
-        root: &Path,
-        graph: &GraphConfig,
-        dirs: &VaultDirs,
-        read: &lk_vault::ReadControl,
-        scan: &mut GraphScan,
-    ) -> Result<Self, GraphError> {
-        Self::resolve_inner(root, graph, dirs, read, Some(scan))
-    }
-
-    fn resolve_inner(
-        root: &Path,
-        graph: &GraphConfig,
-        dirs: &VaultDirs,
-        read: &lk_vault::ReadControl,
-        scan: Option<&mut GraphScan>,
-    ) -> Result<Self, GraphError> {
         // A configured directory must name exactly one directory on disk. Absent is a typo —
         // silently yielding nothing lets analysis report an empty graph and
         // exit 0, and every analysis command agree the vault has no pages. Two spellings
@@ -437,11 +693,8 @@ impl VaultViews {
             resolve_dir(root, dir)?;
         }
 
-        let scanned = match scan {
-            Some(scan) => scan.scan(root, graph.scope.follow_links, read)?,
-            None => scan_vault_controlled(root, graph.scope.follow_links, read)?,
-        };
-        let existence = VaultExistence::build_at(root, &scanned, dirs)?;
+        let scanned = scan_vault_controlled(root, graph.scope.follow_links, read)?;
+        let existence = scanned.existence(dirs)?;
         let excluded = Excludes::compile(&graph.scope.exclude)?;
 
         let managed = page_dirs(dirs);
@@ -714,70 +967,39 @@ impl VaultExistence {
         existence
     }
 
-    /// Production boundary: resolve each distinct non-exact destination once against
-    /// the actual filesystem. A Linux case miss never becomes evidence of a page.
-    pub fn build_at(
-        root: &Path,
-        pages: &[ScannedPage],
-        dirs: &VaultDirs,
-    ) -> Result<Self, GraphError> {
+    /// [`Self::build`] with each page's verified owner and what the filesystem answers beyond
+    /// the pages.
+    fn resolve(pages: &VaultPages, dirs: &VaultDirs, surroundings: &Surroundings) -> Self {
         let mut existence = Self::build(pages, dirs);
-        let mut resolver =
-            lk_vault::ExistingPageResolver::new(root, pages.iter().map(|page| page.path.clone()))
-                .map_err(GraphError::from)?;
-        for page in pages {
-            let owner = resolver.owner(&page.path).map_err(GraphError::from)?;
-            existence.owners.insert(page.id.clone(), owner);
-        }
-        // Guide names are addresses, not slugs. A differently named scanned page
-        // is reserved only when it actually reaches the configured guide file.
-        let mut guide_files = HashSet::new();
-        for name in lk_core::vault_path::RESERVED_WIKI_FILES {
-            let relative = Path::new(&dirs.wiki).join(name);
-            let full = lk_vault::page_path(root, &relative).map_err(lk_vault::VaultError::from)?;
-            match lk_core::fs::canonicalize(&full) {
-                Ok(actual) => {
-                    guide_files.insert(actual);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(lk_vault::VaultError::from(error).into()),
+        let guides = surroundings.guides.values().collect::<HashSet<_>>();
+        let mut spellings = surroundings
+            .linked
+            .values()
+            .filter_map(|linked| surroundings.owner(linked))
+            .map(|owner| (owner, BTreeSet::new()))
+            .collect::<HashMap<_, _>>();
+        for (path, file) in &pages.files {
+            let id = &pages.pages[file.page].id;
+            existence.owners.insert(id.clone(), file.owner.clone());
+            if guides.contains(&file.owner) {
+                existence.reserved.insert(id.clone());
+                existence.knowledge.remove(id);
+            }
+            if let Some(spellings) = spellings.get_mut(file.owner.as_path()) {
+                spellings.insert(path.clone());
             }
         }
-        if !guide_files.is_empty() {
-            for page in pages {
-                if resolver
-                    .entry(&page.path)
-                    .is_some_and(|actual| guide_files.contains(actual))
-                {
-                    existence.reserved.insert(page.id.clone());
-                }
-            }
-            existence
-                .knowledge
-                .retain(|id| !existence.reserved.contains(id));
-        }
-        let destinations: HashSet<_> = pages
-            .iter()
-            .flat_map(|page| page.outgoing.iter())
-            .filter(|link| link.id.is_some())
-            .map(|link| link.dest.as_str())
-            .collect();
-        for dest in destinations {
-            if existence.exact_ids.contains_key(dest) {
-                continue;
-            }
-            if lk_vault::is_archived_evidence(root, Path::new(dest))?
-                || lk_vault::is_manual_original(root, Path::new(dest))?
+        for (dest, linked) in &surroundings.linked {
+            if linked.is_archive {
+                existence.archives.insert(dest.clone());
+            } else if let Some(owner) = surroundings.owner(linked)
+                && let Some(actual) = lk_vault::known_address(owner, &spellings[owner])
             {
-                existence.archives.insert(dest.to_string());
-                continue;
-            }
-            if let Some(actual) = resolver.resolve(Path::new(dest))? {
-                existence.aliases.insert(dest.to_string(), address(&actual));
+                existence.aliases.insert(dest.clone(), address(&actual));
             }
         }
         existence.refresh_linked(pages);
-        Ok(existence)
+        existence
     }
 
     fn refresh_linked(&mut self, pages: &[ScannedPage]) {
@@ -1002,8 +1224,7 @@ mod tests {
         assert_eq!(page_id(Path::new(literal)), r"wiki/documents/a\b");
         assert_eq!(rel_str(Path::new(literal)), literal);
         assert!(address_collisions(&pages).is_empty());
-        let existence =
-            VaultExistence::build_at(root.path(), &pages, &VaultDirs::default()).unwrap();
+        let existence = pages.existence(&VaultDirs::default()).unwrap();
         assert!(existence.is_resolvable(literal));
         assert!(existence.is_resolvable(nested));
         assert_eq!(
@@ -1086,13 +1307,13 @@ mod tests {
         let pages = scan_vault(root, false).unwrap();
         assert_eq!(pages.len(), 1);
         let dirs = VaultDirs::default();
-        let existence = VaultExistence::build_at(root, &pages, &dirs).unwrap();
+        let existence = pages.existence(&dirs).unwrap();
         assert!(existence.is_resolvable(&original));
         assert!(!existence.is_knowledge(&page_id(Path::new(&original))));
         assert!(existence.reached(&Link::to(&original)).is_none());
         assert!(crate::graph::broken_links(&pages, &existence, &dirs).is_empty());
         std::fs::remove_file(root.join(&original)).unwrap();
-        let existence = VaultExistence::build_at(root, &pages, &dirs).unwrap();
+        let existence = pages.existence(&dirs).unwrap();
         assert_eq!(
             crate::graph::broken_links(&pages, &existence, &dirs).len(),
             1
@@ -1117,7 +1338,7 @@ mod tests {
         let pages = scan_vault(root.path(), false).unwrap();
         assert_eq!(pages.len(), 1);
         let dirs = VaultDirs::default();
-        let existence = VaultExistence::build_at(root.path(), &pages, &dirs).unwrap();
+        let existence = pages.existence(&dirs).unwrap();
         assert!(existence.is_resolvable(&archive));
         assert_eq!(existence.reached(&Link::to(&archive)), None);
         assert!(!existence.is_knowledge(&page_id(Path::new(&archive))));
@@ -1128,11 +1349,11 @@ mod tests {
 
         std::fs::write(root.path().join(&archive), "# Tampered\n").unwrap();
         assert!(matches!(
-            VaultExistence::build_at(root.path(), &pages, &dirs),
+            pages.existence(&dirs),
             Err(GraphError::Vault(lk_vault::VaultError::Frontmatter(_)))
         ));
         std::fs::remove_file(root.path().join(&archive)).unwrap();
-        let existence = VaultExistence::build_at(root.path(), &pages, &dirs).unwrap();
+        let existence = pages.existence(&dirs).unwrap();
         assert!(!existence.is_resolvable(&archive));
         assert_eq!(
             crate::graph::broken_links(&pages, &existence, &dirs).len(),
@@ -1147,8 +1368,7 @@ mod tests {
         std::fs::write(root.path().join("wiki/lower.md"), "# Lower\n").unwrap();
         std::fs::write(root.path().join("wiki/citer.md"), "[Lower](LOWER.md)\n").unwrap();
         let pages = scan_vault(root.path(), false).unwrap();
-        let existence =
-            VaultExistence::build_at(root.path(), &pages, &VaultDirs::default()).unwrap();
+        let existence = pages.existence(&VaultDirs::default()).unwrap();
         let aliases = root.path().join("wiki/LOWER.md").is_file();
         assert_eq!(existence.is_resolvable("wiki/LOWER.md"), aliases);
         assert_eq!(
@@ -1321,13 +1541,13 @@ mod tests {
         let path = PathBuf::from("wiki/documents/unreadable.md");
         std::fs::create_dir_all(root.path().join(path.parent().unwrap())).unwrap();
         std::fs::write(root.path().join(&path), [0xff]).unwrap();
-        let scanned = scan_vault_with_revisions(root.path(), false).unwrap();
-        let page = &scanned.pages[0];
+        let scanned = scan_vault(root.path(), false).unwrap();
+        let page = &scanned[0];
         assert_eq!(page.path, path);
         assert_eq!(page.id, "wiki/documents/unreadable");
         assert!(page.outgoing.is_empty());
         assert!(page.revision.is_none());
-        assert_eq!(scanned.file_revisions[&path], None);
+        assert_eq!(scanned.file_revisions()[&path], None);
         assert_eq!(
             page.read_error.as_ref().unwrap().kind,
             std::io::ErrorKind::InvalidData
@@ -1335,26 +1555,61 @@ mod tests {
         assert!(
             matches!(page.require_readable(), Err(GraphError::UnreadablePage { path: failed, .. }) if failed == path)
         );
-        let existence =
-            VaultExistence::build_at(root.path(), &scanned.pages, &VaultDirs::default()).unwrap();
+        let existence = scanned.existence(&VaultDirs::default()).unwrap();
         assert!(existence.is_resolvable("wiki/documents/unreadable.md"));
         assert_eq!(std::fs::read(root.path().join(path)).unwrap(), [0xff]);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn a_rescan_under_a_page_keeping_control_reads_the_pages_that_changed() {
+    fn a_rescan_derives_again_only_what_a_changed_page_owner_or_linked_file_touches() {
         let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(root.path().join("wiki/concepts")).unwrap();
-        let page = root.path().join("wiki/concepts/topic.md");
-        std::fs::write(&page, "# Topic\n").unwrap();
+        let concepts = root.path().join("wiki/concepts");
+        std::fs::create_dir_all(&concepts).unwrap();
+        let topic = concepts.join("topic.md");
+        std::fs::write(&topic, "# Topic\n").unwrap();
+        std::fs::write(concepts.join("citer.md"), "[Hidden](../../.kept/a.md)\n").unwrap();
+        let dirs = VaultDirs::default();
         let read = lk_vault::ReadControl::default().with_immediate_page_reuse();
-        let first = scan_vault_controlled(root.path(), false, &read).unwrap();
-        assert!(first[0].outgoing.is_empty());
-        assert_eq!(read.kept_page_count(), 1);
-        std::fs::write(&page, "# Topic\n\n[Other](other.md)\n").unwrap();
-        let second = scan_vault_controlled(root.path(), false, &read).unwrap();
-        assert_eq!(second[0].outgoing.len(), 1);
-        assert_ne!(first[0].revision, second[0].revision);
+        let scan = || scan_vault_controlled(root.path(), false, &read).unwrap();
+        let first = scan();
+        let relations = first.relations(&dirs).unwrap();
+        assert!(Arc::ptr_eq(&first, &scan()));
+        assert!(Arc::ptr_eq(&relations, &first.relations(&dirs).unwrap()));
+
+        // A linked file that is no page appears without any page changing.
+        std::os::unix::fs::symlink("wiki/concepts", root.path().join(".kept")).unwrap();
+        std::fs::rename(&topic, concepts.join("a.md")).unwrap();
+        let renamed = scan();
+        assert!(!Arc::ptr_eq(&first, &renamed));
+        let linked = Link::to(".kept/a.md");
+        let reached = renamed.existence(&dirs).unwrap();
+        assert_eq!(reached.reached(&linked), Some("wiki/concepts/a"));
+        std::fs::remove_file(root.path().join(".kept")).unwrap();
+        assert!(Arc::ptr_eq(&renamed, &scan()));
+        assert_eq!(renamed.existence(&dirs).unwrap().reached(&linked), None);
+
+        // A page link that reaches another entry of the same file has another owner.
+        let page = concepts.join("link.md");
+        std::os::unix::fs::symlink("a.md", &page).unwrap();
+        std::fs::hard_link(concepts.join("a.md"), concepts.join("b.md")).unwrap();
+        let before = scan();
+        std::fs::remove_file(&page).unwrap();
+        std::os::unix::fs::symlink("b.md", &page).unwrap();
+        let owner = |pages: &VaultPages| {
+            let existence = pages.existence(&dirs).unwrap();
+            existence.owner("wiki/concepts/link").unwrap().to_path_buf()
+        };
+        assert_eq!(owner(&before), Path::new("wiki/concepts/a.md"));
+        assert_eq!(owner(&scan()), Path::new("wiki/concepts/b.md"));
+
+        std::fs::write(concepts.join("citer.md"), "[A](a.md)\n").unwrap();
+        assert!(
+            scan()
+                .existence(&dirs)
+                .unwrap()
+                .is_linked("wiki/concepts/a")
+        );
     }
 
     #[test]
@@ -1567,8 +1822,7 @@ mod tests {
         std::fs::write(concepts.join("cites.md"), "# Cites\n\n[개념](개념.md)\n").unwrap();
 
         let pages = scan_vault(tmp.path(), false).unwrap();
-        let existence =
-            VaultExistence::build_at(tmp.path(), &pages, &VaultDirs::default()).unwrap();
+        let existence = pages.existence(&VaultDirs::default()).unwrap();
         let citer = pages
             .iter()
             .find(|p| p.id == "wiki/concepts/cites")
@@ -1900,14 +2154,11 @@ mod tests {
             );
         };
         let read = lk_vault::ReadControl::default();
-        let pages = scan_vault(root.path(), false).unwrap();
-        let scanned = scan_pages(root.path(), false, &read, None, |page| {
+        let scanned = scan_pages(root.path(), false, &read, |page| {
             let _ = std::fs::remove_file(concepts.join("removed.md"));
-            read.read_to_string(page)
+            Ok(read.read_to_string(page)?.into())
         });
         removed(scanned.err().unwrap(), "wiki/concepts/removed.md");
-        let existence = VaultExistence::build_at(root.path(), &pages, &VaultDirs::default());
-        removed(existence.err().unwrap(), "wiki/concepts/removed.md");
         // Enumerated after its directory was listed, and beneath a link whose destination left.
         let walked = |name: &str| {
             let failure = WalkDir::new(concepts.join(name))

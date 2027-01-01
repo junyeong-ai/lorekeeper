@@ -8,7 +8,7 @@ use super::ResolvedConfig;
 #[allow(clippy::too_many_arguments)]
 pub(super) fn request(
     config: &ResolvedConfig,
-    pages: &[lk_graph::scan::ScannedPage],
+    pages: &lk_graph::scan::VaultPages,
     origin: &Path,
     concept: &Path,
     revision: &str,
@@ -32,7 +32,7 @@ pub(super) fn request(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn request_selected(
     config: &ResolvedConfig,
-    pages: &[lk_graph::scan::ScannedPage],
+    pages: &lk_graph::scan::VaultPages,
     origin: &Path,
     concept: &Path,
     revision: &str,
@@ -65,9 +65,9 @@ pub(super) fn request_selected(
         .iter()
         .find(|page| page.path == origin)
         .ok_or("origin must be an exact scanned source path")?;
-    let existence =
-        lk_graph::scan::VaultExistence::build_at(&config.root, pages, &config.vault_dirs)
-            .map_err(|error| error.to_string())?;
+    let existence = pages
+        .existence(&config.vault_dirs)
+        .map_err(|error| error.to_string())?;
     if !lk_graph::scan::is_citation_origin(source, &config.vault_dirs, &existence)
         || source.format.as_deref() == Some("concept")
     {

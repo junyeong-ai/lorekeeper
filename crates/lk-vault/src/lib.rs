@@ -37,8 +37,8 @@ pub use lk_core::frontmatter::{Frontmatter, VaultPage, parse_page};
 
 pub use self::address::{
     ExistingEntryResolver, ExistingPageResolver, VaultRoot, canonical_page, find_page_owner,
-    is_dangling, page_path, page_read_failure, resolve_page_owner, same_existing_entry,
-    writable_page_path,
+    is_dangling, known_address, page_path, page_read_failure, resolve_page_owner,
+    same_existing_entry, writable_page_path,
 };
 pub use self::body_search::{
     BodyContextLine, BodySearchHit, BodySearchOptions, BodySearchResult, search_body,

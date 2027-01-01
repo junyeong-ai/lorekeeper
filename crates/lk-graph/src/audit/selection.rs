@@ -871,7 +871,7 @@ fn build_packet(
 pub fn candidates(
     root: &Path,
     dirs: &lk_core::config::VaultDirs,
-    pages: &[crate::scan::ScannedPage],
+    pages: &crate::scan::VaultPages,
     path: &str,
     limits: ScreeningLimits,
     reassess: bool,
@@ -1231,7 +1231,7 @@ pub fn guard_ready(
 pub fn record(
     session: &MutationSession,
     dirs: &lk_core::config::VaultDirs,
-    pages: &[crate::scan::ScannedPage],
+    pages: &crate::scan::VaultPages,
     output: ScreeningOutput,
     limits: ScreeningLimits,
     read: &ReadControl,
@@ -1246,7 +1246,7 @@ pub fn record(
 pub fn record_with_guard(
     session: &MutationSession,
     dirs: &lk_core::config::VaultDirs,
-    pages: &[crate::scan::ScannedPage],
+    pages: &crate::scan::VaultPages,
     output: ScreeningOutput,
     limits: ScreeningLimits,
     guard: impl FnOnce(&mut MutationPlan, bool) -> Result<(), GraphError>,
