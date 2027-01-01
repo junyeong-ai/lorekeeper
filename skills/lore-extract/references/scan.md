@@ -15,6 +15,7 @@
 
    ```bash
    git -C REPO diff --name-only BASELINE -- ':(glob)PATTERN'
+   git -C REPO ls-files --others --exclude-standard -- ':(glob)PATTERN'
    ```
 
 4. Choose knowledge sources: decisions, learnings, guides, instruction files and what they import, module documentation. Do not

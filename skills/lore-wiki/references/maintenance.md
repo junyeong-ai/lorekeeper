@@ -3,9 +3,9 @@
 One batch of changed and never-reviewed subjects, not the whole vault.
 
 The batch is complete when every selected subject has a recorded assessment, or a reported reason it could not be
-recorded, and the closing checks have run. Continue through every subject: do not stop to summarize progress, offer to
-continue, list decisions that block nothing, or because the session has grown long. Stop only when nothing can proceed
-without the operator: the lease, a merge or retirement nobody authorized, or a failure whose cause you cannot establish.
+recorded, and the closing checks have run. Work through every subject without pausing to report or to ask whether to
+continue. Stop only when nothing can proceed without the operator: the lease, a merge or retirement nobody authorized,
+or a failure whose cause you cannot establish.
 
 `lore run knowledge --profile NAME --batches N --json` runs the same work unattended.
 
@@ -13,8 +13,8 @@ without the operator: the lease, a merge or retirement nobody authorized, or a f
 
 Do this first for a subject whose `candidate.discovery` is null. For `discover`, stop after it.
 
-Read the subject's names, scope and outline with `lore wiki read`, and choose up to 16 queries that distinguish its claims
-and conditions, not only its title. Record them with `lore wiki audit-discover --file FILE`:
+Read the subject with `lore wiki read`, and choose up to 16 queries that distinguish its claims and conditions, not only
+its title. Record them with `lore wiki audit-discover --file FILE`:
 
 ```json
 {
@@ -26,9 +26,8 @@ and conditions, not only its title. Record them with `lore wiki audit-discover -
 
 ## Candidate screening
 
-`lore wiki audit-candidates SUBJECT` returns the next packet. Read the subject's scope and judge each card on its own:
-`inspect` when its scope may apply or is unclear, `not-selected` when it does not, `defer` for a named missing
-prerequisite. Record with `lore wiki audit-select --file FILE`, one decision per card:
+`lore wiki audit-candidates SUBJECT` returns the next packet with its instructions. Read the subject's scope and judge
+each card on its own. Record with `lore wiki audit-select --file FILE`, one decision per card:
 
 ```json
 {
@@ -51,15 +50,16 @@ When the packet holds a `refresh` object and no request, submit that object unch
 1. Run `lore wiki audit-plan --ready` once, or with `--path PAGE` for subjects the operator named. That is the batch: do
    not plan another to reach zero. Report subjects `readiness` defers. Never clear a marker or remove a blocker to record
    one.
-2. Read each subject completely, with its evidence, related pages and reviews. `input.status: oversized` means too large
-   to read at once: use `lore work plan --path SUBJECT` and
-   [bounded work](../../lore-process/references/bounded-work.md), not a partial read.
-   - A concept rests on the candidate's `evidence`. For an RSS citation read the article with
-     `lore wiki original ORIGIN --evidence-concept CONCEPT`. A concept without citations has an evidence gap: do not
-     guess a source from a filename.
+2. Read each subject completely, with its evidence, related pages and reviews. `input` sums the whole batch: when its
+   status is `oversized`, plan one subject at a time with `--path`, and a subject that is oversized alone is
+   [bounded work](../../lore-process/references/bounded-work.md), never a partial read.
+   - A concept rests on the candidate's `evidence`. For an RSS citation read the article, as
+     [query](query.md#read-evidence) describes. A concept without citations has an evidence gap: do not guess a source
+     from a filename.
    - A document is its own subject, so its empty `evidence` is normal.
-3. Judge subject, definitions, conditions, effective time, and observation against claim. Check that each alias names the
-   same subject. Shared words, shared sources or many links decide nothing.
+3. Judge subject, definitions, conditions, effective time, and observation against claim. Check that each alias in the
+   page file (`wiki read` leaves metadata out) names the same subject. Shared words, shared sources or many links decide
+   nothing.
 4. Repair what the evidence supports through [curation](curation.md) and, for synthesis or relations, the queue. A useful
    subject without support needs recovery or an evidence-gap review, not retirement. Never rewrite an imported source so
    that claims agree. Cite vault pages or verified originals, not queue files: those expire.
@@ -67,7 +67,8 @@ When the packet holds a `refresh` object and no request, submit that object unch
    their final fingerprints. Read again whatever changed before you use them, and record the survivor for a subject you
    merged.
 
-Record with `lore wiki audit-record --file RESULTS.json`:
+Record with `lore wiki audit-record --file RESULTS.json`, one subject per file, because the inputs of a file are summed
+against the same limit:
 
 ```json
 {
@@ -86,8 +87,9 @@ Record with `lore wiki audit-record --file RESULTS.json`:
   subject in `review.subjects`, not only as evidence. Never record a subject you did not read completely, or a failed read.
 - `review_refs` names the candidate's open reviews whose question stays open. A `reviewed` subject names none.
 - An open review an earlier audit published (`unedited_publisher: audit`) that you do not name needs an entry in the
-  assessment's `resolutions`: `{"review": "PATH", "resolution": "WHY ITS QUESTION NO LONGER APPLIES"}`. So does any review
-  with an `unedited_publisher` whose `state` is `needs-reassessment`. Any other review is its author's to close.
+  assessment's `resolutions`: `{"review": "PATH", "resolution": "WHY ITS QUESTION NO LONGER APPLIES"}`. So does any
+  review with an `unedited_publisher` whose `state` is `needs-reassessment`. Any other review is its author's to close,
+  and while its evidence has changed no subject it names can be recorded: report it.
 - To publish the review a follow-up needs in the same step, add
   `"reviews": [{"path": "wiki/explorations/NAME.md", "content": "COMPLETE PAGE"}]` beside `assessments`. It cites only
   pages the assessment read and links no concept.

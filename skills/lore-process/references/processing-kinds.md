@@ -71,10 +71,11 @@ a blank line and its description.
 
 Revise one concept page's synthesis and relations to match the pages that currently cite it.
 `input.citations` lists each source's `path` and `revision`: exactly those are the evidence. The
-page's current text, `current` in a native request, is what you revise, never a source. For an RSS event citation the selected immutable
-article is the evidence, and the daily that cites it is an interpretation: where the request does
-not supply the article, read it with `lore wiki original ORIGIN --evidence-concept CONCEPT`, then
-`--event EVENT_ID --revision REVISION`, following `next_offset`.
+page's current text, `current` in a native request, is what you revise, never a source. For an RSS
+event citation the selected immutable article is the evidence, and the daily that cites it is an
+interpretation: where the request does not supply the article, read it with
+`lore wiki original ORIGIN --evidence-concept CONCEPT`, then `--event EVENT_ID --revision REVISION`,
+continuing a long article with `--text-offset`.
 
 The `synthesis` body, for `target.anchor`:
 
@@ -169,10 +170,11 @@ Names and owners:
 - `category` is exactly one ID of `input.categories`. Omit it when none fits or the list is absent: an
   invented one is published, and only `lore graph lint` reports it later.
 
-With `input.rss_original`, read each article you select at its pinned revision and return
-`rss_evidence: [{"event_id": "...", "revision": "<payload revision>"}]` in that concept. Every returned
-concept needs at least one article. Never select from titles alone, and do not copy the page's
-`concept_evidence` as fresh judgment.
+With `input.rss_original`, read each article you select. Where the request does not supply it, use
+`lore wiki original DAILY --event EVENT_ID --revision REVISION` with the `revision` at the top of its
+listing. Return `rss_evidence: [{"event_id": "...", "revision": "<payload revision>"}]` in that concept.
+Every returned concept needs at least one article. Never select from titles alone, and do not copy the
+page's `concept_evidence` as fresh judgment.
 
 ## Per-kind target formatting
 

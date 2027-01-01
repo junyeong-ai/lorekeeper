@@ -5,8 +5,8 @@ Needs a manifest: scan first when there is none. Apply `--domain` and `--transfe
 For each source:
 
 1. Skip it when `lore extract verify --project PROJECT --json` reports its entry as current. `--full` reads every source.
-2. Read it completely and settle its level. Record a T4 skip with `vault_page: null` and the reason, so that the next run does not
-   judge it again.
+2. Read it completely and settle its level. Record a T4 skip with `vault_page: null`, the reason, and the same
+   `extracted_at_commit` and `inputs` as a page: without them the next run judges it again.
 3. Draft one complete document page under the vault's `.lorekeeper/drafts/`, not in the repository. Use `id: {project}-{slug}`, only
    the `##` sections the schema defines, and the repository's remote as `source_url`; leave it out for a local-only repository.
    Combine sources that make one point.

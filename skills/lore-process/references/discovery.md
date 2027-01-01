@@ -6,15 +6,15 @@ An extraction compares its source with existing concepts before it names anythin
 | Status | Do |
 |---|---|
 | `needs-discovery` | Choose and record queries, below |
-| `needs-source-observations` | `lore work source-plan --task-id ID`, then inspect and reduce it as [bounded work](bounded-work.md). Do not run `work finish` for it |
-| `needs-admission` | The roster exceeds a configured limit. Read `lore work cost --task-id ID`. Narrow a query only when the query was wrong, not to fit the limit; otherwise report the task and leave it |
+| `needs-source-observations` | Run the `plan_command` it returns, then inspect and reduce that Work as [bounded work](bounded-work.md), without `work finish` |
+| `needs-admission` | The roster exceeds a configured limit. Run the `cost_command` it returns. Narrow a query only when the query was wrong, not to fit the limit; otherwise report the task and leave it |
 | `needs-screening` | Judge the cards, below |
 | `ready` | Read the source and every selected page with its reviews, then draft |
 
 ## Queries
 
-Read the target's outline and relevant sections with `lore wiki read PATH --revision REVISION`. Choose up to 16
-lexical queries from the names and distinguishing terms the source writes, not from its title alone.
+Read the target with `lore wiki read PATH --revision REVISION`. Choose up to 16 lexical queries from the names and
+distinguishing terms the source writes, not from its title alone.
 
 ```json
 {

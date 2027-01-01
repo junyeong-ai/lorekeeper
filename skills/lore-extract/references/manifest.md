@@ -1,7 +1,8 @@
 # Manifest
 
-`<vault>/.lorekeeper/extracts/<project>/manifest.yaml`. Unknown keys are ignored without a message, so copy the names
-exactly. Users edit this file: keep their overrides, `strip_patterns` and `concept_mapping`.
+`<vault>/.lorekeeper/extracts/<project>/manifest.yaml`. An unknown key is ignored without a message, and one inside
+`inputs` makes the file unreadable: copy the names exactly. Users edit this file: keep their overrides, `strip_patterns`
+and `concept_mapping`.
 
 ```yaml
 project:

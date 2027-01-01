@@ -25,9 +25,8 @@ metadata:
 | Clean up | `lore maintenance --dry-run`, then `lore maintenance` |
 | A run report, a held request, a paused job | `/lore-process` |
 
-The configuration is `--config` or `LORE_CONFIG`, then `./config.yaml`, then
-`${XDG_CONFIG_HOME:-$HOME/.config}/lorekeeper/config.yaml`. A `config.yaml` in the current directory
-therefore wins: check the path `lore validate` prints before you collect.
+A `config.yaml` in the current directory wins over the installed one: check the path `lore validate` prints
+before you collect.
 
 ## Collection
 

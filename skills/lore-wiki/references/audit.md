@@ -18,19 +18,19 @@ normal.
   state a useful, supported relationship. A shared topic or article is not one.
 - From a page to a concept: a citation is a claim of evidence, so never add one because a name appears. Look at pages
   that declare a concept and do not cite it (`[PROMOTES: <id>]`, a pattern id in frontmatter), and at open evidence-gap
-  reviews: search the whole vault for the claim with `lore wiki search --include-sources`, in every spelling the concept
-  answers to.
+  reviews: search the whole vault for the claim, in every spelling the concept answers to, with
+  `lore wiki search "<terms>" --include-sources --knowledge-status all --limit 100 --json`, and follow `next_offset` to
+  the end.
 - A citation that looks wrong: compare the source with the concept's whole scope first, as
   [recovery](../../lore-process/references/recovery.md#retract-a-mistaken-citation) describes. A rejected alternative is
   still evidence.
 
 ## 3. Contradictions
 
-Start with `lore wiki reviews`, then `unresolved_conflicts` from the lint, then claims no concept carries
-(`lore wiki search "<terms>" --include-sources --json`). For each, report whether the disagreement stands, later evidence
-settled it, or it never was one. When both sides only report an outside fact and the vault holds no primary source, say
-what would settle it and pick no side. A disagreement worth keeping belongs in a review: a note inside a synthesis
-disappears with the next rewrite.
+Start with `lore wiki reviews`, then `unresolved_conflicts` from the lint, then claims no concept carries (search as in
+step 2). For each, report whether the disagreement stands, later evidence settled it, or it never was one. When both
+sides only report an outside fact and the vault holds no primary source, say what would settle it and pick no side. A
+disagreement worth keeping belongs in a review: a note inside a synthesis disappears with the next rewrite.
 
 ## 4. Gaps
 
