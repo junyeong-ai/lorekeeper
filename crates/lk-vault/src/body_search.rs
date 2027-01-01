@@ -8,7 +8,7 @@ use regex::RegexBuilder;
 use serde::Serialize;
 
 use crate::VaultError;
-use crate::search::{Page, SearchOptions, visit_pages};
+use crate::search::{Page, SearchOptions, visit_pages_controlled};
 
 const MAX_LIMIT: usize = 100;
 const MAX_CONTEXT: usize = 5;
@@ -191,7 +191,8 @@ pub fn search_body(
     if let Some(snapshot) = search.snapshot {
         super::search_index::visit_body_pages(root, dirs, search, snapshot, visit)?;
     } else {
-        visit_pages(root, dirs, search.include_sources, visit)?;
+        let read = crate::ReadControl::default().with_page_reuse(root);
+        visit_pages_controlled(root, dirs, search.include_sources, None, &read, visit)?;
     }
     let end = search.offset.saturating_add(hits.len());
     Ok(BodySearchResult {

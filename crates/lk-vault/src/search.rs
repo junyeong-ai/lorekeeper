@@ -528,7 +528,8 @@ pub fn search(
     if let Some(snapshot) = options.snapshot {
         return super::search_index::search(vault_root, dirs, options, snapshot);
     }
-    let mut pages = load_pages(vault_root, dirs, options.include_sources)?;
+    let read = crate::ReadControl::default().with_page_reuse(vault_root);
+    let mut pages = load_pages(vault_root, dirs, options.include_sources, &read)?;
     if options.query.is_some() {
         use rayon::prelude::*;
         pages.par_iter_mut().for_each(|page| {
@@ -553,6 +554,7 @@ pub fn search(
         vault_root,
         dirs,
         result.hits.iter_mut().chain(&mut result.nearest),
+        &read,
     )?;
     Ok(result)
 }
@@ -561,9 +563,10 @@ pub(super) fn load_pages(
     vault_root: &Path,
     dirs: &VaultDirs,
     include_sources: bool,
+    read: &crate::ReadControl,
 ) -> Result<Vec<Page>, VaultError> {
     let mut pages = Vec::new();
-    visit_pages(vault_root, dirs, include_sources, |page, _| {
+    visit_pages_controlled(vault_root, dirs, include_sources, None, read, |page, _| {
         pages.push(page);
         Ok(())
     })?;
@@ -573,32 +576,6 @@ pub(super) fn load_pages(
 /// The shared live scope and reader. Body evidence can inspect one page at a time;
 /// ranked discovery retains pages because alias ownership requires the vocabulary.
 /// The second argument is the number of physical file lines before the parsed body.
-pub(super) fn visit_pages(
-    vault_root: &Path,
-    dirs: &VaultDirs,
-    include_sources: bool,
-    visit: impl FnMut(Page, usize) -> Result<(), VaultError>,
-) -> Result<(), VaultError> {
-    visit_pages_measured(vault_root, dirs, include_sources, None, visit)
-}
-
-pub(super) fn visit_pages_measured(
-    vault_root: &Path,
-    dirs: &VaultDirs,
-    include_sources: bool,
-    metrics: Option<&mut crate::discovery::DiscoveryReadMetrics>,
-    visit: impl FnMut(Page, usize) -> Result<(), VaultError>,
-) -> Result<(), VaultError> {
-    visit_pages_controlled(
-        vault_root,
-        dirs,
-        include_sources,
-        metrics,
-        &crate::ReadControl::default(),
-        visit,
-    )
-}
-
 pub(super) fn visit_pages_controlled(
     vault_root: &Path,
     dirs: &VaultDirs,
@@ -611,7 +588,7 @@ pub(super) fn visit_pages_controlled(
     visit_collections_controlled(vault_root, dirs, directories, metrics, read, visit)
 }
 
-fn page_directories(dirs: &VaultDirs, include_sources: bool) -> Vec<PathBuf> {
+pub(super) fn page_directories(dirs: &VaultDirs, include_sources: bool) -> Vec<PathBuf> {
     let mut directories = vec![
         concepts_dir(dirs),
         documents_dir(dirs),
@@ -969,24 +946,7 @@ fn load_concept_names(
         return Ok(None);
     }
     let started_at = metrics.as_ref().map(|_| std::time::Instant::now());
-    let kept = match read.kept_page_text(&file.full) {
-        Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData => None,
-        kept => kept?,
-    };
-    let (header, bytes, reused) = match kept {
-        Some((text, reused)) => {
-            let (header, consumed) =
-                crate::store::read_frontmatter_header_controlled(text.as_bytes(), read)?;
-            (header, if reused { consumed } else { text.len() }, reused)
-        }
-        None => {
-            let (header, bytes) = crate::store::read_frontmatter_header_controlled(
-                std::io::BufReader::new(std::fs::File::open(&file.full)?),
-                read,
-            )?;
-            (header, bytes, false)
-        }
-    };
+    let (header, bytes, reused) = crate::store::read_page_header(&file.full, read)?;
     if let Some(metrics) = metrics.as_mut() {
         metrics.record_read(bytes, started_at.expect("measured metadata read").elapsed());
         metrics.reused_files += usize::from(reused);
@@ -1805,12 +1765,12 @@ fn attach_hit_reviews<'h>(
     root: &Path,
     dirs: &VaultDirs,
     hits: impl Iterator<Item = &'h mut SearchHit>,
+    read: &crate::ReadControl,
 ) -> Result<(), VaultError> {
-    let read = crate::ReadControl::default();
-    let mut reviews = crate::ReviewInventory::load_controlled(root, dirs, &read)?;
+    let mut reviews = crate::ReviewInventory::load_controlled(root, dirs, read)?;
     for hit in hits {
         let owner = crate::resolve_page_owner(root, Path::new(&hit.path))?;
-        let previews = reviews.previews_for_owner(&owner.to_string_lossy(), &read)?;
+        let previews = reviews.previews_for_owner(&owner.to_string_lossy(), read)?;
         hit.reviews = review_preview(&previews, count_reviews(&previews));
     }
     Ok(())
@@ -3039,7 +2999,7 @@ mod tests {
             }
         }
         assert!(
-            !whole(&crate::ReadControl::default().with_page_reuse()),
+            !whole(&crate::ReadControl::default().with_page_reuse(root.path())),
             "a page the control cannot keep yet has only its header read"
         );
         let shared = CollectionFiles::knowledge_controlled(

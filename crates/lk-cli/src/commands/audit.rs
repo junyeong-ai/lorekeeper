@@ -319,10 +319,6 @@ pub(super) enum CandidateReadiness {
 }
 
 impl InputAvailability {
-    pub fn load(root: &Path) -> miette::Result<Self> {
-        Self::load_controlled(root, &lk_vault::ReadControl::default())
-    }
-
     pub fn load_controlled(root: &Path, read: &lk_vault::ReadControl) -> miette::Result<Self> {
         Ok(Self {
             root: root.to_path_buf(),
@@ -446,24 +442,27 @@ pub(super) fn plan_ready(
     pages: &lk_graph::scan::VaultPages,
     limit: usize,
     paths: &[String],
+    read: &lk_vault::ReadControl,
 ) -> miette::Result<ReadyAuditPlan> {
-    let mut availability = InputAvailability::load(root)?;
+    let mut availability = InputAvailability::load_controlled(root, read)?;
     let mut ready = Vec::new();
     let plan = if paths.is_empty() {
-        let plan = lk_graph::audit::plan_available_partitioned(
+        let plan = lk_graph::audit::plan_selected_available_partitioned_controlled(
             root,
             &config.vault.dirs,
             lk_graph::audit::AuditCorpus::from(&config.graph.audit),
             pages,
             limit,
+            &[],
             config.graph.audit.max_input_bytes,
             &mut |candidate| availability.check(candidate),
+            read,
         )
         .map_err(|error| miette::miette!("{error}"))?;
         ready.extend(plan.candidates.iter().map(ReadyAudit::from));
         plan
     } else {
-        let plan = lk_graph::audit::plan_selected_partitioned(
+        let plan = lk_graph::audit::plan_selected_partitioned_controlled(
             root,
             &config.vault.dirs,
             lk_graph::audit::AuditCorpus::from(&config.graph.audit),
@@ -471,6 +470,7 @@ pub(super) fn plan_ready(
             limit,
             paths,
             config.graph.audit.max_input_bytes,
+            read,
         )
         .map_err(|error| miette::miette!("{error}"))?;
         for candidate in &plan.candidates {

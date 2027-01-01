@@ -1628,7 +1628,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let dirs = VaultDirs::default();
-        let read = crate::ReadControl::default().with_page_reuse();
+        let read = crate::ReadControl::default().with_page_reuse(root);
         write_discovery_corpus(root);
         let queries = discovery_corpus_queries();
         let ordered = queries.iter().collect::<Vec<_>>();
@@ -1746,7 +1746,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
         let dirs = VaultDirs::default();
-        let read = crate::ReadControl::default().with_page_reuse();
+        let read = crate::ReadControl::default().with_page_reuse(root);
         write_discovery_corpus(root);
         let queries = discovery_corpus_queries();
         // Recipes overlap and list queries in an order unlike the batch's, so a capture's

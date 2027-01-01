@@ -2531,7 +2531,7 @@ mod native {
             };
             let completed = self
                 .supervisor
-                .run_with_turn_store(command, &self.root)
+                .run_request(command, None, None, None, execution::ChildOutput::Forward)
                 .await;
             match completed {
                 Ok(result)
@@ -2919,7 +2919,7 @@ mod native {
                     self.root = lease.root_pin().root().to_path_buf();
                     self.config.vault.root = self.root.clone();
                     self.result.workflow_id = Some(lease.id().clone());
-                    self.supervisor.start_turn();
+                    self.supervisor.start_turn(&self.root);
                     self.lease = Some(lease);
                     if !self.inherit_host_probe() {
                         return false;

@@ -72,7 +72,7 @@ requests bound to it (`EvidenceHold`), and an unreadable queue target holds its 
 
 - A guard carries the bytes the decision was made from. Never read again at publication to make it pass.
 - No capture, prepared request or candidate list survives a host call, a writer wait or a lease boundary.
-- Projections, context snapshots and the turn's read store serve selection and model reading.
+- Projections, context snapshots and kept page texts serve selection and model reading.
   Publication and destructive retirement guard live bytes.
 - An edit owns the guard of its own target. A second, unchanged guard on that path makes an interrupted
   journal refuse its own recovery, which only a crash shows.

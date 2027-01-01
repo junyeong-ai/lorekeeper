@@ -1037,7 +1037,7 @@ async fn apply(
                 &config_revision,
                 &root,
                 mutation.as_ref(),
-                &lk_vault::ReadControl::default().with_page_reuse(),
+                &lk_vault::ReadControl::default().with_page_reuse(&root),
             )
             .await
         }

@@ -309,16 +309,7 @@ fn content_errors(pages: &[scan::ScannedPage], existence: &scan::VaultExistence)
         .collect()
 }
 
-/// The lint verdict for a vault, resolved and scanned from nothing but the caller's options.
-pub(crate) fn lint(
-    opts: &GlobalOptions,
-    root_override: Option<PathBuf>,
-) -> miette::Result<output::LintReport> {
-    let (rc, _) = resolve_config_full(opts, root_override).map_err(miette::Report::msg)?;
-    lint_resolved(&rc, &lk_vault::ReadControl::default().with_page_reuse())
-}
-
-/// The lint verdict for a native run's vault, read through the run's control.
+/// The lint verdict for a vault, read through the caller's control.
 pub(crate) fn lint_controlled(
     config: &lk_core::config::Config,
     root: &Path,
@@ -605,14 +596,7 @@ fn run_resolved(
         return Ok(false);
     }
 
-    // Reconciliation reads every concept and source page again to plan its guarded
-    // publication, and lint reads the concepts collection again for its concept checks;
-    // keeping the scan's texts spares those second opens.
-    let read = if matches!(cmd, GraphCommand::BacklinksSync { .. } | GraphCommand::Lint) {
-        lk_vault::ReadControl::default().with_page_reuse()
-    } else {
-        lk_vault::ReadControl::default()
-    };
+    let read = lk_vault::ReadControl::default().with_page_reuse(&rc.root);
     let views = scan::VaultViews::resolve(&rc.root, &rc.graph, &rc.vault_dirs, &read)
         .map_err(|e| format!("{e}"))?;
     let required: &[scan::ScannedPage] = match &cmd {

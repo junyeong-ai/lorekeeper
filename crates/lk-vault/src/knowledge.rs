@@ -447,7 +447,7 @@ pub fn plan_curation(
         .iter()
         .any(|(path, (before, _))| before.is_some() || path.starts_with(&concepts_dir));
     let pages = if names_concepts {
-        crate::search::load_pages(root, dirs, false)?
+        crate::search::load_pages(root, dirs, false, &crate::ReadControl::default())?
     } else {
         Vec::new()
     };

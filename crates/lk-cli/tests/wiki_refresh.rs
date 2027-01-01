@@ -45,6 +45,11 @@ fn refresh_rebuilds_sqlite_discovery_without_materializing_markdown_lists() {
     assert!(entry.contains("lore wiki browse"));
     assert!(!entry.contains("[Alpha]"));
     assert!(vault.join(".lorekeeper/search.sqlite").is_file());
+    assert_eq!(
+        vault.join(".lorekeeper/cache/pages.sqlite").is_file(),
+        cfg!(unix),
+        "later commands take the page texts this refresh read"
+    );
     std::fs::write(documents.join("beta.md"), page("Beta")).unwrap();
     assert!(run(&config, &["wiki", "refresh"]).status.success());
     let found = run(&config, &["wiki", "search", "Beta", "--json"]);

@@ -166,17 +166,50 @@ pub(crate) fn read_frontmatter_header_controlled(
     }
 }
 
+/// The frontmatter block of the page file `full`, the bytes read for it and whether an earlier
+/// read supplied them: from the page's text when `read` keeps it, otherwise only as far as the
+/// block goes, so a body that is not UTF-8 never hides it.
+pub(crate) fn read_page_header(
+    full: &Path,
+    read: &crate::ReadControl,
+) -> Result<(Option<String>, usize, bool), VaultError> {
+    let kept = match read.kept_page_text(full) {
+        Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData => None,
+        kept => kept?,
+    };
+    match kept {
+        Some((text, reused)) => {
+            let (header, consumed) = read_frontmatter_header_controlled(text.as_bytes(), read)?;
+            Ok((header, if reused { consumed } else { text.len() }, reused))
+        }
+        None => {
+            let (header, bytes) = read_frontmatter_header_controlled(
+                std::io::BufReader::new(std::fs::File::open(full)?),
+                read,
+            )?;
+            Ok((header, bytes, false))
+        }
+    }
+}
+
 /// The declared metadata of the page at `rel_path`; `None` when it does not exist.
-fn frontmatter_at(root: &Path, rel_path: &Path) -> Result<Option<Frontmatter>, VaultError> {
-    match std::fs::File::open(crate::page_path(root, rel_path)?) {
-        Ok(file) => load_frontmatter(std::io::BufReader::new(file)).map(Some),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
+fn frontmatter_at(
+    root: &Path,
+    rel_path: &Path,
+    read: &crate::ReadControl,
+) -> Result<Option<Frontmatter>, VaultError> {
+    match read_page_header(&crate::page_path(root, rel_path)?, read) {
+        Ok((header, ..)) => frontmatter_of(header).map(Some),
+        Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
     }
 }
 
 fn load_frontmatter(input: impl std::io::BufRead) -> Result<Frontmatter, VaultError> {
-    let (header, _) = read_frontmatter_header(input)?;
+    frontmatter_of(read_frontmatter_header(input)?.0)
+}
+
+fn frontmatter_of(header: Option<String>) -> Result<Frontmatter, VaultError> {
     match header {
         Some(header) => frontmatter::parse_page(&header)
             .map(|page| page.frontmatter)
@@ -312,14 +345,20 @@ pub async fn load_concept_registry(
     Ok(registry)
 }
 
-/// Filesystem-backed [`VaultStore`] rooted at a vault directory.
+/// Filesystem-backed [`VaultStore`] rooted at a vault directory. Headers, which name pages, come
+/// from kept texts; a whole page is read from its file, since callers derive writes from it.
 pub struct FsVault {
     root: PathBuf,
+    headers: crate::ReadControl,
 }
 
 impl FsVault {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        let root = root.into();
+        Self {
+            headers: crate::ReadControl::default().with_page_reuse(&root),
+            root,
+        }
     }
 }
 
@@ -328,7 +367,8 @@ impl VaultStore for FsVault {
     async fn read_frontmatter(&self, rel_path: &Path) -> Result<Option<Frontmatter>, VaultError> {
         let root = self.root.clone();
         let path = rel_path.to_owned();
-        tokio::task::spawn_blocking(move || frontmatter_at(&root, &path))
+        let headers = self.headers.clone();
+        tokio::task::spawn_blocking(move || frontmatter_at(&root, &path, &headers))
             .await
             .map_err(std::io::Error::other)?
     }
@@ -340,10 +380,11 @@ impl VaultStore for FsVault {
         use rayon::prelude::*;
         let root = self.root.clone();
         let paths = rel_paths.to_vec();
+        let headers = self.headers.clone();
         tokio::task::spawn_blocking(move || {
             paths
                 .par_iter()
-                .map(|path| frontmatter_at(&root, path))
+                .map(|path| frontmatter_at(&root, path, &headers))
                 .collect::<Vec<_>>()
                 .into_iter()
                 .collect()
@@ -790,7 +831,15 @@ mod tests {
         );
         assert!(read_page(root.path(), &concepts.join("page.md")).is_err());
         assert!(crate::search::markdown_files(root.path(), &concepts).is_err());
-        assert!(crate::search::load_pages(root.path(), &Default::default(), false).is_err());
+        assert!(
+            crate::search::load_pages(
+                root.path(),
+                &Default::default(),
+                false,
+                &crate::ReadControl::default()
+            )
+            .is_err()
+        );
         std::fs::remove_file(&concepts).unwrap();
         std::fs::create_dir(root.path().join("pages")).unwrap();
         std::fs::write(root.path().join("pages/page.md"), "Internal page.").unwrap();
@@ -825,7 +874,15 @@ mod tests {
                 .len(),
             1
         );
-        assert!(crate::search::load_pages(root.path(), &Default::default(), false).is_ok());
+        assert!(
+            crate::search::load_pages(
+                root.path(),
+                &Default::default(),
+                false,
+                &crate::ReadControl::default()
+            )
+            .is_ok()
+        );
         assert!(
             vault
                 .read_page(Path::new("wiki/concepts/missing.md"))

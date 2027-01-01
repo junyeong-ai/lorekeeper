@@ -12,7 +12,7 @@ use serde::Serialize;
 use super::{find_config, load_config};
 
 /// What the rows that read the whole vault or a whole store report. None of them writes, so they
-/// are read at once.
+/// are read at once, over one scan whose page texts they share.
 struct Surveys {
     extracts: miette::Result<Vec<super::extract::ProjectState>>,
     #[cfg(unix)]
@@ -20,12 +20,13 @@ struct Surveys {
     pages: super::doctor::AuditReport,
     graph: miette::Result<lk_graph::output::LintReport>,
     reviews: Result<Vec<lk_vault::ReviewReport>, lk_vault::VaultError>,
+    /// Receipt coverage of the subject kinds automatic audits plan. It is a ratio, not a
+    /// verdict: the row marks only state `lore wiki audit-plan` would refuse to read.
     coverage: Result<lk_graph::audit::AuditCoverage, lk_graph::GraphError>,
 }
 
 impl Surveys {
     fn read(
-        opts: &super::GlobalOptions,
         config: &lk_core::config::Config,
         root: &std::path::Path,
         today: jiff::civil::Date,
@@ -35,8 +36,21 @@ impl Surveys {
                 .join()
                 .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         }
+        let read = lk_vault::ReadControl::default().with_page_reuse(root);
+        let pages =
+            lk_graph::scan::scan_vault_controlled(root, config.graph.scope.follow_links, &read);
         std::thread::scope(|scope| {
-            let coverage = scope.spawn(|| audit_coverage(root, config));
+            let coverage = scope.spawn(|| {
+                pages.and_then(|pages| {
+                    lk_graph::audit::coverage(
+                        root,
+                        &config.vault.dirs,
+                        lk_graph::audit::AuditCorpus::from(&config.graph.audit),
+                        &pages,
+                        &read,
+                    )
+                })
+            });
             let extracts = scope.spawn(|| super::extract::survey(root, today));
             #[cfg(unix)]
             let outages = scope.spawn(|| super::work::host::outages(root));
@@ -45,10 +59,12 @@ impl Surveys {
                     &super::doctor::managed_roots(root, &config.vault.dirs),
                     root,
                     &super::queue::work_in_flight(root).keys,
+                    &read,
                 )
             });
-            let graph = scope.spawn(|| super::graph::lint(opts, None));
-            let reviews = scope.spawn(|| lk_vault::list_reviews(root, &config.vault.dirs));
+            let graph = scope.spawn(|| super::graph::lint_controlled(config, root, &read));
+            let reviews =
+                scope.spawn(|| lk_vault::list_reviews_controlled(root, &config.vault.dirs, &read));
             Self {
                 extracts: join(extracts),
                 #[cfg(unix)]
@@ -103,7 +119,7 @@ pub async fn run(opts: &super::GlobalOptions, json: bool) -> miette::Result<()> 
     }
 
     let today = now.to_zoned_datetime(config.vault.timezone()).date();
-    let surveys = Surveys::read(opts, &config, &vault_root, today);
+    let surveys = Surveys::read(&config, &vault_root, today);
 
     // `lore agenda` is a view that always succeeds, so this row's mark is the board's own
     // judgment that a person has something to do: a page a write cannot land on, or tasks no
@@ -402,24 +418,6 @@ fn automation_row(
             )
         }
     }
-}
-
-/// Receipt coverage of the subject kinds automatic audits plan. It is a ratio, not a
-/// verdict: the row marks only state `lore wiki audit-plan` would refuse to read.
-fn audit_coverage(
-    root: &std::path::Path,
-    config: &lk_core::config::Config,
-) -> Result<lk_graph::audit::AuditCoverage, lk_graph::GraphError> {
-    let read = lk_vault::ReadControl::default().with_page_reuse();
-    let pages =
-        lk_graph::scan::scan_vault_controlled(root, config.graph.scope.follow_links, &read)?;
-    lk_graph::audit::coverage(
-        root,
-        &config.vault.dirs,
-        lk_graph::audit::AuditCorpus::from(&config.graph.audit),
-        &pages,
-        &read,
-    )
 }
 
 fn audit_state(coverage: &lk_graph::audit::AuditCoverage) -> String {

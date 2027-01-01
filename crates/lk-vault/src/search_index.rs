@@ -41,7 +41,7 @@ pub(super) fn open_read_only(path: &Path) -> Result<Connection, VaultError> {
     }
 }
 
-fn sidecar(path: &Path, suffix: &str) -> PathBuf {
+pub(super) fn sidecar(path: &Path, suffix: &str) -> PathBuf {
     let mut sidecar = path.as_os_str().to_owned();
     sidecar.push(suffix);
     PathBuf::from(sidecar)
@@ -1948,7 +1948,13 @@ mod tests {
         std::os::unix::fs::symlink("../document-pages", root.path().join("wiki/documents"))
             .unwrap();
 
-        let pages = super::super::search::load_pages(root.path(), &dirs, false).unwrap();
+        let pages = super::super::search::load_pages(
+            root.path(),
+            &dirs,
+            false,
+            &crate::ReadControl::default(),
+        )
+        .unwrap();
         assert_eq!(pages.len(), 4);
         let concept_paths = pages
             .iter()

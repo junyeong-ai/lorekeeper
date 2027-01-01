@@ -2,15 +2,15 @@ use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc, Condvar, Mutex,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 use crate::VaultError;
 
 #[cfg(unix)]
-mod shared;
+mod store;
 
 /// Exact bytes and vault-relative owner checked in the current verification phase.
 /// The owner is an address, preserving distinct hard links rather than inode identity.
@@ -29,7 +29,7 @@ pub struct ReadControl {
     file_bytes: Option<Arc<Kept<Vec<u8>>>>,
     derived: Option<Arc<Mutex<Derivations>>>,
     #[cfg(unix)]
-    remote: Option<Arc<shared::Client>>,
+    stored: Option<Arc<store::PageStore>>,
 }
 
 /// The latest value of each type derived from what a control read.
@@ -65,18 +65,41 @@ impl ReadControl {
     }
 
     /// Let this control's discovery traversals and planning reads reuse what an earlier read
-    /// of an unchanged file returned, and what a traversal parsed from a kept page text. Clones
-    /// share the reuse; guarded publication reads never consult it.
-    pub fn with_page_reuse(mut self) -> Self {
+    /// of an unchanged file returned, here or in the command that last kept the texts of the
+    /// vault at `root` (`keep_page_texts`), and what a traversal parsed from a kept page text.
+    /// Clones share the reuse; guarded publication reads never consult it.
+    pub fn with_page_reuse(mut self, root: &Path) -> Self {
         self.page_texts = Some(Arc::new(Kept::new(UNSETTLED, PAGE_BUDGET)));
         self.file_bytes = Some(Arc::new(Kept::new(UNSETTLED, FILE_BUDGET)));
         self.derived = Some(Arc::default());
+        #[cfg(unix)]
+        {
+            self.stored = Some(Arc::new(store::PageStore::open(root)));
+        }
+        #[cfg(not(unix))]
+        let _ = root;
         self
     }
 
+    /// Leave the texts this control holds of the pages below `dirs` to later commands. Called by
+    /// the one command that has just read every page, since a page it did not read loses its text.
+    pub fn keep_page_texts(
+        &self,
+        session: &crate::MutationSession,
+        dirs: &lk_core::config::VaultDirs,
+    ) -> Result<(), VaultError> {
+        #[cfg(unix)]
+        if let (Some(stored), Some(texts)) = (&self.stored, &self.page_texts) {
+            stored.replace(session, dirs, texts)?;
+        }
+        #[cfg(not(unix))]
+        let _ = (session, dirs);
+        Ok(())
+    }
+
     /// Start with empty stores while retaining the supervisor's cancellation flag.
-    pub fn reset_reuse(&mut self) {
-        *self = self.fresh().with_page_reuse();
+    pub fn reset_reuse(&mut self, root: &Path) {
+        *self = self.fresh().with_page_reuse(root);
     }
 
     /// Drop the owned turn's contents while retaining cancellation supervision.
@@ -247,10 +270,15 @@ impl ReadControl {
         path: &Path,
     ) -> Result<Option<(Arc<PageText>, bool)>, VaultError> {
         #[cfg(unix)]
-        if let Some(remote) = &self.remote {
-            return remote.read(self, path, shared::Kind::Page, PageText::from_bytes);
-        }
-        self.kept(self.page_texts.as_deref(), path, PageText::from_bytes)
+        let stored = |stamp| self.stored.as_ref()?.text(path, stamp);
+        #[cfg(not(unix))]
+        let stored = |_| None;
+        self.kept(
+            self.page_texts.as_deref(),
+            path,
+            stored,
+            PageText::from_bytes,
+        )
     }
 
     /// The complete bytes of a file other than a page, such as a pending queue file, when this
@@ -259,15 +287,12 @@ impl ReadControl {
     /// changed while it was read, so the caller reads the current file incrementally rather
     /// than holding it whole. Kept apart from page texts so large files never displace pages.
     pub fn kept_file_bytes(&self, path: &Path) -> Result<Option<Arc<Vec<u8>>>, VaultError> {
-        #[cfg(unix)]
-        if let Some(remote) = &self.remote {
-            return remote
-                .read(self, path, shared::Kind::File, |bytes| Ok(Arc::new(bytes)))
-                .map(|kept| kept.map(|(bytes, _)| bytes));
-        }
-        self.kept(self.file_bytes.as_deref(), path, |bytes| {
-            Ok(Arc::new(bytes))
-        })
+        self.kept(
+            self.file_bytes.as_deref(),
+            path,
+            |_| None,
+            |bytes| Ok(Arc::new(bytes)),
+        )
         .map(|kept| kept.map(|(bytes, _)| bytes))
     }
 
@@ -275,38 +300,45 @@ impl ReadControl {
     /// budget, and only up to that length from the file the stamp describes, so nothing larger
     /// than the budget is ever held for a file that cannot be kept. Content is returned only
     /// when the path still carries that stamp after the read; a file replaced meanwhile is left
-    /// to the caller's read of the current file.
+    /// to the caller's read of the current file. `stored` answers a stamp an earlier command read.
     fn kept<T: ?Sized + AsRef<[u8]>>(
         &self,
         kept: Option<&Kept<T>>,
         path: &Path,
+        stored: impl FnOnce(FileStamp) -> Option<Vec<u8>>,
         content: impl FnOnce(Vec<u8>) -> Result<Arc<T>, VaultError>,
     ) -> Result<Option<(Arc<T>, bool)>, VaultError> {
         let Some(kept) = kept else {
             return Ok(None);
         };
-        loop {
-            self.check()?;
-            let Some(stamp) = FileStamp::of(path) else {
-                return Ok(None);
-            };
-            match kept.admit(path, stamp) {
-                Admission::Hit(content) => return Ok(Some((content, true))),
-                Admission::Pending(deadline) => kept.wait_for_fill(path, stamp, deadline),
-                Admission::Bypass => return Ok(None),
-                Admission::Fill(fill) => {
-                    let Some(bytes) = self.read_stamped(path, stamp)? else {
-                        return Ok(None);
-                    };
-                    let content = content(bytes)?;
-                    if FileStamp::of(path) != Some(stamp) {
-                        return Ok(None);
-                    }
-                    fill.publish(content.clone());
-                    return Ok(Some((content, false)));
-                }
-            }
+        self.check()?;
+        let Some(stamp) = FileStamp::of(path) else {
+            return Ok(None);
+        };
+        if let Some(content) = kept.find(path, stamp) {
+            return Ok(Some((content, true)));
         }
+        let length = usize::try_from(stamp.length).unwrap_or(usize::MAX);
+        if !stamp.settled_before(SystemTime::now(), kept.unsettled) || !kept.admits(path, length) {
+            kept.replace(path, None);
+            return Ok(None);
+        }
+        if let Some(bytes) = stored(stamp) {
+            let content = content(bytes)?;
+            kept.replace(path, Some((stamp, content.clone())));
+            return Ok(Some((content, true)));
+        }
+        let Some(bytes) = self.read_stamped(path, stamp)? else {
+            kept.replace(path, None);
+            return Ok(None);
+        };
+        let content = content(bytes)?;
+        if FileStamp::of(path) != Some(stamp) {
+            kept.replace(path, None);
+            return Ok(None);
+        }
+        kept.replace(path, Some((stamp, content.clone())));
+        Ok(Some((content, false)))
     }
 }
 
@@ -321,44 +353,13 @@ impl ReadControl {
 /// while refusing admission keeps reuse for the files that fit.
 struct Kept<T: ?Sized> {
     unsettled: Duration,
-    fill_timeout: Duration,
     budget: usize,
     entries: Mutex<Entries<T>>,
-    completed: Condvar,
-}
-
-type FillKey = (PathBuf, FileStamp);
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FillDeadline {
-    Reading(Instant),
-    #[cfg(unix)]
-    Uploading(Instant),
-}
-
-impl FillDeadline {
-    fn at(self) -> Instant {
-        match self {
-            Self::Reading(deadline) => deadline,
-            #[cfg(unix)]
-            Self::Uploading(deadline) => deadline,
-        }
-    }
-
-    fn is_expired_read(self, now: Instant) -> bool {
-        matches!(self, Self::Reading(deadline) if deadline <= now)
-    }
-}
-
-struct Reservation {
-    deadline: FillDeadline,
-    length: usize,
 }
 
 struct Entries<T: ?Sized> {
     contents: HashMap<PathBuf, (FileStamp, Arc<T>)>,
     bytes: usize,
-    filling: HashMap<FillKey, Reservation>,
 }
 
 impl<T: ?Sized> std::fmt::Debug for Kept<T> {
@@ -378,144 +379,55 @@ impl<T: ?Sized + AsRef<[u8]>> Kept<T> {
     fn new(unsettled: Duration, budget: usize) -> Self {
         Self {
             unsettled,
-            fill_timeout: Duration::from_secs(30),
             budget,
             entries: Mutex::new(Entries {
                 contents: HashMap::new(),
                 bytes: 0,
-                filling: HashMap::new(),
             }),
-            completed: Condvar::new(),
         }
     }
 
-    fn admit(&self, path: &Path, stamp: FileStamp) -> Admission<'_, T> {
-        let Ok(mut entries) = self.entries.lock() else {
-            return Admission::Bypass;
-        };
-        if let Some((saved, content)) = entries.contents.get(path)
-            && *saved == stamp
-        {
-            return Admission::Hit(content.clone());
-        }
-        let now = Instant::now();
-        let Entries { bytes, filling, .. } = &mut *entries;
-        filling.retain(|_, reservation| {
-            let active = !reservation.deadline.is_expired_read(now);
-            if !active {
-                *bytes -= reservation.length;
-            }
-            active
-        });
-        let key = (path.to_path_buf(), stamp);
-        if let Some(reservation) = entries.filling.get(&key) {
-            return if reservation.deadline.at() > now {
-                Admission::Pending(reservation.deadline)
-            } else {
-                // A timed-out upload is still charged until its socket operation unwinds.
-                Admission::Bypass
-            };
-        }
-        if let Some((_, previous)) = entries.contents.remove(path) {
-            entries.bytes -= (*previous).as_ref().len();
-        }
-        let Ok(length) = usize::try_from(stamp.length) else {
-            return Admission::Bypass;
-        };
-        if !stamp.settled_before(SystemTime::now(), self.unsettled)
-            || length > self.budget - entries.bytes
-        {
-            return Admission::Bypass;
-        }
-        entries.bytes += length;
-        let deadline = FillDeadline::Reading(now + self.fill_timeout);
-        entries
-            .filling
-            .insert(key.clone(), Reservation { deadline, length });
-        Admission::Fill(Fill {
-            kept: self,
-            key,
-            deadline,
-            length,
-            content: None,
+    /// Whether `length` more bytes fit once the path's previous content, which can no longer
+    /// match, is dropped.
+    fn admits(&self, path: &Path, length: usize) -> bool {
+        self.entries.lock().is_ok_and(|entries| {
+            let previous = entries
+                .contents
+                .get(path)
+                .map_or(0, |(_, content)| (**content).as_ref().len());
+            (entries.bytes - previous)
+                .checked_add(length)
+                .is_some_and(|total| total <= self.budget)
         })
     }
 
-    fn wait_for_fill(&self, path: &Path, stamp: FileStamp, deadline: FillDeadline) {
-        let key = (path.to_path_buf(), stamp);
-        if let Ok(entries) = self.entries.lock() {
-            drop(self.completed.wait_timeout_while(
-                entries,
-                deadline.at().saturating_duration_since(Instant::now()),
-                |entries| {
-                    entries
-                        .filling
-                        .get(&key)
-                        .is_some_and(|reservation| reservation.deadline == deadline)
-                },
-            ));
+    fn find(&self, path: &Path, stamp: FileStamp) -> Option<Arc<T>> {
+        let entries = self.entries.lock().ok()?;
+        entries
+            .contents
+            .get(path)
+            .filter(|(kept, _)| *kept == stamp)
+            .map(|(_, content)| content.clone())
+    }
+
+    /// Drops the path's previous content, which can no longer match, and keeps `read` when
+    /// it is present and fits the budget.
+    fn replace(&self, path: &Path, read: Option<(FileStamp, Arc<T>)>) {
+        let Ok(mut entries) = self.entries.lock() else {
+            return;
+        };
+        if let Some((_, previous)) = entries.contents.remove(path) {
+            entries.bytes -= (*previous).as_ref().len();
         }
-    }
-}
-
-enum Admission<'a, T: ?Sized> {
-    Hit(Arc<T>),
-    Pending(FillDeadline),
-    Bypass,
-    Fill(Fill<'a, T>),
-}
-
-struct Fill<'a, T: ?Sized> {
-    kept: &'a Kept<T>,
-    key: FillKey,
-    deadline: FillDeadline,
-    length: usize,
-    content: Option<Arc<T>>,
-}
-
-impl<T: ?Sized + AsRef<[u8]>> Fill<'_, T> {
-    #[cfg(unix)]
-    fn begin_upload(&mut self, timeout: Duration) -> Option<Instant> {
-        let mut entries = self.kept.entries.lock().ok()?;
-        let reservation = entries.filling.get_mut(&self.key)?;
-        let now = Instant::now();
-        if reservation.deadline != self.deadline
-            || !matches!(self.deadline, FillDeadline::Reading(deadline) if deadline > now)
-        {
-            return None;
-        }
-        let deadline = now + timeout;
-        self.deadline = FillDeadline::Uploading(deadline);
-        reservation.deadline = self.deadline;
-        Some(deadline)
-    }
-
-    fn publish(mut self, content: Arc<T>) {
-        debug_assert_eq!((*content).as_ref().len(), self.length);
-        self.content = Some(content);
-    }
-}
-
-impl<T: ?Sized> Drop for Fill<'_, T> {
-    fn drop(&mut self) {
-        if let Ok(mut entries) = self.kept.entries.lock()
-            && entries
-                .filling
-                .get(&self.key)
-                .is_some_and(|reservation| reservation.deadline == self.deadline)
-        {
-            entries.filling.remove(&self.key);
-            let (path, stamp) = &self.key;
-            if let Some(content) = self.content.take()
-                && !self.deadline.is_expired_read(Instant::now())
-                && !entries.contents.contains_key(path)
-            {
-                entries.contents.insert(path.clone(), (*stamp, content));
-            } else {
-                entries.bytes -= self.length;
+        if let Some((stamp, content)) = read {
+            let length = (*content).as_ref().len();
+            if entries.bytes + length <= self.budget {
+                entries.bytes += length;
+                entries
+                    .contents
+                    .insert(path.to_path_buf(), (stamp, content));
             }
         }
-        self.kept.completed.notify_all();
     }
 }
 
@@ -553,7 +465,7 @@ pub fn settled_file_states(files: &[PathBuf]) -> Option<String> {
 /// The status-change time cannot be set by `utimes`, so it bounds the last write even
 /// when the modification time was rewound.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(unix, derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(unix, derive(serde::Serialize))]
 struct FileStamp {
     device: u64,
     inode: u64,
@@ -563,6 +475,15 @@ struct FileStamp {
 }
 
 impl FileStamp {
+    /// The stamp as a store keys it.
+    #[cfg(unix)]
+    fn key(self) -> String {
+        format!(
+            "{}:{}:{}:{}:{}",
+            self.device, self.inode, self.length, self.modified, self.changed
+        )
+    }
+
     fn of(path: &Path) -> Option<Self> {
         Self::from_metadata(&lk_core::fs::metadata(path).ok()?)
     }
@@ -685,7 +606,7 @@ mod tests {
         assert!(plain.kept_page_text(&path).unwrap().is_none());
 
         let cancelled = Arc::new(AtomicBool::new(true));
-        let read = ReadControl::new(cancelled).with_page_reuse();
+        let read = ReadControl::new(cancelled).with_page_reuse(directory.path());
         assert!(matches!(read.page_text(&path), Err(VaultError::Cancelled)));
     }
 
@@ -787,11 +708,16 @@ mod tests {
         std::fs::write(&path, "first").unwrap();
         let read = reusing(Duration::ZERO, PAGE_BUDGET);
         let replaced = read
-            .kept(read.file_bytes.as_deref(), &path, |bytes| {
-                std::fs::write(&replacement, "other").unwrap();
-                std::fs::rename(&replacement, &path).unwrap();
-                Ok(Arc::new(bytes))
-            })
+            .kept(
+                read.file_bytes.as_deref(),
+                &path,
+                |_| None,
+                |bytes| {
+                    std::fs::write(&replacement, "other").unwrap();
+                    std::fs::rename(&replacement, &path).unwrap();
+                    Ok(Arc::new(bytes))
+                },
+            )
             .unwrap();
         assert!(
             replaced.is_none(),

@@ -40,6 +40,7 @@ pub async fn run(opts: &super::GlobalOptions) -> miette::Result<()> {
         &managed_roots(&vault_root, &config.vault.dirs),
         &vault_root,
         &in_flight.keys,
+        &lk_vault::ReadControl::default().with_page_reuse(&vault_root),
     );
 
     for page in &report.pages {
@@ -288,6 +289,7 @@ pub(crate) fn audit(
     roots: &[PathBuf],
     vault_root: &Path,
     in_flight_keys: &std::collections::HashSet<(PathBuf, &'static str)>,
+    read: &lk_vault::ReadControl,
 ) -> AuditReport {
     let mut scanned = 0u32;
     let mut errors = 0u32;
@@ -311,8 +313,8 @@ pub(crate) fn audit(
             if path.extension().and_then(|e| e.to_str()) != Some("md") {
                 continue;
             }
-            let text = match std::fs::read_to_string(path) {
-                Ok(t) => t,
+            let text = match read.page_text(path) {
+                Ok((text, _)) => text,
                 Err(e) => {
                     eprintln!("⚠ {}: read failed: {e}", path.display());
                     errors += 1;
@@ -376,7 +378,12 @@ mod tests {
     /// Most cases are about a page's own contents, with no queue behind them: an empty in-flight
     /// set is "no task can fill this", which is what makes an unanswered section a finding.
     fn audit_with_empty_queue(roots: &[PathBuf]) -> AuditReport {
-        audit(roots, Path::new(""), &std::collections::HashSet::new())
+        audit(
+            roots,
+            Path::new(""),
+            &std::collections::HashSet::new(),
+            &lk_vault::ReadControl::default(),
+        )
     }
 
     use super::*;
@@ -413,7 +420,12 @@ mod tests {
         )
         .expect("page");
 
-        let report = audit(&[dir.path().join("daily")], dir.path(), &Default::default());
+        let report = audit(
+            &[dir.path().join("daily")],
+            dir.path(),
+            &Default::default(),
+            &lk_vault::ReadControl::default(),
+        );
         assert_eq!(report.pages.len(), 1, "{:?}", report.pages.len());
         let page = &report.pages[0];
         assert_eq!(
@@ -439,7 +451,12 @@ mod tests {
         )
         .expect("page");
 
-        let report = audit(&[dir.path().join("daily")], dir.path(), &Default::default());
+        let report = audit(
+            &[dir.path().join("daily")],
+            dir.path(),
+            &Default::default(),
+            &lk_vault::ReadControl::default(),
+        );
         assert!(report.pages.is_empty(), "{:?}", report.pages.len());
     }
 
@@ -534,7 +551,12 @@ mod tests {
                 format!("---\ntype: document\nllm_inputs: {{summary: current}}\n---\n{body}\n"),
             )
             .unwrap();
-            let report = audit(&[root.path().to_owned()], root.path(), &in_flight);
+            let report = audit(
+                &[root.path().to_owned()],
+                root.path(),
+                &in_flight,
+                &lk_vault::ReadControl::default(),
+            );
             assert_eq!(report.pages.len(), usize::from(defect), "{body}");
             assert_eq!(report.in_flight.len(), usize::from(!defect), "{body}");
         }
