@@ -432,10 +432,12 @@ fn convergence_body(language: &str, strings: &Strings) -> Vec<String> {
          `--json`, never a filename of your own."
             .to_string(),
         "2. **Judge the names `lore resolve` cannot.** No owner for a name does not mean that the \
-         vault lacks the concept: it may answer to another of its names. Ask `lore wiki search` for the distinguishing terms \
-         of each form. Every term must appear on a page, so split a long query, and ask for other \
-         inflections: `guardrails` does not find `guardrail`. A broader page may take a citation \
-         it faithfully covers, but the narrower subject does not become its alias."
+         vault lacks the concept: it may answer to another of its names. Ask `lore wiki search` \
+         for the distinguishing terms of each form. Every term must appear on a page, so split a \
+         long query. A word in ASCII letters also matches its inflections; any other is found \
+         only as written, so leave off its particle. A synonym or another language needs its own \
+         search. A broader page may take a citation it faithfully covers, but the narrower \
+         subject does not become its alias."
             .to_string(),
         "3. **Keep a created-this-run set** of proposed subjects and names, in a file rather than \
          in memory. Two proposals with one title are never merged for you: compare their scopes. \
