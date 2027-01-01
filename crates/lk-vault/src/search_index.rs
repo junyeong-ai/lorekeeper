@@ -6,7 +6,9 @@ use lk_core::config::VaultDirs;
 use rusqlite::{Connection, OpenFlags, params};
 use serde::Serialize;
 
-use crate::search::{MatchProjection, Page, SearchOptions, SearchResult, fold_name, spacing_key};
+use crate::search::{
+    MatchProjection, Nearest, Page, SearchHit, SearchOptions, SearchResult, fold_name, spacing_key,
+};
 use crate::{MutationSession, VaultError, VerifiedFileRevision};
 
 pub(super) const INDEX_PATH: &str = ".lorekeeper/search.sqlite";
@@ -776,8 +778,27 @@ pub(super) fn search(
         hit.excerpt_kind = excerpt.kind;
         hit.excerpt_section = excerpt.section;
     }
-    attach_synthesis(&transaction, &mut result)?;
-    attach_reviews(&transaction, &mut result)?;
+    if Nearest::is_wanted(options, &result) {
+        let mut pages = transaction.prepare(&format!(
+            "SELECT metadata, summary, text FROM pages WHERE {} ORDER BY traversal_rank",
+            collection_scope(options)
+        ))?;
+        let rows = pages.query_map([], captured_page)?;
+        let nearest = Nearest::rank(
+            options,
+            &result.hits,
+            rows.map(|row| Ok(std::borrow::Cow::Owned(row??))),
+        )?;
+        result.nearest = nearest.into_hits(|page| {
+            Ok(body.query_row([page.rel_path.to_string_lossy()], |row| {
+                row.get::<_, String>(0)
+            })?)
+        })?;
+    }
+    for hits in [&mut result.hits, &mut result.nearest] {
+        attach_synthesis(&transaction, hits)?;
+        attach_reviews(&transaction, hits)?;
+    }
     Ok(result)
 }
 
@@ -837,8 +858,8 @@ pub(super) fn read_reviews(
     })
 }
 
-fn attach_reviews(connection: &Connection, result: &mut SearchResult) -> Result<(), VaultError> {
-    for hit in &mut result.hits {
+fn attach_reviews(connection: &Connection, hits: &mut [SearchHit]) -> Result<(), VaultError> {
+    for hit in hits {
         hit.reviews = read_reviews(
             connection,
             &hit.path,
@@ -860,23 +881,30 @@ pub(super) fn visit_query_candidates(
     let plan = query_plan(connection, options)?;
     let (sql, arguments) = build_candidate_query(options, &plan.spellings, &plan.terms);
     let mut statement = connection.prepare(&sql)?;
-    let rows = statement.query_map(rusqlite::params_from_iter(&arguments), |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-        ))
-    })?;
-    for row in rows {
-        let (metadata, summary, text) = row?;
-        let mut page: Page = serde_json::from_str(&metadata)
-            .map_err(|error| VaultError::Serialization(error.to_string()))?;
-        page.projection = Some(std::sync::Arc::new(
-            MatchProjection { summary, text }.into(),
-        ));
-        visit(page, &plan.spellings, &plan.terms, plan.identity.as_deref())?;
+    for page in statement.query_map(rusqlite::params_from_iter(&arguments), captured_page)? {
+        visit(
+            page??,
+            &plan.spellings,
+            &plan.terms,
+            plan.identity.as_deref(),
+        )?;
     }
     Ok((plan.spellings, plan.terms))
+}
+
+/// The page of a row selecting `metadata, summary, text`, without its body.
+fn captured_page(row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Page, VaultError>> {
+    let metadata: String = row.get(0)?;
+    let projection = MatchProjection {
+        summary: row.get(1)?,
+        text: row.get(2)?,
+    };
+    Ok(serde_json::from_str::<Page>(&metadata)
+        .map(|page| Page {
+            projection: Some(std::sync::Arc::new(projection.into())),
+            ..page
+        })
+        .map_err(|error| VaultError::Serialization(error.to_string())))
 }
 
 fn query_plan(
@@ -1023,6 +1051,14 @@ fn candidate_filter<T>(
     }
 }
 
+fn collection_scope(options: &SearchOptions<'_>) -> &'static str {
+    if options.include_sources {
+        "1"
+    } else {
+        "knowledge = 1"
+    }
+}
+
 fn build_candidate_filter(
     options: &SearchOptions<'_>,
     spellings: &[String],
@@ -1048,11 +1084,7 @@ fn build_candidate_filter(
         .map(|variants| format!("({})", variants.join(" OR ")))
         .collect::<Vec<_>>();
     let joined = expressions.join(if filter.require_all { " AND " } else { " OR " });
-    let scope = if options.include_sources {
-        "1"
-    } else {
-        "knowledge = 1"
-    };
+    let scope = collection_scope(options);
     (
         format!("{scope} AND (({joined}) OR {})", filter.name),
         arguments,
@@ -1293,7 +1325,7 @@ impl SubstringPredicates {
     }
 }
 
-fn attach_synthesis(connection: &Connection, result: &mut SearchResult) -> Result<(), VaultError> {
+fn attach_synthesis(connection: &Connection, hits: &mut [SearchHit]) -> Result<(), VaultError> {
     let available: bool =
         connection.query_row("SELECT citations_available FROM snapshot", [], |row| {
             row.get(0)
@@ -1306,7 +1338,7 @@ fn attach_synthesis(connection: &Connection, result: &mut SearchResult) -> Resul
          FROM pages LEFT JOIN concept_evidence ON concept_evidence.path = pages.path
          WHERE pages.path = ?1",
     )?;
-    for hit in &mut result.hits {
+    for hit in hits {
         if hit.synthesis.status == crate::SynthesisInputStatus::NotApplicable {
             continue;
         }
@@ -1510,8 +1542,8 @@ fn browse(
     result.source_statuses = read_facet(connection, "source_statuses", options)?;
     result.knowledge_statuses = read_facet(connection, "knowledge_statuses", options)?;
     result.tags = read_facet(connection, "tags", options)?;
-    attach_synthesis(connection, &mut result)?;
-    attach_reviews(connection, &mut result)?;
+    attach_synthesis(connection, &mut result.hits)?;
+    attach_reviews(connection, &mut result.hits)?;
     Ok(result)
 }
 

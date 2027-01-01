@@ -256,11 +256,10 @@ pub enum WikiCommand {
         json: bool,
     },
     /// Find the knowledge pages a query reaches — pages the query NAMES first, then pages
-    /// whose prose holds it. The lookup `index.md` stopped being able to answer once the
-    /// vault outgrew one readable file
+    /// whose prose holds it, then, when it names none, the pages nearest its wording
     Search {
-        /// What to look for. Every whitespace-separated term must appear on a page — or, when
-        /// the query is a concept's name, any other name that concept answers to
+        /// Terms or a question. A hit holds every whitespace-separated term — or, when the
+        /// query is a concept's name, any other name that concept answers to
         query: Vec<String>,
         #[command(flatten)]
         options: DiscoveryOptions,
@@ -1267,6 +1266,12 @@ async fn run_search(
     }
     if let Some(offset) = result.next_offset {
         eprintln!("next page: repeat with --offset {offset}");
+    }
+    if !result.nearest.is_empty() {
+        eprintln!("No page is named by this query. Nearest, holding only part of it:");
+        for hit in &result.nearest {
+            println!("{}  {}  {}", hit.path, hit.title, hit.excerpt);
+        }
     }
     Ok(())
 }
