@@ -7,7 +7,7 @@ description: Searches and maintains the user's knowledge wiki, which Lorekeeper 
   knowledge and relationships. Repository-wide extraction uses lore-extract; ingest queue processing
   uses lore-process.
 metadata:
-  version: 0.203.1
+  version: 0.204.0
 ---
 
 # Lorekeeper wiki
