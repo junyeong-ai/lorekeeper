@@ -1213,10 +1213,12 @@ impl ReviewInventory {
             &lk_core::vault_path::explorations_dir(dirs),
             read,
         )?;
+        let vault = crate::VaultRoot::new(&root)?;
         let mut entries = BTreeMap::new();
         for path in inventory.owners {
             read.check()?;
-            if let Some(metadata) = load_review_metadata(&root, &path, read)? {
+            let content = read.page_text(&root.join(&path)).map(|(text, _)| text);
+            if let Some(metadata) = review_metadata(&vault, &path, content, read)? {
                 entries.insert(
                     lk_core::vault_path::address(&path),
                     ReviewEntry::Metadata(metadata),
@@ -1406,22 +1408,9 @@ impl ReviewInventory {
     }
 }
 
-fn load_review_metadata(
-    root: &Path,
-    path: &Path,
-    read: &crate::ReadControl,
-) -> Result<Option<ReviewMetadata>, VaultError> {
-    read.check()?;
-    let content = crate::page_path(root, path)
-        .map_err(VaultError::from)
-        .and_then(|path| read.page_text(&path))
-        .map(|(text, _)| text);
-    review_metadata(root, path, content, read)
-}
-
 /// The review metadata of the page at `path` holding `content`.
 fn review_metadata(
-    root: &Path,
+    vault: &crate::VaultRoot,
     path: &Path,
     content: Result<impl AsRef<str>, VaultError>,
     read: &crate::ReadControl,
@@ -1451,7 +1440,10 @@ fn review_metadata(
     metadata.linked = KnowledgeReview::linked_pages(path, &page);
     for subject in &metadata.scope.subjects {
         read.check()?;
-        if let Err(error) = crate::find_page_owner(root, Path::new(subject)) {
+        if let Err(error) = vault
+            .find_owner(Path::new(subject))
+            .map_err(VaultError::from)
+        {
             metadata.errors.push(format!("{subject}: {error}"));
         }
     }
@@ -1479,7 +1471,8 @@ pub fn evaluate_review_publication(
     read: &crate::ReadControl,
 ) -> Result<Option<ReviewReport>, VaultError> {
     read.check()?;
-    let Some(metadata) = review_metadata(root, Path::new(path), Ok(content), read)? else {
+    let vault = crate::VaultRoot::new(root)?;
+    let Some(metadata) = review_metadata(&vault, Path::new(path), Ok(content), read)? else {
         return Ok(None);
     };
     evaluate_review(

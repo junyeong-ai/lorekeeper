@@ -1667,6 +1667,7 @@ impl<'a> ReviewDependencyIndex<'a> {
     ) -> Result<Self, GraphError> {
         read.check().map_err(GraphError::from)?;
         inventory.validate_root(root).map_err(GraphError::from)?;
+        let vault = lk_vault::VaultRoot::new(root).map_err(error)?;
         let paths = inventory.paths().map(str::to_owned).collect::<Vec<_>>();
         let mut subjects = BTreeMap::new();
         let mut by_subject: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -1683,7 +1684,7 @@ impl<'a> ReviewDependencyIndex<'a> {
             let mut resolved = Vec::new();
             for subject in declared {
                 read.check().map_err(GraphError::from)?;
-                let owner = lk_vault::find_page_owner(root, Path::new(&subject));
+                let owner = vault.find_owner(Path::new(&subject));
                 read.check().map_err(GraphError::from)?;
                 match owner {
                     Ok(Some(owner)) => resolved.push(page_address(&owner)),
@@ -1701,8 +1702,7 @@ impl<'a> ReviewDependencyIndex<'a> {
                     }
                 }
             }
-            let owner =
-                page_address(&lk_vault::resolve_page_owner(root, Path::new(&path)).map_err(error)?);
+            let owner = page_address(&vault.owner(Path::new(&path)).map_err(error)?);
             for subject in &resolved {
                 by_subject
                     .entry(subject.clone())

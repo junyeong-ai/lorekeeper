@@ -33,6 +33,29 @@ impl VaultRoot {
     /// The file `relative` reaches, with any missing descendants appended, refused when it
     /// leaves the vault.
     pub fn destination(&self, relative: &Path) -> std::io::Result<PathBuf> {
+        let (resolved, missing) = self.reached(relative)?;
+        Ok(with_missing(resolved, &missing))
+    }
+
+    /// [`resolve_page_owner`] below this root.
+    pub fn owner(&self, relative: &Path) -> std::io::Result<PathBuf> {
+        let resolved = self.destination(relative)?;
+        Ok(self.strip(&resolved))
+    }
+
+    /// [`find_page_owner`] below this root.
+    pub fn find_owner(&self, relative: &Path) -> std::io::Result<Option<PathBuf>> {
+        match self.reached(relative) {
+            Ok((resolved, missing)) if missing.is_empty() => Ok(Some(self.strip(&resolved))),
+            Ok(_) => Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The existing entry `relative` reaches or is beneath, inside the vault, and the missing
+    /// descendants it names there.
+    fn reached(&self, relative: &Path) -> std::io::Result<(PathBuf, Vec<std::ffi::OsString>)> {
         use std::path::Component;
         if relative.as_os_str().is_empty()
             || relative
@@ -41,22 +64,56 @@ impl VaultRoot {
         {
             return Err(std::io::Error::other("page address must be vault-relative"));
         }
-        let resolved = destination(&self.root.join(relative))?;
-        if !resolved.starts_with(&self.canonical) {
+        let (resolved, missing) = split_destination(&self.root.join(relative))?;
+        if !with_missing(resolved.clone(), &missing).starts_with(&self.canonical) {
             return Err(std::io::Error::other(format!(
                 "page address escapes vault: {}",
                 relative.display()
             )));
         }
-        Ok(resolved)
+        Ok((resolved, missing))
     }
 
-    /// [`resolve_page_owner`] below this root.
-    pub fn owner(&self, relative: &Path) -> std::io::Result<PathBuf> {
-        self.destination(relative)?
+    fn strip(&self, resolved: &Path) -> PathBuf {
+        resolved
             .strip_prefix(&self.canonical)
-            .map(Path::to_path_buf)
-            .map_err(std::io::Error::other)
+            .expect("a reached entry is inside the vault")
+            .to_path_buf()
+    }
+}
+
+/// The owner of each entry one walk visits below its start, a directory before what it holds.
+/// Only a symlink reaches an address other than its own name beneath its directory's owner.
+pub struct WalkOwners<'a> {
+    vault: &'a VaultRoot,
+    /// The owners of the directories above the current entry.
+    directories: Vec<PathBuf>,
+}
+
+impl<'a> WalkOwners<'a> {
+    /// The owners of a walk that starts at the directory `start` owns.
+    pub fn new(vault: &'a VaultRoot, start: PathBuf) -> Self {
+        Self {
+            vault,
+            directories: vec![start],
+        }
+    }
+
+    pub fn owner(
+        &mut self,
+        entry: &walkdir::DirEntry,
+        relative: &Path,
+    ) -> std::io::Result<PathBuf> {
+        self.directories.truncate(entry.depth());
+        let owner = if entry.path_is_symlink() {
+            self.vault.owner(relative)?
+        } else {
+            self.directories[entry.depth() - 1].join(entry.file_name())
+        };
+        if entry.file_type().is_dir() {
+            self.directories.push(owner.clone());
+        }
+        Ok(owner)
     }
 }
 
@@ -162,23 +219,18 @@ pub fn resolve_page_owner(root: &Path, path: &Path) -> Result<PathBuf, VaultErro
 
 /// Find an existing page's owner; missing or dangling entries establish no owner.
 pub fn find_page_owner(root: &Path, path: &Path) -> Result<Option<PathBuf>, VaultError> {
-    let owner = match page_path(root, path).and_then(lk_core::fs::canonicalize) {
-        Ok(owner) => owner,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    owner
-        .strip_prefix(lk_core::fs::canonicalize(root)?)
-        .map(|path| Some(path.to_path_buf()))
-        .map_err(|error| VaultError::Io(std::io::Error::other(error.to_string())))
+    Ok(VaultRoot::new(root)?.find_owner(path)?)
 }
 
 pub(crate) fn destination(path: &Path) -> std::io::Result<PathBuf> {
-    let (mut resolved, missing) = split_destination(path)?;
-    for name in missing.iter().rev() {
-        resolved.push(name);
-    }
-    Ok(resolved)
+    let (resolved, missing) = split_destination(path)?;
+    Ok(with_missing(resolved, &missing))
+}
+
+/// `resolved` with the missing descendants [`split_destination`] named, deepest first.
+fn with_missing(mut resolved: PathBuf, missing: &[std::ffi::OsString]) -> PathBuf {
+    resolved.extend(missing.iter().rev());
+    resolved
 }
 
 fn split_destination(path: &Path) -> std::io::Result<(PathBuf, Vec<std::ffi::OsString>)> {

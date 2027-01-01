@@ -47,45 +47,54 @@ pub fn load_markdown_inventory_controlled(
     let mut addresses = Vec::new();
     let mut directories = std::collections::BTreeSet::new();
     let mut directory_aliases = Vec::new();
+    let start = vault.owner(rel_dir)?;
+    directories.insert(start.clone());
+    let mut reached = crate::WalkOwners::new(&vault, start);
     for entry in walkdir::WalkDir::new(&full).follow_links(false) {
         read.check()?;
         let entry = entry.map_err(|error| std::io::Error::other(error.to_string()))?;
-        if entry.depth() == 0 || entry.file_type().is_dir() {
-            directories.insert(lk_core::fs::canonicalize(entry.path())?);
+        if entry.depth() == 0 {
             continue;
         }
-        if entry.depth() > 0
-            && entry.file_type().is_symlink()
-            && lk_core::fs::metadata(entry.path())?.is_dir()
-        {
-            let relative = entry
-                .path()
-                .strip_prefix(root)
-                .map_err(std::io::Error::other)?;
-            directory_aliases.push(vault.destination(relative)?);
-            continue;
-        }
-        if entry
+        let is_page = entry
             .path()
             .extension()
-            .is_none_or(|extension| extension != "md")
-        {
+            .is_some_and(|extension| extension == "md");
+        let is_symlink = entry.path_is_symlink();
+        if !entry.file_type().is_dir() && !is_page && !is_symlink {
             continue;
         }
         let relative = entry
             .path()
             .strip_prefix(root)
             .map_err(std::io::Error::other)?;
-        let canonical = vault.destination(relative)?;
-        if !lk_core::fs::metadata(&canonical)?.is_file() {
+        let owner = reached.owner(&entry, relative)?;
+        if entry.file_type().is_dir() {
+            directories.insert(owner);
+            continue;
+        }
+        let is_file = if is_symlink {
+            let target = lk_core::fs::metadata(entry.path())?;
+            if target.is_dir() {
+                directory_aliases.push(owner);
+                continue;
+            }
+            target.is_file()
+        } else {
+            entry.file_type().is_file()
+        };
+        if !is_page {
+            continue;
+        }
+        if !is_file {
             return Err(
                 std::io::Error::other("Markdown collection entry is not a regular file").into(),
             );
         }
         addresses.push(relative.to_path_buf());
-        let candidate = (entry.file_type().is_symlink(), relative.to_path_buf());
+        let candidate = (is_symlink, relative.to_path_buf());
         owners
-            .entry(canonical)
+            .entry(owner)
             .and_modify(|owner| {
                 if candidate < *owner {
                     *owner = candidate.clone();

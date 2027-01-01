@@ -464,11 +464,8 @@ fn list_page_files(
 
     let vault = lk_vault::VaultRoot::new(root)
         .map_err(|e| GraphError::Io(format!("invalid vault root {}: {e}", root.display())))?;
+    let mut owners = lk_vault::WalkOwners::new(&vault, PathBuf::new());
     let mut files = Vec::new();
-    // The owner of each directory above the current entry: a walk visits a directory before
-    // what it holds, and only a symlink reaches an address other than its own below its
-    // directory's.
-    let mut directories = vec![PathBuf::new()];
     for entry in walker {
         read.check().map_err(GraphError::from)?;
         let entry = match entry {
@@ -479,21 +476,15 @@ fn list_page_files(
             continue;
         }
         let path = entry.path();
-        let is_directory = entry.file_type().is_dir();
-        if !is_directory && path.extension().is_none_or(|ext| ext != "md") {
+        let is_page = path.extension().is_some_and(|ext| ext == "md");
+        if !entry.file_type().is_dir() && !is_page {
             continue;
         }
         let relative = path.strip_prefix(root).unwrap_or(path);
-        directories.truncate(entry.depth());
-        let owner = if entry.path_is_symlink() {
-            vault.owner(relative).map_err(|e| {
-                GraphError::Io(format!("invalid vault address {}: {e}", path.display()))
-            })?
-        } else {
-            directories[entry.depth() - 1].join(entry.file_name())
-        };
-        if is_directory {
-            directories.push(owner);
+        let owner = owners.owner(&entry, relative).map_err(|e| {
+            GraphError::Io(format!("invalid vault address {}: {e}", path.display()))
+        })?;
+        if entry.file_type().is_dir() {
             continue;
         }
         // A symlinked page is a page: it is readable at exactly this address, and a link to it
