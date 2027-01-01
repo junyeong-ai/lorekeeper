@@ -2034,6 +2034,44 @@ fn a_spent_run_reconciles_again_only_for_a_changed_page_or_a_staged_result() {
 }
 
 #[test]
+fn a_run_left_with_only_held_work_reads_an_unchanged_vault_no_further() {
+    let fixture = Fixture::new("codex", 30, "exit 97");
+    configure(&fixture, Some(50), 60);
+    fixture.ingest();
+    let has = |report: &serde_json::Value, name: &str| {
+        report["runs"][0]["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|stage| stage["name"] == name)
+    };
+    // A page written moments ago cannot be told from a later write, so the first runs reconcile.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let settled = loop {
+        let report = run(&fixture, "process", false);
+        if has(&report, "reconciliation") {
+            break report;
+        }
+        assert!(Instant::now() < deadline, "{report}");
+    };
+    for stage in ["schema", "backlinks-sync", "wiki refresh", "graph lint"] {
+        assert!(!has(&settled, stage), "{stage}: {settled}");
+    }
+    assert_eq!(settled["stop_reason"], "deferred", "{settled}");
+    assert!(
+        has(&settled, "queue dependencies"),
+        "the held work is still planned, so one that came due is sent: {settled}"
+    );
+
+    std::fs::write(
+        fixture.root().join("vault/wiki/documents/written.md"),
+        "---\ntype: document\ntitle: Written\n---\nAn authored page.\n",
+    )
+    .unwrap();
+    assert!(has(&run(&fixture, "process", false), "backlinks-sync"));
+}
+
+#[test]
 fn a_single_knowledge_batch_with_an_unreviewed_subject_exits_incomplete() {
     let fixture = Fixture::new("codex", 30, RECORD_AUDIT);
     let config = std::fs::read_to_string(&fixture.config).unwrap()

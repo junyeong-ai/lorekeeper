@@ -7320,40 +7320,44 @@ mod native {
             }
         }
 
+        /// Reconciles the vault before and after its queue drains. A vault that stands as the last
+        /// complete reconciliation left it is only drained: a hold that came due or a host that
+        /// answers again asks for a call, never for another reading of unchanged pages.
         async fn reconcile(&mut self) {
             if self.result.yield_reason.is_some() {
                 return;
             }
-            if self.skip_reconciled() {
-                self.check_queue("queue completion");
-                return;
+            let is_settled = self.skip_reconciled();
+            if !is_settled {
+                self.native("schema", &["schema"]).await;
+                self.native("queue apply", &["queue", "apply"]).await;
+                self.backlinks_sync("backlinks-sync").await;
+                self.retire_queue("queue retirement").await;
             }
-            self.native("schema", &["schema"]).await;
-            self.native("queue apply", &["queue", "apply"]).await;
-            self.backlinks_sync("backlinks-sync").await;
-            self.retire_queue("queue retirement").await;
             self.drain().await;
             if self.result.yield_reason.is_some() || self.yield_to_waiter() {
                 return;
             }
-            self.native("queue apply", &["queue", "apply"]).await;
-            let vault = self.vault_state();
-            let stages = self.result.stages.len();
-            self.backlinks_sync("backlinks-sync").await;
-            self.native("wiki refresh", &["wiki", "refresh"]).await;
-            self.graph_lint("graph lint");
-            if let Some(vault) = vault
-                && !self.result.is_halted()
-                && self.result.stages[stages..]
-                    .iter()
-                    .all(|stage| matches!(stage.state, StageState::Completed))
-                && let Err(error) = reconciled::save(&self.root, &vault)
-            {
-                self.record(
-                    "reconciliation record",
-                    StageState::Failed,
-                    Some(error.to_string()),
-                );
+            if !is_settled || !self.is_reconciled() {
+                self.native("queue apply", &["queue", "apply"]).await;
+                let vault = self.vault_state();
+                let stages = self.result.stages.len();
+                self.backlinks_sync("backlinks-sync").await;
+                self.native("wiki refresh", &["wiki", "refresh"]).await;
+                self.graph_lint("graph lint");
+                if let Some(vault) = vault
+                    && !self.result.is_halted()
+                    && self.result.stages[stages..]
+                        .iter()
+                        .all(|stage| matches!(stage.state, StageState::Completed))
+                    && let Err(error) = reconciled::save(&self.root, &vault)
+                {
+                    self.record(
+                        "reconciliation record",
+                        StageState::Failed,
+                        Some(error.to_string()),
+                    );
+                }
             }
             self.native("queue completion", &["queue", "check"]).await;
         }
@@ -7376,29 +7380,28 @@ mod native {
             )))
         }
 
-        /// Whether reconciling would repeat what the last complete reconciliation did: this run
-        /// can send no call, no result waits to be applied, and no page changed since. Anything
-        /// else that changed asks for a model call, which waits for the allowance as well.
-        fn skip_reconciled(&mut self) -> bool {
-            if self.result.is_halted()
-                || self.result.cancelled
-                || !self.call_allowance_declined()
-                || !self
+        /// Whether reconciling would repeat what the last complete reconciliation did: no page
+        /// changed since and no result waits to be applied.
+        fn is_reconciled(&self) -> bool {
+            !self.result.is_halted()
+                && !self.result.cancelled
+                && self
                     .vault_state()
                     .is_some_and(|vault| reconciled::load(&self.root).as_ref() == Some(&vault))
-                || !crate::commands::queue::check::inspect_for_selection(
+                && crate::commands::queue::check::inspect_for_selection(
                     &self.root,
                     self.supervisor.read_control(),
                 )
                 .is_ok_and(|queue| queue.staged_results.is_empty() && !queue.pending_mutation)
-            {
-                return false;
-            }
-            self.record(
-                "reconciliation",
-                StageState::Skipped,
-                Some("the call allowance is spent and no page changed since the vault was last reconciled".into()),
-            )
+        }
+
+        fn skip_reconciled(&mut self) -> bool {
+            self.is_reconciled()
+                && self.record(
+                    "reconciliation",
+                    StageState::Skipped,
+                    Some("no page changed since the vault was last reconciled".into()),
+                )
         }
 
         /// Queue retirement inside the run, so planning and every later queue read pay for the
