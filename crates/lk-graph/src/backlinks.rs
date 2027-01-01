@@ -573,13 +573,12 @@ impl<'a> CitationGraph<'a> {
     /// The graph answering the concepts `scope` holds.
     fn build(
         pages: &'a VaultPages,
+        relations: std::sync::Arc<PageRelations>,
         root: &Path,
-        dirs: &VaultDirs,
         scope: ConceptScope<'_>,
         read: &lk_vault::ReadControl,
     ) -> Result<Self, GraphError> {
         read.check().map_err(GraphError::from)?;
-        let relations = pages.relations(dirs)?;
         let links = relations.citations(pages)?;
         read.check().map_err(GraphError::from)?;
         let sources = links.sources.iter().map(|source| &pages[source.page]);
@@ -709,14 +708,15 @@ impl<'a> CitationGraph<'a> {
 
 /// The current evidence of each concept `scope` holds, including empty sets, and the concepts
 /// whose evidence is held, from one graph pass.
-pub fn concept_evidence(
+pub(crate) fn concept_evidence(
     pages: &VaultPages,
+    relations: &std::sync::Arc<PageRelations>,
     root: &Path,
     dirs: &VaultDirs,
     scope: ConceptScope<'_>,
     read: &lk_vault::ReadControl,
 ) -> Result<DerivedEvidence, GraphError> {
-    let graph = CitationGraph::build(pages, root, dirs, scope, read)?;
+    let graph = CitationGraph::build(pages, relations.clone(), root, scope, read)?;
     let result = DerivedEvidence {
         citations: graph
             .concepts(dirs, scope)
@@ -898,7 +898,7 @@ fn capture_from_scan(
 ) -> Result<CapturedConceptCitations, GraphError> {
     let file_revisions = scanned.file_revisions();
     let resolutions = relations.resolutions(&scanned)?;
-    let graph = CitationGraph::build(&scanned, root, dirs, ConceptScope::All, read)?;
+    let graph = CitationGraph::build(&scanned, relations.clone(), root, ConceptScope::All, read)?;
     let concepts = graph.concepts(dirs, ConceptScope::All);
     let held = graph.held_concepts(dirs, ConceptScope::All);
     let identity = serde_json::to_string(&(
@@ -946,14 +946,14 @@ pub fn concept_resynthesis(
     dirs: &VaultDirs,
     path: &Path,
 ) -> Result<ConceptResynthesis, GraphError> {
-    let evidence = CitationGraph::build(
+    concept_resyntheses(
         pages,
         vault_root,
         dirs,
-        ConceptScope::All,
+        &[path],
         &lk_vault::ReadControl::default(),
-    )?;
-    resynthesis_from(&evidence, pages, vault_root, dirs, path)
+    )?
+    .remove(0)
 }
 
 /// [`concept_resynthesis`] for several concepts from one citation graph: each concept's own
@@ -963,17 +963,15 @@ pub fn concept_resyntheses(
     pages: &VaultPages,
     vault_root: &Path,
     dirs: &VaultDirs,
-    paths: &[PathBuf],
+    paths: &[&Path],
+    read: &lk_vault::ReadControl,
 ) -> Result<Vec<Result<ConceptResynthesis, GraphError>>, GraphError> {
-    if paths.is_empty() {
-        return Ok(Vec::new());
-    }
     let evidence = CitationGraph::build(
         pages,
+        pages.relations(dirs)?,
         vault_root,
-        dirs,
-        ConceptScope::All,
-        &lk_vault::ReadControl::default(),
+        ConceptScope::Only(&paths.iter().copied().collect()),
+        read,
     )?;
     Ok(paths
         .iter()
@@ -1108,10 +1106,17 @@ fn plan_concept_backlinks_inner(
     guard_work: bool,
     read: &lk_vault::ReadControl,
 ) -> Result<(MutationPlan, BacklinksSyncResult), GraphError> {
-    let evidence = CitationGraph::build(pages, vault_root, dirs, ConceptScope::All, read)?;
+    let evidence = CitationGraph::build(
+        pages,
+        pages.relations(dirs)?,
+        vault_root,
+        ConceptScope::All,
+        read,
+    )?;
     let canonical_root =
         lk_core::fs::canonicalize(vault_root).map_err(|error| GraphError::Io(error.to_string()))?;
     let mut targets = BTreeMap::<PathBuf, (String, String)>::new();
+    let mut citing = BTreeSet::new();
     let mut report = BacklinksSyncResult::default();
 
     for page in pages.iter() {
@@ -1416,15 +1421,18 @@ fn plan_concept_backlinks_inner(
                 }),
             });
         }
+        citing.extend(sources);
     }
 
     let mut plan = MutationPlan::default();
-    guard_backlink_sources(&mut plan, vault_root, &canonical_root, &evidence, read)?;
-    if targets.is_empty() {
-        // Validation still detects stale scans, but an unchanged projection has nothing
-        // to publish and needs no dependency-only journal or per-source fsyncs.
-        return Ok((MutationPlan::default(), report));
-    }
+    guard_backlink_sources(
+        &mut plan,
+        vault_root,
+        &canonical_root,
+        &evidence,
+        &citing,
+        read,
+    )?;
     for (path, (before, after)) in targets {
         if before == after {
             plan.require(path, before, lk_vault::Pin::Editable);
@@ -1440,11 +1448,15 @@ fn changed_since_scan(page: &Path) -> GraphError {
     GraphError::Vault(lk_vault::VaultError::MutationConflict(page.to_path_buf()))
 }
 
+/// Guards the `citing` pages, which are what the planned values were derived from. A page that
+/// starts citing a concept after the scan is left to the next reconciliation, as one edited just
+/// after the publication is.
 fn guard_backlink_sources(
     plan: &mut MutationPlan,
     root: &Path,
     canonical_root: &Path,
     evidence: &CitationGraph<'_>,
+    citing: &BTreeSet<String>,
     read: &lk_vault::ReadControl,
 ) -> Result<(), GraphError> {
     let text =
@@ -1452,10 +1464,11 @@ fn guard_backlink_sources(
     // A page holds the concepts whose bindings name lost originals, which the plan leaves as
     // they are: its own bytes stay guarded below, and so do the originals its other bindings
     // rest on, while the lost ones cannot be.
-    // Sources with no old incoming links are negative dependencies too: adding a
-    // citation after scanning must not publish a stale empty set or source count.
     for source in &evidence.links.sources {
         let page = &evidence.pages[source.page];
+        if !citing.contains(&page.id) {
+            continue;
+        }
         let (raw, _) = read
             .page_text(&source.owner)
             .map_err(|error| lk_vault::page_read_failure(root, &page.path, error))?;
@@ -1597,6 +1610,7 @@ mod tests {
     ) -> Result<DerivedEvidence, GraphError> {
         concept_evidence(
             pages,
+            &pages.relations(dirs)?,
             root,
             dirs,
             ConceptScope::All,
@@ -1767,108 +1781,43 @@ mod tests {
     }
 
     #[test]
-    fn zero_link_source_changes_are_guarded_before_planning_and_publication() {
-        for (after_plan, reuse) in [(false, false), (true, false), (false, true), (true, true)] {
-            let read = if reuse {
-                lk_vault::ReadControl::default().with_immediate_page_reuse()
-            } else {
-                lk_vault::ReadControl::default()
-            };
-            let root = tempfile::tempdir().unwrap();
-            let dirs = VaultDirs::default();
-            let target = write_owner_test_concept(root.path());
-            let before = std::fs::read_to_string(root.path().join(&target)).unwrap();
-            std::fs::create_dir_all(root.path().join("daily")).unwrap();
-            let source = root.path().join("daily/quiet.md");
-            std::fs::write(&source, "---\ntype: daily\n---\nNo citations yet.\n").unwrap();
-            let pages = crate::scan::VaultViews::resolve(
+    fn a_page_that_starts_citing_a_concept_after_the_scan_is_left_to_the_next_reconciliation() {
+        let (root, dirs, _) = build_guarded_fixture();
+        let quiet = root.path().join("daily/quiet.md");
+        std::fs::write(&quiet, "---\ntype: daily\n---\nNo citations yet.\n").unwrap();
+        let scanned = crate::scan::scan_vault(root.path(), false).unwrap();
+        let session = MutationSession::acquire(root.path()).unwrap();
+        let reconcile = |pages: &VaultPages| {
+            plan_concept_backlinks(
+                pages,
                 root.path(),
-                &lk_core::config::GraphConfig::default(),
                 &dirs,
-                &read,
+                SynthesisPolicy::Record,
+                &lk_vault::ReadControl::default(),
             )
             .unwrap()
-            .scanned;
-            let external = "---\ntype: daily\n---\n[Topic](../wiki/concepts/topic.md)\n";
-            if after_plan {
-                let session = MutationSession::acquire(root.path()).unwrap();
-                let (plan, report) = plan_concept_backlinks(
-                    &pages,
-                    root.path(),
-                    &dirs,
-                    SynthesisPolicy::Record,
-                    &read,
-                )
-                .unwrap();
-                assert_eq!(report.updated.len(), 1);
-                std::fs::write(&source, external).unwrap();
-                let error = session.apply(plan).unwrap_err();
-                assert!(error.to_string().contains("mutation conflict"), "{error}");
-                assert!(
-                    !root
-                        .path()
-                        .join(".lorekeeper/mutation/pending.json")
-                        .exists()
-                );
-            } else {
-                std::fs::write(&source, external).unwrap();
-                let error = plan_concept_backlinks(
-                    &pages,
-                    root.path(),
-                    &dirs,
-                    SynthesisPolicy::Record,
-                    &read,
-                )
-                .err()
-                .unwrap();
-                assert_conflict(&error, "daily/quiet.md");
-                assert!(!root.path().join(".lorekeeper").exists());
-            }
-            assert_eq!(
-                std::fs::read_to_string(root.path().join(&target)).unwrap(),
-                before
-            );
-            assert_eq!(std::fs::read_to_string(&source).unwrap(), external);
-        }
-    }
-
-    #[test]
-    fn unchanged_backlink_plans_validate_all_sources_without_publication_steps() {
-        let (root, dirs, pages) = build_guarded_fixture();
-        sync_concept_backlinks(&pages, root.path(), false, &dirs, SynthesisPolicy::Record).unwrap();
-        let source = root.path().join("daily/quiet.md");
-        std::fs::write(&source, "---\ntype: daily\n---\nNo citations yet.\n").unwrap();
-        let pages = crate::scan::scan_vault(root.path(), false).unwrap();
-        let (plan, report) = plan_concept_backlinks(
-            &pages,
-            root.path(),
-            &dirs,
-            SynthesisPolicy::Record,
-            &lk_vault::ReadControl::default(),
-        )
-        .unwrap();
-        assert_eq!(report.unchanged, 2);
-        assert!(
-            serde_json::to_value(plan).unwrap()["steps"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
+        };
+        let (plan, _) = reconcile(&scanned);
         std::fs::write(
-            &source,
+            &quiet,
             "---\ntype: daily\n---\n[Topic](../wiki/concepts/topic.md)\n",
         )
         .unwrap();
-        let error = plan_concept_backlinks(
-            &pages,
-            root.path(),
-            &dirs,
-            SynthesisPolicy::Record,
-            &lk_vault::ReadControl::default(),
-        )
-        .err()
-        .unwrap();
-        assert_conflict(&error, "daily/quiet.md");
+        session.apply(plan).unwrap();
+        let rescanned = crate::scan::scan_vault(root.path(), false).unwrap();
+        let (plan, report) = reconcile(&rescanned);
+        assert_eq!(
+            report
+                .updated
+                .iter()
+                .map(|update| update.path.as_path())
+                .collect::<Vec<_>>(),
+            [Path::new("wiki/concepts/topic.md")]
+        );
+        session.apply(plan).unwrap();
+        let (plan, report) = reconcile(&crate::scan::scan_vault(root.path(), false).unwrap());
+        assert!(!plan.has_changes());
+        assert_eq!(report.unchanged, 2);
     }
 
     #[test]

@@ -3042,6 +3042,7 @@ fn inputs_controlled(
         .collect::<BTreeSet<_>>();
     let evidence = crate::backlinks::concept_evidence(
         pages,
+        &relations,
         root,
         dirs,
         crate::backlinks::ConceptScope::Only(&concepts),
@@ -3637,11 +3638,13 @@ pub fn coverage(
         .map(|(path, _)| path.as_path())
         .collect::<BTreeSet<_>>();
     // Receipt holders' inputs, required standing and holds share one backlink derivation.
+    let relations = pages.relations(dirs)?;
     let evidence = if assessed.is_empty() && concepts.is_empty() {
         crate::backlinks::DerivedEvidence::default()
     } else {
         crate::backlinks::concept_evidence(
             pages,
+            &relations,
             root,
             dirs,
             crate::backlinks::ConceptScope::Only(&concepts),
@@ -3663,7 +3666,7 @@ pub fn coverage(
             pages,
             &receipts,
             &Scope::Selection(assessed.clone()),
-            pages.relations(dirs)?.as_ref(),
+            &relations,
             &evidence,
             read,
             lk_vault::discover_ranked_query_matches_controlled,
@@ -8519,6 +8522,7 @@ mod tests {
         assert_eq!(
             crate::backlinks::concept_evidence(
                 &pages,
+                &pages.relations(&dirs).unwrap(),
                 root.path(),
                 &dirs,
                 crate::backlinks::ConceptScope::All,
@@ -8894,8 +8898,10 @@ mod tests {
         std::os::unix::fs::symlink("../../backing/report.md", root.join(alias)).unwrap();
 
         let pages = scan(root);
+        let relations = pages.relations(&dirs).unwrap();
         let evidence = crate::backlinks::concept_evidence(
             &pages,
+            &relations,
             root,
             &dirs,
             crate::backlinks::ConceptScope::Only(&BTreeSet::from([
@@ -8932,7 +8938,7 @@ mod tests {
             &pages,
             &receipts,
             &Scope::Selection(BTreeSet::from([held, peer])),
-            pages.relations(&dirs).unwrap().as_ref(),
+            &relations,
             &evidence,
             &read,
             |root, dirs, queries, read| {

@@ -493,9 +493,14 @@ fn review_callouts(
         }
     }
     callouts.held = scope.held.into_keys().map(PathBuf::from).collect();
-    let evidence =
-        lk_graph::backlinks::concept_resyntheses(&pages, &rc.root, &rc.vault_dirs, &owed)
-            .map_err(super::typed_error)?;
+    let evidence = lk_graph::backlinks::concept_resyntheses(
+        &pages,
+        &rc.root,
+        &rc.vault_dirs,
+        &owed.iter().map(PathBuf::as_path).collect::<Vec<_>>(),
+        read,
+    )
+    .map_err(super::typed_error)?;
     for (path, evidence) in owed.into_iter().zip(evidence) {
         read.check().map_err(super::typed_error)?;
         let evidence = match evidence {
