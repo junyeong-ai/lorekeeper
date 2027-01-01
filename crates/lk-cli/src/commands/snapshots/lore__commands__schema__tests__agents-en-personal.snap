@@ -30,7 +30,7 @@ Write every internal reference as `[Display](relative/path.md)`: relative to the
 
 - `lore wiki search <terms or a question> --json` finds pages. `matched` says why one is listed: its name (`identity`, `name`), its opening (`summary`) or a mention (`text`). When none is listed for its name or opening, `nearest` adds pages that share part of the wording (`partial`): a guess to read, not an answer.
 - `lore wiki browse --json` lists pages with category and type counts. `lore wiki search <literal> --body` finds exact text, code and link addresses.
-- `lore wiki read <page.md>` returns an outline, then a section with `--section`. Pass the returned `file_revision` as `--revision` on later reads: a mismatch means that the page changed, so read it again.
+- `lore wiki read <page.md>` returns the text with its outline; a long page returns the outline alone, then a section with `--section`. Pass the returned `file_revision` as `--revision` on later reads: a mismatch means that the page changed, so read it again.
 - `lore wiki links`, `lore wiki citations` and `lore wiki provenance` follow links, a concept's evidence and a document's declared relations. None of them establishes support or contradiction: read the context.
 - `lore wiki original <page.md>` returns what was collected, for an imported file or an RSS article. A summary is an interpretation: what it leaves out may still be in the original.
 - For several reads run `lore wiki prepare` once and pass its id as `--snapshot`. A snapshot does not see later edits. Run `lore wiki refresh` after you change pages.

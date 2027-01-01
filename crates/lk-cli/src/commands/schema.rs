@@ -466,9 +466,9 @@ const NAVIGATION: [&str; 6] = [
      (`partial`): a guess to read, not an answer.",
     "- `lore wiki browse --json` lists pages with category and type counts. `lore wiki search \
      <literal> --body` finds exact text, code and link addresses.",
-    "- `lore wiki read <page.md>` returns an outline, then a section with `--section`. Pass the \
-     returned `file_revision` as `--revision` on later reads: a mismatch means that the page \
-     changed, so read it again.",
+    "- `lore wiki read <page.md>` returns the text with its outline; a long page returns the \
+     outline alone, then a section with `--section`. Pass the returned `file_revision` as \
+     `--revision` on later reads: a mismatch means that the page changed, so read it again.",
     "- `lore wiki links`, `lore wiki citations` and `lore wiki provenance` follow links, a \
      concept's evidence and a document's declared relations. None of them establishes support or \
      contradiction: read the context.",

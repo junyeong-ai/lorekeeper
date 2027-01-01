@@ -26,6 +26,10 @@ exit: 0
       "characters": 318
     }
   ],
-  "content": null
+  "content": {
+    "offset": 0,
+    "next_offset": null,
+    "text": "# Behaviour snapshot\n\n## Synthesis\n\nPins the whole observable answer over a fixed corpus, so a change to behaviour\nnobody named still surfaces as a diff.\n\n## Sources\n\n- [deterministic-clock](deterministic-clock.md)\n\n## Related\n\n- [deterministic-clock](deterministic-clock.md)\n- [guard-population](guard-population.md)\n"
+  }
 }
 --- stderr ---

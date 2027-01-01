@@ -100,7 +100,7 @@ fn metadata_facet_options_are_validated_without_vault_writes() {
     let value = report(&output);
     assert_eq!(value["categories"]["values"], serde_json::json!({"ops":1}));
     assert_eq!(value["categories"]["total"], 1);
-    assert_eq!(value["hits"][0]["reviews"]["total"], 0);
+    assert!(value["hits"][0].get("reviews").is_none());
 }
 
 #[test]

@@ -6,6 +6,9 @@ use serde::Serialize;
 
 use crate::{VaultError, page_path, parse_page};
 
+/// The longest page whose text comes with its outline. Reading a longer one takes its sections.
+const WHOLE_PAGE_CHARACTERS: usize = 12_000;
+
 #[derive(Debug, Serialize)]
 pub struct DocumentSection {
     pub id: usize,
@@ -20,7 +23,9 @@ pub struct DocumentSection {
 
 #[derive(Debug, Serialize)]
 pub struct DocumentContent {
-    pub section: usize,
+    /// None for the whole page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub section: Option<usize>,
     pub offset: usize,
     pub next_offset: Option<usize>,
     pub text: String,
@@ -56,8 +61,9 @@ pub struct DocumentOptions<'a> {
     pub revision: Option<&'a str>,
 }
 
-/// Read an outline or a bounded section from one exact page snapshot. Offsets count
-/// Unicode scalar values in the parsed Markdown body, not bytes or rendered glyphs.
+/// Read an outline, with the text of a page short enough to come whole, or a bounded section
+/// from one exact page snapshot. Offsets count Unicode scalar values in the parsed Markdown
+/// body, not bytes or rendered glyphs.
 pub fn inspect_document(
     root: &Path,
     path: &Path,
@@ -104,13 +110,23 @@ pub fn inspect_document(
                 .collect();
             let end = options.offset.saturating_add(text.chars().count());
             Ok(DocumentContent {
-                section: id,
+                section: Some(id),
                 offset: options.offset,
                 next_offset: (end < section.characters).then_some(end),
                 text,
             })
         })
-        .transpose()?;
+        .transpose()?
+        .or_else(|| {
+            let whole =
+                options.offset == 0 && page.body.chars().nth(WHOLE_PAGE_CHARACTERS).is_none();
+            whole.then(|| DocumentContent {
+                section: None,
+                offset: 0,
+                next_offset: None,
+                text: page.body.clone(),
+            })
+        });
     let next_offset = if let Some(id) = options.section {
         sections.retain(|section| section.id == id);
         None
@@ -218,6 +234,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_page_comes_whole_until_it_is_too_long_to_read_at_once() {
+        let root = tempfile::tempdir().unwrap();
+        let options = DocumentOptions {
+            section: None,
+            offset: 0,
+            limit: 1,
+            revision: None,
+        };
+        for (excess, whole) in [(0, true), (1, false)] {
+            let body = format!(
+                "# 제목\n{}",
+                "가".repeat(WHOLE_PAGE_CHARACTERS - 5 + excess)
+            );
+            std::fs::write(
+                root.path().join("page.md"),
+                format!("---\ntype: document\n---\n{body}"),
+            )
+            .unwrap();
+            let view = inspect_document(root.path(), Path::new("page.md"), &options).unwrap();
+            assert_eq!(view.total_sections, 2);
+            assert_eq!(
+                view.content.map(|content| content.text),
+                whole.then_some(body)
+            );
+        }
+    }
+
+    #[test]
     fn document_reads_preserve_single_and_composite_source_references() {
         let root = tempfile::tempdir().unwrap();
         let dirs = lk_core::config::VaultDirs::default();
@@ -281,7 +325,6 @@ mod tests {
             revision: None,
         };
         let view = inspect_document(root.path(), path, &options).unwrap();
-        assert!(view.content.is_none());
         assert_eq!(
             view.sections
                 .iter()
