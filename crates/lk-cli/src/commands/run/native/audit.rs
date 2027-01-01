@@ -1,6 +1,17 @@
+use super::finalizers::{FinalizerOwner, FinalizerPreparation, FinalizerTurn, FinalizerWave};
 use super::*;
 use crate::commands::drift::is_input_drift;
 use crate::commands::work::audit::{Judged, Settlement, WholeSubject};
+
+/// What the next step of a bounded audit Work asks for.
+enum BoundedStep {
+    Inspection {
+        request: Option<serde_json::Value>,
+        preparation_duration_ms: u64,
+    },
+    Assessment(Box<FinalizerTurn>),
+    Settled(WorkStep),
+}
 
 impl Runner<'_> {
     /// How the subject of each of `originals` stands now, all from one scan.
@@ -155,6 +166,175 @@ impl Runner<'_> {
                 }
             })
             .collect()
+    }
+
+    /// Takes the next step of the audit subjects in `due`, each given with its bounded Work. The
+    /// assessments of subjects read in full are sent in one wave and published one by one. A
+    /// subject that still needs an inspection takes it alone, so it is left for a later call while
+    /// assessments are ready. Returns the step of each subject that took one; the cursor passes
+    /// them among `eligible`.
+    pub(super) async fn bounded_audit_steps(
+        &mut self,
+        due: &[(String, String)],
+        eligible: &scheduler::Candidates,
+    ) -> Vec<(String, WorkStep)> {
+        let mut steps = Vec::new();
+        let mut assessments = Vec::new();
+        let mut inspection = None;
+        // Each Work is revalidated against current inputs here, so a wait needs no replan.
+        let session = self.mutation_session("bounded work progress").await;
+        for (subject, work) in due {
+            let Some((session, _)) = &session else {
+                steps.push((subject.clone(), WorkStep::Failed));
+                break;
+            };
+            if !self.can_prepare_calls("bounded work preparation") {
+                steps.push((subject.clone(), WorkStep::Failed));
+                break;
+            }
+            match self.prepare_bounded_step(session, subject, work) {
+                BoundedStep::Assessment(turn) => assessments.push((subject.clone(), *turn)),
+                BoundedStep::Inspection {
+                    request,
+                    preparation_duration_ms,
+                } => {
+                    if assessments.is_empty() {
+                        inspection = Some((subject, work, request, preparation_duration_ms));
+                        break;
+                    }
+                }
+                BoundedStep::Settled(step) => steps.push((subject.clone(), step)),
+            }
+        }
+        drop(session);
+        if let Some((subject, work, request, preparation_duration_ms)) = inspection {
+            self.audit_turn = Some((eligible.clone(), subject.clone()));
+            let step = self
+                .inspect_bounded_work(work, request, preparation_duration_ms)
+                .await;
+            self.audit_turn = None;
+            steps.push((subject.clone(), step));
+        }
+        if !assessments.is_empty() {
+            let (subjects, turns): (Vec<_>, Vec<_>) = assessments.into_iter().unzip();
+            let mut wave = FinalizerWave::default();
+            self.send_finalizers(turns, scheduler::Stage::Audit, eligible, &mut wave)
+                .await;
+            let mut ended = wave
+                .ends
+                .into_iter()
+                .filter_map(|end| match end.owner {
+                    FinalizerOwner::Subject(subject) => Some((subject, end.step)),
+                    FinalizerOwner::Tasks(_) => None,
+                })
+                .collect::<std::collections::BTreeMap<_, _>>();
+            // A turn the wave left unsent ends the batch.
+            steps.extend(subjects.into_iter().map(|subject| {
+                let step = ended.remove(&subject).unwrap_or(WorkStep::Failed);
+                (subject, step)
+            }));
+        }
+        for (subject, step) in &mut steps {
+            if matches!(step, WorkStep::Staged) {
+                let (_, work) = due
+                    .iter()
+                    .find(|(path, _)| path == subject)
+                    .expect("a step of a due subject");
+                *step = self.publish_bounded_assessment(work).await;
+            }
+        }
+        steps
+    }
+
+    /// Prepares the next step of a bounded audit Work from its current inputs.
+    fn prepare_bounded_step(
+        &mut self,
+        session: &lk_vault::MutationSession,
+        subject: &str,
+        id: &str,
+    ) -> BoundedStep {
+        use crate::commands::work::NativeStep;
+        let mut metrics = WorkStepMetrics::new(WorkRole::Evidence);
+        metrics.work_id = Some(id.into());
+        let started_at = Instant::now();
+        let probed = self
+            .unsent_probe(crate::commands::work::host::ProbeScope::Audit)
+            .and_then(|probe| probe.released.as_ref())
+            .map(|hold| hold.identity.clone());
+        let prepared = crate::commands::work::prepare_native_step(
+            session,
+            &self.config,
+            &self.config_revision,
+            id,
+            probed.as_ref(),
+            self.supervisor.read_control(),
+        );
+        match prepared {
+            Ok(NativeStep::Inspection {
+                request,
+                preparation_duration_ms,
+            }) => BoundedStep::Inspection {
+                request,
+                preparation_duration_ms,
+            },
+            Ok(NativeStep::Finalization {
+                root_node,
+                checkpoint,
+            }) => {
+                metrics.role = WorkRole::Finalizer;
+                metrics.stages.push(ExecutionStage::Audit);
+                metrics.node_id = Some(root_node);
+                match self.checkpoint_finalizer(session, id.to_owned(), metrics, checkpoint) {
+                    FinalizerPreparation::Call(request, metrics) => {
+                        BoundedStep::Assessment(Box::new(FinalizerTurn::assessment(
+                            subject.to_owned(),
+                            request,
+                            *metrics,
+                        )))
+                    }
+                    FinalizerPreparation::Settled(step) => BoundedStep::Settled(step),
+                }
+            }
+            Err(error) => {
+                metrics.preparation_duration_ms = Some(started_at.elapsed().as_millis() as u64);
+                self.record_work_step(metrics);
+                BoundedStep::Settled(if crate::commands::work::state::is_input_capacity(&error) {
+                    let reason = error.to_string();
+                    self.deferred("bounded work capacity", &reason);
+                    WorkStep::Deferred(reason)
+                } else if is_work_input_changed(&error) {
+                    self.work_inputs_changed(ExecutionStage::Audit, error)
+                } else {
+                    self.failure("bounded work progress", error);
+                    WorkStep::Failed
+                })
+            }
+        }
+    }
+
+    async fn inspect_bounded_work(
+        &mut self,
+        id: &str,
+        request: Option<serde_json::Value>,
+        preparation_duration_ms: u64,
+    ) -> WorkStep {
+        match self
+            .bounded_observation_step(id, request, preparation_duration_ms)
+            .await
+        {
+            ObservationStep::Recorded | ObservationStep::Refined | ObservationStep::Settled => {
+                WorkStep::Pending
+            }
+            ObservationStep::Deferred(reason) => WorkStep::Deferred(reason),
+            ObservationStep::InputsChanged(error) => {
+                self.work_inputs_changed(ExecutionStage::Audit, error)
+            }
+            ObservationStep::InvocationFailed => {
+                self.replan_after_hold();
+                WorkStep::Deferred(format!("{id}: inspection invocation held"))
+            }
+            ObservationStep::Failed => WorkStep::Failed,
+        }
     }
 
     /// Publishes the assessment a bounded Work staged, unless another writer assessed its subject
@@ -459,16 +639,18 @@ impl Runner<'_> {
                     }
                     continue;
                 };
+                let due = [(subjects[0].candidate.path.clone(), work.clone())];
+                let eligible = scheduler::Candidates::standing(Default::default());
                 let outcome = loop {
                     if !self.can_prepare_calls("audit evidence preparation")
                         || self.yield_to_waiter()
                     {
                         return;
                     }
-                    match self.bounded_step(work).await {
-                        WorkStep::Pending => continue,
-                        WorkStep::Staged => break self.publish_bounded_assessment(work).await,
-                        outcome => break outcome,
+                    match self.bounded_audit_steps(&due, &eligible).await.pop() {
+                        Some((_, WorkStep::Pending)) => continue,
+                        Some((_, outcome)) => break outcome,
+                        None => unreachable!("one due subject takes a step"),
                     }
                 };
                 match outcome {

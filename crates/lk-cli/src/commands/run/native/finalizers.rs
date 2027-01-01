@@ -1,16 +1,48 @@
 use super::*;
 
-/// A queue finalizer ready to send: the call that ends in the publication of its tasks.
-struct FinalizerTurn {
-    tasks: Vec<lk_queue::QueueTask>,
+/// What a finalizer answers: queue tasks, or the assessment of an audit subject.
+pub(super) enum FinalizerOwner {
+    Tasks(Vec<lk_queue::QueueTask>),
+    Subject(String),
+}
+
+impl FinalizerOwner {
+    pub fn tasks(&self) -> &[lk_queue::QueueTask] {
+        match self {
+            Self::Tasks(tasks) => tasks,
+            Self::Subject(_) => &[],
+        }
+    }
+
+    /// The names the cursor of its stage rotates over.
+    fn turns(&self) -> Vec<String> {
+        match self {
+            Self::Tasks(tasks) => targets(tasks),
+            Self::Subject(subject) => vec![subject.clone()],
+        }
+    }
+}
+
+/// A finalizer ready to send: the call that ends in the publication of what it answers.
+pub(super) struct FinalizerTurn {
+    owner: FinalizerOwner,
     binding: Option<scheduler::TurnBinding>,
     request: FinalizerRequest,
     metrics: WorkStepMetrics,
 }
 
 impl FinalizerTurn {
-    fn targets(&self) -> Vec<String> {
-        targets(&self.tasks)
+    pub fn assessment(
+        subject: String,
+        request: FinalizerRequest,
+        metrics: WorkStepMetrics,
+    ) -> Self {
+        Self {
+            owner: FinalizerOwner::Subject(subject),
+            binding: None,
+            request,
+            metrics,
+        }
     }
 }
 
@@ -68,7 +100,7 @@ enum FinalizerReply {
 
 /// How one finalizer of a wave ended.
 pub(super) struct FinalizerEnd {
-    pub tasks: Vec<lk_queue::QueueTask>,
+    pub owner: FinalizerOwner,
     /// Whether one call answered its tasks whole.
     pub is_whole_input: bool,
     pub step: WorkStep,
@@ -105,10 +137,7 @@ pub(super) fn joins_wave(wave: &[lk_queue::TaskKind], kind: lk_queue::TaskKind) 
 }
 
 impl Runner<'_> {
-    /// Sends one wave of finalizers, a call for each of `jobs`, and settles every returned peer
-    /// before returning. Under the claim that reserves their calls, a request another writer
-    /// settled leaves the wave and the open ones are reserved together. The cursor passes, among
-    /// `eligible`, the targets the wave sends.
+    /// Sends one wave of queue finalizers, a call for each of `jobs`.
     pub(super) async fn finalizer_wave(
         &mut self,
         jobs: Vec<QueueDispatch>,
@@ -120,14 +149,30 @@ impl Runner<'_> {
             wave.is_cut_short = true;
             return wave;
         };
-        let Some(calls) = self.build_finalizer_calls(turns, &mut wave).await else {
-            return wave;
+        self.send_finalizers(turns, scheduler::Stage::Queue, eligible, &mut wave)
+            .await;
+        wave
+    }
+
+    /// Sends a call for each of `turns` and settles every returned peer before returning. Under
+    /// the claim that reserves their calls, a request another writer settled leaves the wave and
+    /// the open ones are reserved together. The cursor of `stage` passes, among `eligible`, the
+    /// turns the wave sends.
+    pub(super) async fn send_finalizers(
+        &mut self,
+        turns: Vec<FinalizerTurn>,
+        stage: scheduler::Stage,
+        eligible: &scheduler::Candidates,
+        wave: &mut FinalizerWave,
+    ) {
+        let Some(calls) = self.build_finalizer_calls(turns, wave).await else {
+            return;
         };
         let Some(calls) = self
-            .reserve_finalizer_calls(calls, eligible, &mut wave)
+            .reserve_finalizer_calls(calls, stage, eligible, wave)
             .await
         else {
-            return wave;
+            return;
         };
         let mut turns = Vec::with_capacity(calls.len());
         let mut requests = Vec::with_capacity(calls.len());
@@ -145,7 +190,10 @@ impl Runner<'_> {
             .find(|child| child.cancelled)
         {
             self.record(
-                "queue finalizers",
+                match stage {
+                    scheduler::Stage::Queue => "queue finalizers",
+                    scheduler::Stage::Audit => "audit assessments",
+                },
                 StageState::Cancelled,
                 cancelled.detail.clone(),
             );
@@ -156,13 +204,12 @@ impl Runner<'_> {
                 self.record_work_step(turn.metrics);
             }
             wave.is_cut_short = true;
-            return wave;
+            return;
         }
         for ((turn, output), attempt) in turns.into_iter().zip(attempts) {
-            self.settle_finalizer_turn(turn, FinalizerReply::Attempt(output, attempt), &mut wave)
+            self.settle_finalizer_turn(turn, FinalizerReply::Attempt(output, attempt), wave)
                 .await;
         }
-        wave
     }
 
     /// Prepares the request of each job from its current inputs, or settles the job that needs no
@@ -213,7 +260,7 @@ impl Runner<'_> {
             };
             match prepared {
                 FinalizerPreparation::Call(request, metrics) => turns.push(FinalizerTurn {
-                    tasks,
+                    owner: FinalizerOwner::Tasks(tasks),
                     binding,
                     request,
                     metrics: *metrics,
@@ -221,7 +268,7 @@ impl Runner<'_> {
                 FinalizerPreparation::Settled(step) => {
                     wave.is_cut_short |= matches!(step, WorkStep::Failed);
                     wave.ends.push(FinalizerEnd {
-                        tasks,
+                        owner: FinalizerOwner::Tasks(tasks),
                         is_whole_input: false,
                         is_staged: matches!(step, WorkStep::Staged),
                         step,
@@ -452,7 +499,7 @@ impl Runner<'_> {
         let mut calls = Vec::new();
         let mut pending = turns.into_iter();
         while let Some(mut turn) = pending.next() {
-            self.reserved_targets = turn.targets();
+            self.reserved_targets = targets(turn.owner.tasks());
             let metrics = &mut turn.metrics;
             let built = match &turn.request {
                 FinalizerRequest::WholeSection(section) => self
@@ -486,7 +533,7 @@ impl Runner<'_> {
                     self.record_work_step(turn.metrics);
                     let step = self.defer_turn_for_host(&reason);
                     wave.ends.push(FinalizerEnd {
-                        tasks: turn.tasks,
+                        owner: turn.owner,
                         is_whole_input: false,
                         is_staged: false,
                         step,
@@ -507,6 +554,7 @@ impl Runner<'_> {
     async fn reserve_finalizer_calls(
         &mut self,
         mut calls: Vec<FinalizerCall>,
+        stage: scheduler::Stage,
         eligible: &scheduler::Candidates,
         wave: &mut FinalizerWave,
     ) -> Option<Vec<FinalizerCall>> {
@@ -517,11 +565,16 @@ impl Runner<'_> {
             self.leave_finalizers(turns(calls), wave);
             return None;
         }
-        let Some((session, waited)) = self.mutation_session("queue scheduling").await else {
+        let claim = match stage {
+            scheduler::Stage::Queue => "queue scheduling",
+            scheduler::Stage::Audit => "audit scheduling",
+        };
+        let Some((session, waited)) = self.mutation_session(claim).await else {
             self.leave_finalizers(turns(calls), wave);
             return None;
         };
-        if waited {
+        // An audit Work is revalidated against current inputs when its reply is recorded.
+        if waited && stage == scheduler::Stage::Queue {
             self.refresh_queue_inputs(WRITER_WAITED);
             self.leave_finalizers(turns(calls), wave);
             return None;
@@ -560,9 +613,9 @@ impl Runner<'_> {
             return None;
         }
         if !open.is_empty()
-            && let Err(error) = self.pass_finalizer_turns(&session, &open, eligible)
+            && let Err(error) = self.pass_finalizer_turns(&session, &open, stage, eligible)
         {
-            self.failure("queue scheduling", error);
+            self.failure(claim, error);
             wave.is_cut_short = true;
             return None;
         }
@@ -578,7 +631,11 @@ impl Runner<'_> {
         eprintln!(
             "{}",
             serde_json::json!({
-                "type":"lore.queue-finalizer-wave",
+                "type":"lore.finalizer-wave",
+                "stage":match stage {
+                    scheduler::Stage::Queue => "queue",
+                    scheduler::Stage::Audit => "audit",
+                },
                 "request_count":open.len(),
                 "max_parallel":self.config.execution.effective_work().map_or(1, |work| work.max_parallel),
                 "elapsed_job_ms":self.started_at.elapsed().as_millis(),
@@ -587,18 +644,19 @@ impl Runner<'_> {
         Some(open)
     }
 
-    /// Passes the cursor over the targets of `calls` and charges the turns they continue or begin.
+    /// Passes the cursor over the turns of `calls` and charges the ones they continue or begin.
     fn pass_finalizer_turns(
         &mut self,
         session: &lk_vault::MutationSession,
         calls: &[FinalizerCall],
+        stage: scheduler::Stage,
         eligible: &scheduler::Candidates,
     ) -> miette::Result<()> {
         let sent = calls
             .iter()
-            .flat_map(|call| call.turn.targets())
+            .flat_map(|call| call.turn.owner.turns())
             .collect::<Vec<_>>();
-        scheduler::pass_in_session(session, scheduler::Stage::Queue, eligible, &sent)?;
+        scheduler::pass_in_session(session, stage, eligible, &sent)?;
         let bindings = calls
             .iter()
             .filter_map(|call| call.turn.binding.clone())
@@ -641,9 +699,9 @@ impl Runner<'_> {
         reply: FinalizerReply,
         wave: &mut FinalizerWave,
     ) {
-        self.reserved_targets = turn.targets();
+        self.reserved_targets = targets(turn.owner.tasks());
         let FinalizerTurn {
-            tasks,
+            owner,
             request,
             mut metrics,
             ..
@@ -719,7 +777,7 @@ impl Runner<'_> {
         self.record_work_step(metrics);
         wave.is_cut_short |= matches!(step, WorkStep::Failed);
         wave.ends.push(FinalizerEnd {
-            tasks,
+            owner,
             is_whole_input,
             step,
             is_staged,
@@ -744,25 +802,6 @@ impl Runner<'_> {
                 unreachable!("only a whole section is sent to the observation host")
             }
         }
-    }
-
-    /// Sends the finalizer of a bounded audit Work.
-    pub(super) async fn finalize_audit(
-        &mut self,
-        id: &str,
-        result: &crate::commands::work::ResultFinalization,
-        metrics: &mut WorkStepMetrics,
-    ) -> WorkStep {
-        let reply = self
-            .request_result(
-                &PendingRequest::Result { id, result },
-                &result.request,
-                &result.request["response_schema"],
-                metrics,
-                single_result,
-            )
-            .await;
-        self.settle_result(id, result, reply, metrics).await
     }
 
     /// Records what the host returned for tasks one call answered whole.

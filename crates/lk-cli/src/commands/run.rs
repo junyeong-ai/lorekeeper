@@ -101,7 +101,6 @@ mod native {
     mod preparation;
     mod replans;
     mod requests;
-    use finalizers::{FinalizerPreparation, FinalizerRequest};
     use replans::{AuditDeferrals, AuditReplans, FinalizationReplans};
     use requests::{PendingRequest, unsent_outcome};
 
@@ -1422,12 +1421,12 @@ mod native {
         probe_passed: bool,
         audit_deferred_paths: std::collections::BTreeSet<String>,
         audit_batch: Option<Vec<lk_graph::audit::AuditCandidate>>,
-        /// Bounded audit subjects whose wave replies found their Work's inputs changed; the
-        /// bounded route replans each as that subject's own step would.
+        /// Bounded audit subjects whose Work's inputs changed since their wave was planned; the
+        /// bounded route charges and replans them together.
         audit_wave_replans: std::collections::BTreeSet<String>,
         queue_turn: Option<QueueTurn>,
-        /// The audit subject selected for a single bounded step and the keys it was ordered
-        /// among; its cursor turn is reserved with its call (`reserve_turn`).
+        /// The audit subject whose inspection goes alone and the subjects its cursor rotates
+        /// over; its turn is reserved with its call (`reserve_turn`).
         audit_turn: Option<(scheduler::Candidates, String)>,
         /// Targets of the turn reserved for the current host invocation. Reservation consumes
         /// `queue_turn`; a finalization whose inputs changed afterwards charges these targets.
@@ -4110,7 +4109,7 @@ mod native {
                 return Reservation::Refused;
             }
             if let Some((keys, subject)) = audit {
-                if let Err(error) = scheduler::reserve_in_session(
+                if let Err(error) = scheduler::pass_in_session(
                     &session,
                     scheduler::Stage::Audit,
                     &keys,
@@ -5071,99 +5070,6 @@ mod native {
             };
             self.replan_after_hold();
             step
-        }
-
-        /// The next step of a bounded audit Work: one inspection, or its assessment.
-        async fn bounded_step(&mut self, id: &str) -> WorkStep {
-            let mut metrics = WorkStepMetrics::new(WorkRole::Evidence);
-            metrics.work_id = Some(id.into());
-            // The Work is revalidated against current inputs here, so a wait needs no replan.
-            let Some((session, _)) = self.mutation_session("bounded work progress").await else {
-                return WorkStep::Failed;
-            };
-            if !self.can_prepare_calls("bounded work preparation") {
-                return WorkStep::Failed;
-            }
-            let started_at = Instant::now();
-            let probed = self
-                .unsent_probe(crate::commands::work::host::ProbeScope::Audit)
-                .and_then(|probe| probe.released.as_ref())
-                .map(|hold| hold.identity.clone());
-            let prepared = crate::commands::work::prepare_native_step(
-                &session,
-                &self.config,
-                &self.config_revision,
-                id,
-                probed.as_ref(),
-                self.supervisor.read_control(),
-            );
-            let step = match prepared {
-                Ok(step) => step,
-                Err(error) => {
-                    metrics.preparation_duration_ms = Some(started_at.elapsed().as_millis() as u64);
-                    self.record_work_step(metrics);
-                    if crate::commands::work::state::is_input_capacity(&error) {
-                        let reason = error.to_string();
-                        self.deferred("bounded work capacity", &reason);
-                        return WorkStep::Deferred(reason);
-                    }
-                    if is_work_input_changed(&error) {
-                        return self.work_inputs_changed(ExecutionStage::Audit, error);
-                    }
-                    self.failure("bounded work progress", error);
-                    return WorkStep::Failed;
-                }
-            };
-            match step {
-                crate::commands::work::NativeStep::Inspection {
-                    request,
-                    preparation_duration_ms,
-                } => {
-                    drop(session);
-                    match self
-                        .bounded_observation_step(id, request, preparation_duration_ms)
-                        .await
-                    {
-                        ObservationStep::Recorded
-                        | ObservationStep::Refined
-                        | ObservationStep::Settled => WorkStep::Pending,
-                        ObservationStep::Deferred(reason) => WorkStep::Deferred(reason),
-                        ObservationStep::InputsChanged(error) => {
-                            self.work_inputs_changed(ExecutionStage::Audit, error)
-                        }
-                        ObservationStep::InvocationFailed => {
-                            self.replan_after_hold();
-                            WorkStep::Deferred(format!("{id}: inspection invocation held"))
-                        }
-                        ObservationStep::Failed => WorkStep::Failed,
-                    }
-                }
-                crate::commands::work::NativeStep::Finalization {
-                    root_node,
-                    checkpoint,
-                } => {
-                    metrics.role = WorkRole::Finalizer;
-                    metrics.stages.push(ExecutionStage::Audit);
-                    metrics.node_id = Some(root_node);
-                    let prepared =
-                        self.checkpoint_finalizer(&session, id.to_owned(), metrics, checkpoint);
-                    drop(session);
-                    match prepared {
-                        FinalizerPreparation::Call(
-                            FinalizerRequest::Result { result, .. },
-                            mut metrics,
-                        ) => {
-                            let step = self.finalize_audit(id, &result, &mut metrics).await;
-                            self.record_work_step(*metrics);
-                            step
-                        }
-                        FinalizerPreparation::Call(..) => {
-                            unreachable!("an audit Work ends in a whole result")
-                        }
-                        FinalizerPreparation::Settled(step) => step,
-                    }
-                }
-            }
         }
 
         /// Adopts the completion another writer sealed while this finalizer's host ran.
@@ -7147,7 +7053,7 @@ mod native {
                 .iter()
                 .filter(|end| matches!(end.step, WorkStep::Staged))
             {
-                for task in &end.tasks {
+                for task in end.owner.tasks() {
                     match crate::commands::queue::tasks_completed_controlled(
                         &self.root,
                         std::slice::from_ref(task),
@@ -7181,7 +7087,11 @@ mod native {
             let is_whole_input = |task: &lk_queue::QueueTask| {
                 ends.iter().any(|end| {
                     end.is_whole_input
-                        && end.tasks.iter().any(|other| other.task_id == task.task_id)
+                        && end
+                            .owner
+                            .tasks()
+                            .iter()
+                            .any(|other| other.task_id == task.task_id)
                 })
             };
             if unexplained.iter().all(is_whole_input) {
@@ -9530,10 +9440,9 @@ mod native {
                     if jobs.is_empty() {
                         break;
                     }
-                    // A wave reply that found a subject's Work inputs changed replans that
-                    // subject, spending its allowance once, as its own step would. Its replan
-                    // makes no call, so it is taken before the budget can end the batch: a
-                    // checkpoint never drops the charge (or the deferral it owes).
+                    // A subject whose Work inputs changed is replanned, spending its allowance
+                    // once. Its replan makes no call, so it is taken before the budget can end the
+                    // batch: a checkpoint never drops the charge (or the deferral it owes).
                     let wave_replan = loop {
                         match self.audit_wave_replans.pop_first() {
                             Some(subject) if jobs.contains_key(&subject) => break Some(subject),
@@ -9547,6 +9456,100 @@ mod native {
                     {
                         return false;
                     }
+                    if let Some(selected) = wave_replan {
+                        // Every wave replan still pending is charged with this one, before
+                        // the shared replan below can end the batch, and the replan serves
+                        // them all.
+                        let mut replanned = vec![selected.clone()];
+                        replanned.extend(
+                            std::mem::take(&mut self.audit_wave_replans)
+                                .into_iter()
+                                .filter(|subject| {
+                                    *subject != selected && jobs.contains_key(subject)
+                                }),
+                        );
+                        // Only a subject that is still due spends its replan.
+                        for subject in &replanned {
+                            let slots = std::mem::take(
+                                originals
+                                    .get_mut(subject)
+                                    .expect("replanned audit has original slots"),
+                            );
+                            let current = match self.resolve_due_subjects(&slots) {
+                                Ok(current) => current,
+                                Err(error) => {
+                                    self.failure("bounded audit fresh scope", error);
+                                    return false;
+                                }
+                            };
+                            for (original, candidate) in slots.into_iter().zip(current) {
+                                if candidate.is_none() {
+                                    continue;
+                                }
+                                if self.audit_replans.try_spend(&bindings[&original.path]) {
+                                    originals
+                                        .get_mut(subject)
+                                        .expect("replanned audit has original slots")
+                                        .push(original);
+                                } else {
+                                    self.defer_audit_inputs(&original, AUDIT_UNSTABLE.into());
+                                    deferred_subjects.insert(original.path);
+                                }
+                            }
+                            if originals[subject].is_empty() {
+                                jobs.remove(subject);
+                            }
+                        }
+                        if !replanned.iter().any(|subject| jobs.contains_key(subject)) {
+                            continue;
+                        }
+                        let pending = jobs
+                            .keys()
+                            .flat_map(|path| originals[path].iter().cloned())
+                            .collect::<Vec<_>>();
+                        let current = match self.resolve_due_subjects(&pending) {
+                            Ok(current) => current,
+                            Err(error) => {
+                                self.failure("bounded audit fresh scope", error);
+                                return false;
+                            }
+                        };
+                        let mut current_originals = std::collections::BTreeMap::<
+                            String,
+                            Vec<lk_graph::audit::AuditCandidate>,
+                        >::new();
+                        for (original, candidate) in pending.into_iter().zip(current) {
+                            if let Some(candidate) = candidate {
+                                current_originals
+                                    .entry(candidate.path)
+                                    .or_default()
+                                    .push(original);
+                            }
+                        }
+                        if current_originals.is_empty() {
+                            jobs.clear();
+                            continue;
+                        }
+                        let paths = current_originals.keys().cloned().collect::<Vec<_>>();
+                        let Some(fresh) = self.replan_audit(&paths).await else {
+                            return false;
+                        };
+                        let Some(fresh_jobs) = self.prepare_audit_jobs(&fresh.candidates).await
+                        else {
+                            return false;
+                        };
+                        for (path, subjects) in &current_originals {
+                            if !fresh_jobs.contains_key(path) {
+                                deferred_subjects
+                                    .extend(subjects.iter().map(|subject| subject.path.clone()));
+                            }
+                        }
+                        originals = current_originals;
+                        jobs = fresh_jobs;
+                        due.clear();
+                        self.record("bounded audit replanning", StageState::Skipped, Some("captured fresh selected inputs; prior Work remains unchanged and the current run budget is retained".into()));
+                        continue;
+                    }
                     // A released probe's subject takes its turn alone, outside the round-robin
                     // order of the other subjects.
                     let keys = match self
@@ -9556,163 +9559,79 @@ mod native {
                         Some(target) => std::collections::BTreeSet::from([target]),
                         None => jobs.keys().cloned().collect(),
                     };
-                    // The turn is chosen without writing the cursor; it is reserved only once
-                    // its calls are prepared and admitted.
-                    let (selected, step) = if let Some(subject) = wave_replan {
-                        (subject, WorkStep::Replan)
-                    } else {
+                    // A subject read in full waits for the ones still read, so the wave that
+                    // assesses it is full rather than one call long.
+                    let budget = match self.config.execution.effective_work() {
+                        Ok(budget) => budget,
+                        Err(error) => {
+                            self.failure("semantic work budget", typed_error(error));
+                            return false;
+                        }
+                    };
+                    let limit = self.wave_limit(budget).max(1);
+                    let (ready, reading): (std::collections::BTreeSet<_>, _) = keys
+                        .iter()
+                        .cloned()
+                        .partition(|subject| due.contains(subject));
+                    if ready.len() < limit && !reading.is_empty() {
+                        // The turn is chosen without writing the cursor; it is reserved only once
+                        // its calls are prepared and admitted.
                         let next = match scheduler::order(
                             &self.root,
                             scheduler::Stage::Audit,
-                            &scheduler::Candidates::standing(keys.clone()),
+                            &scheduler::Candidates::standing(reading.clone()),
                         ) {
-                            Ok(order) => match order.into_iter().next() {
-                                Some(next) => next,
-                                None => break,
-                            },
+                            Ok(order) => order.into_iter().next().expect("a subject still read"),
                             Err(error) => {
                                 self.failure("audit scheduling", error);
                                 return false;
                             }
                         };
-                        let Some(selected) =
-                            due.iter().find(|subject| keys.contains(*subject)).cloned()
-                        else {
-                            if !self.bounded_audit_wave(&next, &jobs, &keys, &mut due).await {
-                                return false;
-                            }
-                            continue;
-                        };
-                        due.remove(&selected);
-                        // The cursor names only `next`: another subject's step is reserved for it
-                        // alone.
-                        let turn = if selected == next {
-                            keys
-                        } else {
-                            [selected.clone()].into()
-                        };
-                        self.audit_turn =
-                            Some((scheduler::Candidates::standing(turn), selected.clone()));
-                        let step = self.bounded_step(&jobs[&selected]).await;
-                        self.audit_turn = None;
-                        let step = match step {
-                            WorkStep::Staged => {
-                                self.publish_bounded_assessment(&jobs[&selected]).await
-                            }
-                            step => step,
-                        };
-                        (selected, step)
-                    };
-                    match step {
-                        WorkStep::Pending => continue,
-                        WorkStep::Deferred(reason) => {
-                            self.count_audit_deferral(&selected, None);
-                            self.deferred("bounded audit action", reason);
-                            deferred_subjects.insert(selected.clone());
-                            jobs.remove(&selected);
-                            continue;
+                        if !self
+                            .bounded_audit_wave(&next, &jobs, &reading, &mut due)
+                            .await
+                        {
+                            return false;
                         }
-                        WorkStep::Failed => return false,
-                        WorkStep::Replan => {
-                            // Every wave replan still pending is charged with this one, before
-                            // the shared replan below can end the batch, and the replan serves
-                            // them all.
-                            let mut replanned = vec![selected.clone()];
-                            replanned.extend(
-                                std::mem::take(&mut self.audit_wave_replans)
-                                    .into_iter()
-                                    .filter(|subject| {
-                                        *subject != selected && jobs.contains_key(subject)
-                                    }),
-                            );
-                            // Only a subject that is still due spends its replan.
-                            for subject in &replanned {
-                                let slots = std::mem::take(
-                                    originals
-                                        .get_mut(subject)
-                                        .expect("replanned audit has original slots"),
-                                );
-                                let current = match self.resolve_due_subjects(&slots) {
-                                    Ok(current) => current,
-                                    Err(error) => {
-                                        self.failure("bounded audit fresh scope", error);
-                                        return false;
-                                    }
-                                };
-                                for (original, candidate) in slots.into_iter().zip(current) {
-                                    if candidate.is_none() {
-                                        continue;
-                                    }
-                                    if self.audit_replans.try_spend(&bindings[&original.path]) {
-                                        originals
-                                            .get_mut(subject)
-                                            .expect("replanned audit has original slots")
-                                            .push(original);
-                                    } else {
-                                        self.defer_audit_inputs(&original, AUDIT_UNSTABLE.into());
-                                        deferred_subjects.insert(original.path);
-                                    }
-                                }
-                                if originals[subject].is_empty() {
-                                    jobs.remove(subject);
-                                }
-                            }
-                            if !replanned.iter().any(|subject| jobs.contains_key(subject)) {
-                                continue;
-                            }
-                            let pending = jobs
-                                .keys()
-                                .flat_map(|path| originals[path].iter().cloned())
-                                .collect::<Vec<_>>();
-                            let current = match self.resolve_due_subjects(&pending) {
-                                Ok(current) => current,
-                                Err(error) => {
-                                    self.failure("bounded audit fresh scope", error);
-                                    return false;
-                                }
-                            };
-                            let mut current_originals = std::collections::BTreeMap::<
-                                String,
-                                Vec<lk_graph::audit::AuditCandidate>,
-                            >::new();
-                            for (original, candidate) in pending.into_iter().zip(current) {
-                                if let Some(candidate) = candidate {
-                                    current_originals
-                                        .entry(candidate.path)
-                                        .or_default()
-                                        .push(original);
-                                }
-                            }
-                            if current_originals.is_empty() {
-                                jobs.clear();
-                                continue;
-                            }
-                            let paths = current_originals.keys().cloned().collect::<Vec<_>>();
-                            let Some(fresh) = self.replan_audit(&paths).await else {
-                                return false;
-                            };
-                            let Some(fresh_jobs) = self.prepare_audit_jobs(&fresh.candidates).await
-                            else {
-                                return false;
-                            };
-                            for (path, subjects) in &current_originals {
-                                if !fresh_jobs.contains_key(path) {
-                                    deferred_subjects.extend(
-                                        subjects.iter().map(|subject| subject.path.clone()),
-                                    );
-                                }
-                            }
-                            originals = current_originals;
-                            jobs = fresh_jobs;
-                            self.record("bounded audit replanning", StageState::Skipped, Some("captured fresh selected inputs; prior Work remains unchanged and the current run budget is retained".into()));
-                            continue;
-                        }
-                        WorkStep::Staged => {}
+                        continue;
                     }
-                    self.audit_batch
-                        .get_or_insert_with(Vec::new)
-                        .extend(originals[&selected].iter().cloned());
-                    jobs.remove(&selected);
+                    let works = ready
+                        .into_iter()
+                        .take(limit)
+                        .map(|subject| {
+                            let work = jobs[&subject].clone();
+                            (subject, work)
+                        })
+                        .collect::<Vec<_>>();
+                    let steps = self
+                        .bounded_audit_steps(&works, &scheduler::Candidates::standing(keys))
+                        .await;
+                    let mut failed = false;
+                    for (subject, step) in steps {
+                        due.remove(&subject);
+                        match step {
+                            WorkStep::Pending => {}
+                            WorkStep::Staged => {
+                                self.audit_batch
+                                    .get_or_insert_with(Vec::new)
+                                    .extend(originals[&subject].iter().cloned());
+                                jobs.remove(&subject);
+                            }
+                            WorkStep::Deferred(reason) => {
+                                self.count_audit_deferral(&subject, None);
+                                self.deferred("bounded audit action", reason);
+                                jobs.remove(&subject);
+                                deferred_subjects.insert(subject);
+                            }
+                            WorkStep::Replan => {
+                                self.audit_wave_replans.insert(subject);
+                            }
+                            WorkStep::Failed => failed = true,
+                        }
+                    }
+                    if failed {
+                        return false;
+                    }
                 }
             } else {
                 self.whole_audit(&plan.candidates).await;

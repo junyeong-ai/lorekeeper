@@ -60,3 +60,39 @@ fn a_wave_sends_ready_sections_together_and_publishes_them_once() {
         );
     }
 }
+
+#[test]
+fn audit_subjects_read_in_full_are_assessed_together() {
+    let barrier = PEERS_IN_FLIGHT
+        .lines()
+        .map(|line| format!("    {line}\n"))
+        .collect::<String>();
+    let behavior = RECORD_BOUNDED_AUDIT.replacen(
+        "if audit_final:\n",
+        &format!("if audit_final:\n{barrier}"),
+        1,
+    );
+    assert_ne!(behavior, RECORD_BOUNDED_AUDIT);
+    let fixture = bounded_audit_fixture("codex", 64, &behavior);
+    std::fs::write(fixture.root().join("wave-size"), "2").unwrap();
+    let config = std::fs::read_to_string(&fixture.config)
+        .unwrap()
+        .replace("max_calls: 64}", "max_calls: 64, max_parallel: 2}")
+        .replace("batch_size: 1", "batch_size: 2");
+    std::fs::write(&fixture.config, config).unwrap();
+    write_audit_concept(&fixture, "small");
+    record_discovery(&fixture, "wiki/concepts/large.md");
+    let (_, report) = fixture.run("knowledge");
+    let mut assessed = report["audit"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|audit| audit["assessed_path"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assessed.sort_unstable();
+    assert_eq!(
+        assessed,
+        ["wiki/concepts/large.md", "wiki/concepts/small.md"],
+        "{report}"
+    );
+}
