@@ -24,6 +24,10 @@ impl VaultRoot {
         })
     }
 
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// [`page_path`] below this root.
     pub fn page_path(&self, relative: &Path) -> std::io::Result<PathBuf> {
         self.destination(relative)?;

@@ -46,9 +46,9 @@ observation becomes a daily aggregate or a document; never special-case one sour
 - **Originals are not interpretations.** Bound RSS originals are immutable captures; `legacy_unbound` logs
   prove nothing about derivation. A matching URL, date, config or omitted summary text is no proof either:
   never infer a selector or silently upgrade page-only evidence.
-- **Writers use `MutationSession`.** Recover pending journals before deriving writes, and journal the complete
-  guarded plan before mutating. Queries and previews never publish or recover. External editors are outside
-  the lock.
+- **Writers use `MutationSession`.** Recover pending journals before deriving writes, and hand it the complete
+  guarded plan at once: changes split over plans are left half done by a crash. Queries and previews never
+  publish or recover. External editors are outside the lock.
 - **Leases.** `lore workflow -- COMMAND` holds `workflow.lock` across evidence reading and publication. Short
   mutation and queue locks stay inside commands, never across an LLM session. Workflow leases and native jobs
   are Unix-only. Never unlink a lock file, held or released, except under a lock every opener of it takes first:

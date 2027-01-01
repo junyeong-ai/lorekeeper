@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -123,6 +123,12 @@ impl MutationPlan {
     /// Missing names are tested in disposable directory-only probes on their target filesystem.
     pub fn validate_addresses(&self, root: &Path) -> Result<(), VaultError> {
         validate_addresses(&lk_core::fs::canonicalize(root)?, self)
+    }
+
+    /// The plan's one change, when it makes no other. Publishing it is atomic by itself.
+    fn sole_change(&self) -> Option<&Step> {
+        let mut changes = self.steps.iter().filter(|step| !step.is_guard());
+        changes.next().filter(|_| changes.next().is_none())
     }
 
     /// Append a validated publication/dependency group, preserving its step order.
@@ -263,7 +269,7 @@ impl MutationClaim {
         if !lk_core::fs::canonical_prefix(&state).starts_with(&root) {
             return Err(io::Error::other("mutation state escapes vault").into());
         }
-        create_directories(&state, &root)?;
+        create_directories(&state)?;
         let state = lk_core::fs::canonicalize(state)?;
         #[cfg(unix)]
         {
@@ -303,6 +309,7 @@ impl MutationClaim {
 /// Serializes cooperating graph mutations and resumes their durable write plans.
 pub struct MutationSession {
     root: PathBuf,
+    addresses: PlanAddresses,
     journal: PathBuf,
     _lock: File,
     precondition: Option<Precondition>,
@@ -330,6 +337,7 @@ impl MutationSession {
             _lock,
         } = claim;
         let session = Self {
+            addresses: PlanAddresses::new(&root)?,
             root,
             journal,
             _lock,
@@ -342,7 +350,7 @@ impl MutationSession {
                 if journal.version != 1 {
                     return Err(io::Error::other("unsupported or invalid mutation journal").into());
                 }
-                session.finish(&journal)?;
+                session.recover(&journal)?;
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => session.clear_progress()?,
             Err(e) => return Err(e.into()),
@@ -355,7 +363,7 @@ impl MutationSession {
     }
 
     /// Require `precondition` before every plan this session publishes. It runs under the
-    /// writer lock after preflight and immediately before the plan is journaled, so a refusal
+    /// writer lock after preflight and immediately before the plan's first write, so a refusal
     /// publishes nothing: a selection checked only when the lock was taken cannot change under
     /// a plan that is still being derived or verified.
     pub fn with_precondition(
@@ -376,6 +384,9 @@ impl MutationSession {
         }
     }
 
+    /// Publishes `plan` whole or, when a guard or target no longer holds its expected bytes, not
+    /// at all. Several changes go through the journal, which a later session completes after an
+    /// interruption; a single one is published atomically and leaves nothing to complete.
     pub fn apply(&self, plan: MutationPlan) -> Result<(), VaultError> {
         if lk_core::fs::try_exists(&self.journal)? {
             return Err(io::Error::other(
@@ -388,14 +399,17 @@ impl MutationSession {
         }
         self.preflight(&plan)?;
         self.validate()?;
+        if let Some(change) = plan.sole_change() {
+            return self.perform(change);
+        }
         self.clear_progress()?;
         let journal = Journal { version: 1, plan };
         self.save(&journal)?;
-        self.finish(&journal)
+        self.complete(&journal, &Self::plan_revision(&journal)?, 0)
     }
 
     fn path(&self, relative: &Path) -> Result<PathBuf, VaultError> {
-        mutation_path(&self.root, relative)
+        self.addresses.file(relative)
     }
 
     fn read(&self, path: &Path) -> Result<Option<String>, VaultError> {
@@ -533,15 +547,23 @@ impl MutationSession {
         Ok(())
     }
 
-    fn finish(&self, journal: &Journal) -> Result<(), VaultError> {
-        validate_addresses(&self.root, &journal.plan)?;
-        Self::validate_retained_guards(&journal.plan)?;
+    fn plan_revision(journal: &Journal) -> Result<String, VaultError> {
         let plan = serde_json::to_string(&journal.plan)
             .map_err(|e| VaultError::Serialization(e.to_string()))?;
-        let plan_revision = lk_core::concept::file_revision(&plan);
-        let progress_path = self.journal.with_file_name("progress.json");
+        Ok(lk_core::concept::file_revision(&plan))
+    }
+
+    fn progress_path(&self) -> PathBuf {
+        self.journal.with_file_name("progress.json")
+    }
+
+    /// Completes the journaled plan an interrupted session left.
+    fn recover(&self, journal: &Journal) -> Result<(), VaultError> {
+        validate_addresses(&self.root, &journal.plan)?;
+        Self::validate_retained_guards(&journal.plan)?;
+        let plan_revision = Self::plan_revision(journal)?;
         let mut completed = 0;
-        match fs::read(&progress_path) {
+        match fs::read(self.progress_path()) {
             Ok(bytes) => {
                 let progress: Progress = serde_json::from_slice(&bytes)
                     .map_err(|e| io::Error::other(format!("invalid mutation progress: {e}")))?;
@@ -581,143 +603,164 @@ impl MutationSession {
                 return Err(VaultError::RetainedCaptureChanged(path.clone()));
             }
         }
-        while let Some(step) = journal.plan.steps.get(completed) {
-            match step {
-                Step::RequireAbsent { path } => {
-                    if self.read(path)?.is_some() {
-                        return Err(Self::conflict(path));
-                    }
-                }
-                Step::RequireRetained { path, expected } => {
-                    if self.read(path)?.as_ref() != Some(expected) {
-                        return Err(VaultError::RetainedCaptureChanged(path.clone()));
-                    }
-                }
-                Step::Create { path, after } => {
-                    let current = self.read(path)?;
-                    if current.as_ref() != Some(after) {
-                        if current.is_some() {
-                            return Err(Self::conflict(path));
-                        }
-                        let absolute = self.path(path)?;
-                        if let Some(parent) = absolute.parent() {
-                            create_directories(parent, &self.root)?;
-                        }
-                        lk_core::fs::write_atomic(&absolute, after.as_bytes(), None)?;
-                    }
-                }
-                Step::Edit {
-                    path,
-                    before,
-                    after,
-                } => {
-                    let current = self.read(path)?;
-                    if current.as_ref() != Some(after) {
-                        if current.as_ref() != Some(before) {
-                            return Err(Self::conflict(path));
-                        }
-                        lk_core::fs::write_atomic(&self.path(path)?, after.as_bytes(), None)?;
-                    }
-                }
-                Step::Rename { from, to, expected } => {
-                    let source = self.read(from)?;
-                    let target = self.read(to)?;
-                    if source.is_none() && target.as_ref() == Some(expected) {
-                        // A completed rename can precede its durable progress receipt.
-                    } else {
-                        if source.as_ref() != Some(expected) {
-                            return Err(Self::conflict(from));
-                        }
-                        if target.is_some() && !self.same_entry(from, to)? {
-                            return Err(Self::conflict(to));
-                        }
-                        let from = self.path(from)?;
-                        let to = self.path(to)?;
-                        lk_core::fs::sync_file(&File::open(&from)?)?;
-                        if let Some(parent) = to.parent() {
-                            create_directories(parent, &self.root)?;
-                        }
-                        fs::rename(&from, &to)?;
-                        sync_parent(&from)?;
-                        sync_parent(&to)?;
-                    }
-                }
-                Step::Remove { path, expected } => {
-                    if let Some(current) = self.read(path)? {
-                        if &current != expected {
-                            return Err(Self::conflict(path));
-                        }
-                        let path = self.path(path)?;
-                        fs::remove_file(&path)?;
-                        sync_parent(&path)?;
-                    }
-                }
-            }
+        self.complete(journal, &plan_revision, completed)
+    }
+
+    /// Takes the journaled plan from its `completed` step to its end and retires the journal.
+    fn complete(
+        &self,
+        journal: &Journal,
+        plan_revision: &str,
+        mut completed: usize,
+    ) -> Result<(), VaultError> {
+        let steps = &journal.plan.steps;
+        let last_change = steps.iter().rposition(|step| !step.is_guard());
+        while let Some(step) = steps.get(completed) {
+            self.perform(step).map_err(|error| match error {
+                VaultError::MutationConflict(path) => Self::conflict(&path),
+                error => error,
+            })?;
             completed += 1;
-            if step.is_guard() {
+            // Replaying the last change changes nothing, so only one that another follows is
+            // recorded as done.
+            if step.is_guard() || last_change < Some(completed) {
                 continue;
             }
-            let progress = Progress::new(plan_revision.clone(), completed);
+            let progress = Progress::new(plan_revision.to_owned(), completed);
             let bytes = serde_json::to_vec(&progress)
                 .map_err(|e| VaultError::Serialization(e.to_string()))?;
-            lk_core::fs::write_atomic(&progress_path, &bytes, Some(0o600))?;
+            lk_core::fs::write_atomic(&self.progress_path(), &bytes, Some(0o600))?;
         }
         // The plan goes first: progress without its plan is discarded, while a plan without its
         // progress would replay early steps over the state later ones left.
         fs::remove_file(&self.journal)?;
         sync_parent(&self.journal)?;
-        self.clear_progress()?;
-        Ok(())
+        self.clear_progress()
     }
 
-    fn clear_progress(&self) -> Result<(), VaultError> {
-        let path = self.journal.with_file_name("progress.json");
-        match fs::remove_file(&path) {
-            Ok(()) => sync_parent(&path)?,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+    /// Checks a guard, or makes a change unless it is already made.
+    fn perform(&self, step: &Step) -> Result<(), VaultError> {
+        let conflict = |path: &Path| Err(VaultError::MutationConflict(path.to_path_buf()));
+        match step {
+            Step::RequireAbsent { path } => {
+                if self.read(path)?.is_some() {
+                    return conflict(path);
+                }
+            }
+            Step::RequireRetained { path, expected } => {
+                if self.read(path)?.as_ref() != Some(expected) {
+                    return Err(VaultError::RetainedCaptureChanged(path.clone()));
+                }
+            }
+            Step::Create { path, after } => {
+                let current = self.read(path)?;
+                if current.as_ref() != Some(after) {
+                    if current.is_some() {
+                        return conflict(path);
+                    }
+                    let absolute = self.path(path)?;
+                    if let Some(parent) = absolute.parent() {
+                        create_directories(parent)?;
+                    }
+                    lk_core::fs::write_atomic(&absolute, after.as_bytes(), None)?;
+                }
+            }
+            Step::Edit {
+                path,
+                before,
+                after,
+            } => {
+                let current = self.read(path)?;
+                if current.as_ref() != Some(after) {
+                    if current.as_ref() != Some(before) {
+                        return conflict(path);
+                    }
+                    lk_core::fs::write_atomic(&self.path(path)?, after.as_bytes(), None)?;
+                }
+            }
+            Step::Rename { from, to, expected } => {
+                let source = self.read(from)?;
+                let target = self.read(to)?;
+                if source.is_none() && target.as_ref() == Some(expected) {
+                    return Ok(());
+                }
+                if source.as_ref() != Some(expected) {
+                    return conflict(from);
+                }
+                if target.is_some() && !self.same_entry(from, to)? {
+                    return conflict(to);
+                }
+                let from = self.path(from)?;
+                let to = self.path(to)?;
+                lk_core::fs::sync_file(&File::open(&from)?)?;
+                if let Some(parent) = to.parent() {
+                    create_directories(parent)?;
+                }
+                fs::rename(&from, &to)?;
+                sync_parent(&from)?;
+                sync_parent(&to)?;
+            }
+            Step::Remove { path, expected } => {
+                if let Some(current) = self.read(path)? {
+                    if &current != expected {
+                        return conflict(path);
+                    }
+                    let path = self.path(path)?;
+                    fs::remove_file(&path)?;
+                    sync_parent(&path)?;
+                }
+            }
         }
         Ok(())
     }
+
+    /// Progress a crash leaves behind without its plan is discarded by the next session, so its
+    /// removal need not be durable.
+    fn clear_progress(&self) -> Result<(), VaultError> {
+        match fs::remove_file(self.progress_path()) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error.into()),
+            _ => Ok(()),
+        }
+    }
 }
 
-fn mutation_path(root: &Path, relative: &Path) -> Result<PathBuf, VaultError> {
-    if relative.as_os_str().is_empty()
-        || relative
-            .components()
-            .any(|c| !matches!(c, Component::Normal(_)))
-        || relative.starts_with(".lorekeeper/mutation")
-    {
-        return Err(
-            io::Error::other(format!("invalid mutation path: {}", relative.display())).into(),
-        );
+/// The addresses a plan may name in one vault: files inside it that no symlink of their own
+/// reaches, outside the recovery state.
+struct PlanAddresses {
+    vault: crate::VaultRoot,
+    recovery: PathBuf,
+}
+
+impl PlanAddresses {
+    fn new(root: &Path) -> io::Result<Self> {
+        Ok(Self {
+            vault: crate::VaultRoot::new(root)?,
+            recovery: crate::address::destination(&root.join(".lorekeeper/mutation"))?,
+        })
     }
-    let path = crate::writable_page_path(root, relative)?;
-    let resolved = lk_core::fs::canonical_prefix(&path);
-    if resolved.starts_with(&crate::address::destination(
-        &root.join(".lorekeeper/mutation"),
-    )?) {
-        return Err(io::Error::other("mutation cannot replace its recovery state").into());
+
+    fn file(&self, relative: &Path) -> Result<PathBuf, VaultError> {
+        if self
+            .vault
+            .destination(relative)?
+            .starts_with(&self.recovery)
+        {
+            return Err(io::Error::other("mutation cannot replace its recovery state").into());
+        }
+        let path = self.vault.root().join(relative);
+        if lk_core::fs::symlink_metadata(&path).is_ok_and(|entry| entry.is_symlink()) {
+            return Err(io::Error::other(format!(
+                "mutation requires a direct file address: {}",
+                relative.display()
+            ))
+            .into());
+        }
+        Ok(path)
     }
-    if !resolved.starts_with(root) {
-        return Err(io::Error::other(format!(
-            "mutation path escapes vault: {}",
-            relative.display()
-        ))
-        .into());
-    }
-    if lk_core::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(io::Error::other(format!(
-            "mutation requires a direct file address: {}",
-            relative.display()
-        ))
-        .into());
-    }
-    Ok(path)
 }
 
 fn validate_addresses(root: &Path, plan: &MutationPlan) -> Result<(), VaultError> {
-    let mut entries = PlannedEntries::new(root);
+    let mut entries = PlannedEntries::new(root)?;
     let validation = plan.steps.iter().try_for_each(|step| entries.add(step));
     entries.close()?;
     validation
@@ -727,25 +770,24 @@ fn validate_addresses(root: &Path, plan: &MutationPlan) -> Result<(), VaultError
 /// so that publication refuses two steps that reach one entry under different spellings, or a
 /// file and a directory that overlap.
 pub(crate) struct PlannedEntries {
-    root: PathBuf,
+    addresses: PlanAddresses,
     /// Each entry with the addresses that reach it and whether a step writes it.
     owners: std::collections::BTreeMap<PathBuf, (std::collections::BTreeSet<PathBuf>, bool)>,
     resolver: crate::address::PlannedAddressResolver,
 }
 
 impl PlannedEntries {
-    /// `root` is the vault's canonical root.
-    pub(crate) fn new(root: &Path) -> Self {
-        Self {
-            root: root.to_path_buf(),
+    pub(crate) fn new(root: &Path) -> io::Result<Self> {
+        Ok(Self {
+            addresses: PlanAddresses::new(root)?,
             owners: Default::default(),
             resolver: Default::default(),
-        }
+        })
     }
 
     /// Entries planned around `plan`'s steps.
     pub(crate) fn around(root: &Path, plan: &MutationPlan) -> Result<Self, VaultError> {
-        let mut entries = Self::new(&lk_core::fs::canonicalize(root)?);
+        let mut entries = Self::new(&lk_core::fs::canonicalize(root)?)?;
         match plan.steps.iter().try_for_each(|step| entries.add(step)) {
             Ok(()) => Ok(entries),
             Err(error) => {
@@ -836,7 +878,7 @@ impl PlannedEntries {
     }
 
     fn resolve(&mut self, path: &Path) -> Result<PathBuf, VaultError> {
-        Ok(self.resolver.resolve(&mutation_path(&self.root, path)?)?)
+        Ok(self.resolver.resolve(&self.addresses.file(path)?)?)
     }
 
     /// The addresses of a planned entry that is an ancestor or a descendant of `resolved`, when
@@ -867,15 +909,17 @@ impl PlannedEntries {
     }
 }
 
-fn create_directories(path: &Path, root: &Path) -> io::Result<()> {
-    fs::create_dir_all(path)?;
-    #[cfg(unix)]
-    for directory in path.ancestors().take_while(|p| p.starts_with(root)) {
-        lk_core::fs::sync_directory(directory)?;
+/// Creates `path` and its missing ancestors, each durable in its parent.
+fn create_directories(path: &Path) -> io::Result<()> {
+    let mut missing = Vec::new();
+    for directory in path.ancestors() {
+        if lk_core::fs::try_exists(directory)? {
+            break;
+        }
+        missing.push(directory);
     }
-    #[cfg(not(unix))]
-    let _ = root;
-    Ok(())
+    fs::create_dir_all(path)?;
+    missing.into_iter().try_for_each(sync_parent)
 }
 
 fn sync_parent(path: &Path) -> io::Result<()> {
@@ -1204,7 +1248,7 @@ mod tests {
         let journal = Journal { version: 1, plan };
         session.save(&journal).unwrap();
         fs::write(root.path().join("gate.md"), "external").unwrap();
-        assert!(session.finish(&journal).is_err());
+        assert!(session.recover(&journal).is_err());
         fs::write(root.path().join("missing.md"), "external").unwrap();
         fs::write(root.path().join("gate.md"), "expected").unwrap();
         drop(session);
@@ -1235,7 +1279,7 @@ mod tests {
         session.save(&journal).unwrap();
         let original = fs::read(&session.journal).unwrap();
         fs::write(root.path().join("guard.md"), "external").unwrap();
-        assert!(session.finish(&journal).is_err());
+        assert!(session.recover(&journal).is_err());
         assert_eq!(fs::read(&session.journal).unwrap(), original);
         let receipt: Progress = serde_json::from_slice(
             &fs::read(session.journal.with_file_name("progress.json")).unwrap(),
@@ -1273,7 +1317,7 @@ mod tests {
         session.save(&journal).unwrap();
         let bytes = fs::read(&session.journal).unwrap();
         fs::write(root.path().join("gate.md"), "external").unwrap();
-        assert!(session.finish(&journal).is_err());
+        assert!(session.recover(&journal).is_err());
         assert_eq!(fs::read(&session.journal).unwrap(), bytes);
         assert!(!session.journal.with_file_name("progress.json").exists());
         fs::write(root.path().join("gate.md"), "expected").unwrap();
@@ -1309,7 +1353,7 @@ mod tests {
         let journal = Journal { version: 1, plan };
         session.save(&journal).unwrap();
         fs::write(root.path().join("gate.md"), "external").unwrap();
-        assert!(session.finish(&journal).is_err());
+        assert!(session.recover(&journal).is_err());
         let path = session.journal.with_file_name("progress.json");
         let bytes = fs::read(&path).unwrap();
         assert_eq!(
@@ -1449,7 +1493,7 @@ mod tests {
                 let journal = Journal { version: 1, plan };
                 session.save(&journal).unwrap();
                 fs::write(root.path().join("sentinel.md"), "external").unwrap();
-                assert!(session.finish(&journal).is_err());
+                assert!(session.recover(&journal).is_err());
                 let progress_path = session.journal.with_file_name("progress.json");
                 let progress_bytes = fs::read(&progress_path).unwrap();
                 let progress: Progress = serde_json::from_slice(&progress_bytes).unwrap();
@@ -1534,7 +1578,7 @@ mod tests {
             let journal = Journal { version: 1, plan };
             session.save(&journal).unwrap();
             fs::write(root.path().join(concept), "external edit").unwrap();
-            assert!(session.finish(&journal).is_err());
+            assert!(session.recover(&journal).is_err());
             let progress_path = session.journal.with_file_name("progress.json");
             assert!(!progress_path.exists());
             let journal_bytes = fs::read(&session.journal).unwrap();
