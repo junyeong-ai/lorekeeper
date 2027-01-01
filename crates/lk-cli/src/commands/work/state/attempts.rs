@@ -39,11 +39,12 @@ fn is_zero(value: &u32) -> bool {
     *value == 0
 }
 
-/// Why a host turned an invocation away before any model read it, from the status its provider
-/// answered with.
+/// Why a host turned an invocation away before any model read it, from the status it ended with.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub(crate) enum HostRefusal {
+    /// The host could not connect to its provider.
+    Connection,
     /// The host holds no login the provider accepts.
     SignIn,
     /// The provider, or a gateway before it, does not admit the account or this request.
@@ -57,7 +58,7 @@ impl HostRefusal {
     /// request for what it holds, so that refusal alone says nothing about the next.
     pub(crate) fn covers_every_request(self) -> bool {
         match self {
-            Self::SignIn | Self::Model => true,
+            Self::Connection | Self::SignIn | Self::Model => true,
             Self::Access => false,
         }
     }
@@ -66,6 +67,7 @@ impl HostRefusal {
 impl std::fmt::Display for HostRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
+            Self::Connection => "the host cannot connect to its provider",
             Self::SignIn => "the host is not signed in",
             Self::Access => "the provider or a gateway denied access (HTTP 403)",
             Self::Model => "the provider does not serve the selected model (HTTP 404)",
