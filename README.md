@@ -216,6 +216,7 @@ flowchart TD
 |---|---|
 | 보류된 요청 | 기다리면 됩니다. CLI가 다시 응답할 때, 또는 1·2·4·7일 간격으로 다시 시도합니다. 바로 시도하려면 [보류와 재시도](skills/lore-process/references/bounded-work.md#native-holds-and-retries)를 보세요 |
 | `paused` | `lore status --json`에서 원인을 찾아 고친 뒤 `lore run OPERATION --scheduled --resume` |
+| 남은 작업이 줄지 않음 | `execution.work.max_parallel`을 늘려 한 번에 여러 건을 처리합니다. 예약 작업이면 `lore status`에서 하루 호출 한도를 다 썼는지도 확인합니다 |
 | `repeated input drift` | 볼트를 계속 고치는 프로그램을 찾아 멈춘 뒤 재개 |
 | `lore graph lint` 위반, 재검토가 필요한 검토 | 표시된 페이지를 수정. 다른 작업은 계속 진행됩니다 |
 

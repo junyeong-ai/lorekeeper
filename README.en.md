@@ -216,6 +216,7 @@ flowchart TD
 |---|---|
 | A held request | Wait. It is retried when the CLI answers again, or after 1, 2, 4 and 7 days. To retry now see [holds and retries](skills/lore-process/references/bounded-work.md#native-holds-and-retries) |
 | `paused` | Find the cause in `lore status --json`, fix it, then run `lore run OPERATION --scheduled --resume` |
+| Waiting work that does not shrink | Raise `execution.work.max_parallel` to handle several items at a time. For scheduled jobs, also check in `lore status` whether the daily call limit is spent |
 | `repeated input drift` | Find and stop the program that keeps editing the vault, then resume |
 | A `lore graph lint` violation, or a review that needs reassessment | Fix the page it names. Other work continues |
 

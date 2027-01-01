@@ -28,7 +28,7 @@ and conditions, not only its title. Record them with `lore wiki audit-discover -
 
 `lore wiki audit-candidates SUBJECT` returns the next packet. Read the subject's scope and judge each card on its own:
 `inspect` when its scope may apply or is unclear, `not-selected` when it does not, `defer` for a named missing
-prerequisite. Record with `lore wiki audit-select --file FILE`, one decision per card in the packet's order:
+prerequisite. Record with `lore wiki audit-select --file FILE`, one decision per card:
 
 ```json
 {

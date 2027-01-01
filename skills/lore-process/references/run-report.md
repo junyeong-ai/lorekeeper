@@ -31,6 +31,17 @@ For the `--json` report of `lore run daily`, `lore run process` and `lore run kn
 A manual `lore run` without `--scheduled` ignores the daily allowance and any pause. Use it only when the operator wants
 that.
 
+## A backlog that does not shrink
+
+Rule out a pause and holds first, then read the reports of the last scheduled runs:
+
+- `stop_reason: automation-limit`: the run spent its calls or its time. `runs[].automation.stop` says which limit of
+  `execution.automation` to raise.
+- `runs[].automation.workflow_wait_ms` near `duration_ms`: another job or session held the vault. Find the one that
+  holds it longest.
+- `semantic_duration_ms` no longer than `duration_ms`: calls went out one at a time. Raise
+  `execution.work.max_parallel`.
+
 ## Several batches
 
 `lore run process --profile NAME --batches N --json` runs up to N batches, and stops earlier at a failure, at changed
