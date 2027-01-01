@@ -692,9 +692,9 @@ pub(in crate::commands) fn is_declined(engine: AgentEngine, bytes: &[u8]) -> boo
 }
 
 /// Why Claude Code was refused, from the result it ended with: `api_error_status` is the HTTP
-/// status of the API error that ended it, and `api_error` names a missing login, which it meets
-/// before it sends anything. Its documentation lists only the first; an end neither explains
-/// stays an unclassified exit.
+/// status of the API error that ended it, and `api_error` names an error no provider answered: a
+/// missing login or a failed connection. Its documentation lists only the first; an end neither
+/// explains stays an unclassified exit.
 pub(in crate::commands) fn refusal(
     engine: AgentEngine,
     bytes: &[u8],
@@ -709,7 +709,11 @@ pub(in crate::commands) fn refusal(
         Some(403) => Some(HostRefusal::Access),
         Some(404) => Some(HostRefusal::Model),
         Some(_) => None,
-        None => (result["api_error"] == "no_credential").then_some(HostRefusal::SignIn),
+        None => match result["api_error"].as_str() {
+            Some("no_credential") => Some(HostRefusal::SignIn),
+            Some("connection_failed") => Some(HostRefusal::Connection),
+            _ => None,
+        },
     }
 }
 
@@ -815,6 +819,11 @@ mod tests {
         use crate::commands::work::state::HostRefusal;
         for (status, error, expected) in [
             (None, Some("no_credential"), Some(HostRefusal::SignIn)),
+            (
+                None,
+                Some("connection_failed"),
+                Some(HostRefusal::Connection),
+            ),
             (Some(401), None, Some(HostRefusal::SignIn)),
             (Some(403), None, Some(HostRefusal::Access)),
             (Some(404), None, Some(HostRefusal::Model)),
