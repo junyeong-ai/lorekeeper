@@ -1,9 +1,11 @@
 ---
 name: lore-wiki
-description: Searches and maintains a Lorekeeper knowledge wiki. Use for grounded questions,
-  adding source documents, capturing discoveries from current work, or auditing knowledge and
-  relationships. Repository-wide extraction uses lore-extract; ingest queue processing uses
-  lore-process.
+description: Searches and maintains the user's knowledge wiki, which Lorekeeper builds from their
+  chats, tickets, documents and reading. Use before answering or designing when a past decision,
+  incident, team practice or article may bear on it, such as why a choice was made or how a problem
+  was solved before. Also use to add a source, capture a finding from current work, or audit
+  knowledge and relationships. Repository-wide extraction uses lore-extract; ingest queue processing
+  uses lore-process.
 metadata:
   version: 0.202.0
 ---
