@@ -19,7 +19,7 @@ import zipfile
 
 POLICY = "document-projection-v4"
 PACKAGES = {
-    "xberg": "1.5.5", "pypdfium2": "5.16.0", "openpyxl": "3.1.5",
+    "xberg": "1.5.5", "pypdfium2": "5.16.1", "openpyxl": "3.1.5",
     "defusedxml": "0.7.1", "et-xmlfile": "2.0.0", "pillow": "13.0.0",
 }
 MIMES = {
