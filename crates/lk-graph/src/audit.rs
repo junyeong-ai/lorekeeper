@@ -3048,6 +3048,8 @@ fn inputs_controlled(
         crate::backlinks::ConceptScope::Only(&concepts),
         read,
     )?;
+    let mut inventory =
+        lk_vault::ReviewInventory::load_controlled(root, dirs, read).map_err(GraphError::from)?;
     let mut inputs = inputs_from_evidence(
         root,
         dirs,
@@ -3056,6 +3058,7 @@ fn inputs_controlled(
         scope,
         &relations,
         &evidence,
+        &mut ReviewDependencyIndex::from_inventory(root, &mut inventory, read)?,
         read,
         lk_vault::discover_ranked_query_matches_controlled,
     )?;
@@ -3098,6 +3101,7 @@ fn inputs_from_evidence(
     scope: &Scope<'_>,
     relations: &PageRelations,
     evidence: &crate::backlinks::DerivedEvidence,
+    reviews: &mut ReviewDependencyIndex<'_>,
     read: &lk_vault::ReadControl,
     discover: impl FnOnce(
         &Path,
@@ -3106,10 +3110,7 @@ fn inputs_from_evidence(
         &lk_vault::ReadControl,
     ) -> Result<lk_vault::DiscoveryQueryMatches, lk_vault::VaultError>,
 ) -> Result<ScopedInputs, GraphError> {
-    let mut inventory =
-        lk_vault::ReviewInventory::load_controlled(root, dirs, read).map_err(GraphError::from)?;
     require_readable_subjects(pages, dirs, scope)?;
-    let mut review_index = ReviewDependencyIndex::from_inventory(root, &mut inventory, read)?;
     let existence = &relations.existence;
     let kinds = pages.subjects(dirs);
     let selected = |path: &Path| {
@@ -3184,12 +3185,11 @@ fn inputs_from_evidence(
             AuditSubjectKind::Concept => evidence.citations[&page.path].clone(),
             AuditSubjectKind::Document => Vec::new(),
         };
-        let scoped_reviews =
-            scoped_reviews(root, &page.path, &parsed, &mut review_index, receipts)?;
+        let scoped_reviews = scoped_reviews(root, &page.path, &parsed, reviews, receipts)?;
         let review_holds = scoped_reviews
             .iter()
             .filter(|review| review.state == AuditReviewState::Held)
-            .map(|review| review_index.held_evidence(root, &review.path))
+            .map(|review| reviews.held_evidence(root, &review.path))
             .collect::<Result<Vec<_>, _>>()?;
         if !review_holds.is_empty() {
             held.insert(
@@ -3229,7 +3229,7 @@ fn inputs_from_evidence(
                 },
                 &plan.selection,
                 &discovered,
-                &mut review_index,
+                reviews,
                 read,
             )?;
             // Selected owners in roster order that the audit does not already read as
@@ -3657,6 +3657,9 @@ pub fn coverage(
             read,
         )?
     };
+    let mut inventory =
+        lk_vault::ReviewInventory::load_controlled(root, dirs, read).map_err(GraphError::from)?;
+    let mut reviews = ReviewDependencyIndex::from_inventory(root, &mut inventory, read)?;
     let ScopedInputs {
         candidates,
         mut held,
@@ -3674,6 +3677,7 @@ pub fn coverage(
             &Scope::Selection(assessed.clone()),
             &relations,
             &evidence,
+            &mut reviews,
             read,
             lk_vault::discover_ranked_query_matches_controlled,
         )?
@@ -3685,10 +3689,7 @@ pub fn coverage(
     }
     // A subject without a receipt derives no inputs here; a held review declaring it holds it,
     // as its plan's scoped reviews would.
-    let mut inventory =
-        lk_vault::ReviewInventory::load_controlled(root, dirs, read).map_err(GraphError::from)?;
-    let declared =
-        ReviewDependencyIndex::from_inventory(root, &mut inventory, read)?.held_subjects(root)?;
+    let declared = reviews.held_subjects(root)?;
     if !declared.is_empty() {
         for path in kinds.keys() {
             let address = page_address(path);
@@ -8946,6 +8947,12 @@ mod tests {
             &Scope::Selection(BTreeSet::from([held, peer])),
             &relations,
             &evidence,
+            &mut ReviewDependencyIndex::from_inventory(
+                root,
+                &mut lk_vault::ReviewInventory::load_controlled(root, &dirs, &read).unwrap(),
+                &read,
+            )
+            .unwrap(),
             &read,
             |root, dirs, queries, read| {
                 let discovered =

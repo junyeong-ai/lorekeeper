@@ -11,6 +11,57 @@ use serde::Serialize;
 
 use super::{find_config, load_config};
 
+/// What the rows that read the whole vault or a whole store report. None of them writes, so they
+/// are read at once.
+struct Surveys {
+    extracts: miette::Result<Vec<super::extract::ProjectState>>,
+    #[cfg(unix)]
+    outages: miette::Result<Vec<super::work::host::Outage>>,
+    pages: super::doctor::AuditReport,
+    graph: miette::Result<lk_graph::output::LintReport>,
+    reviews: Result<Vec<lk_vault::ReviewReport>, lk_vault::VaultError>,
+    coverage: Result<lk_graph::audit::AuditCoverage, lk_graph::GraphError>,
+}
+
+impl Surveys {
+    fn read(
+        opts: &super::GlobalOptions,
+        config: &lk_core::config::Config,
+        root: &std::path::Path,
+        today: jiff::civil::Date,
+    ) -> Self {
+        fn join<T>(survey: std::thread::ScopedJoinHandle<'_, T>) -> T {
+            survey
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        }
+        std::thread::scope(|scope| {
+            let coverage = scope.spawn(|| audit_coverage(root, config));
+            let extracts = scope.spawn(|| super::extract::survey(root, today));
+            #[cfg(unix)]
+            let outages = scope.spawn(|| super::work::host::outages(root));
+            let pages = scope.spawn(|| {
+                super::doctor::audit(
+                    &super::doctor::managed_roots(root, &config.vault.dirs),
+                    root,
+                    &super::queue::work_in_flight(root).keys,
+                )
+            });
+            let graph = scope.spawn(|| super::graph::lint(opts, None));
+            let reviews = scope.spawn(|| lk_vault::list_reviews(root, &config.vault.dirs));
+            Self {
+                extracts: join(extracts),
+                #[cfg(unix)]
+                outages: join(outages),
+                pages: join(pages),
+                graph: join(graph),
+                reviews: join(reviews),
+                coverage: join(coverage),
+            }
+        })
+    }
+}
+
 #[derive(Serialize)]
 struct Subsystem {
     name: &'static str,
@@ -51,6 +102,9 @@ pub async fn run(opts: &super::GlobalOptions, json: bool) -> miette::Result<()> 
         return report(json, &vault_root, &subsystems, serde_json::Map::new());
     }
 
+    let today = now.to_zoned_datetime(config.vault.timezone()).date();
+    let surveys = Surveys::read(opts, &config, &vault_root, today);
+
     // `lore agenda` is a view that always succeeds, so this row's mark is the board's own
     // judgment that a person has something to do: a page a write cannot land on, or tasks no
     // rule can reach.
@@ -84,10 +138,7 @@ pub async fn run(opts: &super::GlobalOptions, json: bool) -> miette::Result<()> 
 
     // The deterministic half of extraction currency: whether the repository moved under the
     // paths each manifest declared. Judging the extracted knowledge needs `/lore-extract audit`.
-    let extracts = super::extract::survey(
-        &vault_root,
-        now.to_zoned_datetime(config.vault.timezone()).date(),
-    )?;
+    let extracts = surveys.extracts?;
     if !extracts.is_empty() {
         let tally = super::extract::tally(&extracts);
         subsystems.push(Subsystem {
@@ -126,7 +177,7 @@ pub async fn run(opts: &super::GlobalOptions, json: bool) -> miette::Result<()> 
 
     #[cfg(unix)]
     let hosts = {
-        let outages = super::work::host::outages(&vault_root);
+        let outages = surveys.outages;
         match &outages {
             Ok(outages) if outages.is_empty() => {}
             Ok(outages) => subsystems.push(Subsystem {
@@ -149,12 +200,7 @@ pub async fn run(opts: &super::GlobalOptions, json: bool) -> miette::Result<()> 
         outages.ok()
     };
 
-    let in_flight = super::queue::work_in_flight(&vault_root);
-    let audit = super::doctor::audit(
-        &super::doctor::managed_roots(&vault_root, &config.vault.dirs),
-        &vault_root,
-        &in_flight.keys,
-    );
+    let audit = surveys.pages;
     let mut pages = match (audit.defects(), audit.errors()) {
         (0, 0) => format!("{} clean", audit.scanned),
         (n, _) => format!("{n} defect(s) in {} pages", audit.scanned),
@@ -174,7 +220,7 @@ pub async fn run(opts: &super::GlobalOptions, json: bool) -> miette::Result<()> 
 
     // `lore graph` resolves its own root and scope, so the row reuses that resolution and
     // stays the verdict `lore graph lint` exits on.
-    let (ok, state) = match super::graph::lint(opts, None) {
+    let (ok, state) = match surveys.graph {
         Ok(report) if !report.errors.is_empty() => {
             (false, format!("incomplete: {}", report.errors.join("; ")))
         }
@@ -194,7 +240,7 @@ pub async fn run(opts: &super::GlobalOptions, json: bool) -> miette::Result<()> 
         next: "lore graph lint",
     });
 
-    match lk_vault::list_reviews(&vault_root, &config.vault.dirs) {
+    match surveys.reviews {
         Ok(reports) if reports.is_empty() => {}
         Ok(reports) => {
             let health = lk_vault::ReviewHealth::from_reports(&reports);
@@ -213,7 +259,7 @@ pub async fn run(opts: &super::GlobalOptions, json: bool) -> miette::Result<()> 
         }),
     }
 
-    let coverage = audit_coverage(&vault_root, &config);
+    let coverage = surveys.coverage;
     match &coverage {
         Ok(coverage)
             if coverage.total
@@ -364,13 +410,15 @@ fn audit_coverage(
     root: &std::path::Path,
     config: &lk_core::config::Config,
 ) -> Result<lk_graph::audit::AuditCoverage, lk_graph::GraphError> {
-    let pages = lk_graph::scan::scan_vault(root, config.graph.scope.follow_links)?;
+    let read = lk_vault::ReadControl::default().with_page_reuse();
+    let pages =
+        lk_graph::scan::scan_vault_controlled(root, config.graph.scope.follow_links, &read)?;
     lk_graph::audit::coverage(
         root,
         &config.vault.dirs,
         lk_graph::audit::AuditCorpus::from(&config.graph.audit),
         &pages,
-        &lk_vault::ReadControl::default(),
+        &read,
     )
 }
 
