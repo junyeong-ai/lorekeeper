@@ -4,7 +4,7 @@ description: Extracts a repository's decisions and reusable knowledge into a Lor
   persistent scan, run and audit manifest. Use when a whole repository's knowledge should enter the vault
   or its extraction needs refreshing; use lore-wiki capture for an insight from current work.
 metadata:
-  version: 0.203.0
+  version: 0.203.1
 ---
 
 # Repository knowledge extraction
