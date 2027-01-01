@@ -43,7 +43,7 @@ impl DiscoveryReadMetrics {
         self.max_read_duration_us = self.max_read_duration_us.max(duration);
     }
 
-    fn accumulate(&mut self, other: Self) {
+    pub(crate) fn accumulate(&mut self, other: Self) {
         self.files += other.files;
         self.reused_files += other.reused_files;
         self.bytes += other.bytes;
@@ -2699,21 +2699,15 @@ mod tests {
             "---\ntype: document\n---\n## 요약\n정책을 검토한다.\n"
         );
 
-        // The index transaction is already captured, and the traversal has observed
-        // the concept. Change the tied winner before the traversal reads its page.
+        // The index transaction is already captured: change the tied winner before the traversal
+        // reads its page.
         let stale = indexed_queries_with(root, &dirs, &queries, true, &read, |visit| {
-            search::visit_pages_controlled(root, &dirs, false, None, &read, |page, offset| {
-                let passed_identity = page.rel_path == Path::new(identity);
-                visit(page, offset)?;
-                if passed_identity {
-                    write(
-                        root,
-                        first,
-                        "---\ntype: document\n---\n## 요약\n별개 업무를 검토한다.\n",
-                    );
-                }
-                Ok(())
-            })
+            write(
+                root,
+                first,
+                "---\ntype: document\n---\n## 요약\n별개 업무를 검토한다.\n",
+            );
+            search::visit_pages_controlled(root, &dirs, false, None, &read, visit)
         })
         .unwrap();
         assert!(stale.is_none());

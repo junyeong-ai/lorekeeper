@@ -529,7 +529,13 @@ pub fn search(
         return super::search_index::search(vault_root, dirs, options, snapshot);
     }
     let mut pages = load_pages(vault_root, dirs, options.include_sources)?;
-    attach_reviews(vault_root, dirs, &mut pages, &crate::ReadControl::default())?;
+    if options.query.is_some() {
+        use rayon::prelude::*;
+        pages.par_iter_mut().for_each(|page| {
+            page.projection = Some(Arc::default());
+            page.match_projection();
+        });
+    }
     let spellings = spellings_of(query_identity.as_deref(), &pages);
     let mut result = search_pages(
         options,
@@ -543,6 +549,11 @@ pub fn search(
         result.nearest = Nearest::rank(options, &result.hits, pages)?
             .into_hits(|page| Ok(page.page.body.clone()))?;
     }
+    attach_hit_reviews(
+        vault_root,
+        dirs,
+        result.hits.iter_mut().chain(&mut result.nearest),
+    )?;
     Ok(result)
 }
 
@@ -678,61 +689,69 @@ fn visit_collections_controlled(
     visit_listed_pages(&files, metrics, read, visit)
 }
 
-/// Read and parse every page of `files` in listing order.
+/// Read and parse every page of `files`, visiting them in listing order.
 pub(super) fn visit_listed_pages(
     files: &CollectionFiles,
     metrics: Option<&mut crate::discovery::DiscoveryReadMetrics>,
     read: &crate::ReadControl,
     mut visit: impl FnMut(Page, usize) -> Result<(), VaultError>,
 ) -> Result<(), VaultError> {
-    files.visit(
+    files.visit_loaded(
         metrics,
         read,
-        |path, full, concept_collection, mut metrics| {
-            let started_at = metrics.as_ref().map(|_| std::time::Instant::now());
-            let (kept, raw, reused) = match read.kept_page(full)? {
-                Some((kept, reused)) => {
-                    let raw = kept.text.clone();
-                    (Some(kept), raw, reused)
-                }
-                None => (None, Arc::from(read.read_to_string(full)?), false),
-            };
-            if let Some(metrics) = metrics.as_mut() {
-                metrics.record_read(raw.len(), started_at.expect("measured read").elapsed());
-                metrics.reused_files += usize::from(reused);
+        |file, metrics| load_listed_page(file, metrics, read),
+        |page| match page {
+            Some(page) => {
+                let body_line_offset = page.body_line_offset;
+                visit(page, body_line_offset)
             }
-            let reused = kept
-                .as_deref()
-                .and_then(|kept| ParsedPage::reuse(kept, path, concept_collection));
-            let page = match reused {
-                Some(page) => page,
-                None => {
-                    let started_at = metrics.as_ref().map(|_| std::time::Instant::now());
-                    let parsed = crate::parse_page(&raw).map_err(VaultError::Frontmatter)?;
-                    if let Some(metrics) = metrics.as_mut() {
-                        metrics.parse_duration_us +=
-                            started_at.expect("measured parse").elapsed().as_micros() as u64;
-                    }
-                    let mut page = Page::from_parsed(path, &raw, concept_collection, parsed)?;
-                    if let Some(kept) = kept.as_deref() {
-                        if let Some(page) = page.as_mut() {
-                            page.projection = Some(Arc::default());
-                        }
-                        ParsedPage::keep(kept, path, concept_collection, page.clone());
-                    }
-                    page
-                }
-            };
-            read.check()?;
-            match page {
-                Some(page) => {
-                    let body_line_offset = page.body_line_offset;
-                    visit(page, body_line_offset)
-                }
-                None => Ok(()),
-            }
+            None => Ok(()),
         },
     )
+}
+
+fn load_listed_page(
+    file: &CollectionFile,
+    mut metrics: Option<&mut crate::discovery::DiscoveryReadMetrics>,
+    read: &crate::ReadControl,
+) -> Result<Option<Page>, VaultError> {
+    let CollectionFile {
+        relative,
+        full,
+        concept_collection,
+    } = file;
+    let started_at = metrics.as_ref().map(|_| std::time::Instant::now());
+    let (kept, raw, reused) = match read.kept_page(full)? {
+        Some((kept, reused)) => {
+            let raw = kept.text.clone();
+            (Some(kept), raw, reused)
+        }
+        None => (None, Arc::from(read.read_to_string(full)?), false),
+    };
+    if let Some(metrics) = metrics.as_mut() {
+        metrics.record_read(raw.len(), started_at.expect("measured read").elapsed());
+        metrics.reused_files += usize::from(reused);
+    }
+    if let Some(page) = kept
+        .as_deref()
+        .and_then(|kept| ParsedPage::reuse(kept, relative, *concept_collection))
+    {
+        return Ok(page);
+    }
+    let started_at = metrics.as_ref().map(|_| std::time::Instant::now());
+    let parsed = crate::parse_page(&raw).map_err(VaultError::Frontmatter)?;
+    if let Some(metrics) = metrics.as_mut() {
+        metrics.parse_duration_us +=
+            started_at.expect("measured parse").elapsed().as_micros() as u64;
+    }
+    let mut page = Page::from_parsed(relative, &raw, *concept_collection, parsed)?;
+    if let Some(kept) = kept.as_deref() {
+        if let Some(page) = page.as_mut() {
+            page.projection = Some(Arc::default());
+        }
+        ParsedPage::keep(kept, relative, *concept_collection, page.clone());
+    }
+    Ok(page)
 }
 
 /// The page a traversal parsed from a kept text, kept in that text's entry
@@ -806,6 +825,9 @@ struct CollectionFile {
     full: PathBuf,
     concept_collection: bool,
 }
+
+/// The files a traversal loads at once: as many as it holds before visiting them.
+const LOAD_BATCH_FILES: usize = 256;
 
 impl CollectionFiles {
     /// The concept, document and exploration collections a knowledge traversal reads.
@@ -897,6 +919,116 @@ impl CollectionFiles {
         }
         Ok(())
     }
+
+    /// Loads the files concurrently and visits what each gave in listing order. The first
+    /// failure in that order ends the traversal.
+    fn visit_loaded<T: Send>(
+        &self,
+        mut metrics: Option<&mut crate::discovery::DiscoveryReadMetrics>,
+        read: &crate::ReadControl,
+        load: impl Fn(
+            &CollectionFile,
+            Option<&mut crate::discovery::DiscoveryReadMetrics>,
+        ) -> Result<T, VaultError>
+        + Sync,
+        mut visit: impl FnMut(T) -> Result<(), VaultError>,
+    ) -> Result<(), VaultError> {
+        use rayon::prelude::*;
+        let measured = metrics.is_some();
+        for files in self.files.chunks(LOAD_BATCH_FILES) {
+            let loaded = files
+                .par_iter()
+                .map(|file| {
+                    read.check()?;
+                    let mut cost = crate::discovery::DiscoveryReadMetrics::default();
+                    let value = load(file, measured.then_some(&mut cost))?;
+                    Ok((value, cost))
+                })
+                .collect::<Vec<Result<_, VaultError>>>();
+            for loaded in loaded {
+                read.check()?;
+                let (value, cost) = loaded?;
+                if let Some(metrics) = metrics.as_deref_mut() {
+                    metrics.accumulate(cost);
+                }
+                visit(value)?;
+            }
+        }
+        read.check()
+    }
+}
+
+/// The title and aliases a file of the concept collection declares in its frontmatter, none for
+/// a page that is no concept.
+fn load_concept_names(
+    file: &CollectionFile,
+    mut metrics: Option<&mut crate::discovery::DiscoveryReadMetrics>,
+    read: &crate::ReadControl,
+) -> Result<Option<Vec<String>>, VaultError> {
+    if !file.concept_collection {
+        return Ok(None);
+    }
+    let started_at = metrics.as_ref().map(|_| std::time::Instant::now());
+    let kept = match read.kept_page_text(&file.full) {
+        Err(VaultError::Io(error)) if error.kind() == std::io::ErrorKind::InvalidData => None,
+        kept => kept?,
+    };
+    let (header, bytes, reused) = match kept {
+        Some((text, reused)) => {
+            let (header, consumed) =
+                crate::store::read_frontmatter_header_controlled(text.as_bytes(), read)?;
+            (header, if reused { consumed } else { text.len() }, reused)
+        }
+        None => {
+            let (header, bytes) = crate::store::read_frontmatter_header_controlled(
+                std::io::BufReader::new(std::fs::File::open(&file.full)?),
+                read,
+            )?;
+            (header, bytes, false)
+        }
+    };
+    if let Some(metrics) = metrics.as_mut() {
+        metrics.record_read(bytes, started_at.expect("measured metadata read").elapsed());
+        metrics.reused_files += usize::from(reused);
+    }
+    let started_at = metrics.as_ref().map(|_| std::time::Instant::now());
+    let metadata = match header {
+        Some(header) => {
+            crate::parse_page(&header)
+                .map_err(VaultError::Frontmatter)?
+                .frontmatter
+        }
+        None => crate::Frontmatter::default(),
+    };
+    if let Some(metrics) = metrics.as_mut() {
+        metrics.parse_duration_us += started_at
+            .expect("measured metadata parse")
+            .elapsed()
+            .as_micros() as u64;
+    }
+    metadata
+        .knowledge_status()
+        .map_err(VaultError::Frontmatter)?;
+    if !metadata.is_concept_or_legacy() {
+        return Ok(None);
+    }
+    let title = metadata
+        .get("title")
+        .and_then(|value| value.as_str())
+        .map(String::from)
+        .or_else(|| {
+            file.relative
+                .file_stem()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .unwrap_or_default();
+    let aliases = metadata
+        .get("aliases")
+        .and_then(|value| value.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|value| value.as_str().map(String::from));
+    Ok(Some(std::iter::once(title).chain(aliases).collect()))
 }
 
 #[derive(Default)]
@@ -988,79 +1120,14 @@ impl ConceptVocabulary {
         read: &crate::ReadControl,
     ) -> Result<Self, VaultError> {
         let mut vocabulary = Self::default();
-        files.visit(
+        files.visit_loaded(
             metrics,
             read,
-            |path, full, concept_collection, mut metrics| {
-                if !concept_collection {
-                    return Ok(());
+            |file, metrics| load_concept_names(file, metrics, read),
+            |names| {
+                if let Some(names) = names {
+                    vocabulary.insert(names.iter().map(String::as_str));
                 }
-                let started_at = metrics.as_ref().map(|_| std::time::Instant::now());
-                let kept = match read.kept_page_text(full) {
-                    Err(VaultError::Io(error))
-                        if error.kind() == std::io::ErrorKind::InvalidData =>
-                    {
-                        None
-                    }
-                    kept => kept?,
-                };
-                let (header, bytes, reused) = match kept {
-                    Some((text, reused)) => {
-                        let (header, consumed) = crate::store::read_frontmatter_header_controlled(
-                            text.as_bytes(),
-                            read,
-                        )?;
-                        (header, if reused { consumed } else { text.len() }, reused)
-                    }
-                    None => {
-                        let (header, bytes) = crate::store::read_frontmatter_header_controlled(
-                            std::io::BufReader::new(std::fs::File::open(full)?),
-                            read,
-                        )?;
-                        (header, bytes, false)
-                    }
-                };
-                if let Some(metrics) = metrics.as_mut() {
-                    metrics
-                        .record_read(bytes, started_at.expect("measured metadata read").elapsed());
-                    metrics.reused_files += usize::from(reused);
-                }
-                let started_at = metrics.as_ref().map(|_| std::time::Instant::now());
-                let metadata = match header {
-                    Some(header) => {
-                        crate::parse_page(&header)
-                            .map_err(VaultError::Frontmatter)?
-                            .frontmatter
-                    }
-                    None => crate::Frontmatter::default(),
-                };
-                if let Some(metrics) = metrics.as_mut() {
-                    metrics.parse_duration_us += started_at
-                        .expect("measured metadata parse")
-                        .elapsed()
-                        .as_micros() as u64;
-                }
-                metadata
-                    .knowledge_status()
-                    .map_err(VaultError::Frontmatter)?;
-                if !metadata.is_concept_or_legacy() {
-                    return Ok(());
-                }
-                let id = path
-                    .file_stem()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let title = metadata
-                    .get("title")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or(&id);
-                let aliases = metadata
-                    .get("aliases")
-                    .and_then(|value| value.as_array())
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|value| value.as_str());
-                vocabulary.insert(std::iter::once(title).chain(aliases));
                 Ok(())
             },
         )?;
@@ -1395,19 +1462,7 @@ impl SearchHit {
             tags: search_tags(&entry.page),
             phrase_match,
             spacing_match,
-            reviews: crate::ContextReviews {
-                reviews: entry
-                    .reviews
-                    .iter()
-                    .take(REVIEW_PREVIEW_LIMIT)
-                    .cloned()
-                    .collect(),
-                total: entry.review_states.total(),
-                offset: 0,
-                next_offset: (entry.review_states.total() > REVIEW_PREVIEW_LIMIT)
-                    .then_some(REVIEW_PREVIEW_LIMIT),
-                states: entry.review_states.clone(),
-            },
+            reviews: review_preview(&entry.reviews, entry.review_states.clone()),
             matched,
         }
     }
@@ -1736,16 +1791,52 @@ pub(super) fn attach_reviews(
     read: &crate::ReadControl,
 ) -> Result<(), VaultError> {
     let mut reviews = crate::ReviewInventory::load_controlled(root, dirs, read)?;
-    reviews.prepare_previews(read)?;
+    let vault = crate::VaultRoot::new(root)?;
     for page in pages {
-        let owner = crate::resolve_page_owner(root, &page.rel_path)?;
+        let owner = vault.owner(&page.rel_path)?;
         page.reviews = reviews.previews_for_owner(&owner.to_string_lossy(), read)?;
-        page.review_states = crate::ReviewCounts::default();
-        for review in &page.reviews {
-            page.review_states.record(review.effective_state, 1);
-        }
+        page.review_states = count_reviews(&page.reviews);
     }
     Ok(())
+}
+
+/// Evaluates only the reviews of pages a live search returns.
+fn attach_hit_reviews<'h>(
+    root: &Path,
+    dirs: &VaultDirs,
+    hits: impl Iterator<Item = &'h mut SearchHit>,
+) -> Result<(), VaultError> {
+    let read = crate::ReadControl::default();
+    let mut reviews = crate::ReviewInventory::load_controlled(root, dirs, &read)?;
+    for hit in hits {
+        let owner = crate::resolve_page_owner(root, Path::new(&hit.path))?;
+        let previews = reviews.previews_for_owner(&owner.to_string_lossy(), &read)?;
+        hit.reviews = review_preview(&previews, count_reviews(&previews));
+    }
+    Ok(())
+}
+
+fn count_reviews(reviews: &[crate::review::ReviewPreview]) -> crate::ReviewCounts {
+    let mut counts = crate::ReviewCounts::default();
+    for review in reviews {
+        counts.record(review.effective_state, 1);
+    }
+    counts
+}
+
+/// The first of a page's `reviews`, beside how many it has in each state.
+fn review_preview(
+    reviews: &[crate::review::ReviewPreview],
+    states: crate::ReviewCounts,
+) -> crate::ContextReviews {
+    let total = states.total();
+    crate::ContextReviews {
+        reviews: reviews.iter().take(REVIEW_PREVIEW_LIMIT).cloned().collect(),
+        total,
+        offset: 0,
+        next_offset: (total > REVIEW_PREVIEW_LIMIT).then_some(REVIEW_PREVIEW_LIMIT),
+        states,
+    }
 }
 
 #[derive(Clone)]
