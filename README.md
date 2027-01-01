@@ -120,6 +120,7 @@ Obsidian으로 읽는다면 Settings → Files and links에서 **Use [[Wikilinks
 
 ```bash
 lore wiki search "재시도"                          # 페이지 찾기
+lore wiki search "호출은 몇 번 재시도하나?"        # 질문에 가까운 페이지 찾기
 lore wiki search "max_retries" --body              # 본문에서 정확한 문자열 찾기
 lore wiki read wiki/concepts/retry-policy.md       # 목차와 본문 읽기
 ```

@@ -1,7 +1,7 @@
 //! Lexical discovery of authoritative Markdown: which pages answer to a name,
 //! and which merely mention it. Prepared SQLite snapshots share these semantics.
 //!
-//! There is no score. A hit is ordered by WHERE it matched — the page's own names, then the
+//! A hit has no score. It is ordered by WHERE it matched — the page's own names, then the
 //! line it opens with, then anywhere in its prose — and within that by the number of citing
 //! pages, which does not measure independent evidence or confidence. The ordering is explainable and
 //! reproducible across runs, which a weighted blend of the two would not be.
@@ -9,6 +9,9 @@
 //! A query naming one concept matches its declared names as phrases. Other queries require
 //! every term. Names and aliases belong to the vault's vocabulary; the reader does not infer
 //! equivalent spellings or combine scattered words into a declared concept name.
+//!
+//! When no hit is named by the query or opens with it, the pages nearest its wording are listed
+//! apart from the hits, in an order that is a guess.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
@@ -28,7 +31,9 @@ use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfkc_quick};
 use crate::VaultError;
 
 mod batch;
+mod nearest;
 pub(super) use batch::{BatchMatcher, MatchScratch};
+pub(super) use nearest::Nearest;
 
 pub(super) const REVIEW_PREVIEW_LIMIT: usize = 3;
 /// Names the visible-text projection a query matches. `query_revision` binds it, so a changed
@@ -57,6 +62,8 @@ pub enum MatchField {
     /// concept page carries one per citation, so matching them would make every page in the
     /// vault answer to `daily` or to any source id.
     Text,
+    /// The page shares wording with the query. Nothing says that it holds the whole of it.
+    Partial,
 }
 
 /// What the excerpt's source block establishes. A bounded preview may clip that block;
@@ -339,7 +346,12 @@ impl SearchOptions<'_> {
 pub struct SearchResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub snapshot: Option<String>,
+    /// The pages that hold every term.
     pub hits: Vec<SearchHit>,
+    /// Other pages nearest the query, when none is named by it or opens with it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub nearest: Vec<SearchHit>,
+    /// Counts pages that hold every term, as the facets do.
     pub total: usize,
     pub offset: usize,
     pub next_offset: Option<usize>,
@@ -517,14 +529,19 @@ pub fn search(
     let mut pages = load_pages(vault_root, dirs, options.include_sources)?;
     attach_reviews(vault_root, dirs, &mut pages, &crate::ReadControl::default())?;
     let spellings = spellings_of(query_identity.as_deref(), &pages);
-
-    Ok(search_pages(
+    let mut result = search_pages(
         options,
         &pages,
         &spellings,
         &terms,
         query_identity.as_deref(),
-    ))
+    );
+    if Nearest::is_wanted(options, &result) {
+        let pages = pages.iter().map(|page| Ok(Cow::Borrowed(page)));
+        result.nearest = Nearest::rank(options, &result.hits, pages)?
+            .into_hits(|page| Ok(page.page.body.clone()))?;
+    }
+    Ok(result)
 }
 
 pub(super) fn load_pages(
@@ -1173,6 +1190,7 @@ impl<'a> SearchCollector<'a> {
             result: SearchResult {
                 snapshot: options.snapshot.map(String::from),
                 hits: Vec::new(),
+                nearest: Vec::new(),
                 total: 0,
                 offset: options.offset,
                 next_offset: None,
@@ -1287,12 +1305,6 @@ impl<'a> SearchCollector<'a> {
                     spacing_match,
                     ..
                 } = candidate;
-                let mut metadata_issues = Vec::new();
-                let source_record = source_record_preview(&entry.page, &mut metadata_issues);
-                let source_identity = source_identity_preview(&entry.page, &mut metadata_issues);
-                let source_file = source_file_preview(&entry.page, &mut metadata_issues);
-                let source_url = source_url_preview(&entry.page, &mut metadata_issues);
-                let knowledge_review = knowledge_review_preview(&entry.page, &mut metadata_issues);
                 let excerpt = excerpt_details(
                     &entry.page.body,
                     entry.concept,
@@ -1301,75 +1313,7 @@ impl<'a> SearchCollector<'a> {
                     spellings,
                     spacing_match,
                 );
-                SearchHit {
-                    excerpt: excerpt.text,
-                    excerpt_kind: excerpt.kind,
-                    excerpt_section: excerpt.section,
-                    file_revision: entry.file_revision.clone(),
-                    source_record,
-                    source_identity,
-                    source_file,
-                    source_url,
-                    metadata_issues,
-                    id: entry.id.clone(),
-                    path: entry.rel_path.to_string_lossy().into_owned(),
-                    title: entry.title.clone(),
-                    aliases: entry.aliases.clone(),
-                    format: entry
-                        .page
-                        .frontmatter
-                        .get("type")
-                        .and_then(|v| v.as_str())
-                        .map(String::from),
-                    category: entry
-                        .page
-                        .frontmatter
-                        .get("category")
-                        .and_then(|v| v.as_str())
-                        .filter(|s| !s.is_empty())
-                        .map(String::from),
-                    created: entry
-                        .page
-                        .frontmatter
-                        .get("created")
-                        .and_then(|v| v.as_str())
-                        .map(|value| value.chars().take(160).collect()),
-                    created_status: match entry.page.frontmatter.get("created") {
-                        None | Some(serde_json::Value::Null) => CreatedStatus::Missing,
-                        Some(_) if entry.created_date().is_some() => CreatedStatus::Valid,
-                        Some(_) => CreatedStatus::Invalid,
-                    },
-                    created_truncated: entry
-                        .page
-                        .frontmatter
-                        .get("created")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|value| value.chars().count() > 160),
-                    source_count: entry.page.frontmatter.source_count().unwrap_or(0),
-                    synthesis: SynthesisFreshness::from_frontmatter(
-                        &entry.page.frontmatter,
-                        entry.concept,
-                    ),
-                    knowledge_status: entry.knowledge_status(),
-                    knowledge_review,
-                    tags: search_tags(&entry.page),
-                    phrase_match,
-                    spacing_match,
-                    reviews: crate::ContextReviews {
-                        reviews: entry
-                            .reviews
-                            .iter()
-                            .take(REVIEW_PREVIEW_LIMIT)
-                            .cloned()
-                            .collect(),
-                        total: entry.review_states.total(),
-                        offset: 0,
-                        next_offset: (entry.review_states.total() > REVIEW_PREVIEW_LIMIT)
-                            .then_some(REVIEW_PREVIEW_LIMIT),
-                        states: entry.review_states.clone(),
-                    },
-                    matched,
-                }
+                SearchHit::new(&entry, matched, phrase_match, spacing_match, excerpt)
             })
             .collect();
         let end = options.offset.saturating_add(self.result.hits.len());
@@ -1381,6 +1325,89 @@ impl<'a> SearchCollector<'a> {
         self.result.knowledge_statuses =
             FacetPage::from_counts(self.facets.knowledge_statuses, options);
         self.result
+    }
+}
+
+impl SearchHit {
+    fn new(
+        entry: &Page,
+        matched: MatchField,
+        phrase_match: bool,
+        spacing_match: bool,
+        excerpt: SearchExcerpt,
+    ) -> Self {
+        let mut metadata_issues = Vec::new();
+        let source_record = source_record_preview(&entry.page, &mut metadata_issues);
+        let source_identity = source_identity_preview(&entry.page, &mut metadata_issues);
+        let source_file = source_file_preview(&entry.page, &mut metadata_issues);
+        let source_url = source_url_preview(&entry.page, &mut metadata_issues);
+        let knowledge_review = knowledge_review_preview(&entry.page, &mut metadata_issues);
+        Self {
+            excerpt: excerpt.text,
+            excerpt_kind: excerpt.kind,
+            excerpt_section: excerpt.section,
+            file_revision: entry.file_revision.clone(),
+            source_record,
+            source_identity,
+            source_file,
+            source_url,
+            metadata_issues,
+            id: entry.id.clone(),
+            path: entry.rel_path.to_string_lossy().into_owned(),
+            title: entry.title.clone(),
+            aliases: entry.aliases.clone(),
+            format: entry
+                .page
+                .frontmatter
+                .get("type")
+                .and_then(|v| v.as_str())
+                .map(String::from),
+            category: entry
+                .page
+                .frontmatter
+                .get("category")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(String::from),
+            created: entry
+                .page
+                .frontmatter
+                .get("created")
+                .and_then(|v| v.as_str())
+                .map(|value| value.chars().take(160).collect()),
+            created_status: match entry.page.frontmatter.get("created") {
+                None | Some(serde_json::Value::Null) => CreatedStatus::Missing,
+                Some(_) if entry.created_date().is_some() => CreatedStatus::Valid,
+                Some(_) => CreatedStatus::Invalid,
+            },
+            created_truncated: entry
+                .page
+                .frontmatter
+                .get("created")
+                .and_then(|v| v.as_str())
+                .is_some_and(|value| value.chars().count() > 160),
+            source_count: entry.page.frontmatter.source_count().unwrap_or(0),
+            synthesis: SynthesisFreshness::from_frontmatter(&entry.page.frontmatter, entry.concept),
+            knowledge_status: entry.knowledge_status(),
+            knowledge_review,
+            tags: search_tags(&entry.page),
+            phrase_match,
+            spacing_match,
+            reviews: crate::ContextReviews {
+                reviews: entry
+                    .reviews
+                    .iter()
+                    .take(REVIEW_PREVIEW_LIMIT)
+                    .cloned()
+                    .collect(),
+                total: entry.review_states.total(),
+                offset: 0,
+                next_offset: (entry.review_states.total() > REVIEW_PREVIEW_LIMIT)
+                    .then_some(REVIEW_PREVIEW_LIMIT),
+                states: entry.review_states.clone(),
+            },
+            matched,
+        }
     }
 }
 
@@ -2071,6 +2098,42 @@ pub(super) struct SearchExcerpt {
     pub section: Option<usize>,
 }
 
+impl SearchExcerpt {
+    fn opening(document: VisibleDocument) -> Self {
+        let text = document
+            .opening
+            .map(|text| crate::summary::truncate_summary(&text))
+            .filter(|text| !text.is_empty());
+        Self {
+            kind: if text.is_some() {
+                ExcerptKind::Opening
+            } else {
+                ExcerptKind::Unavailable
+            },
+            text: text.unwrap_or_default(),
+            section: None,
+        }
+    }
+
+    /// `block` of `body`, previewed around byte `end` of its text.
+    fn around(body: &str, block: &VisibleBlock, end: usize, kind: ExcerptKind) -> Self {
+        // Positions come from the same full-document parse that produced the selected text.
+        // Section parsing alone would lose reference definitions and occurrence identity.
+        let section = block.source.as_ref().and_then(|source| {
+            super::document::outline(body)
+                .iter()
+                .rev()
+                .find(|section| section.start <= source.start && source.end <= section.end)
+                .map(|section| section.id)
+        });
+        Self {
+            text: crate::summary::truncate_around(&block.text, end),
+            kind,
+            section,
+        }
+    }
+}
+
 pub(super) fn excerpt_details(
     body: &str,
     concept: bool,
@@ -2081,19 +2144,7 @@ pub(super) fn excerpt_details(
 ) -> SearchExcerpt {
     let document = VisibleDocument::build(body, concept);
     if matched != MatchField::Text {
-        let text = document
-            .opening
-            .map(|text| crate::summary::truncate_summary(&text))
-            .filter(|text| !text.is_empty());
-        return SearchExcerpt {
-            kind: if text.is_some() {
-                ExcerptKind::Opening
-            } else {
-                ExcerptKind::Unavailable
-            },
-            text: text.unwrap_or_default(),
-            section: None,
-        };
+        return SearchExcerpt::opening(document);
     }
     let selected = document.matching_block(terms, spellings, spacing);
     let Some((block, kind)) = selected else {
@@ -2103,23 +2154,12 @@ pub(super) fn excerpt_details(
             section: None,
         };
     };
-    // Positions come from the same full-document parse that produced the selected text.
-    // Section parsing alone would lose reference definitions and occurrence identity.
-    let section = block.source.as_ref().and_then(|source| {
-        super::document::outline(body)
-            .iter()
-            .rev()
-            .find(|section| section.start <= source.start && source.end <= section.end)
-            .map(|section| section.id)
-    });
-    SearchExcerpt {
-        text: crate::summary::truncate_around(
-            &block.text,
-            first_match_end(&block.text, terms, spellings, spacing),
-        ),
+    SearchExcerpt::around(
+        body,
+        block,
+        first_match_end(&block.text, terms, spellings, spacing),
         kind,
-        section,
-    }
+    )
 }
 
 /// Where the first query term in `block` ends: the end of the shortest whitespace-delimited

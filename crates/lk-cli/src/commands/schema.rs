@@ -433,10 +433,11 @@ fn convergence_body(language: &str, strings: &Strings) -> Vec<String> {
             .to_string(),
         "2. **Judge the names `lore resolve` cannot.** No owner for a name does not mean that the \
          vault lacks the concept: it may answer to another of its names. Ask `lore wiki search` \
-         for the distinguishing terms of each form. Every term must appear on a page, so split a \
-         long query. A word in ASCII letters also matches its inflections; any other is found \
-         only as written, so leave off its particle. A synonym or another language needs its own \
-         search. A broader page may take a citation it faithfully covers, but the narrower \
+         for the distinguishing terms of each form. Its hits hold every term: a word in ASCII \
+         letters also matches its inflections, and any other is found only as written, so leave \
+         off its particle. The nearest pages it adds when no page is named by the query hold only \
+         part of it: read one before you treat it as the owner. A synonym or another language \
+         needs its own search. A broader page may take a citation it faithfully covers, but the narrower \
          subject does not become its alias."
             .to_string(),
         "3. **Keep a created-this-run set** of proposed subjects and names, in a file rather than \
@@ -459,9 +460,10 @@ fn convergence_body(language: &str, strings: &Strings) -> Vec<String> {
 
 /// How to find and read pages, one entry per rendered line.
 const NAVIGATION: [&str; 6] = [
-    "- `lore wiki search <terms> --json` finds pages. `matched` says why one is listed: its name \
-     (`identity`, `name`), its opening (`summary`) or a mention (`text`). Search the terms of a \
-     question separately when the whole finds nothing.",
+    "- `lore wiki search <terms or a question> --json` finds pages. `matched` says why one is \
+     listed: its name (`identity`, `name`), its opening (`summary`) or a mention (`text`). When \
+     none is listed for its name or opening, `nearest` adds pages that share part of the wording \
+     (`partial`): a guess to read, not an answer.",
     "- `lore wiki browse --json` lists pages with category and type counts. `lore wiki search \
      <literal> --body` finds exact text, code and link addresses.",
     "- `lore wiki read <page.md>` returns an outline, then a section with `--section`. Pass the \

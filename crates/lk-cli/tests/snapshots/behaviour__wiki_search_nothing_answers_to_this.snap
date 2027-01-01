@@ -1,9 +1,12 @@
 ---
 source: crates/lk-cli/tests/behaviour.rs
-assertion_line: 393
 expression: "observe(staged.path(), argv)"
 ---
 exit: 0
 --- stdout ---
+wiki/concepts/unlinked-note.md  Unlinked note  Nothing cites this and it cites nothing — the orphan the graph checks report.
+wiki/concepts/behaviour-snapshot.md  Behaviour snapshot  Pins the whole observable answer over a fixed corpus, so a change to behaviour nobody named still surfaces as a diff.
+wiki/concepts/deterministic-clock.md  Deterministic clock  A reference date supplied as an argument rather than read from the host, so a date-relative answer is a function of its inputs.
 --- stderr ---
 0 of 0 pages (offset 0)
+No page is named by this query. Nearest, holding only part of it:

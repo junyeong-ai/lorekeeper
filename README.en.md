@@ -120,6 +120,7 @@ You can also search from the terminal.
 
 ```bash
 lore wiki search "retry"                           # find pages
+lore wiki search "how often do we retry?"          # find pages near a question
 lore wiki search "max_retries" --body              # find an exact string in page text
 lore wiki read wiki/concepts/retry-policy.md       # read the outline and text
 ```

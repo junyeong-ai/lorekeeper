@@ -5,10 +5,12 @@ For one lookup use live commands. For several reads run `lore wiki prepare` once
 
 ## Find pages
 
-- `lore wiki search "<terms>" --json` ranks pages. `matched` says whether a page is named by the terms
-  (`identity`, `name`), opens with them (`summary`) or only mentions them (`text`).
-- A whole question can match nothing. Search its terms separately.
-- Matching is lexical within each language: search the Korean and the English term separately, and use a Korean
+- `lore wiki search "<terms or a question>" --json` ranks pages. Its `hits` hold every term, and `matched` says whether
+  a page is named by the terms (`identity`, `name`), opens with them (`summary`) or only mentions them (`text`).
+- When no hit is named by the query or opens with it, `nearest` adds up to five pages that share part of its wording.
+  Their order is a guess, and a question the vault cannot answer gets them too: read one before relying on it. If none
+  fits, ask once more in the words such a page would use.
+- Matching is lexical within each language: search the Korean and the English term separately. For `hits`, use a Korean
   noun without its particle (`브레이커`, not `브레이커를`).
 - For a claim no concept carries, add `--include-sources` to reach daily observations and reviews. For a number, a
   code symbol or a quoted phrase, use `--body`.
