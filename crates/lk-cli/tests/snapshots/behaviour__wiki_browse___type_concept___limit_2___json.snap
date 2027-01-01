@@ -40,18 +40,6 @@ exit: 0
       "matched": "catalog",
       "path": "wiki/concepts/behaviour-snapshot.md",
       "phrase_match": false,
-      "reviews": {
-        "next_offset": null,
-        "offset": 0,
-        "reviews": [],
-        "states": {
-          "invalid": 0,
-          "needs_reassessment": 0,
-          "open": 0,
-          "resolved": 0
-        },
-        "total": 0
-      },
       "source_count": 3,
       "spacing_match": false,
       "synthesis": {
@@ -77,18 +65,6 @@ exit: 0
       "matched": "catalog",
       "path": "wiki/concepts/deterministic-clock.md",
       "phrase_match": false,
-      "reviews": {
-        "next_offset": null,
-        "offset": 0,
-        "reviews": [],
-        "states": {
-          "invalid": 0,
-          "needs_reassessment": 0,
-          "open": 0,
-          "resolved": 0
-        },
-        "total": 0
-      },
       "source_count": 2,
       "spacing_match": false,
       "synthesis": {

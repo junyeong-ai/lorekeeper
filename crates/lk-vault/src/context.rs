@@ -42,6 +42,12 @@ pub struct ContextReviews {
     pub states: ReviewCounts,
 }
 
+impl ContextReviews {
+    pub(super) fn is_empty(&self) -> bool {
+        self.total == 0
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, serde::Deserialize)]
 pub struct ReviewCounts {
     pub open: usize,

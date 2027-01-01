@@ -27,6 +27,19 @@ fn ok(config: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+/// How many reviews a search hit lists, has in all and has in `state`. It omits `reviews` at none.
+fn hit_reviews(hit: &Value, state: &str) -> [usize; 3] {
+    let Some(reviews) = hit.get("reviews") else {
+        return [0; 3];
+    };
+    let count = |value: &Value| value.as_u64().unwrap() as usize;
+    [
+        reviews["reviews"].as_array().unwrap().len(),
+        count(&reviews["total"]),
+        count(&reviews["states"][state]),
+    ]
+}
+
 #[test]
 fn reviewed_curation_is_read_only_in_preview_guarded_and_discoverable_after_publication() {
     let root = tempfile::tempdir().unwrap();
@@ -315,12 +328,10 @@ fn review_scopes_follow_verified_symlink_owners_without_merging_hardlink_address
                 .find(|hit| hit["path"] == concept)
                 .unwrap();
             assert_eq!(
-                canonical["reviews"]["reviews"].as_array().unwrap().len(),
-                expected,
+                hit_reviews(canonical, "open"),
+                [expected; 3],
                 "{kind}: {search}"
             );
-            assert_eq!(canonical["reviews"]["total"], expected);
-            assert_eq!(canonical["reviews"]["states"]["open"], expected);
             if kind == "hardlink" {
                 let separate = search["hits"]
                     .as_array()
@@ -433,8 +444,8 @@ fn review_scopes_follow_verified_symlink_owners_without_merging_hardlink_address
             .find(|hit| hit["path"] == concept)
             .unwrap();
         assert_eq!(
-            canonical["reviews"]["reviews"].as_array().unwrap().len(),
-            expected,
+            hit_reviews(canonical, "open"),
+            [expected; 3],
             "{kind}: {search}"
         );
         let snapshot = ok(&config, &["wiki", "prepare"]);
@@ -596,8 +607,11 @@ fn invalid_reviews_preserve_typed_subject_scope_across_discovery_and_audit() {
                 .iter()
                 .find(|hit| hit["path"] == subject)
                 .unwrap();
-            assert_eq!(hit["reviews"]["total"], expected, "{kind}: {search}");
-            assert_eq!(hit["reviews"]["states"]["invalid"], expected);
+            assert_eq!(
+                hit_reviews(hit, "invalid"),
+                [expected; 3],
+                "{kind}: {search}"
+            );
         }
         let context = ok(&config, &["wiki", "context", subject, "--snapshot", id]);
         assert_eq!(context["reviews"]["total"], expected, "{kind}: {context}");

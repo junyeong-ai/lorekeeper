@@ -102,6 +102,8 @@ pub struct SearchHit {
     pub tags: Vec<String>,
     pub phrase_match: bool,
     pub spacing_match: bool,
+    /// Omitted when no review covers the page.
+    #[serde(skip_serializing_if = "crate::ContextReviews::is_empty")]
     pub reviews: crate::ContextReviews,
     pub matched: MatchField,
     pub excerpt: String,

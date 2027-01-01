@@ -42,18 +42,6 @@ exit: 0
       "matched": "name",
       "path": "wiki/concepts/deterministic-clock.md",
       "phrase_match": true,
-      "reviews": {
-        "next_offset": null,
-        "offset": 0,
-        "reviews": [],
-        "states": {
-          "invalid": 0,
-          "needs_reassessment": 0,
-          "open": 0,
-          "resolved": 0
-        },
-        "total": 0
-      },
       "source_count": 2,
       "spacing_match": false,
       "synthesis": {

@@ -184,11 +184,11 @@ pub enum WikiCommand {
         #[arg(long)]
         file: PathBuf,
     },
-    /// Read a page outline or a revision-checked section in bounded Unicode characters (JSON)
+    /// Read a page whole, or a long one as an outline and then by section (JSON)
     Read {
         /// Exact vault-relative Markdown path
         path: PathBuf,
-        /// Section id returned by the outline; omit to list sections
+        /// Section id returned by the outline; omit for the page or its outline
         #[arg(long)]
         section: Option<usize>,
         /// Outline entry offset, or Unicode character offset within a selected section
@@ -346,7 +346,7 @@ pub struct DiscoveryOptions {
     #[arg(long)]
     snapshot: Option<String>,
     /// Maximum pages to return, or matching lines with --body (1..100)
-    #[arg(long, default_value_t = 20)]
+    #[arg(long, default_value_t = 10)]
     limit: usize,
     /// Skip this many results in the current ordering
     #[arg(long, default_value_t = 0)]

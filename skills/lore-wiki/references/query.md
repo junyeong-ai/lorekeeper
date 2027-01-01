@@ -19,8 +19,9 @@ For one lookup use live commands. For several reads run `lore wiki prepare` once
 
 ## Read evidence
 
-- `lore wiki read PATH --revision REVISION` with the hit's `file_revision`. Read the sources behind a claim, not only
-  the synthesis that states it.
+- `lore wiki read PATH --revision REVISION` with the hit's `file_revision` returns the page. A long one returns its
+  outline alone: take the sections you need with `--section ID`. Read the sources behind a claim, not only the synthesis
+  that states it.
 - `lore wiki context PATH --snapshot ID --limit 10` shows a page's links, citations, relations and reviews at once.
   `lore wiki citations CONCEPT --snapshot ID` pages the complete evidence; its `revision` is not the one
   `wiki read` takes. `lore wiki links PAGE --snapshot ID --direction both` and `lore wiki provenance PAGE` follow links and declared
