@@ -1,7 +1,5 @@
 # lk-pipeline
 
-- A corrupt event-log line fails the source. Skipping it would let the rewrite drop collected history.
-- When a render lacks the heading of a cached section, skip the write: the answered prose has nowhere to go.
 - Concept links only accumulate on render and apply. An extraction that omits an earlier citation does not
   retract it.
 - Reuse a document page only for its exact owner. Never adopt one by title or content, overwrite another

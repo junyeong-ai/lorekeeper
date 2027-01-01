@@ -3,19 +3,17 @@
 Rust CLI (`lore`) for config-driven ingestion into an Obsidian knowledge vault. Markdown pages are
 authoritative; SQLite navigation is a rebuildable query view.
 
-## Who owns what
+## Where things live
+
+What the crate and module names do not say:
 
 | Area | Owner |
 |---|---|
-| Config, names/addresses, links, citations, locale, atomic files | `crates/lk-core/` |
-| Page/section I/O, templates, reviews, originals, mutation journal, navigation | `crates/lk-vault/` |
-| Adapter identity/auth, fetch windows, normalization, per-item failures | `crates/lk-source/` |
-| Render/cache, document identity, concept accumulation, rollups | `crates/lk-pipeline/` |
-| Typed semantic requests/results, cache identity, queue persistence | `crates/lk-queue/` |
-| Link graph, backlinks/evidence reconciliation, merge/retraction | `crates/lk-graph/` |
-| Intent board/state transitions/completed-task observations | `crates/lk-task/` |
-| Embedded artifacts, release verification and installation | `crates/lk-dist/` |
-| Commands, apply/status/packet guards, workflow lease, scheduling | `crates/lk-cli/src/commands/` |
+| Event normalization, render and cache, document identity, concept accumulation, rollups | `crates/lk-pipeline/` |
+| Adapter identity and sign-in, fetch windows, per-item failures | `crates/lk-source/` |
+| Typed semantic requests and results, cache identity, queue persistence | `crates/lk-queue/` |
+| Backlinks and evidence reconciliation, audit planning, merge | `crates/lk-graph/` |
+| Citation retraction; apply, status and packet guards; workflow lease; scheduling | `crates/lk-cli/src/commands/` |
 
 A rule lives with its owner; do not copy it here. Source descriptors in `lk-core::config` decide whether an
 observation becomes a daily aggregate or a document; never special-case one source.
@@ -53,26 +51,25 @@ observation becomes a daily aggregate or a document; never special-case one sour
   the lock.
 - **Leases.** `lore workflow -- COMMAND` holds `workflow.lock` across evidence reading and publication. Short
   mutation and queue locks stay inside commands, never across an LLM session. Workflow leases and native jobs
-  are Unix-only. Never unlink a lock file, held or released: two processes could then hold "the same" lock.
+  are Unix-only. Never unlink a lock file, held or released, except under a lock every opener of it takes first:
+  two processes could then hold "the same" lock.
 - **Observations.** Dates use the vault timezone, and future events do not materialize. An adapter decides
-  ownership from its structured identity rules, not from mentions. Fetches that all failed are an error; an
-  empty observation is success.
-- **State outlives retention.** Maintenance keeps each source's latest collected log entry. Manual inputs retire
-  only after every page and request is published. Exact regeneration uses the retained input, not a refetch.
-- **Source text as identity.** `rg 'include_str!\(".*\.rs"' crates` lists the sources whose whole text, comments
-  included, enters a stored recipe. Editing one makes retained inputs and results be processed again, so never
-  touch only a comment there.
+  ownership from its structured identity rules, not from mentions.
+- **State outlives retention.** Maintenance keeps each source's latest collected log entry. Exact regeneration
+  uses the retained input, not a refetch.
+- **Source text as identity.** `rg 'include_str!\(".*\.(rs|py)"' crates` lists the sources whose whole text,
+  comments included, enters a stored recipe. Editing one makes retained inputs and results be processed again,
+  so never touch only a comment there. The skill sections `execution/audit.rs` and `execution/finalization.rs`
+  name enter requests the same way: editing one asks the judgments held under it again, and renaming its heading
+  breaks the request.
 - **Credentials** found in source text are reported, never scrubbed: rotating them at the issuer is the repair.
 - **Installers** take exclusive claims on what they change. Native jobs never commit a user's edits.
 
 ## Conventions
 
 - `find_*` searches and may miss, `load_*` does I/O, `resolve_*` turns a name into a value or address, `lookup`
-  queries a keyed cache, and `build_*` computes and can fail.
+  queries a keyed cache, and `build_*` computes.
 - `*Result` is a domain outcome; add `*Report` only when presentation adds structure. Type names spell words
   out (`GraphCommand`). Wire enum names are kebab-case.
 - Machine consumers read JSON or bare values, never terminal tables. Pad columns by display width
   (`commands::pad`).
-
-Config selection is `--config`/`LORE_CONFIG`, then `./config.yaml`, then
-`${XDG_CONFIG_HOME:-$HOME/.config}/lorekeeper/config.yaml`; a relative `vault.root` is relative to that file.

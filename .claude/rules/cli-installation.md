@@ -6,6 +6,8 @@ paths:
   - "crates/lk-cli/src/commands/init.rs"
   - "crates/lk-cli/src/commands/schedule.rs"
   - "crates/lk-cli/src/commands/workflow.rs"
+  - "crates/lk-cli/src/commands/workflow/**"
+  - "crates/lk-cli/src/commands/private_directory.rs"
 ---
 
 # Installation, schedules and credentials

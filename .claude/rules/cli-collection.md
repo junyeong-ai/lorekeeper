@@ -7,15 +7,16 @@ paths:
   - "crates/lk-cli/src/commands/graph.rs"
   - "crates/lk-cli/src/commands/graph/**"
   - "crates/lk-cli/src/commands/task.rs"
+  - "crates/lk-cli/src/commands/agenda.rs"
   - "crates/lk-cli/src/commands/maintenance.rs"
   - "crates/lk-cli/src/commands/maintenance/**"
 ---
 
 # Collection, originals, pages and retention
 
-- Manual originals publish in this order: immutable bytes, complete manifest, page and request journal,
-  then optional retirement. Retirement rechecks the consumed bytes, never removes an attachment or a
-  referenced entry, and any capture failure holds the whole source's retirement. `archive=false` still
+- Manual originals publish in this order: immutable bytes, complete manifest, page and request journal, then
+  optional retirement. Retirement rechecks the consumed bytes, never removes an attachment or a referenced
+  entry, and any capture failure holds the whole source's retirement. `archive_after_ingest: false` still
   preserves the original bytes.
 - Startup cleanup of temporary files leaves anything a pending journal or capture can still recover.
 - A dry run still persists a rotated OAuth refresh token: the old one may no longer work, so dropping the

@@ -612,6 +612,7 @@ main() {
     printf '\n'
     check_path "$INSTALL_DIR"
     printf '\n%s✅ Installation complete%s\n' "$C_GREEN$C_BOLD" "$C_RESET"
+    # This text also serves pinned older releases, so it names no file only this release carries.
     printf '\nNext steps:\n'
     printf '  %s1.%s Create your config (auto-discovered, no repo needed):\n' "$C_BOLD" "$C_RESET"
     local initial_config="$CONFIG_DIR/config.starter.yaml"
