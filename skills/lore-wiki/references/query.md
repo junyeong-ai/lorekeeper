@@ -9,16 +9,15 @@ shaped your answer; when none fits, go on without it.
 ## Find pages
 
 - `lore wiki search "<terms or a question>" --json` ranks pages. Its `hits` hold every term, and `matched` says whether
-  a page is named by the terms (`identity`, `name`), opens with them (`summary`) or only mentions them (`text`).
+  a page is named by the terms (`identity`, `name-variant`, `name`), opens with them (`summary`) or only mentions them
+  (`text`).
 - When no hit is named by the query or opens with it, `nearest` adds up to five pages that share part of its wording.
   Their order is a guess, and a question the vault cannot answer gets them too: read one before relying on it. If none
   fits, ask once more in the words such a page would use.
 - Matching is lexical within each language: search the Korean and the English term separately. For `hits`, use a Korean
   noun without its particle (`브레이커`, not `브레이커를`).
-- For a claim no concept carries, add `--include-sources` to reach daily observations and reviews. For a number, a
-  code symbol or a quoted phrase, use `--body`.
-- For an unfamiliar topic start with `lore wiki browse --json`. Do not load `lore wiki concepts` to find a page: it
-  is the registry for naming decisions.
+- For a claim no document or concept carries, add `--include-sources` to reach daily, personal and period-review pages.
+  For a number, a code symbol or a link address, use `--body`; for a quoted phrase, `--phrase`.
 
 ## Read evidence
 
@@ -30,13 +29,15 @@ shaped your answer; when none fits, go on without it.
   `wiki read` takes. `lore wiki links PAGE --snapshot ID --direction both` and `lore wiki provenance PAGE` follow links and declared
   relations. A link establishes no support, contradiction or cause.
 - The original of a captured file: `lore wiki original DOCUMENT`. The article behind an RSS citation:
-  `lore wiki original DAILY --evidence-concept CONCEPT`, then `--event EVENT_ID --revision REVISION`. A summary's
-  silence, or a page fetched again today, does not show what the original said.
+  `lore wiki original DAILY --evidence-concept CONCEPT` lists the events, and `--event EVENT_ID --revision REVISION`
+  with it returns one. A summary's silence, or a page fetched again today, does not show what the original said.
 
 ## Judge what you found
 
-- Read open or changed reviews before using a claim they cover.
-- `synthesis.status: pending` means the sources moved since the synthesis: read them instead.
+- A hit lists the reviews that cover its page: read the open and changed ones before using a claim they cover.
+  `wiki read` does not list them; `lore wiki context` does.
+- In an answer with `--snapshot`, `synthesis.status: pending` means the sources moved since the synthesis: read them
+  instead. Live search does not compare them (`not-captured`).
 - `--source-status` and `source_record` separate active from archived or superseded sources. Retired concepts appear
   only with `--knowledge-status all`.
 

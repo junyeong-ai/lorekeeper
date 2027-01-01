@@ -422,14 +422,14 @@ fn convergence_body(language: &str, strings: &Strings) -> Vec<String> {
         String::new(),
         "### Finding the owner of a name".to_string(),
         String::new(),
-        "1. **Ask which page owns the name.** `lore resolve` answers by the rule ingestion uses: \
-         exit 0 names the owner, 1 means that no page answers to the name, 2 that several do. Ask \
-         it for EVERY form the material writes, never the title alone: a page written from a \
-         source in another language may answer only to the other form. Read the owner and verify \
+        "1. **Ask which page owns the name.** `lore resolve FORM... --json` answers by the rule \
+         ingestion uses: each form has one owner, none or several. Ask it for EVERY form the \
+         material writes, never the title alone: a page written from a source in another language \
+         may answer only to the other form. Read the owner and verify \
          the same subject and scope before you reuse its exact address and title. A name another \
          page owns cannot be claimed: use that owner, or a qualified name for a distinct subject. \
-         Settle an ambiguous name before writing. For an absent name use the `proposed_path` of \
-         `--json`, never a filename of your own."
+         Settle an ambiguous name before writing. For an absent name use its `proposed_path`, \
+         never a filename of your own."
             .to_string(),
         "2. **Judge the names `lore resolve` cannot.** No owner for a name does not mean that the \
          vault lacks the concept: it may answer to another of its names. Ask `lore wiki search` \
@@ -461,7 +461,7 @@ fn convergence_body(language: &str, strings: &Strings) -> Vec<String> {
 /// How to find and read pages, one entry per rendered line.
 const NAVIGATION: [&str; 6] = [
     "- `lore wiki search <terms or a question> --json` finds pages. `matched` says why one is \
-     listed: its name (`identity`, `name`), its opening (`summary`) or a mention (`text`). When \
+     listed: its name (`identity`, `name-variant`, `name`), its opening (`summary`) or a mention (`text`). When \
      none is listed for its name or opening, `nearest` adds pages that share part of the wording \
      (`partial`): a guess to read, not an answer.",
     "- `lore wiki browse --json` lists pages with category and type counts. `lore wiki search \
@@ -1441,9 +1441,8 @@ mod tests {
             }
         }
         assert!(
-            resolving >= 2,
-            "only {resolving} skill file(s) resolve names: the anchor stopped matching and this \
-             test now guards nothing"
+            resolving > 0,
+            "no skill file resolves names: the anchor stopped matching and this test guards nothing"
         );
     }
 

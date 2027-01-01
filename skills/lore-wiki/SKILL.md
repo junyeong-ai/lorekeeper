@@ -36,9 +36,10 @@ Take paths from `lore config vault-root` and `lore config schema-path`. A lookup
 - Publish through `lore wiki curate`, never by writing the file: only the plan checks names, addresses
   and revisions. The queue rewrites a concept's synthesis and relations, and `lore graph backlinks-sync`
   writes its Sources.
-- For more than one plan the operator starts the session under
-  `lore --config /absolute/config.yaml workflow -- claude` (or `codex`). You cannot take that lease from
-  inside: if the session lacks it, ask whether to restart it or to stop scheduled writers.
+- For more than one plan the operator opens the session with
+  `lore --config /absolute/config.yaml workflow -- claude` (or `codex`), where `LORE_WORKFLOW_ID` is set.
+  You cannot take that lease from inside: ask whether to restart the session or to stop scheduled
+  writers.
 
 ## Disagreements
 
@@ -49,6 +50,5 @@ scope and what would settle it. Never derive a resolution from keywords, dates o
 ## After writing
 
 Run `lore graph backlinks-sync`, `lore wiki refresh` and `lore graph lint`. Fix violations on pages you
-wrote and report the others. Report the synthesis `lore queue status --json` shows as pending: it is not
-done until `/lore-process` has run. Do not drain unrelated work. Refresh before you query what you just
-published.
+wrote and report the others. The syntheses `lore queue status --json` still lists are not done until
+`/lore-process` has run: report them, and do not drain unrelated work.

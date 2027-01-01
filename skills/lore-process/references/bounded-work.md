@@ -19,10 +19,10 @@ lore work finish WORK --file RESULT.json
 2. Read the complete `lore work result WORK`. Write the result from it, not from a second read of the
    sources; read a source again only for a fact the observations lack.
    `lore work source WORK --find 'literal text'` pages one (`--resource INDEX` for another resource).
-3. Take `context_revision` from `lore work status WORK`, and the task's parameters from
-   `context.purpose.parameters`. Follow [processing kinds](processing-kinds.md) and
-   [queue format](queue-format.md), or the [assessment contract](../../lore-wiki/references/maintenance.md#assessment)
-   for an audit.
+3. Take the task's parameters from `context.purpose.parameters`, and a task's `context_revision` from
+   `lore work context --task-id TASK`: `lore work status` prints another scope under that name. Follow
+   [processing kinds](processing-kinds.md) and [queue format](queue-format.md), or the
+   [assessment contract](../../lore-wiki/references/maintenance.md#assessment) for an audit.
 4. `lore work finish` stages the result. Publish with `lore queue apply`, or with
    `lore wiki audit-record --file PATH` for an audit.
 
@@ -69,18 +69,13 @@ shared temporary directory: they hold source text.
 
 ## Native holds and retries
 
-A failed or refused native request is held, and its reason says when it is asked again and which command asks
-now. Diagnose the cause first: the same request fails the same way and spends a call. Every command takes
-`--dry-run`. `HASH` and `REVISION` are the values the run reported.
+A hold's reason says when the request is asked again and, where a command can ask it now, prints that command
+complete. Diagnose the cause first: the same request fails the same way and spends a call. Every command takes
+`--dry-run`.
 
-| Held input | Ask again with |
-|---|---|
-| Inspect or reduce node | `lore work retry WORK NODE` |
-| Extraction screening packet | `lore work select-retry --task-id ID` |
-| Extraction discovery or whole section | `lore work retry-preparation --stage extraction-discovery\|whole-section --task-id ID --input-revision HASH` |
-| Audit discovery, screening or assessment | `lore work retry-preparation --stage audit-discovery\|audit-screening\|audit-assessment --path PATH --input-revision HASH` |
-| Result or section finalizer | `lore work retry-generation --task-id ID --input-revision REVISION` |
+A request that a model answered with `needs-action`, or that was refused for its size, has no such command. It
+is asked again after 1, 2, 4 and then every 7 days, and at once when its input changes: supply what it names.
 
-When an inspection is held because its part is too dense, split it without changing the plan:
+When an inspection reported that its part is too dense, split the part without changing the plan:
 `lore work refine WORK NODE --max-part-characters 20000`. `lore work hold WORK NODE --reason "..."` suspends a
-node you know will fail.
+node you know will fail, and `lore work retry WORK NODE` releases it.

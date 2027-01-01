@@ -7,6 +7,9 @@ Windows x86_64:
 irm https://raw.githubusercontent.com/junyeong-ai/lorekeeper/main/scripts/install.ps1 | iex
 ```
 
+Another location: run the install script with `--install-dir PATH` for the binary and `--data-dir PATH` for the
+templates and skills.
+
 Never reset an existing vault to make an installation check pass.
 
 ## Update and repair
@@ -14,8 +17,8 @@ Never reset an existing vault to make an installation check pass.
 `lore self status`, then `lore self update`, or `lore self deploy` to restore the deployed copies from the current binary.
 
 - Both replace deployed skills, templates and `wiki/AGENTS.md`. Save edits the user made to them first.
-- `lore self update` refuses while queue work is pending. Process it. Do not pass `--force`, which the refusal suggests,
-  unless the user asked: an update with queued work can lose it.
+- `lore self update` refuses while queue work is pending. Process it instead of passing `--force`, which the refusal
+  suggests: pass that only when the user asked.
 - After an update run `lore input check`. When dependency versions differ, run `lore input install DIRECTORY` (or
   `lore input install-vision DIRECTORY`) with a new directory and update `ingest.documents`.
 - The install scripts, `cargo install` and replacing the binary by hand take no lock. First stop schedules and sessions
@@ -39,14 +42,13 @@ Never reset an existing vault to make an installation check pass.
 - Restore to a separate location with the same release, and change `vault.root` and external paths in the copied
   configuration first: an unchanged absolute root writes into the original vault. Credential files need mode `0600`.
   Check `lore status`, `lore queue check` and `lore wiki reviews` before anything writes.
-- A manual inbox is bound to its source id and absolute path, so a moved or restored vault refuses it, and `lore status`
-  marks the source. Put the vault back at the old path, or rename the source's id in `config.yaml` to start a new
-  binding: published documents stay, and one of their notes dropped again becomes a new document. Deleting the state
-  does not reset it.
+- A manual inbox is bound to its source id and absolute path, so a moved or restored vault refuses it. `lore health`
+  names the source and the two ways out. Deleting the state does not reset the binding.
 - Git holds Markdown history, not a backup. Keep `.lorekeeper/` and credentials out of commits.
 
 ## State and removal
 
 - Never delete `.lorekeeper/`, or a `.lorekeeper-*.lock` file beside the installation, to free space or clear a refusal.
-- `lore self uninstall` leaves the vault. Unregister schedules first. Pass `--purge-config` or `--yes` only when the user
-  named it: the first deletes `config.yaml`, the second skips the confirmation.
+- `lore self uninstall` leaves the vault. Unregister schedules first. Pass `--purge-config` or `--yes` only when the
+  user named it: the first deletes the whole config directory, a shared credential file in it included, and the second
+  skips the confirmation.

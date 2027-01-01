@@ -14,7 +14,8 @@ For the `--json` report of `lore run daily`, `lore run process` and `lore run kn
   requests then resume by themselves.
 - `host_failure.stderr_tail` is the agent CLI's own error. Read it first when a host failed. The failed request is
   held, and its reason names the command that asks again.
-- `queue_deferred` lists waiting targets with every reason. `queue_application.applied` counts what was published.
+- `queue_deferred` lists up to 100 waiting targets with every reason, and `queue_deferred_count` counts them all.
+  `queue_application.applied` counts what was published.
 - An audit finding (`audit[].disposition: follow-up`) records a problem; it did not correct the page.
 - Byte counts are not tokens or cost. `semantic_duration_ms` adds parallel calls, so it can exceed elapsed time. One
   call can make several model requests, so `execution.work.max_calls` caps neither tokens nor billing.
@@ -33,12 +34,13 @@ that.
 
 ## A backlog that does not shrink
 
-Rule out a pause and holds first, then read the reports of the last scheduled runs:
+Rule out a pause and holds first, then read the `automation` object of the last scheduled runs (inside `runs[]` for
+`process` and `knowledge`):
 
-- `stop_reason: automation-limit`: the run spent its calls or its time. `runs[].automation.stop` says which limit of
-  `execution.automation` to raise.
-- `runs[].automation.workflow_wait_ms` near `duration_ms`: another job or session held the vault. Find the one that
-  holds it longest.
+- `stop: run-limit`: the run spent `execution.work.max_calls`. `day-limit` and `run-duration`: it met
+  `max_calls_per_day` or `max_run_seconds` of `execution.automation`. Raise the one it met.
+- `stop: wait-duration`, or `workflow_wait_ms` near `duration_ms`: another job or session held the vault. Find the one
+  that holds it longest.
 - `semantic_duration_ms` no longer than `duration_ms`: calls went out one at a time. Raise
   `execution.work.max_parallel`.
 

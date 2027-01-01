@@ -1,19 +1,20 @@
 # Result files
 
-Write the complete JSON, then rename it into `<vault>/.lorekeeper/queue/results/`. Copy `task_id`,
-`cache_hash` and `target` from the request line. Unknown or missing fields refuse the whole file.
+Write the complete JSON, then rename it into `<vault>/.lorekeeper/queue/results/`. Copy `task_id` and `cache_hash` from
+the request line, and `target` for an extraction only: an unknown or missing field refuses the file, and a file that
+does not parse stops the whole apply.
 
 Every result carries two guards, both captured before you read:
 
 - `target_revision`: the page as you read it (`lore queue status --json`, or `subject.target_revision` of
   `lore work context`).
-- `context_revision`: the sources and scoped reviews you read (`context_revision` of
-  `lore work context --task-id ID`, or of `lore work status WORK` for bounded work). Do not copy
-  `source_context_revision` or a result's `input_revision`: they name other scopes.
+- `context_revision`: the sources and scoped reviews you read, from `lore work context --task-id ID`, for bounded work
+  too. `source_context_revision`, the `context_revision` of `lore work status` and a result's `input_revision` name
+  other scopes.
 
 ## Extraction
 
-`{task_id}.json`, for `extract-concepts` tasks: `.lorekeeper/queue/results/{task_id}.json`
+`results/{task_id}.json`, for `extract-concepts` tasks.
 
 ```json
 {
@@ -97,9 +98,9 @@ done, and a matching marker is done even when the section is empty.
 
 ## Parallel work
 
-`lore queue packet --task-id ID --task-id ID` exports tasks with one `sources` table. Group work by each
-entry's `source_indices`, so that one worker reads a shared source once. Another worker's read counts for
-the same exact `file_revision` when you attribute it.
+`lore queue packet --task-id ID --task-id ID` exports synthesis tasks with one `sources` table. Group work by each
+entry's `source_indices`, so that one worker reads a shared source once. Another worker's read counts for the same exact
+`file_revision` when you attribute it.
 
 Give each target one owner. Workers stage nothing in the active directory and edit no shared page: they
 return results and review proposals, and one coordinator resolves clashing names, stages, applies and

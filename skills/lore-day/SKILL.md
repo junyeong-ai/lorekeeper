@@ -1,9 +1,8 @@
 ---
 name: lore-day
-description: Manages the Lorekeeper task board and daily knowledge brief through conversational
-  requests. Reads agenda JSON, records requested task changes and completion notes,
-  and reports source freshness. Use for this board or its brief, not unrelated questions
-  or external task services.
+description: Manages the Lorekeeper task board and daily knowledge brief. Records requested task changes,
+  reminders and completion notes, and reports what was learned and which sources are stale. Use for this
+  board or its brief, not unrelated questions or external task services.
 metadata:
   version: 0.203.0
 ---
@@ -20,7 +19,7 @@ clock.
 - `null` in `unrecorded`, `schedule`, `reminders` or `done_today` means the record could not be read, not that it is
   empty.
 - `unwritable` with a value blocks every write: report its reason before any change. `null` is normal.
-- `unplaced` lines have no id, so the day is incomplete: name them.
+- `unplaced` lines are tasks the board could not read, each with its `why`. The day is incomplete: name them.
 - `unrecorded` changes: before a requested change run `lore task sync` and read the agenda again. For a question only
   report them.
 
@@ -47,6 +46,8 @@ thin brief can mean that collection failed. For a follow-up use `/lore-wiki quer
 
 - Use an outcome the user gave. Otherwise ask once, and close without a note if there is none. Never invent an outcome,
   deadline or priority: notes are archived and become knowledge.
+- Only the scheduled `remind` job delivers a reminder. When the user has no Lorekeeper schedule, say that it will not
+  arrive.
 - When a command fails, report the exact error and read the agenda again before you repeat it. Never delete its journal.
 
 ## Proposals

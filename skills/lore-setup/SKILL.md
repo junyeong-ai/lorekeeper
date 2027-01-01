@@ -1,11 +1,8 @@
 ---
 name: lore-setup
-description: Guides initial Lorekeeper setup or edits its configuration using workspace
-  metadata. Discovers requested source IDs, preserves existing selections, and distinguishes
-  config validation, native authentication, first processing and optional scheduling. Use when
-  adding or changing a Slack, Jira, Confluence, Gmail, Google Drive, Google Calendar, RSS, inbox
-  or repository source in config.yaml, or its execution profiles, automation, task board,
-  synthesis or audit settings.
+description: Sets up Lorekeeper or edits its config.yaml without disturbing existing selections. Use when
+  adding or changing a Slack, Jira, Confluence, Gmail, Google Drive, Google Calendar, RSS, inbox or
+  repository source, or its execution profiles, automation, task board, synthesis or audit settings.
 metadata:
   version: 0.203.0
 ---
@@ -22,23 +19,18 @@ limits. It matches the installed binary, so copy from it, not from another versi
    A `config.yaml` in the current directory wins over that one for every command run there.
 2. Copy only the requested source blocks and set `enabled: true`. `lore validate` passes without it and skips the
    source. Fill in the real vault path, timezone, locale and identity: the sample identity validates, and then no
-   work is recognized as the user's own.
+   message, mail or meeting is recognized as the user's own.
 3. Leave `personal:` out unless requested. Its presence alone turns on work logs and reviews.
-4. Run `lore validate`, then `lore schema` if it reports a missing or outdated page guide, or no vault for a new one. No
-   other command starts a vault, so for one that moved correct `vault.root` instead. `lore schema` replaces
-   `wiki/AGENTS.md`, so save additions made by hand first.
+4. Run `lore validate` and do what it asks. `lore schema` replaces `wiki/AGENTS.md`, so save additions made by hand
+   first.
 
 Discover IDs with the CLI the user has (`slack-cli`, `atlassian-cli`, `gws`) and confirm them with the user. That CLI's
 login is separate from Lorekeeper's, so a lookup that works there proves nothing here.
 
-- Slack: use the channel ID; a name stops matching after a rename. `slack-search` needs a user token (`xoxp`).
-- Jira: filter by `updated`. A start or due date skips issues touched that day. Set `start_date_field` only to a custom
-  field whose name you confirmed.
-- Gmail: prefer sender and recipient filters. A read-state filter makes a past day depend on what was opened since.
-- Google Drive: `folder_id` comes from the folder's URL.
-- Repository with nodex: set a `repository_id` that stays with the repository. A document missing from the repository is no
-  reason to delete its vault page.
-- DOCX, XLSX, PDF and images: `lore input install DIRECTORY` prints the block to merge.
+- Keep to the filters and IDs the comments beside each parameter recommend. A filter on read state or a start date makes
+  the same day answer differently later.
+- DOCX, XLSX and PDF: `lore input install DIRECTORY` prints the block to merge (Python 3.11 or later). Images and
+  scanned PDFs also need the `ocr` block with its language data, or `lore input install-vision` on Apple Silicon.
 
 ## Credentials
 

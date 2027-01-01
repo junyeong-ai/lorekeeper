@@ -43,6 +43,8 @@ Publishes pages you wrote and authorized corrections of names, categories, tags,
 }
 ```
 
+- Take a page's metadata from its file: `lore wiki read` returns only the text, and a replaced page or list loses what
+  you leave out.
 - `evidence` holds the files you read, at the `file_revision` `lore wiki read` returned. It is required when the plan
   changes concepts or reviews. After a change, read and judge again: do not retag old reasoning to a new revision.
 - `concepts`: every field but `path` and `revision` is optional. `aliases` and `tags` REPLACE the whole list, so repeat
@@ -54,8 +56,8 @@ Publishes pages you wrote and authorized corrections of names, categories, tags,
   (`lore wiki evidence`, or an RSS event as `lore wiki citations` reports it, not both for one origin page).
   `kind: evidence-gap` keeps unsupported defining claims marked in the synthesis; `kind: conflict` records a
   disagreement.
-- Evidence this same plan changes is pinned at its new revision: write the page under `.lorekeeper/drafts/` and run
-  `lore wiki fingerprint --file DRAFT.md`.
+- Evidence this same plan changes is pinned at its new revision: write the page under `.lorekeeper/drafts/` and take
+  `source_revision` from `lore wiki fingerprint --file DRAFT.md`.
 - `pages`: complete documents, explorations and concepts with their `type`, without `llm_inputs` or review metadata. A new
   filename is its own slug. An existing page is replaced only if it was authored directly.
 
@@ -68,10 +70,9 @@ without `--dry-run`, then `/lore-process`.
 lore graph repair-link wiki/concepts/source.md --from wiki/concepts/missing.md --to wiki/concepts/owner.md --revision SOURCE_FILE_REVISION --to-revision OWNER_FILE_REVISION --dry-run
 ```
 
-Read both pages and establish the destination first: never map an address by its name. `--from` is the complete
-vault-relative address the old link resolves to, not its raw text. Omit `--dry-run` to publish. Prose and completion
-values stay as they are, so do not regenerate a synthesis to fix a link. An RSS citation is corrected through
-`lore graph retract-citation` instead.
+This repairs a link in a concept page. Read both pages and establish the destination first: never map an address by its
+name. `--from` is the complete vault-relative address the old link resolves to, not its raw text. Omit `--dry-run` to
+publish. Prose and completion values stay as they are, so do not regenerate a synthesis to fix a link.
 
 ## Merge equivalent concepts
 
@@ -83,6 +84,7 @@ lore graph merge FROM INTO --dry-run
 ```
 
 Addresses are relative to the concept collection, without `.md`. Publish with
-`--from-revision HASH --into-revision HASH` from the reads you judged. `--force` discards authored prose in `FROM`: move
-it into the survivor before you use it. A merge does not reactivate a retired concept. Finish with
+`--from-revision HASH --into-revision HASH` from the reads you judged. Any text in `FROM` needs `--force`, which
+discards it. The survivor's synthesis is written again once the citations of `FROM` reach it, so first save only what no
+source holds, as a document that cites the survivor. A merge does not reactivate a retired concept. Finish with
 `lore graph backlinks-sync` and `lore wiki refresh`.
