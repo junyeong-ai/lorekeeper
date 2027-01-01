@@ -51,6 +51,9 @@ requests bound to it (`EvidenceHold`), and an unreadable queue target holds its 
   valid. Adding, reordering or reformatting a field there buys every one of them again. Keep
   presentation and telemetry out of all of them, and packing, order, byte limits and other candidates
   out of screening keys. A Work's identity does bind its input and result byte limits.
+- A field added to a Work's purpose enters the reuse key of every inspection. One that only finds or lists
+  the resources around the evidence belongs in `without_inventory`, or each change of it pays for every
+  unchanged reading again.
 - Stored screening records are read back byte for byte and compared with `SCOPE_LIMIT` (`work/selection.rs`).
   Omit a new field when it is absent and never reword that text: every recorded decision would stop
   reading, and no test fails.

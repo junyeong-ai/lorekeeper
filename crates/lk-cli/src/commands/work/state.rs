@@ -789,8 +789,14 @@ fn without_inventory(purpose: &mut Value) {
     let Some(purpose) = purpose.as_object_mut() else {
         return;
     };
-    purpose.remove("review_dependencies");
-    purpose.remove("audit_selection");
+    for field in [
+        "discovery_queries",
+        "review_dependencies",
+        "open_reviews",
+        "audit_selection",
+    ] {
+        purpose.remove(field);
+    }
     if let Some(scope) = purpose
         .get_mut("extraction_scope")
         .and_then(Value::as_object_mut)
@@ -1249,9 +1255,10 @@ impl Work {
     }
 
     /// What this Work reads its evidence for: its context without the subject and without the
-    /// inventory of other resources it holds (selected owners, the scoped review set, the
-    /// audit screening state). An inspection reads only its assigned ranges, which its part
-    /// binds exactly, so the inventory around it does not change what it observes.
+    /// inventory of other resources it holds (the queries that found them, selected owners, the
+    /// scoped and open reviews, the audit screening state). An inspection reads only its assigned
+    /// ranges, which its part binds exactly, so the inventory around it does not change what it
+    /// observes.
     fn semantic_purpose(&self) -> miette::Result<Value> {
         let mut context = self
             .context
@@ -1262,8 +1269,10 @@ impl Work {
             .get_mut("purpose")
             .ok_or_else(|| fail("work has no semantic purpose"))?;
         without_inventory(purpose);
-        if let Some(scope) = purpose.pointer_mut("/parameters/knowledge_scope") {
-            without_inventory(scope);
+        for nested in ["/parameters", "/parameters/knowledge_scope"] {
+            if let Some(purpose) = purpose.pointer_mut(nested) {
+                without_inventory(purpose);
+            }
         }
         context.remove("subject");
         Ok(Value::Object(context))

@@ -375,11 +375,15 @@ mod tests {
                 json!({"policy": "screened", "selected": selected});
             context["purpose"]["review_dependencies"] = json!({"revision": inventory});
             context["purpose"]["audit_selection"] = json!({"revision": inventory});
-            context["purpose"]["parameters"] = json!({"knowledge_scope": {
-                "path": "wiki/concepts/owner.md",
-                "review_dependencies": {"revision": inventory},
-                "audit_selection": {"revision": inventory},
-            }});
+            context["purpose"]["discovery_queries"] = json!([{"query": inventory}]);
+            context["purpose"]["parameters"] = json!({
+                "open_reviews": [{"revision": inventory}],
+                "knowledge_scope": {
+                    "path": "wiki/concepts/owner.md",
+                    "review_dependencies": {"revision": inventory},
+                    "audit_selection": {"revision": inventory},
+                },
+            });
             context
         };
         let old = Work::create(
