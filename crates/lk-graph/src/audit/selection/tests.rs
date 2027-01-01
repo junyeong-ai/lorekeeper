@@ -1047,6 +1047,35 @@ fn candidate_recording_rejects_partial_duplicate_unknown_and_stale_packets() {
 }
 
 #[test]
+fn a_reply_settles_each_candidate_in_whatever_order_it_lists_them() {
+    let fixture = Fixture::new(3);
+    let packet = fixture.packet(20, false);
+    let mut response = output(&packet, ScreeningDecision::NotSelected);
+    let ScreeningOutput::Record { decisions, .. } = &mut response else {
+        unreachable!()
+    };
+    decisions[0].decision = ScreeningDecision::Inspect;
+    let inspected = decisions[0].candidate_key.clone();
+    decisions.reverse();
+    assert!(fixture.record(response.clone()).unwrap());
+    let progress = fixture.packet(20, false).progress;
+    assert!(progress.is_ready());
+    assert_eq!(
+        progress
+            .decisions
+            .iter()
+            .filter(|(_, decision)| **decision == ScreeningDecision::Inspect)
+            .map(|(key, _)| key)
+            .collect::<Vec<_>>(),
+        [&inspected]
+    );
+    assert!(
+        !fixture.record(response).unwrap(),
+        "the same reply acknowledges its existing receipt"
+    );
+}
+
+#[test]
 fn rejected_candidate_bytes_remain_publication_guards() {
     for recover in [false, true] {
         let fixture = Fixture::new(1);

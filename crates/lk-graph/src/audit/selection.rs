@@ -1320,24 +1320,28 @@ pub fn record_with_guard(
                     "audit screening response exceeds the complete configured packet bounds",
                 ));
             }
-            let keys = decisions
+            let mut answers = decisions
                 .iter()
-                .map(|decision| decision.candidate_key.as_str())
-                .collect::<BTreeSet<_>>();
-            if keys.len() != decisions.len() {
+                .map(|decision| (decision.candidate_key.as_str(), decision))
+                .collect::<BTreeMap<_, _>>();
+            if answers.len() != decisions.len() {
                 return Err(error("duplicate audit candidate decision"));
             }
-            let assigned = rows
+            // A reply lists its decisions in any order; the receipt keeps its packet's.
+            let (assigned, decisions): (Vec<_>, Vec<_>) = rows
                 .iter()
                 .filter_map(|row| match row.input.key(&progress.purpose_revision) {
-                    Ok(key) if keys.contains(key.as_str()) => Some(Ok(row)),
-                    Ok(_) => None,
+                    Ok(key) => answers
+                        .remove(key.as_str())
+                        .map(|decision| Ok((row, decision.clone()))),
                     Err(error) => Some(Err(error)),
                 })
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect::<Result<Vec<_>, GraphError>>()?
+                .into_iter()
+                .unzip();
             // A decided key that no current row has left the inventory after its packet was
             // issued (its candidate changed or left): the reply answers earlier inputs.
-            if assigned.len() != decisions.len() {
+            if !answers.is_empty() {
                 return Err(GraphError::AuditScreeningChanged);
             }
             let mut repeated = assigned.iter().all(|row| row.decision.is_some());
@@ -1351,8 +1355,8 @@ pub fn record_with_guard(
                     .get(&path)
                     .ok_or_else(|| error("captured audit receipt is absent"))?;
                 let packet: PacketReceipt = super::decode_state(raw)?;
-                repeated &= revision(&packet.request)? == *packet_revision
-                    && packet.decisions == *decisions;
+                repeated &=
+                    revision(&packet.request)? == *packet_revision && packet.decisions == decisions;
             }
             if repeated {
                 return Ok(false);
@@ -1395,7 +1399,7 @@ pub fn record_with_guard(
                 schema: PACKET_SCHEMA.into(),
                 created_at: jiff::Timestamp::now(),
                 request,
-                decisions: decisions.clone(),
+                decisions,
             };
             validate_packet(&receipt)?;
             let packet = publish_artifact(root, path, "packets", &receipt, &mut mutation)?;
@@ -1404,7 +1408,7 @@ pub fn record_with_guard(
                 .enumerate()
                 .map(|(index, row)| Ok((row.input.key(&progress.purpose_revision)?, index)))
                 .collect::<Result<BTreeMap<_, _>, GraphError>>()?;
-            for (ordinal, decision) in decisions.iter().enumerate() {
+            for (ordinal, decision) in receipt.decisions.iter().enumerate() {
                 let row = &mut rows[indexes[&decision.candidate_key]];
                 row.decision = Some(DecisionReference {
                     packet_revision: packet.clone(),
