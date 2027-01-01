@@ -93,7 +93,7 @@ pub fn scan_concept_collection(
 
     let mut pages = Vec::new();
     let mut non_concept = Vec::new();
-    for rel_path in inventory.owners {
+    for rel_path in inventory.owners.into_keys() {
         let path = lk_vault::page_path(vault_root, &rel_path)
             .map_err(|error| GraphError::Io(format!("read concept: {error}")))?;
         let raw = match read.page_text(&path) {

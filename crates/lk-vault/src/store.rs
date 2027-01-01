@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
@@ -6,8 +7,10 @@ use lk_core::frontmatter::{self, Frontmatter, VaultPage};
 use crate::VaultError;
 
 /// Distinct page owners and validated scanned addresses from one collection scan.
+#[derive(Default)]
 pub struct MarkdownInventory {
-    pub owners: Vec<PathBuf>,
+    /// The one address each file is read at, with its owner.
+    pub owners: BTreeMap<PathBuf, PathBuf>,
     pub addresses: Vec<PathBuf>,
 }
 
@@ -35,15 +38,12 @@ pub fn load_markdown_inventory_controlled(
             return Err(std::io::Error::other("vault collection is not a directory").into());
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(MarkdownInventory {
-                owners: Vec::new(),
-                addresses: Vec::new(),
-            });
+            return Ok(MarkdownInventory::default());
         }
         Err(error) => return Err(error.into()),
     }
     let vault = crate::VaultRoot::new(root)?;
-    let mut owners = std::collections::BTreeMap::<PathBuf, (bool, PathBuf)>::new();
+    let mut owners = BTreeMap::<PathBuf, (bool, PathBuf)>::new();
     let mut addresses = Vec::new();
     let mut directories = std::collections::BTreeSet::new();
     let mut directory_aliases = Vec::new();
@@ -111,15 +111,13 @@ pub fn load_markdown_inventory_controlled(
         )
         .into());
     }
-    let mut paths = owners
-        .into_values()
-        .map(|(_, path)| path)
-        .collect::<Vec<_>>();
-    paths.sort();
     addresses.sort();
     read.check()?;
     Ok(MarkdownInventory {
-        owners: paths,
+        owners: owners
+            .into_iter()
+            .map(|(owner, (_, address))| (address, owner))
+            .collect(),
         addresses,
     })
 }
@@ -229,10 +227,13 @@ pub trait VaultStore: Send + Sync {
 
     /// Name routing uses owners; allocation reserves every occupied address, including aliases.
     async fn markdown_inventory(&self, rel_dir: &Path) -> Result<MarkdownInventory, VaultError> {
-        let owners = self.list_markdown_recursive(rel_dir).await?;
+        let addresses = self.list_markdown_recursive(rel_dir).await?;
         Ok(MarkdownInventory {
-            addresses: owners.clone(),
-            owners,
+            owners: addresses
+                .iter()
+                .map(|path| (path.clone(), path.clone()))
+                .collect(),
+            addresses,
         })
     }
 }
@@ -260,8 +261,9 @@ pub async fn load_concept_registry(
     }
     // Every concept's frontmatter is read for each registry, so the reads are one batch: a
     // filesystem reads them concurrently instead of waiting on each file in turn.
-    let frontmatters = reader.read_frontmatters(&inventory.owners).await?;
-    for (path, metadata) in inventory.owners.into_iter().zip(frontmatters) {
+    let owners = inventory.owners.into_keys().collect::<Vec<_>>();
+    let frontmatters = reader.read_frontmatters(&owners).await?;
+    for (path, metadata) in owners.into_iter().zip(frontmatters) {
         let stem = path
             .file_stem()
             .and_then(|stem| stem.to_str())
@@ -351,7 +353,12 @@ impl VaultStore for FsVault {
     }
 
     async fn list_markdown_recursive(&self, rel_dir: &Path) -> Result<Vec<PathBuf>, VaultError> {
-        Ok(self.markdown_inventory(rel_dir).await?.owners)
+        Ok(self
+            .markdown_inventory(rel_dir)
+            .await?
+            .owners
+            .into_keys()
+            .collect())
     }
 
     async fn markdown_inventory(&self, rel_dir: &Path) -> Result<MarkdownInventory, VaultError> {

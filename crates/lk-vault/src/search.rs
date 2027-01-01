@@ -842,7 +842,7 @@ impl CollectionFiles {
             let files =
                 crate::store::load_markdown_inventory_controlled(vault_root, &rel_dir, read)?
                     .owners
-                    .into_iter()
+                    .into_keys()
                     .map(|path| vault_root.join(path))
                     .collect::<Vec<_>>();
             if let Some(metrics) = metrics.as_mut() {
@@ -2769,7 +2769,7 @@ pub(crate) fn markdown_files(root: &Path, dir: &Path) -> Result<Vec<PathBuf>, Va
     let relative = dir.strip_prefix(root).map_err(std::io::Error::other)?;
     Ok(crate::load_markdown_inventory(root, relative)?
         .owners
-        .into_iter()
+        .into_keys()
         .map(|path| root.join(path))
         .collect())
 }

@@ -1667,7 +1667,6 @@ impl<'a> ReviewDependencyIndex<'a> {
     ) -> Result<Self, GraphError> {
         read.check().map_err(GraphError::from)?;
         inventory.validate_root(root).map_err(GraphError::from)?;
-        let vault = lk_vault::VaultRoot::new(root).map_err(error)?;
         let paths = inventory.paths().map(str::to_owned).collect::<Vec<_>>();
         let mut subjects = BTreeMap::new();
         let mut by_subject: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -1683,26 +1682,24 @@ impl<'a> ReviewDependencyIndex<'a> {
                 .collect::<Vec<_>>();
             let mut resolved = Vec::new();
             for subject in declared {
-                read.check().map_err(GraphError::from)?;
-                let owner = vault.find_owner(Path::new(&subject));
-                read.check().map_err(GraphError::from)?;
-                match owner {
-                    Ok(Some(owner)) => resolved.push(page_address(&owner)),
+                match inventory.subject_owner(&subject) {
+                    Ok(Some(owner)) => resolved.push(page_address(owner)),
                     Ok(None) => {}
                     Err(failure) => {
+                        let failure = error(failure);
                         if !inventory.has_errors(&path).expect("captured review path") {
                             let report = inventory
                                 .load_report_controlled(&path, read)
                                 .map_err(GraphError::from)?
                                 .expect("captured review path");
                             if report.effective_state != lk_vault::ReviewEffectiveState::Invalid {
-                                return Err(error(failure));
+                                return Err(failure);
                             }
                         }
                     }
                 }
             }
-            let owner = page_address(&vault.owner(Path::new(&path)).map_err(error)?);
+            let owner = page_address(inventory.owner(&path).expect("captured review path"));
             for subject in &resolved {
                 by_subject
                     .entry(subject.clone())

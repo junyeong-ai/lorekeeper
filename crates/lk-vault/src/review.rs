@@ -1,6 +1,7 @@
 //! Durable assessments live in authored exploration pages, outside regenerated synthesis.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use lk_core::concept::Citation;
 use lk_core::config::VaultDirs;
@@ -1166,6 +1167,7 @@ fn publish_archive(root: &Path, revision: &str, raw: &str) -> Result<(), VaultEr
     Ok(())
 }
 
+/// What a review page's own text says.
 struct ReviewMetadata {
     review: Option<KnowledgeReview>,
     errors: Vec<String>,
@@ -1180,19 +1182,63 @@ struct CurrentEvidence {
     synthesized_concept: bool,
 }
 
+/// The evidence one capture compared reviews with, each page and archive read once.
+#[derive(Default)]
+struct EvidenceStates {
+    revisions: BTreeMap<String, Result<CurrentEvidence, VaultError>>,
+    archives: BTreeMap<String, Result<bool, String>>,
+}
+
 enum ReviewEntry {
-    Metadata(ReviewMetadata),
-    Evaluated(ReviewReport),
+    Metadata(Arc<ReviewMetadata>),
+    Evaluated(Box<ReviewReport>),
+}
+
+/// The metadata of each page the last inventory read, none for a page that is no review. It
+/// answers for a page whose text is still the one it was parsed from.
+struct ParsedReviews(BTreeMap<PathBuf, (Arc<str>, Option<Arc<ReviewMetadata>>)>);
+
+/// The owner of each page reviews declare as a subject, or why its address establishes none.
+#[derive(Default)]
+struct SubjectOwners(BTreeMap<String, Result<Option<PathBuf>, String>>);
+
+impl SubjectOwners {
+    fn resolve(
+        &mut self,
+        vault: &crate::VaultRoot,
+        metadata: &ReviewMetadata,
+        read: &crate::ReadControl,
+    ) -> Result<(), VaultError> {
+        for subject in &metadata.scope.subjects {
+            if !self.0.contains_key(subject) {
+                read.check()?;
+                let owner = vault
+                    .find_owner(Path::new(subject))
+                    .map_err(|error| VaultError::from(error).to_string());
+                self.0.insert(subject.clone(), owner);
+            }
+        }
+        Ok(())
+    }
+
+    fn errors<'a>(&'a self, metadata: &'a ReviewMetadata) -> impl Iterator<Item = String> + 'a {
+        metadata.scope.subjects.iter().filter_map(|subject| {
+            let error = self.0.get(subject)?.as_ref().err()?;
+            Some(format!("{subject}: {error}"))
+        })
+    }
 }
 
 /// Fresh review membership with evidence evaluated only for requested paths.
 /// Keep this view within one capture; external editors do not hold the writer lock.
 pub struct ReviewInventory {
-    root: std::path::PathBuf,
+    root: PathBuf,
     dirs: VaultDirs,
     entries: BTreeMap<String, ReviewEntry>,
-    revisions: BTreeMap<String, Result<CurrentEvidence, VaultError>>,
-    archives: BTreeMap<String, Result<bool, String>>,
+    /// Each entry's owner.
+    owners: BTreeMap<String, PathBuf>,
+    subjects: SubjectOwners,
+    evidence: EvidenceStates,
     associations: Option<BTreeMap<String, Vec<(String, bool)>>>,
 }
 
@@ -1214,24 +1260,41 @@ impl ReviewInventory {
             read,
         )?;
         let vault = crate::VaultRoot::new(&root)?;
+        let known = read.derived::<ParsedReviews>();
+        let mut parsed = BTreeMap::new();
         let mut entries = BTreeMap::new();
-        for path in inventory.owners {
+        let mut owners = BTreeMap::new();
+        let mut subjects = SubjectOwners::default();
+        for (path, owner) in inventory.owners {
             read.check()?;
-            let content = read.page_text(&root.join(&path)).map(|(text, _)| text);
-            if let Some(metadata) = review_metadata(&vault, &path, content, read)? {
-                entries.insert(
-                    lk_core::vault_path::address(&path),
-                    ReviewEntry::Metadata(metadata),
-                );
+            let metadata = match read.page_text(&root.join(&path)) {
+                Ok((text, _)) => {
+                    let metadata = match known.as_ref().and_then(|known| known.0.get(&path)) {
+                        Some((parsed, metadata)) if *parsed == text => metadata.clone(),
+                        _ => review_metadata(&path, &text).map(Arc::new),
+                    };
+                    parsed.insert(path.clone(), (text, metadata.clone()));
+                    metadata
+                }
+                Err(VaultError::Cancelled) => return Err(VaultError::Cancelled),
+                Err(error) => Some(Arc::new(ReviewMetadata::unreadable(error))),
+            };
+            if let Some(metadata) = metadata {
+                subjects.resolve(&vault, &metadata, read)?;
+                let address = lk_core::vault_path::address(&path);
+                entries.insert(address.clone(), ReviewEntry::Metadata(metadata));
+                owners.insert(address, owner);
             }
         }
         read.check()?;
+        read.keep_derived(Arc::new(ParsedReviews(parsed)));
         Ok(Self {
             root,
             dirs: dirs.clone(),
             entries,
-            revisions: BTreeMap::new(),
-            archives: BTreeMap::new(),
+            owners,
+            subjects,
+            evidence: EvidenceStates::default(),
             associations: None,
         })
     }
@@ -1258,6 +1321,21 @@ impl ReviewInventory {
         })
     }
 
+    /// The owner of the review at `path`.
+    pub fn owner(&self, path: &str) -> Option<&Path> {
+        self.owners.get(path).map(PathBuf::as_path)
+    }
+
+    /// The owner of a page some review here declares as `subject`, none while it is missing, or
+    /// why its address establishes none.
+    pub fn subject_owner(&self, subject: &str) -> Result<Option<&Path>, &str> {
+        match self.subjects.0.get(subject) {
+            Some(Ok(owner)) => Ok(owner.as_deref()),
+            Some(Err(error)) => Err(error),
+            None => Ok(None),
+        }
+    }
+
     /// The automation that published the review at `path`, while it is unedited
     /// (`ReviewReport::unedited_publisher`).
     pub fn unedited_publisher(&self, path: &str) -> Option<ReviewPublisher> {
@@ -1269,7 +1347,9 @@ impl ReviewInventory {
 
     pub fn has_errors(&self, path: &str) -> Option<bool> {
         self.entries.get(path).map(|entry| match entry {
-            ReviewEntry::Metadata(metadata) => !metadata.errors.is_empty(),
+            ReviewEntry::Metadata(metadata) => {
+                !metadata.errors.is_empty() || self.subjects.errors(metadata).next().is_some()
+            }
             ReviewEntry::Evaluated(report) => !report.errors.is_empty(),
         })
     }
@@ -1313,16 +1393,16 @@ impl ReviewInventory {
                 &self.dirs,
                 path,
                 metadata,
-                &mut self.revisions,
-                &mut self.archives,
+                &self.subjects,
+                &mut self.evidence,
                 read,
             )?;
             read.check()?;
-            *entry = ReviewEntry::Evaluated(report);
+            *entry = ReviewEntry::Evaluated(Box::new(report));
         }
         read.check()?;
         Ok(match entry {
-            ReviewEntry::Evaluated(report) => Some(report.clone()),
+            ReviewEntry::Evaluated(report) => Some(ReviewReport::clone(report)),
             ReviewEntry::Metadata(_) => unreachable!("review was evaluated"),
         })
     }
@@ -1408,45 +1488,35 @@ impl ReviewInventory {
     }
 }
 
-/// The review metadata of the page at `path` holding `content`.
-fn review_metadata(
-    vault: &crate::VaultRoot,
-    path: &Path,
-    content: Result<impl AsRef<str>, VaultError>,
-    read: &crate::ReadControl,
-) -> Result<Option<ReviewMetadata>, VaultError> {
+impl ReviewMetadata {
+    fn unreadable(error: VaultError) -> Self {
+        Self {
+            review: None,
+            errors: vec![error.to_string()],
+            scope: ReviewScope::default(),
+            linked: Vec::new(),
+            unedited_publisher: None,
+        }
+    }
+}
+
+/// The review metadata of the page at `path` holding `content`, none when it declares no review.
+fn review_metadata(path: &Path, content: &str) -> Option<ReviewMetadata> {
+    let page = match parse_page(content) {
+        Ok(page) => page,
+        Err(error) => {
+            let error = VaultError::Frontmatter(error.to_string());
+            return Some(ReviewMetadata::unreadable(error));
+        }
+    };
+    let value = page.frontmatter.get("review")?;
     let mut metadata = ReviewMetadata {
         review: None,
         errors: Vec::new(),
-        scope: ReviewScope::default(),
-        linked: Vec::new(),
+        scope: ReviewScope::from_metadata(value),
+        linked: KnowledgeReview::linked_pages(path, &page),
         unedited_publisher: None,
     };
-    let page = match content.and_then(|content| {
-        parse_page(content.as_ref()).map_err(|error| VaultError::Frontmatter(error.to_string()))
-    }) {
-        Ok(page) => page,
-        Err(VaultError::Cancelled) => return Err(VaultError::Cancelled),
-        Err(error) => {
-            read.check()?;
-            metadata.errors.push(error.to_string());
-            return Ok(Some(metadata));
-        }
-    };
-    let Some(value) = page.frontmatter.get("review") else {
-        return Ok(None);
-    };
-    metadata.scope = ReviewScope::from_metadata(value);
-    metadata.linked = KnowledgeReview::linked_pages(path, &page);
-    for subject in &metadata.scope.subjects {
-        read.check()?;
-        if let Err(error) = vault
-            .find_owner(Path::new(subject))
-            .map_err(VaultError::from)
-        {
-            metadata.errors.push(format!("{subject}: {error}"));
-        }
-    }
     match serde_json::from_value::<KnowledgeReview>(value.clone()) {
         Err(error) => metadata.errors.push(error.to_string()),
         Ok(review) => {
@@ -1457,8 +1527,7 @@ fn review_metadata(
             metadata.review = Some(review);
         }
     }
-    read.check()?;
-    Ok(Some(metadata))
+    Some(metadata)
 }
 
 /// The report the review page `content` gives once published at `path`: its metadata read from
@@ -1471,17 +1540,18 @@ pub fn evaluate_review_publication(
     read: &crate::ReadControl,
 ) -> Result<Option<ReviewReport>, VaultError> {
     read.check()?;
-    let vault = crate::VaultRoot::new(root)?;
-    let Some(metadata) = review_metadata(&vault, Path::new(path), Ok(content), read)? else {
+    let Some(metadata) = review_metadata(Path::new(path), content) else {
         return Ok(None);
     };
+    let mut subjects = SubjectOwners::default();
+    subjects.resolve(&crate::VaultRoot::new(root)?, &metadata, read)?;
     evaluate_review(
         root,
         dirs,
         path,
         &metadata,
-        &mut BTreeMap::new(),
-        &mut BTreeMap::new(),
+        &subjects,
+        &mut EvidenceStates::default(),
         read,
     )
     .map(Some)
@@ -1492,8 +1562,8 @@ fn evaluate_review(
     dirs: &VaultDirs,
     path: &str,
     metadata: &ReviewMetadata,
-    revisions: &mut BTreeMap<String, Result<CurrentEvidence, VaultError>>,
-    archives: &mut BTreeMap<String, Result<bool, String>>,
+    subjects: &SubjectOwners,
+    evidence: &mut EvidenceStates,
     read: &crate::ReadControl,
 ) -> Result<ReviewReport, VaultError> {
     read.check()?;
@@ -1505,7 +1575,10 @@ fn evaluate_review(
         archived_evidence: Vec::new(),
         missing_evidence: Vec::new(),
         held_evidence: std::collections::BTreeSet::new(),
-        errors: metadata.errors.clone(),
+        errors: subjects
+            .errors(metadata)
+            .chain(metadata.errors.iter().cloned())
+            .collect(),
         scope: metadata.scope.clone(),
         unedited_publisher: metadata.unedited_publisher,
     };
@@ -1525,7 +1598,7 @@ fn evaluate_review(
                 continue;
             }
             if let std::collections::btree_map::Entry::Vacant(entry) =
-                archives.entry(citation.revision.clone())
+                evidence.archives.entry(citation.revision.clone())
             {
                 let value = match load_archived_evidence_controlled(root, &citation.revision, read)
                 {
@@ -1536,7 +1609,8 @@ fn evaluate_review(
                 .map_err(|error| error.to_string());
                 entry.insert(value);
             }
-            let archived = archives
+            let archived = evidence
+                .archives
                 .get(&citation.revision)
                 .expect("captured archive result");
             let archived = match archived {
@@ -1551,7 +1625,7 @@ fn evaluate_review(
                 }
             };
             if let std::collections::btree_map::Entry::Vacant(entry) =
-                revisions.entry(citation.path.clone())
+                evidence.revisions.entry(citation.path.clone())
             {
                 let value = match read_source_snapshot_controlled(root, &citation.path, read) {
                     Err(VaultError::Cancelled) => return Err(VaultError::Cancelled),
@@ -1570,7 +1644,8 @@ fn evaluate_review(
                 });
                 entry.insert(value);
             }
-            let current = revisions
+            let current = evidence
+                .revisions
                 .get(&citation.path)
                 .expect("captured source result");
             match current {
@@ -2026,6 +2101,36 @@ mod tests {
             crate::capture_discovery_batch_controlled(root.path(), &dirs, &queries, None, &read);
         assert!(matches!(result, Err(VaultError::Cancelled)));
         assert_eq!(REVIEW_READS.with(std::cell::Cell::get), (0, 1));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_review_is_read_again_once_edited_and_its_subjects_are_always_current() {
+        let (root, dirs) = discovery_review_fixture();
+        let read = crate::ReadControl::default().with_immediate_page_reuse();
+        let review = lk_core::vault_path::address(
+            &lk_core::vault_path::explorations_dir(&dirs).join("selected.md"),
+        );
+        let subject = lk_core::vault_path::address(
+            &lk_core::vault_path::concepts_dir(&dirs).join("selected.md"),
+        );
+        let load = || ReviewInventory::load_controlled(root.path(), &dirs, &read).unwrap();
+        let first = load();
+        assert_eq!(first.has_errors(&review), Some(false));
+        assert_eq!(first.subject_owner(&subject), Ok(Some(Path::new(&subject))));
+
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("page.md"), "outside").unwrap();
+        std::fs::remove_file(root.path().join(&subject)).unwrap();
+        assert_eq!(load().subject_owner(&subject), Ok(None));
+        std::os::unix::fs::symlink(outside.path().join("page.md"), root.path().join(&subject))
+            .unwrap();
+        let escaped = load();
+        assert_eq!(escaped.has_errors(&review), Some(true));
+        assert!(escaped.subject_owner(&subject).is_err());
+
+        std::fs::write(root.path().join(&review), "No review any more.\n").unwrap();
+        assert!(load().subjects(&review).is_none());
     }
 
     #[test]
