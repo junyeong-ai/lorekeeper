@@ -3,6 +3,9 @@
 For one lookup use live commands. For several reads run `lore wiki prepare` once and pass its id as
 `--snapshot ID`; `context`, `citations` and `neighbors` need one.
 
+During other work, when the user did not ask for the wiki, one question and one rewording are enough. Name the page that
+shaped your answer; when none fits, go on without it.
+
 ## Find pages
 
 - `lore wiki search "<terms or a question>" --json` ranks pages. Its `hits` hold every term, and `matched` says whether
