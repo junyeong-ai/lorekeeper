@@ -39,7 +39,7 @@ flowchart LR
 | 에이전트 CLI(로그인 상태) | Claude Code `>=2.1.303,<3` 또는 Codex `>=0.163.0,<1` |
 | Obsidian | 선택 사항 |
 
-Windows에도 설치할 수 있지만, 에이전트를 실행하는 `lore run`과 `lore workflow`는 쓸 수 없습니다.
+Windows에도 설치할 수 있지만 `lore run`, `lore workflow`, `lore self snapshot`은 쓸 수 없고, 업데이트는 설치 스크립트를 다시 실행해야 합니다.
 
 ### 1. 설치
 
@@ -114,6 +114,8 @@ Obsidian으로 읽는다면 Settings → Files and links에서 **Use [[Wikilinks
 | 오늘 할 일과 지식 브리핑 | `lore-day` |
 | 소스 설정 · 수집과 예약 · 남은 작업 처리 | `lore-setup` · `lore-ingest` · `lore-process` |
 
+따로 부르지 않아도, 설계처럼 과거 결정이 도움이 될 작업이면 에이전트가 먼저 위키를 찾아봅니다.
+
 **볼트에 쓰는 작업은 `lore workflow -- claude`(또는 `codex`)로 연 세션에서 하세요.** 예약 작업이 같은 페이지를 동시에 고치지 못하게 막습니다.
 
 터미널에서 바로 찾을 수도 있습니다.
@@ -122,20 +124,20 @@ Obsidian으로 읽는다면 Settings → Files and links에서 **Use [[Wikilinks
 lore wiki search "재시도"                          # 페이지 찾기
 lore wiki search "호출은 몇 번 재시도하나?"        # 질문에 가까운 페이지 찾기
 lore wiki search "max_retries" --body              # 본문에서 정확한 문자열 찾기
-lore wiki read wiki/concepts/retry-policy.md       # 목차와 본문 읽기
+lore wiki read wiki/concepts/retry-policy.md       # 페이지 읽기
 ```
 
 ## 소스
 
 | 타입 | 모으는 기록 | 인증·준비 |
 |---|---|---|
-| `gmail` | 선택한 메일 | Google OAuth |
-| `google-calendar` | 일정과 연결된 회의록 | Google OAuth |
-| `google-drive` | 선택한 폴더의 문서 | Google OAuth |
+| `gmail` | 선택한 메일 | Google OAuth(데스크톱 앱 클라이언트) |
+| `google-calendar` | 일정과 연결된 회의록 | 위와 같음 |
+| `google-drive` | 선택한 폴더의 문서 | 위와 같음 |
 | `slack-channel` | 채널 메시지와 스레드 | Slack 토큰 |
 | `slack-search` | 검색에 맞는 메시지 | Slack 사용자 토큰 |
-| `jira` | JQL로 고른 이슈 | Jira API 인증 |
-| `confluence` | CQL로 고른 페이지 | Atlassian OAuth 또는 API 토큰 |
+| `jira` | JQL로 고른 이슈 | Atlassian OAuth 또는 토큰 |
+| `confluence` | CQL로 고른 페이지 | Atlassian OAuth 또는 토큰 |
 | `rss` | 피드와 기사 본문 | 없음 |
 | `nodex` | 저장소의 결정과 학습 기록 | `nodex.toml`, nodex `>=0.69` |
 | `manual` | `inbox/`에 넣은 파일 | 없음 |
@@ -154,7 +156,7 @@ lore wiki read wiki/concepts/retry-policy.md       # 목차와 본문 읽기
 | `supported-new` | 근거가 있으면 새 개념도 생성 |
 
 - **자격증명**은 기본적으로 `<vault>/.lorekeeper/credentials.json`에 저장됩니다. `.lorekeeper/`를 Git과 공유 폴더에 올리지 마세요.
-- **DOCX·XLSX·PDF·이미지**를 읽으려면 `lore input install DIRECTORY`로 디코더를 설치하고, 출력된 설정을 합치세요. macOS는 15 이상이 필요합니다.
+- **DOCX·XLSX·PDF**를 읽으려면 `lore input install DIRECTORY`로 디코더를 설치하고, 출력된 설정을 합치세요. Python 3.11 이상이 필요하고, macOS는 15 이상이어야 합니다. 이미지와 스캔한 PDF는 [예제 설정](config.example.yaml)의 `ocr`이나 `lore input install-vision`(Apple Silicon)이 더 필요합니다.
 
 ## 실행 설정
 
@@ -163,15 +165,14 @@ lore wiki read wiki/concepts/retry-policy.md       # 목차와 본문 읽기
 | 스킬 | 내가 연 Claude Code·Codex 세션 | 질문, 기록, 추출 |
 | `lore run`, 예약 작업 | Lore가 실행하는 `claude`·`codex` CLI | 수집, 처리, 감사 |
 
-두 방식 모두 로그인한 CLI 계정의 사용량을 씁니다. **아래 한도는 호출 횟수와 크기를 제한할 뿐, 토큰이나 요금을 제한하지 않습니다.**
+두 방식 모두 로그인한 CLI 계정의 사용량을 씁니다. **아래 한도는 호출 횟수를 제한할 뿐, 토큰이나 요금을 제한하지 않습니다.**
 
 | 설정 | 기본값 | 의미 |
 |---|---|---|
 | `execution.profiles` | — | 사용할 CLI, 모델, effort |
 | `execution.operations`, `execution.stages` | 기본 프로필 | 작업별, 단계별로 다른 프로필 지정 |
-| `execution.work.max_calls` | 64 | 실행 한 배치의 호출 수. `--batches N`으로 배치를 늘림 |
+| `execution.work.max_calls` | 64 | 한 배치의 호출 수. 예약 실행은 모든 배치가 이 수를 함께 씀 |
 | `execution.work.max_parallel` | 1 | 동시 호출 수 |
-| `execution.work.max_input_bytes`, `max_result_bytes` | 262144, 32768 | 요청과 결과의 크기 |
 | `execution.automation` | 꺼짐 | 예약 작업의 하루 호출 한도와 실행 시간, 지식 감사를 시작할 시간대 |
 | `graph.audit` | 개념만 | 자동 감사의 대상과 범위 |
 
@@ -198,7 +199,7 @@ lore wiki read wiki/concepts/retry-policy.md       # 목차와 본문 읽기
 2. launchd를 쓴다면 `~/Library/Logs/lorekeeper` 폴더를 먼저 만듭니다.
 3. [예약 절차](skills/lore-ingest/references/scheduling.md)에 따라 등록합니다.
 
-`execution.automation`을 설정하면 모든 예약 작업이 하루 호출 한도 하나를 함께 씁니다. 하루는 UTC 기준입니다.
+`execution.automation`을 설정하면 모든 예약 작업이 하루 호출 한도 하나를 함께 쓰고(하루는 UTC 기준), 사람이 고쳐야 할 문제를 만난 작업은 멈춰서 기다립니다.
 
 ### 문제가 생겼을 때
 
@@ -217,7 +218,7 @@ flowchart TD
 |---|---|
 | 보류된 요청 | 기다리면 됩니다. CLI가 다시 응답할 때, 또는 1·2·4·7일 간격으로 다시 시도합니다. 바로 시도하려면 [보류와 재시도](skills/lore-process/references/bounded-work.md#native-holds-and-retries)를 보세요 |
 | `paused` | `lore status --json`에서 원인을 찾아 고친 뒤 `lore run OPERATION --scheduled --resume` |
-| 남은 작업이 줄지 않음 | `execution.work.max_parallel`을 늘려 한 번에 여러 건을 처리합니다. 예약 작업이면 `lore status`에서 하루 호출 한도를 다 썼는지도 확인합니다 |
+| 남은 작업이 줄지 않음 | `execution.work.max_parallel`을 늘려 한 번에 여러 건을 처리합니다. 그래도 그대로면 [실행 보고서](skills/lore-process/references/run-report.md#a-backlog-that-does-not-shrink)에서 어느 한도에 걸렸는지 확인합니다 |
 | `repeated input drift` | 볼트를 계속 고치는 프로그램을 찾아 멈춘 뒤 재개 |
 | `lore graph lint` 위반, 재검토가 필요한 검토 | 표시된 페이지를 수정. 다른 작업은 계속 진행됩니다 |
 
@@ -250,7 +251,7 @@ flowchart TD
 
 ```bash
 cargo build --release --locked
-./scripts/check.sh      # CI와 같은 검사
+./scripts/check.sh      # 이 컴퓨터에서 돌릴 수 있는 CI 검사
 ```
 
 [LLM Wiki 구상](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f)에서 영감을 받았습니다. 라이선스: [MIT](LICENSE)

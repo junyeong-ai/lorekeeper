@@ -39,7 +39,7 @@ Start with one note. No external service needs to be connected.
 | Agent CLI, logged in | Claude Code `>=2.1.303,<3` or Codex `>=0.163.0,<1` |
 | Obsidian | Optional |
 
-Lore also installs on Windows, but `lore run` and `lore workflow`, which run agents, are not available there.
+Lore also installs on Windows, but `lore run`, `lore workflow` and `lore self snapshot` are not available there, and an update means running the install script again.
 
 ### 1. Install
 
@@ -114,6 +114,8 @@ Call a skill as `/lore-wiki` in Claude Code and as `$lore-wiki` in Codex.
 | Today's tasks and knowledge brief | `lore-day` |
 | Configure sources · collect and schedule · process pending work | `lore-setup` · `lore-ingest` · `lore-process` |
 
+When past decisions could help a task, such as a design, the agent looks in the wiki first without being asked.
+
 **Do work that writes to the vault in a session opened with `lore workflow -- claude` (or `codex`).** It keeps scheduled jobs from editing the same pages at the same time.
 
 You can also search from the terminal.
@@ -122,20 +124,20 @@ You can also search from the terminal.
 lore wiki search "retry"                           # find pages
 lore wiki search "how often do we retry?"          # find pages near a question
 lore wiki search "max_retries" --body              # find an exact string in page text
-lore wiki read wiki/concepts/retry-policy.md       # read the outline and text
+lore wiki read wiki/concepts/retry-policy.md       # read a page
 ```
 
 ## Sources
 
 | Type | Collects | Authentication or preparation |
 |---|---|---|
-| `gmail` | Selected mail | Google OAuth |
-| `google-calendar` | Events and linked meeting notes | Google OAuth |
-| `google-drive` | Documents in selected folders | Google OAuth |
+| `gmail` | Selected mail | Google OAuth (Desktop app client) |
+| `google-calendar` | Events and linked meeting notes | Same as above |
+| `google-drive` | Documents in selected folders | Same as above |
 | `slack-channel` | Channel messages and threads | Slack token |
 | `slack-search` | Messages matching a search | Slack user token |
-| `jira` | Issues selected by JQL | Jira API authentication |
-| `confluence` | Pages selected by CQL | Atlassian OAuth or API token |
+| `jira` | Issues selected by JQL | Atlassian OAuth or a token |
+| `confluence` | Pages selected by CQL | Atlassian OAuth or a token |
 | `rss` | Feeds and article text | None |
 | `nodex` | Decisions and learnings in a repository | `nodex.toml`, nodex `>=0.69` |
 | `manual` | Files you put in `inbox/` | None |
@@ -154,7 +156,7 @@ To add a source:
 | `supported-new` | Also creates a concept the source supports |
 
 - **Credentials** are stored in `<vault>/.lorekeeper/credentials.json` by default. Keep `.lorekeeper/` out of Git and shared folders.
-- **DOCX, XLSX, PDF and images** need a decoder: run `lore input install DIRECTORY` and merge the configuration it prints. On macOS it needs version 15 or later.
+- **DOCX, XLSX and PDF** need a decoder: run `lore input install DIRECTORY` and merge the configuration it prints. It needs Python 3.11 or later, and macOS 15 or later on a Mac. Images and scanned PDFs also need `ocr` from the [example configuration](config.example.yaml) or `lore input install-vision` (Apple Silicon).
 
 ## Execution settings
 
@@ -163,15 +165,14 @@ To add a source:
 | Skills | The Claude Code or Codex session you open | Questions, capture, extraction |
 | `lore run`, scheduled jobs | Lore, which starts the `claude` or `codex` CLI | Collection, processing, audits |
 
-Both use the allowance of the CLI account you are logged in to. **The limits below cap the number and size of calls, not tokens or cost.**
+Both use the allowance of the CLI account you are logged in to. **The limits below cap the number of calls, not tokens or cost.**
 
 | Setting | Default | Meaning |
 |---|---|---|
 | `execution.profiles` | — | Which CLI, model and effort to use |
 | `execution.operations`, `execution.stages` | Default profile | A different profile per operation or stage |
-| `execution.work.max_calls` | 64 | Calls in one batch of a run; `--batches N` allows more batches |
+| `execution.work.max_calls` | 64 | Calls in one batch. All batches of a scheduled run share it |
 | `execution.work.max_parallel` | 1 | Calls at the same time |
-| `execution.work.max_input_bytes`, `max_result_bytes` | 262144, 32768 | Size of a request and of a result |
 | `execution.automation` | Off | Daily call limit and run time of scheduled jobs, and the hours in which audits may start |
 | `graph.audit` | Concepts only | What automatic audits cover |
 
@@ -198,7 +199,7 @@ Both use the allowance of the CLI account you are logged in to. **The limits bel
 2. For launchd, create the `~/Library/Logs/lorekeeper` folder first.
 3. Register them as described in [schedules](skills/lore-ingest/references/scheduling.md).
 
-With `execution.automation`, all scheduled jobs share one daily call limit. A day is a UTC day.
+With `execution.automation`, all scheduled jobs share one daily call limit (a day is a UTC day), and a job that meets a problem a person must repair pauses until you resume it.
 
 ### When something goes wrong
 
@@ -217,7 +218,7 @@ flowchart TD
 |---|---|
 | A held request | Wait. It is retried when the CLI answers again, or after 1, 2, 4 and 7 days. To retry now see [holds and retries](skills/lore-process/references/bounded-work.md#native-holds-and-retries) |
 | `paused` | Find the cause in `lore status --json`, fix it, then run `lore run OPERATION --scheduled --resume` |
-| Waiting work that does not shrink | Raise `execution.work.max_parallel` to handle several items at a time. For scheduled jobs, also check in `lore status` whether the daily call limit is spent |
+| Waiting work that does not shrink | Raise `execution.work.max_parallel` to handle several items at a time. If that does not help, the [run report](skills/lore-process/references/run-report.md#a-backlog-that-does-not-shrink) says which limit was met |
 | `repeated input drift` | Find and stop the program that keeps editing the vault, then resume |
 | A `lore graph lint` violation, or a review that needs reassessment | Fix the page it names. Other work continues |
 
@@ -250,7 +251,7 @@ Building from source needs Rust **1.101.0** or later.
 
 ```bash
 cargo build --release --locked
-./scripts/check.sh      # the same checks as CI
+./scripts/check.sh      # the CI checks this machine can run
 ```
 
 Inspired by the [LLM Wiki concept](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f). License: [MIT](LICENSE)

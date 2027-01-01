@@ -56,7 +56,7 @@ pub async fn credentials(
     )? {
         let existing = creds.google.clone();
         let client_id = input(
-            "  client_id",
+            "  client_id of an OAuth client of type \"Desktop app\"",
             existing.as_ref().map(|g| g.client_id.as_str()),
         )?;
         let client_secret = secret(
