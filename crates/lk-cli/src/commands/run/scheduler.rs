@@ -77,10 +77,6 @@ impl AdmittedTurns {
         self.turns.iter().map(|turn| &turn.binding)
     }
 
-    pub fn can_continue(&self, bindings: &[TurnBinding]) -> bool {
-        self.charges(bindings).is_ok()
-    }
-
     /// Charge the actual invocation attempts, including repeated bindings in a wave. A turn
     /// whose allowance is spent ends, so its target can be admitted again in its fair order.
     pub fn charge(&mut self, bindings: &[TurnBinding]) -> miette::Result<()> {
@@ -246,7 +242,7 @@ pub(super) fn reserve_in_session(
     if expected.is_empty() {
         return Ok(());
     }
-    let (before, mut cursor) = load(session.root())?;
+    let (before, cursor) = load(session.root())?;
     let order = ordered(&cursor, stage, candidates);
     if order.is_empty()
         || expected
@@ -266,10 +262,45 @@ pub(super) fn reserve_in_session(
         return Ok(());
     }
     let standing = &order[candidates.dated.len()..];
-    let next = Some(standing[passed % standing.len()].clone());
+    let next = standing[passed % standing.len()].clone();
+    advance(session, stage, before, cursor, next)
+}
+
+/// Passes the cursor over `sent`, the targets one wave took among `candidates`, to the first
+/// standing target the wave left: one it could not take keeps its turn.
+pub(super) fn pass_in_session(
+    session: &lk_vault::MutationSession,
+    stage: Stage,
+    candidates: &Candidates,
+    sent: &[String],
+) -> miette::Result<()> {
+    if !sent
+        .iter()
+        .any(|target| candidates.standing.contains(target))
+    {
+        return Ok(());
+    }
+    let (before, cursor) = load(session.root())?;
+    let order = ordered(&cursor, stage, candidates);
+    let standing = &order[candidates.dated.len()..];
+    let next = standing
+        .iter()
+        .find(|target| !sent.contains(target))
+        .unwrap_or(&standing[0])
+        .clone();
+    advance(session, stage, before, cursor, next)
+}
+
+fn advance(
+    session: &lk_vault::MutationSession,
+    stage: Stage,
+    before: Option<String>,
+    mut cursor: Cursor,
+    next: String,
+) -> miette::Result<()> {
     match stage {
-        Stage::Queue => cursor.queue = next,
-        Stage::Audit => cursor.audit = next,
+        Stage::Queue => cursor.queue = Some(next),
+        Stage::Audit => cursor.audit = Some(next),
     }
     let mut mutation = lk_vault::MutationPlan::default();
     mutation
@@ -336,7 +367,7 @@ mod tests {
     fn admitted_turns_charge_attempts_only_and_require_exact_target_and_phase() {
         let selected = binding("a", "evidence:work-1");
         let mut turns = AdmittedTurns::new(2);
-        assert!(!turns.can_continue(std::slice::from_ref(&selected)));
+        assert!(turns.charges(std::slice::from_ref(&selected)).is_err());
         turns.admit(std::slice::from_ref(&selected)).unwrap();
         assert_eq!(
             turns.remaining(&selected),
@@ -349,16 +380,16 @@ mod tests {
             binding("b", "evidence:work-1"),
         ] {
             assert_eq!(turns.remaining(&changed), 0);
-            assert!(!turns.can_continue(std::slice::from_ref(&changed)));
+            assert!(turns.charges(std::slice::from_ref(&changed)).is_err());
             assert!(turns.charge(&[changed]).is_err());
             assert_eq!(turns.remaining(&selected), 2);
         }
         for remaining in [1, 0] {
-            assert!(turns.can_continue(std::slice::from_ref(&selected)));
+            assert!(turns.charges(std::slice::from_ref(&selected)).is_ok());
             turns.charge(std::slice::from_ref(&selected)).unwrap();
             assert_eq!(turns.remaining(&selected), remaining);
         }
-        assert!(!turns.can_continue(std::slice::from_ref(&selected)));
+        assert!(turns.charges(std::slice::from_ref(&selected)).is_err());
         assert!(turns.charge(std::slice::from_ref(&selected)).is_err());
         assert!(turns.remaining_bindings().next().is_none());
     }
@@ -376,7 +407,7 @@ mod tests {
             [z.clone(), a.clone(), m.clone()]
         );
         let wave = [a.clone(), z.clone(), a.clone()];
-        assert!(turns.can_continue(&wave));
+        assert!(turns.charges(&wave).is_ok());
         turns.charge(&wave).unwrap();
         assert_eq!(turns.remaining(&z), 2);
         assert_eq!(turns.remaining(&a), 1);
@@ -407,7 +438,7 @@ mod tests {
             vec![b.clone(), a.clone(), a.clone()],
             vec![b.clone(), binding("a", "wrong-phase")],
         ] {
-            assert!(!turns.can_continue(&wave));
+            assert!(turns.charges(&wave).is_err());
             assert!(turns.charge(&wave).is_err());
             assert_eq!(turns.remaining(&a), 1);
             assert_eq!(turns.remaining(&b), 2);
@@ -432,10 +463,10 @@ mod tests {
         assert_eq!(turns.remaining(&b), 1);
         assert_eq!(turns.remaining_bindings().collect::<Vec<_>>(), [&b]);
         let restarted = AdmittedTurns::new(2);
-        assert!(!restarted.can_continue(std::slice::from_ref(&b)));
+        assert!(restarted.charges(std::slice::from_ref(&b)).is_err());
         turns.clear();
         assert!(turns.remaining_bindings().next().is_none());
-        assert!(!turns.can_continue(std::slice::from_ref(&b)));
+        assert!(turns.charges(std::slice::from_ref(&b)).is_err());
     }
 
     #[test]
@@ -455,7 +486,7 @@ mod tests {
             assert!(turns.admit(&invalid).is_err());
         }
         turns.admit(std::slice::from_ref(&a)).unwrap();
-        assert!(!turns.can_continue(&[]));
+        assert!(turns.charges(&[]).is_err());
         assert!(turns.charge(&[]).is_err());
         assert_eq!(turns.remaining(&a), 2);
     }
@@ -591,6 +622,27 @@ mod tests {
             std::fs::read_to_string(root.path().join(CURSOR)).unwrap(),
             before
         );
+    }
+
+    #[test]
+    fn a_wave_leaves_the_cursor_at_the_first_standing_target_it_did_not_take() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".lorekeeper")).unwrap();
+        let mut keys = standing(["a", "b", "c", "d"]);
+        keys.insert("daily/1".into(), true);
+        let pass = |sent: &[&str]| {
+            let sent = sent
+                .iter()
+                .map(|target| (*target).into())
+                .collect::<Vec<_>>();
+            let session = lk_vault::MutationSession::acquire(root.path()).unwrap();
+            pass_in_session(&session, Stage::Queue, &keys, &sent).unwrap();
+            drop(session);
+            order(root.path(), Stage::Queue, &keys).unwrap()
+        };
+        assert_eq!(pass(&["daily/1"]), ["daily/1", "a", "b", "c", "d"]);
+        assert_eq!(pass(&["a", "c"]), ["daily/1", "b", "c", "d", "a"]);
+        assert_eq!(pass(&["b", "c", "d", "a"]), ["daily/1", "b", "c", "d", "a"]);
     }
 
     #[test]
