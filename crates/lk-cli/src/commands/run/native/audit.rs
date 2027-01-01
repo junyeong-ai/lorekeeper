@@ -465,7 +465,7 @@ impl Runner<'_> {
                     {
                         return;
                     }
-                    match self.bounded_step(work, ExecutionStage::Audit).await {
+                    match self.bounded_step(work).await {
                         WorkStep::Pending => continue,
                         WorkStep::Staged => break self.publish_bounded_assessment(work).await,
                         outcome => break outcome,

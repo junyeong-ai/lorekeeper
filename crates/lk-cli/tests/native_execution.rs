@@ -29,6 +29,9 @@ mod audit_recovery;
 #[path = "native_execution/concurrent_writers.rs"]
 mod concurrent_writers;
 
+#[path = "native_execution/finalizer_waves.rs"]
+mod finalizer_waves;
+
 #[path = "native_execution/whole_audit.rs"]
 mod whole_audit;
 
@@ -4700,7 +4703,14 @@ fn a_deferred_card_is_read_and_its_screening_receipts_stay_beside_independent_pu
     let (output, repeated) = fixture.run("process");
     assert!(!output.status.success());
     assert_eq!(repeated["halted"], false, "{repeated}");
-    assert_eq!(repeated["semantic_calls"], 0, "{repeated}");
+    assert!(
+        repeated["work_steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|step| step["role"] == "finalizer"),
+        "only the held extraction is asked again: {repeated}"
+    );
     assert!(unchanged(&retained));
     let ledger = retained
         .keys()
@@ -6623,7 +6633,7 @@ fn cancellation_stops_further_stages_when_zombie_group_cleanup_returns_eperm() {
     assert_eq!(result["cancelled"], true, "{result}");
     assert_eq!(
         stages.last().unwrap()["name"],
-        "bounded work receipt",
+        "queue finalizers",
         "{result}"
     );
     assert_eq!(stages.last().unwrap()["state"], "cancelled", "{result}");

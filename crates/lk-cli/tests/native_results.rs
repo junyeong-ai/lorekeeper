@@ -255,6 +255,59 @@ fn a_failed_finalizer_is_held_while_independent_work_publishes_in_the_same_run()
 }
 
 #[test]
+fn syntheses_of_concepts_that_link_each_other_publish_from_one_wave() {
+    let fixture = Fixture::new("codex");
+    let config = std::fs::read_to_string(&fixture.config).unwrap();
+    std::fs::write(
+        &fixture.config,
+        config.replace("max_calls: 6", "max_calls: 64, max_parallel: 2"),
+    )
+    .unwrap();
+    let names = ["a-linked", "b-linked"];
+    let tasks = names.map(|name| {
+        fixture
+            .add(name, lk_queue::TaskKind::SynthesizeConcept, false)
+            .0
+    });
+    for (name, peer) in [(names[0], names[1]), (names[1], names[0])] {
+        let path = fixture
+            .root()
+            .join(format!("vault/wiki/concepts/{name}.md"));
+        let page = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{page}- [{peer}]({peer}.md)\n")).unwrap();
+    }
+    let synced = fixture
+        .command()
+        .args(["graph", "backlinks-sync"])
+        .output()
+        .unwrap();
+    assert!(synced.status.success(), "{synced:?}");
+    for task in &tasks {
+        fixture.json(&["work", "plan", "--task-id", &task.task_id]);
+    }
+    let report = fixture.run();
+    let finalizers = report["work_steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|step| step["role"] == "finalizer")
+        .map(|step| step["outcome"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(finalizers, ["staged", "staged"], "{report}");
+    assert!(tasks.iter().all(|task| fixture.done(task)), "{report}");
+    assert_eq!(
+        report["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|stage| stage["name"] == "selected queue apply")
+            .count(),
+        1,
+        "{report}"
+    );
+}
+
+#[test]
 fn an_unanswered_hold_is_probed_then_released_once_by_an_answer_and_exhausted_by_a_repeat() {
     let fixture = Fixture::new("codex");
     let config = std::fs::read_to_string(&fixture.config).unwrap();

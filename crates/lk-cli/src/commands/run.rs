@@ -97,9 +97,11 @@ pub async fn run(
 #[cfg(unix)]
 mod native {
     mod audit;
+    mod finalizers;
     mod preparation;
     mod replans;
     mod requests;
+    use finalizers::{FinalizerPreparation, FinalizerRequest};
     use replans::{AuditDeferrals, AuditReplans, FinalizationReplans};
     use requests::{PendingRequest, unsent_outcome};
 
@@ -330,6 +332,21 @@ mod native {
         HostUnavailable(String),
         /// Not sent: another writer settled the request before its call was reserved.
         Settled(Vec<Standing>),
+    }
+
+    /// What an observation host's reply is read with. Its private directory lives as long.
+    struct ObservationOutput {
+        engine: lk_core::execution::AgentEngine,
+        limit: usize,
+        _directory: tempfile::TempDir,
+    }
+
+    /// Why a prepared request's call was not built.
+    enum Uncalled {
+        /// Its host tripped `HOST_FAILURE_LIMIT` in this run.
+        HostUnavailable(String),
+        /// The run ends or plans again, as a stage record or the requested replan says.
+        Ended,
     }
 
     enum ResultReply<T> {
@@ -734,6 +751,20 @@ mod native {
             )
         }
 
+        /// The tasks its one call publishes, if it is a finalizer.
+        fn finalized(&self) -> Option<&[lk_queue::QueueTask]> {
+            match self {
+                Self::Finalization { task, .. }
+                | Self::RootFinalization { task, .. }
+                | Self::Section { task } => Some(std::slice::from_ref(task)),
+                Self::WholeInput { tasks, .. } => Some(tasks),
+                Self::Discovery { .. }
+                | Self::Partitioned { .. }
+                | Self::Source { .. }
+                | Self::Screening { .. } => None,
+            }
+        }
+
         fn binding(&self, target: &str) -> Option<scheduler::TurnBinding> {
             let identity = match self {
                 Self::Partitioned { id, .. }
@@ -768,7 +799,12 @@ mod native {
         reasons: Vec<String>,
     }
 
+    /// The most targets a queue plan prepares for independent calls, whatever `max_parallel` asks.
     const MAX_PREPARED_QUEUE_TARGETS: usize = 64;
+
+    /// How many whole-input candidates one planning pass prepares at a time. Passes repeat until the
+    /// plan fills a wave, so a long backlog is not prepared only to be planned again after it.
+    const WHOLE_INPUT_PASS: usize = 16;
 
     /// Whether `error` refuses an audit subject's request or result for its byte bounds, a
     /// typed refusal that defers the subject rather than faulting the run.
@@ -872,9 +908,14 @@ mod native {
 
     /// What a planned queue does next.
     enum QueueStep {
-        /// The one call that ends in a publication, or prepares the target's evidence plan.
-        Finalize {
+        /// The one call that prepares the target's evidence plan.
+        Discover {
             target: String,
+            eligible: scheduler::Candidates,
+        },
+        /// Calls sent together that each end in a publication.
+        Finalize {
+            targets: Vec<String>,
             eligible: scheduler::Candidates,
         },
         /// Evidence calls sent together, for as many targets as the wave has slots.
@@ -891,7 +932,6 @@ mod native {
     struct QueueTurn {
         keys: scheduler::Candidates,
         targets: Vec<String>,
-        binding: Option<scheduler::TurnBinding>,
     }
 
     #[derive(Clone, Copy, Default, Serialize)]
@@ -3258,112 +3298,13 @@ mod native {
             request: &serde_json::Value,
             metrics: &mut WorkStepMetrics,
         ) -> Option<ObservationReply> {
-            metrics.request_json_bytes = Some(
-                serde_json::to_vec(request)
-                    .expect("JSON request serializes")
-                    .len(),
-            );
-            if self.result.is_halted() || self.result.cancelled || !self.configuration_is_current()
-            {
-                if self.result.cancelled {
-                    metrics.outcome = WorkOutcome::Cancelled;
+            let (sent, output) = match self.prepare_observation_call(request, metrics).await {
+                Ok(call) => call,
+                Err(Uncalled::HostUnavailable(reason)) => {
+                    return Some(ObservationReply::HostUnavailable(reason));
                 }
-                return None;
-            }
-            if self.passes_probe_turn(metrics) {
-                return None;
-            }
-            if self.config.llm.provider == lk_core::config::LlmProvider::Noop {
-                self.failure(
-                    "bounded work receipt",
-                    miette::miette!("semantic execution is disabled by llm.provider"),
-                );
-                return None;
-            }
-            let budget = match self.config.execution.effective_work() {
-                Ok(budget) => budget,
-                Err(error) => {
-                    self.failure("semantic work budget", typed_error(error));
-                    return None;
-                }
+                Err(Uncalled::Ended) => return None,
             };
-            if !self.call_budget_available() {
-                return None;
-            }
-            if let Err(error) = self.prepare_agent(metrics).await {
-                if let Some(unavailable) = error.downcast_ref::<HostUnavailable>() {
-                    metrics.outcome = WorkOutcome::Unsent;
-                    return Some(ObservationReply::HostUnavailable(unavailable.to_string()));
-                }
-                if self.result.cancelled {
-                    metrics.outcome = WorkOutcome::Cancelled;
-                    self.record(
-                        "bounded work receipt",
-                        StageState::Cancelled,
-                        Some(error.to_string()),
-                    )
-                } else {
-                    metrics.outcome = WorkOutcome::Failed;
-                    self.failure("bounded work receipt", error)
-                };
-                return None;
-            }
-            if !self.can_prepare_calls("native invocation preparation") {
-                metrics.outcome = WorkOutcome::Unsent;
-                return None;
-            }
-            let (invocation, limit, workload) =
-                match self.observation_invocation(request, metrics.role, metrics, budget) {
-                    Ok(invocation) => invocation,
-                    Err(error) => {
-                        self.failure("bounded work receipt", error);
-                        return None;
-                    }
-                };
-            metrics.request_json_bytes = Some(invocation.request_json_bytes);
-            metrics.workload = workload;
-            let timeout = self.agent_profile(metrics).timeout();
-            if let Some(binding) = self
-                .queue_turn
-                .as_ref()
-                .and_then(|turn| turn.binding.as_ref())
-            {
-                let actual = match metrics.role {
-                    WorkRole::Evidence => format!(
-                        "work:{}",
-                        request["work_id"].as_str().expect("prepared work identity")
-                    ),
-                    WorkRole::Screening => format!(
-                        "screening:{}",
-                        metrics
-                            .screening_id
-                            .as_deref()
-                            .expect("prepared screening identity")
-                    ),
-                    WorkRole::Finalizer => format!(
-                        "work:{}",
-                        request["work"]["work_id"]
-                            .as_str()
-                            .expect("prepared finalizer identity")
-                    ),
-                    WorkRole::Discovery => {
-                        unreachable!("discovery stages have no observation request")
-                    }
-                };
-                if binding.identity != actual {
-                    self.queue_admitted.clear();
-                    self.queue_replan = QueueReplan::Invalidate;
-                    self.record(
-                        "queue phase refresh",
-                        StageState::Skipped,
-                        Some(
-                            "selected phase changed; preparing current work before invocation"
-                                .into(),
-                        ),
-                    );
-                    return None;
-                }
-            }
             match self.reserve_turn(metrics, pending).await {
                 Reservation::Reserved => {}
                 Reservation::Settled(standings) => {
@@ -3377,20 +3318,118 @@ mod native {
                 }
             }
             let started_at = Instant::now();
-            let outcome = self
+            let result = self
                 .supervisor
                 .run_request(
-                    invocation.command,
-                    Some(timeout),
-                    Some(limit),
-                    Some(&invocation.prompt),
+                    sent.command,
+                    sent.timeout,
+                    sent.capture_limit,
+                    sent.input.as_deref(),
                     self.host_output,
                 )
                 .await;
-            let duration_ms = started_at.elapsed().as_millis() as u64;
-            metrics.agent_duration_ms = Some(duration_ms);
-            self.result.semantic_duration_ms += duration_ms;
-            let child = match outcome {
+            let attempt = execution::ChildAttempt {
+                duration_ms: started_at.elapsed().as_millis() as u64,
+                result,
+            };
+            self.observation_reply(&output, attempt, metrics)
+        }
+
+        /// Checks and builds the call of `request` on the observation host, before its turn is
+        /// reserved.
+        async fn prepare_observation_call(
+            &mut self,
+            request: &serde_json::Value,
+            metrics: &mut WorkStepMetrics,
+        ) -> Result<(execution::ChildRequest, ObservationOutput), Uncalled> {
+            metrics.request_json_bytes = Some(
+                serde_json::to_vec(request)
+                    .expect("JSON request serializes")
+                    .len(),
+            );
+            if self.result.is_halted() || self.result.cancelled || !self.configuration_is_current()
+            {
+                if self.result.cancelled {
+                    metrics.outcome = WorkOutcome::Cancelled;
+                }
+                return Err(Uncalled::Ended);
+            }
+            if self.passes_probe_turn(metrics) {
+                return Err(Uncalled::Ended);
+            }
+            if self.config.llm.provider == lk_core::config::LlmProvider::Noop {
+                self.failure(
+                    "bounded work receipt",
+                    miette::miette!("semantic execution is disabled by llm.provider"),
+                );
+                return Err(Uncalled::Ended);
+            }
+            let budget = match self.config.execution.effective_work() {
+                Ok(budget) => budget,
+                Err(error) => {
+                    self.failure("semantic work budget", typed_error(error));
+                    return Err(Uncalled::Ended);
+                }
+            };
+            if !self.call_budget_available() {
+                return Err(Uncalled::Ended);
+            }
+            if let Err(error) = self.prepare_agent(metrics).await {
+                if let Some(unavailable) = error.downcast_ref::<HostUnavailable>() {
+                    metrics.outcome = WorkOutcome::Unsent;
+                    return Err(Uncalled::HostUnavailable(unavailable.to_string()));
+                }
+                if self.result.cancelled {
+                    metrics.outcome = WorkOutcome::Cancelled;
+                    self.record(
+                        "bounded work receipt",
+                        StageState::Cancelled,
+                        Some(error.to_string()),
+                    )
+                } else {
+                    metrics.outcome = WorkOutcome::Failed;
+                    self.failure("bounded work receipt", error)
+                };
+                return Err(Uncalled::Ended);
+            }
+            if !self.can_prepare_calls("native invocation preparation") {
+                metrics.outcome = WorkOutcome::Unsent;
+                return Err(Uncalled::Ended);
+            }
+            let (invocation, limit, workload) =
+                match self.observation_invocation(request, metrics.role, metrics, budget) {
+                    Ok(invocation) => invocation,
+                    Err(error) => {
+                        self.failure("bounded work receipt", error);
+                        return Err(Uncalled::Ended);
+                    }
+                };
+            metrics.request_json_bytes = Some(invocation.request_json_bytes);
+            metrics.workload = workload;
+            let engine = invocation.engine;
+            let (sent, directory) =
+                invocation.into_request(self.agent_profile(metrics).timeout(), limit);
+            Ok((
+                sent,
+                ObservationOutput {
+                    engine,
+                    limit: budget.max_result_bytes,
+                    _directory: directory,
+                },
+            ))
+        }
+
+        /// Reads what the observation host returned, with the accounting of a step whose call
+        /// ended.
+        fn observation_reply(
+            &mut self,
+            output: &ObservationOutput,
+            attempt: execution::ChildAttempt,
+            metrics: &mut WorkStepMetrics,
+        ) -> Option<ObservationReply> {
+            metrics.agent_duration_ms = Some(attempt.duration_ms);
+            self.result.semantic_duration_ms += attempt.duration_ms;
+            let child = match attempt.result {
                 Ok(child) => child,
                 Err(error) => match self.unstarted_call(metrics, error) {
                     Ok(reason) => return Some(ObservationReply::HostUnavailable(reason)),
@@ -3404,13 +3443,13 @@ mod native {
             metrics.host_end = Self::host_end(metrics, child.finished_at);
             if !child.success {
                 if let Some(failure) =
-                    child.invocation_failure(invocation.engine, metrics.host_end.clone())
+                    child.invocation_failure(output.engine, metrics.host_end.clone())
                     && self.configuration_is_current()
                 {
                     metrics.outcome = WorkOutcome::Failed;
                     metrics.ended_by(&failure);
                     metrics.host_failure = Some(execution::diagnostic::HostFailure::from_child(
-                        invocation.engine,
+                        output.engine,
                         execution::diagnostic::Phase::Invocation,
                         &child,
                     ));
@@ -3421,7 +3460,7 @@ mod native {
                     self.record("bounded work receipt", StageState::Cancelled, child.detail);
                 } else {
                     metrics.host_failure = Some(execution::diagnostic::HostFailure::from_child(
-                        invocation.engine,
+                        output.engine,
                         execution::diagnostic::Phase::Invocation,
                         &child,
                     ));
@@ -3437,9 +3476,9 @@ mod native {
                 return None;
             }
             Some(ObservationReply::Output {
-                engine: invocation.engine,
+                engine: output.engine,
                 child,
-                limit: budget.max_result_bytes,
+                limit: output.limit,
             })
         }
 
@@ -4085,30 +4124,12 @@ mod native {
             let Some(turn) = turn else {
                 return Reservation::Reserved;
             };
-            let continuation = turn.binding.as_ref().is_some_and(|binding| {
-                self.queue_admitted
-                    .can_continue(std::slice::from_ref(binding))
-            });
-            if !continuation {
-                if let Err(error) = scheduler::reserve_in_session(
-                    &session,
-                    scheduler::Stage::Queue,
-                    &turn.keys,
-                    &turn.targets,
-                ) {
-                    self.failure("queue scheduling", error);
-                    return Reservation::Refused;
-                }
-                if let Some(binding) = &turn.binding
-                    && let Err(error) = self.queue_admitted.admit(std::slice::from_ref(binding))
-                {
-                    self.failure("queue scheduling", error);
-                    return Reservation::Refused;
-                }
-            }
-            if let Some(binding) = &turn.binding
-                && let Err(error) = self.queue_admitted.charge(std::slice::from_ref(binding))
-            {
+            if let Err(error) = scheduler::reserve_in_session(
+                &session,
+                scheduler::Stage::Queue,
+                &turn.keys,
+                &turn.targets,
+            ) {
                 self.failure("queue scheduling", error);
                 return Reservation::Refused;
             }
@@ -4703,64 +4724,12 @@ mod native {
             metrics: &mut WorkStepMetrics,
             decode: impl FnOnce(serde_json::Value) -> miette::Result<T>,
         ) -> Option<ResultReply<T>> {
-            metrics.request_json_bytes = Some(
-                serde_json::to_vec(request)
-                    .expect("request serializes")
-                    .len(),
-            );
-            if self.result.is_halted()
-                || self.result.cancelled
-                || !self.configuration_is_current()
-                || self.passes_probe_turn(metrics)
-                || !self.call_budget_available()
-            {
-                return None;
-            }
-            let budget = match self.config.execution.effective_work() {
-                Ok(budget) => budget,
-                Err(error) => {
-                    self.failure("native result budget", typed_error(error));
-                    return None;
+            let (sent, output) = match self.prepare_result_call(request, schema, metrics).await {
+                Ok(call) => call,
+                Err(Uncalled::HostUnavailable(reason)) => {
+                    return Some(ResultReply::HostUnavailable(reason));
                 }
-            };
-            if metrics.request_json_bytes.expect("measured request") > budget.max_input_bytes {
-                self.failure(
-                    "native result request",
-                    miette::miette!("complete request exceeds max_input_bytes"),
-                );
-                return None;
-            }
-            if self.config.llm.provider == lk_core::config::LlmProvider::Noop {
-                self.failure(
-                    "native result",
-                    miette::miette!("semantic execution is disabled by llm.provider"),
-                );
-                return None;
-            }
-            metrics.channel = HostChannel::Result;
-            if let Err(error) = self.prepare_agent(metrics).await {
-                if let Some(unavailable) = error.downcast_ref::<HostUnavailable>() {
-                    metrics.outcome = WorkOutcome::Unsent;
-                    return Some(ResultReply::HostUnavailable(unavailable.to_string()));
-                }
-                self.agent_preflight_failure("native result host", error);
-                return None;
-            }
-            if !self.can_prepare_calls("native invocation preparation") {
-                metrics.outcome = WorkOutcome::Unsent;
-                return None;
-            }
-            let (sent, output) = match self.result_child_request(
-                metrics,
-                request,
-                schema,
-                budget.max_result_bytes,
-            ) {
-                Ok(invocation) => invocation,
-                Err(error) => {
-                    self.failure("native result host", error);
-                    return None;
-                }
+                Err(Uncalled::Ended) => return None,
             };
             match self.reserve_turn(metrics, pending).await {
                 Reservation::Reserved => {}
@@ -4784,6 +4753,68 @@ mod native {
             };
             self.result_reply(pending, request, &output, attempt, metrics, decode)
                 .await
+        }
+
+        /// Checks and builds the call of `request` on the structured result host, before its turn is
+        /// reserved.
+        async fn prepare_result_call(
+            &mut self,
+            request: &serde_json::Value,
+            schema: &serde_json::Value,
+            metrics: &mut WorkStepMetrics,
+        ) -> Result<(execution::ChildRequest, execution::result::Output), Uncalled> {
+            metrics.request_json_bytes = Some(
+                serde_json::to_vec(request)
+                    .expect("request serializes")
+                    .len(),
+            );
+            if self.result.is_halted()
+                || self.result.cancelled
+                || !self.configuration_is_current()
+                || self.passes_probe_turn(metrics)
+                || !self.call_budget_available()
+            {
+                return Err(Uncalled::Ended);
+            }
+            let budget = match self.config.execution.effective_work() {
+                Ok(budget) => budget,
+                Err(error) => {
+                    self.failure("native result budget", typed_error(error));
+                    return Err(Uncalled::Ended);
+                }
+            };
+            if metrics.request_json_bytes.expect("measured request") > budget.max_input_bytes {
+                self.failure(
+                    "native result request",
+                    miette::miette!("complete request exceeds max_input_bytes"),
+                );
+                return Err(Uncalled::Ended);
+            }
+            if self.config.llm.provider == lk_core::config::LlmProvider::Noop {
+                self.failure(
+                    "native result",
+                    miette::miette!("semantic execution is disabled by llm.provider"),
+                );
+                return Err(Uncalled::Ended);
+            }
+            metrics.channel = HostChannel::Result;
+            if let Err(error) = self.prepare_agent(metrics).await {
+                if let Some(unavailable) = error.downcast_ref::<HostUnavailable>() {
+                    metrics.outcome = WorkOutcome::Unsent;
+                    return Err(Uncalled::HostUnavailable(unavailable.to_string()));
+                }
+                self.agent_preflight_failure("native result host", error);
+                return Err(Uncalled::Ended);
+            }
+            if !self.can_prepare_calls("native invocation preparation") {
+                metrics.outcome = WorkOutcome::Unsent;
+                return Err(Uncalled::Ended);
+            }
+            self.result_child_request(metrics, request, schema, budget.max_result_bytes)
+                .map_err(|error| {
+                    self.failure("native result host", error);
+                    Uncalled::Ended
+                })
         }
 
         /// The host invocation of `request` for the role `metrics` describes, with the output it
@@ -4935,265 +4966,6 @@ mod native {
             }
         }
 
-        async fn finalize_result(
-            &mut self,
-            id: &str,
-            result: crate::commands::work::ResultFinalization,
-            metrics: &mut WorkStepMetrics,
-        ) -> WorkStep {
-            let pending = PendingRequest::Result {
-                id,
-                result: &result,
-            };
-            let decode = |response| {
-                crate::commands::work::generation::replies(response, 1)
-                    .map(|mut replies| replies.remove(0))
-            };
-            let reply = match self
-                .request_result(
-                    &pending,
-                    &result.request,
-                    &result.request["response_schema"],
-                    metrics,
-                    decode,
-                )
-                .await
-            {
-                Some(ResultReply::Complete(reply)) => reply,
-                Some(ResultReply::Settled(standings)) => {
-                    return self.settle_finalizer(id, &standings, metrics).await;
-                }
-                Some(ResultReply::HostUnavailable(reason)) => {
-                    return self.defer_turn_for_host(&reason);
-                }
-                Some(ResultReply::InvocationFailed(failure)) => {
-                    return self
-                        .hold_failed_request(Some(id), metrics, |runner, session| {
-                            crate::commands::work::hold_result(
-                                session,
-                                &runner.config,
-                                &runner.config_revision,
-                                id,
-                                &result,
-                                failure,
-                                runner.supervisor.read_control(),
-                            )
-                            .map(FailedRequest::from)
-                        })
-                        .await;
-                }
-                None => return WorkStep::Failed,
-            };
-            let started = Instant::now();
-            let Some((session, _)) = self.mutation_session("native finalization").await else {
-                return WorkStep::Failed;
-            };
-            let targets = self.finalization_targets();
-            let finished = crate::commands::work::finish_result(
-                &session,
-                &self.config,
-                &self.config_revision,
-                id,
-                &result,
-                reply,
-                self.finalization_replans.review_allowance(&targets),
-                self.supervisor.read_control(),
-            );
-            metrics.revalidation_record_duration_ms = Some(started.elapsed().as_millis() as u64);
-            match finished {
-                Ok(crate::commands::work::ResultFinish::Answered) => {
-                    self.adopt_finished(&session, id, metrics)
-                }
-                Ok(crate::commands::work::ResultFinish::Rejected(reason)) => {
-                    metrics.outcome = WorkOutcome::Rejected;
-                    self.record(
-                        "native finalization rejection",
-                        StageState::Skipped,
-                        Some(reason.clone()),
-                    );
-                    WorkStep::Deferred(reason)
-                }
-                Ok(crate::commands::work::ResultFinish::UnusableAssessment { reply, detail }) => {
-                    // Held in the session that judged the reply, so no writer lands between them.
-                    let held = crate::commands::work::hold_result(
-                        &session,
-                        &self.config,
-                        &self.config_revision,
-                        id,
-                        &result,
-                        self.invalid_response(&reply, metrics),
-                        self.supervisor.read_control(),
-                    );
-                    metrics.revalidation_record_duration_ms =
-                        Some(started.elapsed().as_millis() as u64);
-                    match held {
-                        Ok(RequestHold::Answered) => self.adopt_finished(&session, id, metrics),
-                        Ok(RequestHold::Held(reason)) => {
-                            metrics.outcome = WorkOutcome::Rejected;
-                            self.record(
-                                "native finalization rejection",
-                                StageState::Skipped,
-                                Some(format!("{detail}; {reason}")),
-                            );
-                            self.replan_after_hold();
-                            WorkStep::Deferred(reason)
-                        }
-                        Ok(RequestHold::Changed) => {
-                            metrics.outcome = WorkOutcome::InputsChanged;
-                            self.record(
-                                "bounded audit inputs changed",
-                                StageState::Skipped,
-                                Some(format!(
-                                    "{detail}; its inputs changed before the reply was held, so fresh preparation replaces the request"
-                                )),
-                            );
-                            WorkStep::Replan
-                        }
-                        Err(error) => {
-                            self.failure("native finalization rejection", error);
-                            WorkStep::Failed
-                        }
-                    }
-                }
-                Ok(crate::commands::work::ResultFinish::NeedsAction(reason)) => {
-                    metrics.outcome = WorkOutcome::NeedsAction;
-                    self.result.work_telemetry.retained_progress.action_receipts += 1;
-                    self.record(
-                        "native finalization action",
-                        StageState::Skipped,
-                        Some(reason.clone()),
-                    );
-                    WorkStep::Deferred(reason)
-                }
-                Ok(crate::commands::work::ResultFinish::Staged(refused_review)) => {
-                    self.record_refused_review(refused_review);
-                    metrics.outcome = WorkOutcome::Staged;
-                    self.record(
-                        "bounded work completion",
-                        StageState::Completed,
-                        Some(id.into()),
-                    );
-                    WorkStep::Staged
-                }
-                Ok(crate::commands::work::ResultFinish::ReviewRecorded(path)) => {
-                    metrics.outcome = WorkOutcome::Recorded;
-                    self.result
-                        .work_telemetry
-                        .retained_progress
-                        .synthesis_reviews += 1;
-                    for target in &targets {
-                        self.finalization_replans.spend_review(target);
-                    }
-                    self.record("synthesis review", StageState::Completed, Some(path));
-                    self.queue_admitted.clear();
-                    self.queue_turn = None;
-                    self.queue_replan = QueueReplan::Invalidate;
-                    WorkStep::Replan
-                }
-                Ok(crate::commands::work::ResultFinish::ReviewDeferred(reason)) => {
-                    metrics.outcome = WorkOutcome::ReviewDeferred;
-                    for target in &targets {
-                        self.finalization_replans.defer(target, &reason);
-                    }
-                    self.record(
-                        "synthesis review",
-                        StageState::Skipped,
-                        Some(reason.clone()),
-                    );
-                    WorkStep::Deferred(reason)
-                }
-                Ok(crate::commands::work::ResultFinish::DiscoveryRecorded) => {
-                    metrics.outcome = WorkOutcome::Recorded;
-                    self.result
-                        .work_telemetry
-                        .retained_progress
-                        .discovery_recipes += 1;
-                    self.record(
-                        "extraction discovery recovery",
-                        StageState::Skipped,
-                        Some(id.into()),
-                    );
-                    self.queue_admitted.clear();
-                    self.queue_turn = None;
-                    self.queue_replan = QueueReplan::Invalidate;
-                    WorkStep::Replan
-                }
-                Err(error) if is_work_input_changed(&error) => {
-                    metrics.outcome = WorkOutcome::InputsChanged;
-                    if metrics.stages == [ExecutionStage::Audit] {
-                        self.record(
-                            "bounded audit inputs changed",
-                            StageState::Skipped,
-                            Some(error.to_string()),
-                        );
-                        WorkStep::Replan
-                    } else {
-                        self.finalization_inputs_changed(
-                            "bounded finalization inputs changed",
-                            error,
-                        )
-                    }
-                }
-                Err(error) => {
-                    self.failure("native finalization", error);
-                    WorkStep::Failed
-                }
-            }
-        }
-
-        /// Holds a bounded section reply that breaks its result contract as that task's rejection,
-        /// for its exact current input.
-        async fn reject_section(
-            &mut self,
-            id: &str,
-            section: &crate::commands::work::SectionFinalization,
-            reply: serde_json::Value,
-            breach: miette::Report,
-            metrics: &mut WorkStepMetrics,
-        ) -> WorkStep {
-            let started = Instant::now();
-            let Some((session, _)) = self.mutation_session("bounded section rejection").await
-            else {
-                return WorkStep::Failed;
-            };
-            let held = crate::commands::work::reject_section(
-                &session,
-                &self.config,
-                &self.config_revision,
-                id,
-                section,
-                reply,
-                &breach.to_string(),
-                self.supervisor.read_control(),
-            );
-            metrics.revalidation_record_duration_ms = Some(started.elapsed().as_millis() as u64);
-            match held {
-                Ok(RequestHold::Answered) => self.adopt_finished(&session, id, metrics),
-                Ok(RequestHold::Held(reason)) => {
-                    self.record(
-                        "bounded section rejection",
-                        StageState::Skipped,
-                        Some(reason.clone()),
-                    );
-                    self.replan_after_hold();
-                    WorkStep::Deferred(reason)
-                }
-                Ok(RequestHold::Changed) => {
-                    metrics.outcome = WorkOutcome::InputsChanged;
-                    self.finalization_inputs_changed(
-                        "bounded section inputs changed",
-                        miette::miette!(
-                            "{breach}; its inputs changed before the reply was held, so fresh preparation replaces the request"
-                        ),
-                    )
-                }
-                Err(error) => {
-                    self.failure("bounded section rejection", error);
-                    WorkStep::Failed
-                }
-            }
-        }
-
         /// Bounded Work whose inputs changed before or after its host: audit Work replans under
         /// the per-subject allowance its caller spends, queue Work under the per-target one.
         fn work_inputs_changed(
@@ -5301,575 +5073,14 @@ mod native {
             step
         }
 
-        async fn selected_result_step(
-            &mut self,
-            tasks: &[lk_queue::QueueTask],
-            inputs: &[serde_json::Value],
-        ) -> WorkStep {
-            let mut metrics = WorkStepMetrics::new(WorkRole::Finalizer);
-            metrics.stages = tasks
-                .iter()
-                .map(|task| generation_stage(task.kind))
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect();
-            let started = Instant::now();
-            let request =
-                match crate::commands::work::native::selected_request(&self.config, inputs) {
-                    Ok(request) => request,
-                    Err(error) => {
-                        self.failure("native selected request", error);
-                        return WorkStep::Failed;
-                    }
-                };
-            metrics.preparation_duration_ms = Some(started.elapsed().as_millis() as u64);
-            let replies = match self
-                .request_result(
-                    &PendingRequest::Selected(inputs),
-                    &request,
-                    &request["response_schema"],
-                    &mut metrics,
-                    |value| crate::commands::work::generation::replies(value, inputs.len()),
-                )
-                .await
-            {
-                Some(ResultReply::Complete(replies)) => replies,
-                Some(ResultReply::Settled(standings)) => {
-                    self.record_work_step(metrics);
-                    return self.replan_settled(&standings);
-                }
-                Some(ResultReply::HostUnavailable(reason)) => {
-                    self.record_work_step(metrics);
-                    return self.defer_turn_for_host(&reason);
-                }
-                Some(ResultReply::InvocationFailed(failure)) => {
-                    let step = self
-                        .hold_failed_request(None, &mut metrics, |runner, session| {
-                            let mut held = Vec::new();
-                            for input in inputs {
-                                let hold =
-                                    crate::commands::work::generation::hold_selected_controlled(
-                                        session,
-                                        &runner.config,
-                                        &runner.config_revision,
-                                        &request,
-                                        input,
-                                        failure.clone(),
-                                        runner.supervisor.read_control(),
-                                    )?;
-                                if let RequestHold::Held(reason) = hold {
-                                    held.push(reason);
-                                }
-                            }
-                            Ok(FailedRequest::Held(held))
-                        })
-                        .await;
-                    self.record_work_step(metrics);
-                    return step;
-                }
-                None => {
-                    self.record_work_step(metrics);
-                    return WorkStep::Failed;
-                }
-            };
-            let started = Instant::now();
-            let Some((session, _)) = self.mutation_session("native selected result").await else {
-                self.record_work_step(metrics);
-                return WorkStep::Failed;
-            };
-            let mut deferred = false;
-            let mut failed = false;
-            let mut staged = false;
-            let mut recovered = false;
-            let mut needs_action = false;
-            let mut review_deferred = false;
-            let mut rejected = false;
-            let mut inputs_changed = false;
-            for (input, reply) in inputs.iter().zip(replies) {
-                let target = input["task"]["target"]["vault_path"]
-                    .as_str()
-                    .expect("selected task target")
-                    .to_owned();
-                match crate::commands::work::generation::finish_selected_controlled(
-                    &session,
-                    &self.config,
-                    &self.config_revision,
-                    &request,
-                    input,
-                    reply,
-                    self.finalization_replans
-                        .review_allowance(std::slice::from_ref(&target)),
-                    self.supervisor.read_control(),
-                ) {
-                    Ok(crate::commands::work::generation::SelectedFinish::DiscoveryRecorded) => {
-                        self.result
-                            .work_telemetry
-                            .retained_progress
-                            .discovery_recipes += 1;
-                        recovered = true;
-                        self.record(
-                            "extraction discovery recovery",
-                            StageState::Skipped,
-                            input["task"]["task_id"].as_str().map(str::to_owned),
-                        );
-                    }
-                    Ok(crate::commands::work::generation::SelectedFinish::ReviewRecorded(path)) => {
-                        self.result
-                            .work_telemetry
-                            .retained_progress
-                            .synthesis_reviews += 1;
-                        recovered = true;
-                        self.finalization_replans.spend_review(&target);
-                        self.record("synthesis review", StageState::Completed, Some(path));
-                    }
-                    Ok(crate::commands::work::generation::SelectedFinish::ReviewDeferred(
-                        reason,
-                    )) => {
-                        deferred = true;
-                        review_deferred = true;
-                        self.finalization_replans.defer(&target, &reason);
-                        self.record("synthesis review", StageState::Skipped, Some(reason));
-                    }
-                    Ok(crate::commands::work::generation::SelectedFinish::NeedsAction(reason)) => {
-                        self.result.work_telemetry.retained_progress.action_receipts += 1;
-                        deferred = true;
-                        needs_action = true;
-                        self.record("native selected action", StageState::Skipped, Some(reason));
-                    }
-                    Ok(crate::commands::work::generation::SelectedFinish::Staged(
-                        refused_review,
-                    )) => {
-                        self.record_refused_review(refused_review);
-                        staged = true;
-                        self.record(
-                            "native selected result",
-                            StageState::Completed,
-                            Some(
-                                input["task"]["task_id"]
-                                    .as_str()
-                                    .expect("selected task")
-                                    .into(),
-                            ),
-                        );
-                    }
-                    Ok(crate::commands::work::generation::SelectedFinish::ScopeChanged) => {
-                        deferred = true;
-                        inputs_changed = true;
-                        self.record("expanded extraction work", StageState::Skipped, Some("selected scope changed; old semantic reply was not adopted; preparing fresh work".into()));
-                        if !self
-                            .finalization_replans
-                            .try_spend(&target, FINALIZATION_CHANGED_AGAIN)
-                        {
-                            self.defer_for_drift("finalization inputs unstable", &target);
-                        }
-                    }
-                    Ok(crate::commands::work::generation::SelectedFinish::Rejected(reason)) => {
-                        deferred = true;
-                        rejected = true;
-                        self.record(
-                            "native selected rejection",
-                            StageState::Skipped,
-                            Some(reason),
-                        );
-                    }
-                    Err(error) => {
-                        failed = true;
-                        self.failure("native selected result", error);
-                    }
-                }
-            }
-            metrics.revalidation_record_duration_ms = Some(started.elapsed().as_millis() as u64);
-            metrics.outcome = if staged {
-                WorkOutcome::Staged
-            } else if recovered {
-                WorkOutcome::Recorded
-            } else if failed {
-                WorkOutcome::Failed
-            } else if needs_action {
-                WorkOutcome::NeedsAction
-            } else if review_deferred {
-                WorkOutcome::ReviewDeferred
-            } else if inputs_changed {
-                WorkOutcome::InputsChanged
-            } else if rejected {
-                WorkOutcome::Rejected
-            } else {
-                WorkOutcome::Unsettled
-            };
-            self.record_work_step(metrics);
-            if failed {
-                WorkStep::Failed
-            } else if recovered {
-                self.queue_admitted.clear();
-                self.queue_turn = None;
-                self.queue_replan = QueueReplan::Invalidate;
-                WorkStep::Replan
-            } else if deferred {
-                WorkStep::Deferred("selected tasks require explicit actions".into())
-            } else {
-                WorkStep::Staged
-            }
-        }
-
-        async fn whole_section_step(&mut self, task: &lk_queue::QueueTask) -> WorkStep {
-            let mut metrics = WorkStepMetrics::new(WorkRole::Finalizer);
-            let Some((session, waited)) = self.mutation_session("whole-section preparation").await
-            else {
-                return WorkStep::Failed;
-            };
-            if waited {
-                self.refresh_queue_inputs(WRITER_WAITED);
-                return WorkStep::Failed;
-            }
-            if !self.can_prepare_calls("whole-section preparation") {
-                return WorkStep::Failed;
-            }
-            let started = Instant::now();
-            let prepared = crate::commands::work::section::prepare_controlled(
-                &session,
-                &self.config,
-                &self.config_revision,
-                &task.task_id,
-                self.supervisor.read_control(),
-            );
-            drop(session);
-            metrics.preparation_duration_ms = Some(started.elapsed().as_millis() as u64);
-            let section = match prepared {
-                Ok(crate::commands::work::section::Preparation::Ready(section)) => section,
-                Ok(crate::commands::work::section::Preparation::NeedsAction(reason)) => {
-                    metrics.outcome = WorkOutcome::NeedsAction;
-                    self.record_work_step(metrics);
-                    return WorkStep::Deferred(reason);
-                }
-                Ok(crate::commands::work::section::Preparation::Capacity(reason)) => {
-                    self.record_work_step(metrics);
-                    return WorkStep::Deferred(reason);
-                }
-                Err(error) if is_work_input_changed(&error) => {
-                    metrics.outcome = WorkOutcome::InputsChanged;
-                    self.record_work_step(metrics);
-                    return self.finalization_inputs_changed("whole-section inputs changed", error);
-                }
-                Err(error) => {
-                    self.record_work_step(metrics);
-                    self.failure("whole-section preparation", error);
-                    return WorkStep::Failed;
-                }
-            };
-            let result = self.invoke_whole_section(*section, &mut metrics).await;
-            self.record_work_step(metrics);
-            result
-        }
-
-        async fn invoke_whole_section(
-            &mut self,
-            section: crate::commands::work::section::Section,
-            metrics: &mut WorkStepMetrics,
-        ) -> WorkStep {
-            let response = match self
-                .request_observation(
-                    &PendingRequest::WholeSection(&section),
-                    &section.request,
-                    metrics,
-                )
-                .await
-            {
-                Some(ObservationReply::HostUnavailable(reason)) => {
-                    return self.defer_turn_for_host(&reason);
-                }
-                Some(ObservationReply::Settled(standings)) => {
-                    return self.replan_settled(&standings);
-                }
-                Some(ObservationReply::InvocationFailed(failure)) => Err(failure),
-                Some(ObservationReply::Output { engine, child, .. }) => {
-                    let bytes = child.stdout.as_slice();
-                    match execution::finalization::decode(
-                        engine,
-                        bytes,
-                        section.max_response_bytes,
-                        &section.request,
-                    )
-                    .and_then(|(response, size)| {
-                        section.validate_response(&response)?;
-                        Ok((response, size))
-                    }) {
-                        Ok((response, size)) => {
-                            metrics.answered = true;
-                            metrics.result_json_bytes = Some(size);
-                            Ok(response)
-                        }
-                        Err(error) => {
-                            metrics.result_json_bytes = error
-                                .downcast_ref::<crate::commands::work::state::OutputCapacity>()
-                                .map(|capacity| capacity.actual_bytes);
-                            metrics.host_failure =
-                                Some(execution::diagnostic::HostFailure::from_child(
-                                    engine,
-                                    execution::diagnostic::Phase::Response,
-                                    &child,
-                                ));
-                            let failure = execution::observation::response_failure(
-                                engine,
-                                bytes,
-                                metrics.host_end.clone(),
-                            );
-                            metrics.ended_by(&failure);
-                            Err(failure)
-                        }
-                    }
-                }
-                None => return WorkStep::Failed,
-            };
-            let started = Instant::now();
-            let Some((session, _)) = self.mutation_session("whole-section publication").await
-            else {
-                if self.result.cancelled {
-                    metrics.outcome = WorkOutcome::Cancelled;
-                }
-                return WorkStep::Failed;
-            };
-            let response = match response {
-                Ok(response) => response,
-                Err(failure) => {
-                    let result = crate::commands::work::section::hold(
-                        &session,
-                        &self.config,
-                        &self.config_revision,
-                        section,
-                        failure,
-                    );
-                    metrics.revalidation_record_duration_ms =
-                        Some(started.elapsed().as_millis() as u64);
-                    metrics.outcome = WorkOutcome::Failed;
-                    return match result {
-                        Ok(RequestHold::Held(reason)) => {
-                            self.deferred("whole-section invocation held", &reason);
-                            self.replan_after_hold();
-                            WorkStep::Deferred(reason)
-                        }
-                        Ok(RequestHold::Answered | RequestHold::Changed) => {
-                            self.defer_for_drift(
-                                "whole-section inputs changed",
-                                "inputs changed after the failed invocation; no hold was recorded and fresh preparation replaces the request",
-                            );
-                            self.replan_after_hold();
-                            WorkStep::Replan
-                        }
-                        Err(error) => {
-                            self.failure("whole-section attempt recording", error);
-                            WorkStep::Failed
-                        }
-                    };
-                }
-            };
-            let held = if matches!(
-                response,
-                execution::finalization::SectionResponse::InvalidBody(_)
-            ) {
-                WorkOutcome::Rejected
-            } else {
-                WorkOutcome::NeedsAction
-            };
-            let result = crate::commands::work::section::finish(
-                &session,
-                &self.config,
-                &self.config_revision,
-                section,
-                response,
-            );
-            metrics.revalidation_record_duration_ms = Some(started.elapsed().as_millis() as u64);
-            match result {
-                Ok(Some(reason)) => {
-                    self.result.work_telemetry.retained_progress.action_receipts +=
-                        usize::from(matches!(held, WorkOutcome::NeedsAction));
-                    metrics.outcome = held;
-                    self.record(
-                        "whole-section action",
-                        StageState::Skipped,
-                        Some(reason.clone()),
-                    );
-                    WorkStep::Deferred(reason)
-                }
-                Ok(None) => {
-                    metrics.outcome = WorkOutcome::Staged;
-                    self.record(
-                        "whole-section result",
-                        StageState::Completed,
-                        Some("guarded result staged".into()),
-                    );
-                    WorkStep::Staged
-                }
-                Err(error) if is_work_input_changed(&error) => {
-                    metrics.outcome = WorkOutcome::InputsChanged;
-                    self.finalization_inputs_changed("whole-section inputs changed", error)
-                }
-                Err(error) => {
-                    self.failure("whole-section publication", error);
-                    WorkStep::Failed
-                }
-            }
-        }
-
-        async fn finalize_section(
-            &mut self,
-            id: &str,
-            section: crate::commands::work::SectionFinalization,
-            metrics: &mut WorkStepMetrics,
-        ) -> WorkStep {
-            // A result object that breaks its contract is this task's rejection; output that is
-            // no result object is not read as its reply.
-            let decode = |value: serde_json::Value| {
-                if value.is_object() {
-                    Ok(value)
-                } else {
-                    Err(miette::miette!("section reply is not a result object"))
-                }
-            };
-            let reply = match self
-                .request_result(
-                    &PendingRequest::Section {
-                        id,
-                        section: &section,
-                    },
-                    &section.request,
-                    &execution::finalization::schema(&section.request),
-                    metrics,
-                    decode,
-                )
-                .await
-            {
-                Some(ResultReply::Complete(reply)) => reply,
-                Some(ResultReply::Settled(standings)) => {
-                    return self.settle_finalizer(id, &standings, metrics).await;
-                }
-                Some(ResultReply::HostUnavailable(reason)) => {
-                    return self.defer_turn_for_host(&reason);
-                }
-                Some(ResultReply::InvocationFailed(failure)) => {
-                    return self
-                        .hold_failed_request(Some(id), metrics, |runner, session| {
-                            crate::commands::work::hold_section(
-                                session,
-                                &runner.config,
-                                &runner.config_revision,
-                                id,
-                                &section,
-                                failure,
-                                runner.supervisor.read_control(),
-                            )
-                            .map(FailedRequest::from)
-                        })
-                        .await;
-                }
-                None => return WorkStep::Failed,
-            };
-            let (response, bytes) =
-                match execution::finalization::decode_value(reply.clone(), &section.request) {
-                    Ok(decoded) => decoded,
-                    Err(error) => {
-                        metrics.outcome = WorkOutcome::Rejected;
-                        return self
-                            .reject_section(id, &section, reply, error, metrics)
-                            .await;
-                    }
-                };
-            metrics.result_json_bytes = Some(bytes);
-            let started_at = Instant::now();
-            let Some((session, _)) = self.mutation_session("bounded section finalization").await
-            else {
-                if self.result.cancelled {
-                    metrics.outcome = WorkOutcome::Cancelled;
-                }
-                return WorkStep::Failed;
-            };
-            let (finished, action) = match response {
-                execution::finalization::SectionResponse::Complete(body) => (
-                    crate::commands::work::finish_section(
-                        &session,
-                        &self.config,
-                        &self.config_revision,
-                        id,
-                        section,
-                        body,
-                        self.supervisor.read_control(),
-                    ),
-                    None,
-                ),
-                execution::finalization::SectionResponse::NeedsAction(reason) => (
-                    crate::commands::work::record_finalization_action(
-                        &session,
-                        &self.config,
-                        &self.config_revision,
-                        id,
-                        section,
-                        reason.clone(),
-                        self.supervisor.read_control(),
-                    ),
-                    Some((reason, WorkOutcome::NeedsAction)),
-                ),
-                execution::finalization::SectionResponse::InvalidBody(reason) => (
-                    crate::commands::work::record_finalization_action(
-                        &session,
-                        &self.config,
-                        &self.config_revision,
-                        id,
-                        section,
-                        reason.clone(),
-                        self.supervisor.read_control(),
-                    ),
-                    Some((reason, WorkOutcome::Rejected)),
-                ),
-            };
-            metrics.revalidation_record_duration_ms = Some(started_at.elapsed().as_millis() as u64);
-            match finished {
-                Ok(crate::commands::work::SectionFinish::Answered) => {
-                    self.adopt_finished(&session, id, metrics)
-                }
-                Ok(crate::commands::work::SectionFinish::Recorded) => match action {
-                    Some((reason, outcome)) => {
-                        self.result.work_telemetry.retained_progress.action_receipts +=
-                            usize::from(matches!(outcome, WorkOutcome::NeedsAction));
-                        metrics.outcome = outcome;
-                        self.record(
-                            "bounded section action",
-                            StageState::Skipped,
-                            Some(reason.clone()),
-                        );
-                        WorkStep::Deferred(reason)
-                    }
-                    None => {
-                        metrics.outcome = WorkOutcome::Staged;
-                        self.record(
-                            "bounded work completion",
-                            StageState::Completed,
-                            Some(id.into()),
-                        );
-                        WorkStep::Staged
-                    }
-                },
-                Err(error) if is_work_input_changed(&error) => {
-                    metrics.outcome = WorkOutcome::InputsChanged;
-                    self.finalization_inputs_changed("bounded section inputs changed", error)
-                }
-                Err(error) => {
-                    self.failure("bounded section finalization", error);
-                    WorkStep::Failed
-                }
-            }
-        }
-
-        async fn bounded_step(&mut self, id: &str, stage: ExecutionStage) -> WorkStep {
+        /// The next step of a bounded audit Work: one inspection, or its assessment.
+        async fn bounded_step(&mut self, id: &str) -> WorkStep {
             let mut metrics = WorkStepMetrics::new(WorkRole::Evidence);
             metrics.work_id = Some(id.into());
-            let Some((session, waited)) = self.mutation_session("bounded work progress").await
-            else {
+            // The Work is revalidated against current inputs here, so a wait needs no replan.
+            let Some((session, _)) = self.mutation_session("bounded work progress").await else {
                 return WorkStep::Failed;
             };
-            // Audit Work is revalidated against current inputs here; queue planning is not.
-            if waited && stage != ExecutionStage::Audit {
-                self.refresh_queue_inputs(WRITER_WAITED);
-                return WorkStep::Failed;
-            }
             if !self.can_prepare_calls("bounded work preparation") {
                 return WorkStep::Failed;
             }
@@ -5886,7 +5097,6 @@ mod native {
                 probed.as_ref(),
                 self.supervisor.read_control(),
             );
-            drop(session);
             let step = match prepared {
                 Ok(step) => step,
                 Err(error) => {
@@ -5898,7 +5108,7 @@ mod native {
                         return WorkStep::Deferred(reason);
                     }
                     if is_work_input_changed(&error) {
-                        return self.work_inputs_changed(stage, error);
+                        return self.work_inputs_changed(ExecutionStage::Audit, error);
                     }
                     self.failure("bounded work progress", error);
                     return WorkStep::Failed;
@@ -5908,84 +5118,52 @@ mod native {
                 crate::commands::work::NativeStep::Inspection {
                     request,
                     preparation_duration_ms,
-                } => match self
-                    .bounded_observation_step(id, request, preparation_duration_ms)
-                    .await
-                {
-                    ObservationStep::Recorded
-                    | ObservationStep::Refined
-                    | ObservationStep::Settled => WorkStep::Pending,
-                    ObservationStep::Deferred(reason) => WorkStep::Deferred(reason),
-                    ObservationStep::InputsChanged(error) => self.work_inputs_changed(stage, error),
-                    ObservationStep::InvocationFailed => {
-                        self.replan_after_hold();
-                        WorkStep::Deferred(format!("{id}: inspection invocation held"))
+                } => {
+                    drop(session);
+                    match self
+                        .bounded_observation_step(id, request, preparation_duration_ms)
+                        .await
+                    {
+                        ObservationStep::Recorded
+                        | ObservationStep::Refined
+                        | ObservationStep::Settled => WorkStep::Pending,
+                        ObservationStep::Deferred(reason) => WorkStep::Deferred(reason),
+                        ObservationStep::InputsChanged(error) => {
+                            self.work_inputs_changed(ExecutionStage::Audit, error)
+                        }
+                        ObservationStep::InvocationFailed => {
+                            self.replan_after_hold();
+                            WorkStep::Deferred(format!("{id}: inspection invocation held"))
+                        }
+                        ObservationStep::Failed => WorkStep::Failed,
                     }
-                    ObservationStep::Failed => WorkStep::Failed,
-                },
+                }
                 crate::commands::work::NativeStep::Finalization {
                     root_node,
                     checkpoint,
                 } => {
                     metrics.role = WorkRole::Finalizer;
-                    metrics.stages.push(stage);
+                    metrics.stages.push(ExecutionStage::Audit);
                     metrics.node_id = Some(root_node);
-                    metrics.preparation_duration_ms = Some(0);
-                    self.bounded_finish_prepared(id, metrics, checkpoint).await
+                    let prepared =
+                        self.checkpoint_finalizer(&session, id.to_owned(), metrics, checkpoint);
+                    drop(session);
+                    match prepared {
+                        FinalizerPreparation::Call(
+                            FinalizerRequest::Result { result, .. },
+                            mut metrics,
+                        ) => {
+                            let step = self.finalize_audit(id, &result, &mut metrics).await;
+                            self.record_work_step(*metrics);
+                            step
+                        }
+                        FinalizerPreparation::Call(..) => {
+                            unreachable!("an audit Work ends in a whole result")
+                        }
+                        FinalizerPreparation::Settled(step) => step,
+                    }
                 }
             }
-        }
-
-        async fn bounded_finish(
-            &mut self,
-            id: &str,
-            mut metrics: WorkStepMetrics,
-            frontier: bool,
-        ) -> WorkStep {
-            let Some((session, waited)) = self.mutation_session("bounded work completion").await
-            else {
-                return WorkStep::Failed;
-            };
-            if waited {
-                self.refresh_queue_inputs(WRITER_WAITED);
-                return WorkStep::Failed;
-            }
-            if !self.can_prepare_calls("bounded finalization preparation") {
-                return WorkStep::Failed;
-            }
-            let started_at = Instant::now();
-            let prepared = crate::commands::work::prepare_native_finalization(
-                &session,
-                &self.config,
-                &self.config_revision,
-                id,
-                frontier,
-                self.supervisor.read_control(),
-            );
-            drop(session);
-            let checkpoint = match prepared {
-                Ok(checkpoint) => checkpoint,
-                Err(error) => {
-                    *metrics
-                        .preparation_duration_ms
-                        .as_mut()
-                        .expect("measured preparation") += started_at.elapsed().as_millis() as u64;
-                    let changed = is_work_input_changed(&error);
-                    if changed {
-                        metrics.outcome = WorkOutcome::InputsChanged;
-                    }
-                    self.record_work_step(metrics);
-                    if changed {
-                        return self.finalization_inputs_changed(
-                            "bounded finalization inputs changed",
-                            error,
-                        );
-                    }
-                    self.failure("bounded work completion", error);
-                    return WorkStep::Failed;
-                }
-            };
-            self.bounded_finish_prepared(id, metrics, checkpoint).await
         }
 
         /// Adopts the completion another writer sealed while this finalizer's host ran.
@@ -6050,79 +5228,6 @@ mod native {
             }
             self.failure("bounded work completion", error);
             WorkStep::Failed
-        }
-
-        async fn bounded_finish_prepared(
-            &mut self,
-            id: &str,
-            mut metrics: WorkStepMetrics,
-            checkpoint: crate::commands::work::FinalizationCheckpoint,
-        ) -> WorkStep {
-            *metrics
-                .preparation_duration_ms
-                .as_mut()
-                .expect("measured preparation") += checkpoint.preparation_duration_ms;
-            metrics.verification_duration_ms = Some(checkpoint.verification_duration_ms);
-            let section = match checkpoint.state {
-                crate::commands::work::NativeFinalization::Finished => {
-                    let Some((session, _)) = self.mutation_session("bounded work completion").await
-                    else {
-                        if self.result.cancelled {
-                            metrics.outcome = WorkOutcome::Cancelled;
-                        }
-                        self.record_work_step(metrics);
-                        return WorkStep::Failed;
-                    };
-                    metrics.outcome = WorkOutcome::Restaged;
-                    let step = self.restage(&session, id, &mut metrics);
-                    drop(session);
-                    self.record_work_step(metrics);
-                    return step;
-                }
-                crate::commands::work::NativeFinalization::Ready(section) => section,
-                crate::commands::work::NativeFinalization::Replan => {
-                    self.queue_replan = QueueReplan::Invalidate;
-                    return WorkStep::Failed;
-                }
-            };
-            match section {
-                crate::commands::work::FinalizationPreparation::Result(result) => {
-                    let result = self.finalize_result(id, *result, &mut metrics).await;
-                    self.record_work_step(metrics);
-                    result
-                }
-                crate::commands::work::FinalizationPreparation::Capacity {
-                    request_bytes,
-                    max_input_bytes,
-                } => {
-                    let reason = crate::commands::work::finalization_capacity_reason(
-                        request_bytes,
-                        max_input_bytes,
-                    );
-                    self.record(
-                        "bounded section capacity",
-                        StageState::Skipped,
-                        Some(reason.clone()),
-                    );
-                    self.record_work_step(metrics);
-                    WorkStep::Deferred(reason)
-                }
-                crate::commands::work::FinalizationPreparation::NeedsAction(reason) => {
-                    metrics.outcome = WorkOutcome::NeedsAction;
-                    self.record(
-                        "bounded section action",
-                        StageState::Skipped,
-                        Some(reason.clone()),
-                    );
-                    self.record_work_step(metrics);
-                    WorkStep::Deferred(reason)
-                }
-                crate::commands::work::FinalizationPreparation::Ready(section) => {
-                    let result = self.finalize_section(id, *section, &mut metrics).await;
-                    self.record_work_step(metrics);
-                    result
-                }
-            }
         }
 
         fn prepare_queue_screenings(
@@ -7343,7 +6448,7 @@ mod native {
                 &keys,
             )?);
             let independent_limit = self.wave_limit(budget).min(MAX_PREPARED_QUEUE_TARGETS);
-            let mut continued = 0;
+            let mut batch = Vec::new();
             let mut next = 0;
             while next < order.len() {
                 self.supervisor
@@ -7371,14 +6476,21 @@ mod native {
                 } else {
                     order.len()
                 };
-                let batch = is_whole_input_batch_candidate(
+                let batches = is_whole_input_batch_candidate(
                     targets[&order[next]].kind,
                     budget.extraction_context,
                 );
-                let limit = if !continuing && batch && jobs.len() == continued {
-                    MAX_PREPARED_QUEUE_TARGETS
+                // Whole inputs next to each other in turn order share a call across passes.
+                if !batches || probing || continuing {
+                    flush(&mut batch, &mut jobs);
+                }
+                if jobs.len() >= independent_limit {
+                    break;
+                }
+                let limit = if batches && !continuing {
+                    WHOLE_INPUT_PASS
                 } else {
-                    independent_limit.saturating_sub(jobs.len())
+                    independent_limit.saturating_sub(jobs.len()).max(1)
                 };
                 let count = order[next..end]
                     .iter()
@@ -7389,7 +6501,7 @@ mod native {
                             && is_whole_input_batch_candidate(
                                 targets[*target].kind,
                                 budget.extraction_context,
-                            ) == batch
+                            ) == batches
                     })
                     .count();
                 let window = &order[next..next + count];
@@ -7499,7 +6611,6 @@ mod native {
                         (task.target.vault_path.clone(), (task, preparation.work))
                     })
                     .collect::<std::collections::BTreeMap<_, _>>();
-                let mut batch = Vec::new();
                 for target in window {
                     let Some((task, work)) = prepared.remove(target) else {
                         flush(&mut batch, &mut jobs);
@@ -7643,7 +6754,9 @@ mod native {
                         }
                     }
                 }
-                flush(&mut batch, &mut jobs);
+                if probing || continuing {
+                    flush(&mut batch, &mut jobs);
+                }
                 if continuing {
                     for target in window {
                         let binding = admitted
@@ -7660,15 +6773,9 @@ mod native {
                             jobs.remove(target);
                         }
                     }
-                    continued = jobs.len();
-                }
-                if !jobs.is_empty()
-                    && (jobs.len() >= independent_limit
-                        || jobs.values().any(|job| !job.is_read_only()))
-                {
-                    break;
                 }
             }
+            flush(&mut batch, &mut jobs);
             Ok(Some(QueuePlan {
                 jobs,
                 deferred,
@@ -7741,38 +6848,37 @@ mod native {
         }
 
         /// The next step of a queue whose planned `jobs` serve some of the targets in `keys`. A
-        /// released probe goes first and alone, then an admitted target whose evidence is read.
-        /// A wave reads the other admitted targets and gives each slot they leave to the next
-        /// target in cursor order, so the targets that finish early do not leave the slowest
-        /// one to run alone. When that next target needs one call of its own instead, the call
-        /// goes before the wave.
+        /// released probe goes first and alone. A target whose turn is next and whose job is a
+        /// finalizer goes before any read wave, beside every other planned finalizer that can
+        /// join it. Admitted targets that finished reading wait for the admitted ones still
+        /// reading, so the wave that publishes them is full rather than one call long. A read
+        /// wave gives each slot its admitted targets leave to the next target in cursor order, so
+        /// the targets that finish early do not leave the slowest one to run alone.
         fn next_queue_step(
             &self,
             jobs: &std::collections::BTreeMap<String, QueueDispatch>,
             keys: &scheduler::Candidates,
         ) -> miette::Result<QueueStep> {
-            let step = |target: &String, eligible| {
-                if jobs[target].is_read_only() {
-                    QueueStep::Read {
-                        targets: vec![target.clone()],
-                        eligible,
-                    }
-                } else {
-                    QueueStep::Finalize {
-                        target: target.clone(),
-                        eligible,
-                    }
-                }
-            };
             if let Some(target) = self
                 .probe_target(crate::commands::work::host::ProbeScope::Queue)
                 .filter(|target| jobs.contains_key(target))
             {
                 // A probe's turn is reserved for its target alone, outside the round-robin
                 // order of ordinary targets.
-                return Ok(step(&target, keys.clone().retain(|key| *key == target)));
+                let eligible = keys.clone().retain(|key| *key == target);
+                return Ok(match &jobs[&target] {
+                    QueueDispatch::Discovery { .. } => QueueStep::Discover { target, eligible },
+                    job if job.is_read_only() => QueueStep::Read {
+                        targets: vec![target],
+                        eligible,
+                    },
+                    _ => QueueStep::Finalize {
+                        targets: vec![target],
+                        eligible,
+                    },
+                });
             }
-            let mut targets = self
+            let admitted = self
                 .queue_admitted
                 .remaining_bindings()
                 .filter(|binding| {
@@ -7783,37 +6889,66 @@ mod native {
                 })
                 .map(|binding| binding.target.clone())
                 .collect::<Vec<_>>();
-            let eligible = keys.clone().retain(|target| !targets.contains(target));
-            if let Some(target) = targets.iter().find(|target| !jobs[*target].is_read_only()) {
-                return Ok(step(target, eligible));
-            }
+            let eligible = keys.clone().retain(|target| !admitted.contains(target));
+            let (mut reading, read): (Vec<_>, Vec<_>) = admitted
+                .into_iter()
+                .partition(|target| jobs[target].is_read_only());
             let budget = self
                 .config
                 .execution
                 .effective_work()
                 .map_err(typed_error)?;
             let limit = self.wave_limit(budget);
-            targets.truncate(limit);
-            if targets.len() < limit {
-                let waiting = scheduler::order(&self.root, scheduler::Stage::Queue, &eligible)?;
+            let waiting = scheduler::order(&self.root, scheduler::Stage::Queue, &eligible)?;
+            let next = waiting.first().and_then(|target| jobs.get(target));
+            if next.is_some_and(|job| job.finalized().is_some())
+                || !read.is_empty() && (reading.is_empty() || read.len() >= limit)
+            {
+                let mut kinds = Vec::new();
+                let mut targets = Vec::new();
+                for target in read.into_iter().chain(waiting) {
+                    if targets.len() == limit.max(1) {
+                        break;
+                    }
+                    let Some(tasks) = jobs.get(&target).and_then(QueueDispatch::finalized) else {
+                        continue;
+                    };
+                    if tasks
+                        .iter()
+                        .all(|task| finalizers::joins_wave(&kinds, task.kind))
+                    {
+                        kinds.extend(tasks.iter().map(|task| task.kind));
+                        targets.push(target);
+                    }
+                }
+                return Ok(QueueStep::Finalize { targets, eligible });
+            }
+            reading.truncate(limit);
+            if read.is_empty() && reading.len() < limit {
                 match waiting.first().map(|target| (target, jobs.get(target))) {
                     Some((_, None)) => return Ok(QueueStep::Replan),
-                    Some((target, Some(job))) if !job.is_read_only() => {
-                        return Ok(step(target, eligible));
+                    Some((target, Some(QueueDispatch::Discovery { .. }))) => {
+                        return Ok(QueueStep::Discover {
+                            target: target.clone(),
+                            eligible,
+                        });
                     }
-                    None if targets.is_empty() => return Ok(QueueStep::Done),
+                    None if reading.is_empty() => return Ok(QueueStep::Done),
                     _ => {}
                 }
-                let open = limit - targets.len();
-                targets.extend(waiting.into_iter().take(open).take_while(|target| {
+                let open = limit - reading.len();
+                reading.extend(waiting.into_iter().take(open).take_while(|target| {
                     jobs.get(target).is_some_and(QueueDispatch::is_read_only)
                 }));
             }
-            Ok(QueueStep::Read { targets, eligible })
+            Ok(QueueStep::Read {
+                targets: reading,
+                eligible,
+            })
         }
 
         async fn dispatch_queue(&mut self) -> bool {
-            let mut finalizing = None;
+            let mut finalizing = Vec::new();
             'planning: loop {
                 let replan = std::mem::take(&mut self.queue_replan);
                 if self.result.is_halted()
@@ -7836,8 +6971,8 @@ mod native {
                 if replan == QueueReplan::Invalidate {
                     self.queue_admitted.clear();
                 }
-                // Whatever became of its finalizer, that target waits for its next fair turn.
-                if let Some(binding) = finalizing.take() {
+                // Whatever became of its finalizer, a target waits for its next fair turn.
+                for binding in finalizing.drain(..) {
                     self.queue_admitted.clear_binding(&binding);
                 }
                 let started_at = Instant::now();
@@ -7919,8 +7054,24 @@ mod native {
                     if !self.can_prepare_calls("queue preparation") || self.yield_to_waiter() {
                         return false;
                     }
-                    let (selected, eligible) = match self.next_queue_step(&jobs, &plan.keys) {
-                        Ok(QueueStep::Finalize { target, eligible }) => (target, eligible),
+                    let (targets, eligible) = match self.next_queue_step(&jobs, &plan.keys) {
+                        Ok(QueueStep::Finalize { targets, eligible }) => (targets, eligible),
+                        Ok(QueueStep::Discover { target, eligible }) => {
+                            let Some(QueueDispatch::Discovery { task }) = jobs.remove(&target)
+                            else {
+                                unreachable!("a discovery step names a discovery job")
+                            };
+                            self.queue_turn = Some(QueueTurn {
+                                keys: eligible,
+                                targets: vec![target],
+                            });
+                            if !self.discover_extraction(&task).await
+                                && !self.queue_replan.is_requested()
+                            {
+                                return false;
+                            }
+                            continue 'planning;
+                        }
                         Ok(QueueStep::Read { targets, eligible }) => {
                             if !self.queue_read_wave(&targets, &mut jobs, &eligible).await {
                                 return false;
@@ -7942,220 +7093,150 @@ mod native {
                         Ok(QueueStep::Done) => return true,
                         Err(error) => return self.failure("queue scheduling", error),
                     };
-                    finalizing = jobs[&selected].binding(&selected);
+                    let bindings = targets
+                        .iter()
+                        .map(|target| jobs[target].binding(target))
+                        .collect::<Vec<_>>();
+                    finalizing = bindings.iter().flatten().cloned().collect();
+                    let selected = targets
+                        .iter()
+                        .map(|target| jobs.remove(target).expect("a planned finalizer"))
+                        .collect();
+                    let wave = self.finalizer_wave(selected, bindings, &eligible).await;
                     self.reserved_targets.clear();
-                    self.queue_turn = Some(QueueTurn {
-                        keys: eligible,
-                        binding: finalizing.clone(),
-                        targets: match &jobs[&selected] {
-                            QueueDispatch::WholeInput { tasks, .. } => tasks
-                                .iter()
-                                .map(|task| task.target.vault_path.clone())
-                                .collect(),
-                            _ => vec![selected.clone()],
-                        },
-                    });
-                    let mut generation_deferred = false;
-                    match &jobs[&selected] {
-                        QueueDispatch::Section { task } => {
-                            match self.whole_section_step(task).await {
-                                WorkStep::Staged => {}
-                                WorkStep::Deferred(_) => continue 'planning,
-                                WorkStep::Replan => continue 'planning,
-                                WorkStep::Failed if self.queue_replan.is_requested() => {
-                                    continue 'planning;
-                                }
-                                WorkStep::Failed => return false,
-                                WorkStep::Pending => {
-                                    unreachable!("single section has no evidence nodes")
-                                }
-                            }
-                        }
-                        QueueDispatch::Discovery { task } => {
-                            if !self.discover_extraction(task).await {
-                                if self.queue_replan.is_requested() {
-                                    continue 'planning;
-                                }
-                                return false;
-                            }
-                            continue 'planning;
-                        }
-                        QueueDispatch::Finalization { id, task } => {
-                            let mut metrics = WorkStepMetrics::new(WorkRole::Finalizer);
-                            metrics.stages.push(generation_stage(task.kind));
-                            metrics.work_id = Some(id.clone());
-                            metrics.preparation_duration_ms = Some(0);
-                            match self.bounded_finish(id, metrics, true).await {
-                                WorkStep::Staged => {}
-                                WorkStep::Deferred(_) => continue 'planning,
-                                WorkStep::Replan => continue 'planning,
-                                WorkStep::Failed if self.queue_replan.is_requested() => {
-                                    continue 'planning;
-                                }
-                                WorkStep::Failed => return false,
-                                WorkStep::Pending => {
-                                    unreachable!("frontier finalization has no pending inspection")
-                                }
-                            }
-                        }
-                        QueueDispatch::RootFinalization { id, task } => {
-                            match self.bounded_step(id, generation_stage(task.kind)).await {
-                                WorkStep::Pending => continue,
-                                WorkStep::Deferred(_) => continue 'planning,
-                                WorkStep::Replan => continue 'planning,
-                                WorkStep::Failed if self.queue_replan.is_requested() => {
-                                    continue 'planning;
-                                }
-                                WorkStep::Failed => return false,
-                                WorkStep::Staged => {}
-                            }
-                        }
-                        QueueDispatch::Partitioned { .. }
-                        | QueueDispatch::Source { .. }
-                        | QueueDispatch::Screening { .. } => {
-                            unreachable!("read-only queue wave handled above")
-                        }
-                        QueueDispatch::WholeInput { tasks, inputs } => {
-                            match self.selected_result_step(tasks, inputs).await {
-                                WorkStep::Staged => {}
-                                WorkStep::Deferred(_) => generation_deferred = true,
-                                WorkStep::Replan => {
-                                    generation_deferred = true;
-                                }
-                                WorkStep::Failed if self.queue_replan.is_requested() => {
-                                    continue 'planning;
-                                }
-                                WorkStep::Failed => return false,
-                                WorkStep::Pending => {
-                                    unreachable!("whole input has no pending nodes")
-                                }
-                            }
-                        }
-                    }
-                    self.queue_turn = None;
-                    if !self
-                        .native("selected queue apply", &["queue", "apply"])
-                        .await
+                    if !self.publish_finalizers(&wave.ends).await
+                        || wave.is_cut_short && !self.queue_replan.is_requested()
                     {
                         return false;
                     }
-                    if generation_deferred {
-                        if !self
-                            .backlinks_sync("queue publication reconciliation")
-                            .await
-                        {
-                            return false;
-                        }
-                        continue 'planning;
-                    }
-                    let tasks = match &jobs[&selected] {
-                        QueueDispatch::WholeInput { tasks, .. } => tasks.as_slice(),
-                        QueueDispatch::Partitioned { task, .. }
-                        | QueueDispatch::RootFinalization { task, .. }
-                        | QueueDispatch::Finalization { task, .. }
-                        | QueueDispatch::Section { task } => std::slice::from_ref(task),
-                        QueueDispatch::Discovery { .. } => {
-                            unreachable!("discovery restarts planning")
-                        }
-                        QueueDispatch::Source { .. } | QueueDispatch::Screening { .. } => {
-                            unreachable!("preparation restarts planning without publication")
-                        }
-                    };
-                    let mut unfinished = Vec::new();
-                    for task in tasks {
-                        match crate::commands::queue::tasks_completed_controlled(
-                            &self.root,
-                            std::slice::from_ref(task),
-                            self.supervisor.read_control(),
-                        ) {
-                            Ok(true) => {
-                                self.result
-                                    .work_telemetry
-                                    .retained_progress
-                                    .queue_publication_observed = true
-                            }
-                            Ok(false) => unfinished.push(task.clone()),
-                            Err(error) => return self.failure("selected queue receipt", error),
-                        }
-                    }
-                    let published_sources = self
-                        .result
-                        .queue_application
-                        .latest
-                        .as_ref()
-                        .is_some_and(|report| {
-                            report.groups.iter().any(|group| {
-                                matches!(
-                                    group.outcome,
-                                    crate::commands::queue::application::Outcome::Applied
-                                ) && group.identity.as_ref().is_some_and(|identity| {
-                                    identity.target.kind != lk_queue::TargetKind::ConceptSynthesis
-                                })
-                            })
-                        });
-                    if published_sources
-                        && !self
-                            .backlinks_sync("queue publication reconciliation")
-                            .await
-                    {
-                        return false;
-                    }
-                    if !unfinished.is_empty() {
-                        let rejected =
-                            match crate::commands::queue::rejections::blocked_tasks_controlled(
-                                &self.root,
-                                &self.config,
-                                &self.config_revision,
-                                self.supervisor.read_control(),
-                            ) {
-                                Ok(rejected) => rejected,
-                                Err(error) => {
-                                    return self.failure("selected queue rejection", error);
-                                }
-                            };
-                        let set_aside = self
-                            .result
-                            .queue_application
-                            .latest
-                            .iter()
-                            .flat_map(|report| &report.groups)
-                            .filter(|group| {
-                                matches!(
-                                    group.outcome,
-                                    crate::commands::queue::application::Outcome::Superseded { .. }
-                                        | crate::commands::queue::application::Outcome::Held { .. }
-                                )
-                            })
-                            .filter_map(|group| group.identity.as_ref())
-                            .map(|identity| (identity.task_id.clone(), identity.cache_hash.clone()))
-                            .collect::<std::collections::BTreeSet<_>>();
-                        if unfinished.iter().all(|task| {
-                            let key = (task.task_id.clone(), task.cache_hash.clone());
-                            rejected.contains_key(&key) || set_aside.contains(&key)
-                        }) {
-                            continue 'planning;
-                        }
-                        if matches!(jobs[&selected], QueueDispatch::WholeInput { .. }) {
-                            match self.expanded_extraction_handoff(&unfinished).await {
-                                Ok(Some(true)) => {
-                                    self.record("expanded extraction work", StageState::Completed, Some("discovery requires retained source/screening/evidence work or explicit scope admission; replanning unfinished extraction".into()));
-                                    continue 'planning;
-                                }
-                                Ok(Some(false)) => {}
-                                Ok(None) => return false,
-                                Err(_) if self.result.is_halted() || self.result.cancelled => {
-                                    return false;
-                                }
-                                Err(error) => {
-                                    return self.failure("selected queue receipt", error);
-                                }
-                            }
-                        }
-                        return self.failure("selected queue receipt", miette::miette!("selected tasks are not completed against their retained inputs; unfinished work retained"));
-                    }
-                    break;
+                    continue 'planning;
                 }
             }
+        }
+
+        /// Applies what a wave of finalizers staged, once for all of them, and verifies that each
+        /// staged task completed. Returns whether the run goes on.
+        async fn publish_finalizers(&mut self, ends: &[finalizers::FinalizerEnd]) -> bool {
+            if !ends.iter().any(|end| end.is_staged) {
+                return true;
+            }
+            if !self
+                .native("selected queue apply", &["queue", "apply"])
+                .await
+            {
+                return false;
+            }
+            // A page other than a concept cites concepts, so its publication moves their evidence.
+            let published_sources =
+                self.result
+                    .queue_application
+                    .latest
+                    .as_ref()
+                    .is_some_and(|report| {
+                        report.groups.iter().any(|group| {
+                            matches!(
+                                group.outcome,
+                                crate::commands::queue::application::Outcome::Applied
+                            ) && group.identity.as_ref().is_some_and(|identity| {
+                                identity.target.kind != lk_queue::TargetKind::ConceptSynthesis
+                            })
+                        })
+                    });
+            let mut unfinished = Vec::new();
+            for end in ends
+                .iter()
+                .filter(|end| matches!(end.step, WorkStep::Staged))
+            {
+                for task in &end.tasks {
+                    match crate::commands::queue::tasks_completed_controlled(
+                        &self.root,
+                        std::slice::from_ref(task),
+                        self.supervisor.read_control(),
+                    ) {
+                        Ok(true) => {
+                            self.result
+                                .work_telemetry
+                                .retained_progress
+                                .queue_publication_observed = true
+                        }
+                        Ok(false) => unfinished.push(task.clone()),
+                        Err(error) => return self.failure("selected queue receipt", error),
+                    }
+                }
+            }
+            if published_sources
+                && !self
+                    .backlinks_sync("queue publication reconciliation")
+                    .await
+            {
+                return false;
+            }
+            let unexplained = match self.unexplained_tasks(unfinished) {
+                Ok(tasks) => tasks,
+                Err(error) => return self.failure("selected queue rejection", error),
+            };
+            if unexplained.is_empty() {
+                return true;
+            }
+            let is_whole_input = |task: &lk_queue::QueueTask| {
+                ends.iter().any(|end| {
+                    end.is_whole_input
+                        && end.tasks.iter().any(|other| other.task_id == task.task_id)
+                })
+            };
+            if unexplained.iter().all(is_whole_input) {
+                match self.expanded_extraction_handoff(&unexplained).await {
+                    Ok(Some(true)) => {
+                        self.record("expanded extraction work", StageState::Completed, Some("discovery requires retained source/screening/evidence work or explicit scope admission; replanning unfinished extraction".into()));
+                        return true;
+                    }
+                    Ok(Some(false)) => {}
+                    Ok(None) => return false,
+                    Err(_) if self.result.is_halted() || self.result.cancelled => return false,
+                    Err(error) => return self.failure("selected queue receipt", error),
+                }
+            }
+            self.failure("selected queue receipt", miette::miette!("selected tasks are not completed against their retained inputs; unfinished work retained"))
+        }
+
+        /// The `unfinished` tasks whose result the last application neither rejected nor set
+        /// aside.
+        fn unexplained_tasks(
+            &self,
+            unfinished: Vec<lk_queue::QueueTask>,
+        ) -> miette::Result<Vec<lk_queue::QueueTask>> {
+            if unfinished.is_empty() {
+                return Ok(unfinished);
+            }
+            let rejected = crate::commands::queue::rejections::blocked_tasks_controlled(
+                &self.root,
+                &self.config,
+                &self.config_revision,
+                self.supervisor.read_control(),
+            )?;
+            let set_aside = self
+                .result
+                .queue_application
+                .latest
+                .iter()
+                .flat_map(|report| &report.groups)
+                .filter(|group| {
+                    matches!(
+                        group.outcome,
+                        crate::commands::queue::application::Outcome::Superseded { .. }
+                            | crate::commands::queue::application::Outcome::Held { .. }
+                    )
+                })
+                .filter_map(|group| group.identity.as_ref())
+                .map(|identity| (identity.task_id.clone(), identity.cache_hash.clone()))
+                .collect::<std::collections::BTreeSet<_>>();
+            Ok(unfinished
+                .into_iter()
+                .filter(|task| {
+                    let key = (task.task_id.clone(), task.cache_hash.clone());
+                    !rejected.contains_key(&key) && !set_aside.contains(&key)
+                })
+                .collect())
         }
 
         /// Reports what the latest queue reading kept back: each target its plan deferred and
@@ -10509,9 +9590,7 @@ mod native {
                         };
                         self.audit_turn =
                             Some((scheduler::Candidates::standing(turn), selected.clone()));
-                        let step = self
-                            .bounded_step(&jobs[&selected], ExecutionStage::Audit)
-                            .await;
+                        let step = self.bounded_step(&jobs[&selected]).await;
                         self.audit_turn = None;
                         let step = match step {
                             WorkStep::Staged => {
