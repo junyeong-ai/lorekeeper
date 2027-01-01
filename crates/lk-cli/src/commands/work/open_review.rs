@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use lk_core::i18n::Locale;
-use lk_vault::ReviewKind;
+use lk_vault::{AnsweredReview, ReviewKind, SynthesisReviews};
 use serde::{Deserialize, Serialize};
 
 /// The opening of the callout a synthesis writes for the evidence-gap reviews it references.
@@ -26,8 +26,8 @@ const QUESTION_CALLOUT: &str = "> [!question] ";
 ///
 /// `correction` marks an audit's conflict: a defect of the page's own text, which the citations
 /// already answer. A synthesis that corrects the text leaves it unreferenced and the next audit
-/// closes it. One the published synthesis already left unreferenced is a question again: an audit
-/// has since found it uncorrected, so the page says so and the two never alternate.
+/// closes it. One a synthesis was already asked to correct is a question again: an audit has since
+/// found it uncorrected, so the page says so and the two never alternate.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::commands) struct OpenReview {
@@ -38,22 +38,6 @@ pub(in crate::commands) struct OpenReview {
     pub citations_changed: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub correction: bool,
-}
-
-/// An open review as the published synthesis recorded it: its kind and authored revision, and
-/// whether the synthesis referenced it. Records written before unreferenced reviews were kept
-/// hold only referenced ones.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Recorded {
-    kind: Option<ReviewKind>,
-    revision: String,
-    #[serde(default = "referenced")]
-    referenced: bool,
-}
-
-fn referenced() -> bool {
-    true
 }
 
 impl OpenReview {
@@ -77,8 +61,10 @@ pub(in crate::commands) fn open_reviews<'p>(
     let Some(concept_owner) = owner(concept) else {
         return Ok(Vec::new());
     };
-    let attempted = page(&concept_owner)
-        .map(left_unreferenced)
+    let answered = page(&concept_owner).map(SynthesisReviews::read);
+    let attempted = answered
+        .as_ref()
+        .map(SynthesisReviews::attempted)
         .unwrap_or_default();
     let mut open = Vec::new();
     let mut owners = BTreeSet::new();
@@ -115,7 +101,7 @@ pub(in crate::commands) fn open_reviews<'p>(
             open.push(OpenReview {
                 correction: review.kind == Some(ReviewKind::Conflict)
                     && review.unedited_publisher(&page) == Some(lk_vault::ReviewPublisher::Audit)
-                    && !attempted.contains(&address),
+                    && !attempted.contains(address.as_str()),
                 path: address,
                 title,
                 kind: review.kind,
@@ -261,19 +247,25 @@ pub(in crate::commands) struct PublishedReviews {
     pub record: Option<String>,
 }
 
-/// The `llm_inputs.synthesis_reviews` value recording every open review the synthesis read,
-/// with its kind, authored revision and whether the synthesis referenced it; `{}` when its
-/// scope held none.
-pub(super) fn record(reviews: &[OpenReview], refs: &[String]) -> String {
+/// The `llm_inputs.synthesis_reviews` value recording every open review the synthesis read
+/// (`AnsweredReview`); `{}` when its scope held none. `answered` is the record of the page it
+/// rewrites, whose attempts it carries on.
+pub(super) fn record(
+    reviews: &[OpenReview],
+    refs: &[String],
+    answered: &SynthesisReviews,
+) -> String {
+    let attempted = answered.attempted();
     let recorded = reviews
         .iter()
         .map(|review| {
             (
                 review.path.clone(),
-                Recorded {
+                AnsweredReview {
                     kind: review.kind,
                     revision: review.revision.clone(),
                     referenced: refs.contains(&review.path),
+                    attempted: review.correction || attempted.contains(review.path.as_str()),
                 },
             )
         })
@@ -309,76 +301,27 @@ pub(in crate::commands) enum PublishedState {
     Invalid,
     /// The open reviews naming the concept are those the synthesis read, unchanged.
     Current,
-    /// A review opened or retyped since, or a referenced review revised, removed, resolved or no
-    /// longer naming the concept: the synthesis is owed again.
+    /// A review opened or retyped since, a referenced review revised, removed, resolved or no
+    /// longer naming the concept, or a correction it referenced without being asked to make it:
+    /// the synthesis is owed again.
     Owed,
-}
-
-/// What a page's `llm_inputs.synthesis_reviews` record holds.
-enum Record {
-    Absent,
-    Damaged,
-    Read(BTreeMap<String, Recorded>),
-}
-
-impl Record {
-    fn read(raw: &str) -> Self {
-        let Ok(page) = lk_core::frontmatter::parse_page(raw) else {
-            return Self::Damaged;
-        };
-        let Some(recorded) = page
-            .frontmatter
-            .get(lk_core::frontmatter::field::LLM_INPUTS)
-            .and_then(|inputs| inputs.get(lk_core::frontmatter::field::SYNTHESIS_REVIEWS))
-        else {
-            return Self::Absent;
-        };
-        let Some(Ok(recorded)) = recorded.as_str().map(|text| {
-            lk_core::json::decode_object(text.as_bytes())
-                .and_then(serde_json::from_value::<BTreeMap<String, Recorded>>)
-        }) else {
-            return Self::Damaged;
-        };
-        // Every entry names a review page by its vault address and the source revision read; any
-        // other value is a damaged record, which never decides that a synthesis is owed.
-        if recorded.iter().all(|(path, recorded)| {
-            lk_core::vault_path::is_page_address(path)
-                && lk_core::concept::is_source_revision(&recorded.revision)
-        }) {
-            Self::Read(recorded)
-        } else {
-            Self::Damaged
-        }
-    }
-}
-
-/// The reviews the synthesis published on page `raw` read and left unreferenced: those it holds
-/// settled.
-pub(in crate::commands) fn left_unreferenced(raw: &str) -> BTreeSet<String> {
-    match Record::read(raw) {
-        Record::Read(recorded) => recorded
-            .into_iter()
-            .filter(|(_, recorded)| !recorded.referenced)
-            .map(|(path, _)| path)
-            .collect(),
-        Record::Absent | Record::Damaged => BTreeSet::new(),
-    }
 }
 
 /// The state of a concept's published synthesis (page `raw`) against `open`, the open reviews
 /// naming it now as a synthesis capture of it would list them (`open_reviews`).
 pub(in crate::commands) fn published_state(raw: &str, open: &[OpenReview]) -> PublishedState {
-    let recorded = match Record::read(raw) {
-        Record::Absent => return PublishedState::Unrecorded,
-        Record::Damaged => return PublishedState::Invalid,
-        Record::Read(recorded) => recorded,
+    let recorded = match SynthesisReviews::read(raw) {
+        SynthesisReviews::Absent => return PublishedState::Unrecorded,
+        SynthesisReviews::Damaged => return PublishedState::Invalid,
+        SynthesisReviews::Recorded(recorded) => recorded,
     };
     // An unreferenced review is compared by presence and kind: its later edits, such as a
     // reassessment against the synthesis it pins, change nothing the synthesis says.
     let read = open.iter().all(|review| {
         recorded.get(&review.path).is_some_and(|recorded| {
             recorded.kind == review.kind
-                && (!recorded.referenced || recorded.revision == review.revision)
+                && (!recorded.referenced
+                    || !review.correction && recorded.revision == review.revision)
         })
     });
     let referenced_open = recorded
@@ -449,6 +392,9 @@ impl ReviewedSyntheses {
             };
             let address = lk_core::vault_path::address(&concept);
             let open = open_reviews(root, &address, "", &paths, |path| {
+                if path == concept {
+                    return Some(&raw);
+                }
                 reviews.get(path).map(|text| &**text)
             })?;
             // Its reviews closed since they were listed.
@@ -506,6 +452,7 @@ mod tests {
         let published = page(&record(
             &[conflict.clone(), gap.clone()],
             std::slice::from_ref(&conflict.path),
+            &SynthesisReviews::Absent,
         ));
         let state = |open: &[OpenReview]| published_state(&published, open);
         assert_eq!(
@@ -818,17 +765,39 @@ mod tests {
             assert!(!found[0].correction, "a gap, or a review a person edited");
         }
 
-        let corrected = page.replace(
-            "type: concept\n",
-            &format!(
-                "type: concept\nllm_inputs:\n  synthesis_reviews: {}\n",
-                lk_core::concept::yaml_scalar(&record(&found, &[]))
-            ),
-        );
-        assert_eq!(left_unreferenced(&corrected), [address.clone()].into());
+        let answered = |record: &str| {
+            page.replace(
+                "type: concept\n",
+                &format!(
+                    "type: concept\nllm_inputs:\n  synthesis_reviews: {}\n",
+                    lk_core::concept::yaml_scalar(&record)
+                ),
+            )
+        };
+        let refs = std::slice::from_ref(&address);
+        let corrected = answered(&record(&found, &[], &SynthesisReviews::Absent));
+        let left = SynthesisReviews::read(&corrected);
+        assert_eq!(left.settled(), [address.as_str()].into());
         let again = read(&corrected, &published("conflict"));
         assert!(!again[0].correction);
         assert!(check_reply(&again, Some(&[]), None).is_err());
+
+        for asked in [
+            record(&found, refs, &SynthesisReviews::Absent),
+            record(&again, refs, &left),
+        ] {
+            let referenced = answered(&asked);
+            let open = read(&referenced, &published("conflict"));
+            assert!(!open[0].correction);
+            assert_eq!(published_state(&referenced, &open), PublishedState::Current);
+        }
+        let unasked = answered(&format!(
+            r#"{{"{address}":{{"kind":"conflict","revision":"{}","referenced":true}}}}"#,
+            found[0].revision
+        ));
+        let open = read(&unasked, &published("conflict"));
+        assert!(open[0].correction);
+        assert_eq!(published_state(&unasked, &open), PublishedState::Owed);
     }
 
     #[test]
@@ -885,7 +854,7 @@ mod tests {
         );
         assert_eq!(render(Locale::En, concept, &reviews, &[], &[]), None);
         assert_eq!(
-            record(&reviews, &refs(&[&gap.path])),
+            record(&reviews, &refs(&[&gap.path]), &SynthesisReviews::Absent),
             format!(
                 r#"{{"wiki/explorations/conflict.md":{{"kind":"conflict","revision":"{}","referenced":false}},"wiki/explorations/gap.md":{{"kind":"evidence-gap","revision":"{}","referenced":true}}}}"#,
                 revision_of("wiki/explorations/conflict.md"),
@@ -893,6 +862,6 @@ mod tests {
             ),
             "every open review read is recorded, referenced or not"
         );
-        assert_eq!(record(&[], &[]), "{}");
+        assert_eq!(record(&[], &[], &SynthesisReviews::Absent), "{}");
     }
 }

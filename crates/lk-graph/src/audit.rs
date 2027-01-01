@@ -1055,6 +1055,8 @@ pub enum AuditReason {
 /// first-discovery order. It ranks work, never the truth of a subject.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct AuditPriority {
+    /// The published synthesis settled one of its open reviews, which only an audit closes.
+    pub settled: bool,
     /// The most severe scoped review that is not resolved.
     pub review: Option<AuditReviewState>,
     /// The latest receipt recorded a follow-up.
@@ -1069,6 +1071,7 @@ impl AuditPriority {
     /// Ascending order plans first.
     fn order(&self) -> impl Ord + use<> {
         (
+            Reverse(self.settled),
             self.review.is_none(),
             self.review,
             Reverse(self.follow_up),
@@ -3333,7 +3336,13 @@ fn inputs_from_evidence(
             Some(_) => AuditReason::Changed,
             None => AuditReason::Unreviewed,
         };
+        let answered = lk_vault::SynthesisReviews::read(&raw);
+        let settled = answered.settled();
         let priority = AuditPriority {
+            settled: scoped_reviews.iter().any(|review| {
+                review.state != AuditReviewState::Resolved
+                    && settled.contains(review.owner.as_deref().unwrap_or(&review.path))
+            }),
             review: scoped_reviews
                 .iter()
                 .map(|review| review.state)
@@ -9353,11 +9362,11 @@ mod tests {
         );
         assert_eq!(
             json!(unreviewed.candidates[0].priority),
-            json!({"review": "open", "follow_up": false, "evidence_pages": 0, "discovery": false})
+            json!({"settled": false, "review": "open", "follow_up": false, "evidence_pages": 0, "discovery": false})
         );
         assert_eq!(
             json!(unreviewed.candidates[2].priority),
-            json!({"review": null, "follow_up": false, "evidence_pages": 1, "discovery": true})
+            json!({"settled": false, "review": null, "follow_up": false, "evidence_pages": 1, "discovery": true})
         );
 
         let mut assessments = ["z", "hub", "m"].map(|name| {
@@ -9412,7 +9421,49 @@ mod tests {
         );
         assert_eq!(
             json!(rotated.candidates[0].priority),
-            json!({"review": null, "follow_up": true, "evidence_pages": 0, "discovery": false})
+            json!({"settled": false, "review": null, "follow_up": true, "evidence_pages": 0, "discovery": false})
+        );
+    }
+
+    #[test]
+    fn a_subject_whose_synthesis_settled_a_review_is_planned_before_better_cited_ones() {
+        let root = tempfile::tempdir().unwrap();
+        let dirs = VaultDirs::default();
+        let concept = |name: &str| format!("wiki/concepts/{name}.md");
+        let source =
+            "---\ntype: document\n---\n## Related Concepts\n- [open](../concepts/open.md)\n";
+        write(root.path(), "wiki/documents/source.md", source);
+        for name in ["open", "settled"] {
+            let review = format!("wiki/explorations/{name}.md");
+            let metadata = json!({
+                "status": "open", "subjects": [concept(name)],
+                "evidence": [{"path": "wiki/documents/source.md", "revision": source_revision(&lk_vault::parse_page(source).unwrap())}],
+                "resolution": null,
+            });
+            write(
+                root.path(),
+                &review,
+                &format!("---\ntype: exploration\nreview: {metadata}\n---\nA finding.\n"),
+            );
+            let record = json!({
+                (review): {"kind": null, "revision": "0".repeat(32), "referenced": name == "open"},
+            });
+            write(
+                root.path(),
+                &concept(name),
+                &format!(
+                    "---\ntype: concept\nllm_inputs:\n  synthesis_reviews: {}\n---\n## Synthesis\nA claim.\n",
+                    lk_core::concept::yaml_scalar(&record.to_string())
+                ),
+            );
+        }
+        let plan = plan(root.path(), &dirs, *ALL, &scan(root.path()), 2, u64::MAX).unwrap();
+        assert_eq!(
+            plan.candidates
+                .iter()
+                .map(|candidate| (candidate.path.clone(), candidate.priority.settled))
+                .collect::<Vec<_>>(),
+            [(concept("settled"), true), (concept("open"), false)]
         );
     }
 

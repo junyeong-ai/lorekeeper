@@ -28,6 +28,7 @@ mod search_index;
 mod section;
 mod store;
 mod summary;
+mod synthesis_reviews;
 mod template;
 mod writer;
 
@@ -138,6 +139,7 @@ pub use self::store::{
     FsVault, InMemoryVault, MarkdownInventory, VaultStore, load_concept_registry,
     load_markdown_inventory, load_markdown_inventory_controlled,
 };
+pub use self::synthesis_reviews::{AnsweredReview, SynthesisReviews};
 pub use self::template::{TemplateEngine, TemplateInputs, embedded_templates};
 pub use self::writer::VaultWriter;
 

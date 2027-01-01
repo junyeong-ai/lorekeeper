@@ -12,8 +12,7 @@ pub(super) mod audit;
 mod discovery;
 mod open_review;
 pub(in crate::commands) use open_review::{
-    GAP_CALLOUT, PublishedReviews, PublishedState, ReviewedSyntheses, left_unreferenced,
-    open_reviews, published_state,
+    GAP_CALLOUT, PublishedReviews, PublishedState, ReviewedSyntheses, open_reviews, published_state,
 };
 #[cfg(unix)]
 pub(super) mod generation;
@@ -687,6 +686,11 @@ fn published_reviews(prepared: &Prepared, result: &Value) -> miette::Result<Publ
         return Ok(PublishedReviews::default());
     };
     let refs = refs.unwrap_or_default();
+    let answered = prepared
+        .captured_page(target)
+        .map_or(lk_vault::SynthesisReviews::Absent, |page| {
+            lk_vault::SynthesisReviews::read(page)
+        });
     Ok(PublishedReviews {
         callout: open_review::render(
             open_review::locale(&prepared.context)?,
@@ -695,7 +699,7 @@ fn published_reviews(prepared: &Prepared, result: &Value) -> miette::Result<Publ
             &refs,
             claims.as_deref().unwrap_or_default(),
         ),
-        record: Some(open_review::record(&binding.open_reviews, &refs)),
+        record: Some(open_review::record(&binding.open_reviews, &refs, &answered)),
     })
 }
 

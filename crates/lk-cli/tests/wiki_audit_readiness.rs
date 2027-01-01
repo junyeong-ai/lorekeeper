@@ -132,7 +132,7 @@ fn automatic_readiness_skips_blocked_inputs_without_reserving_or_changing_defaul
     assert_eq!(ordinary["candidates"][0]["reason"], "unreviewed");
     assert_eq!(
         ordinary["candidates"][0]["priority"],
-        json!({"review": null, "follow_up": false, "evidence_pages": 0, "discovery": false})
+        json!({"settled": false, "review": null, "follow_up": false, "evidence_pages": 0, "discovery": false})
     );
     let ready = fixture.plan(&["wiki", "audit-plan", "--ready"]);
     assert_eq!(ready["candidates"][0]["path"], "wiki/documents/b.md");

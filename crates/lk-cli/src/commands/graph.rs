@@ -469,17 +469,22 @@ fn review_callouts(
             .iter()
             .map(|review| review.path.clone())
             .collect::<Vec<_>>();
-        let open = super::work::open_reviews(&rc.root, &address, "", &scoped, |path| {
-            reviews.get(path).map(String::as_str)
+        let open = super::work::open_reviews(&rc.root, &address, "", &scoped, |owner| {
+            if owner == path {
+                return Some(&raw);
+            }
+            reviews.get(owner).map(String::as_str)
         })?;
         let followed_up = scope
             .follow_up_reviews
             .get(&address)
             .is_some_and(|owners| open.iter().any(|review| owners.contains(&review.path)));
-        let uncorrected = scope
-            .left_open_reviews
-            .get(&address)
-            .is_some_and(|owners| !owners.is_disjoint(&super::work::left_unreferenced(&raw)));
+        let uncorrected = scope.left_open_reviews.get(&address).is_some_and(|owners| {
+            lk_vault::SynthesisReviews::read(&raw)
+                .settled()
+                .iter()
+                .any(|review| owners.contains(*review))
+        });
         match super::work::published_state(&raw, &open) {
             super::work::PublishedState::Current if uncorrected => owed.push(path),
             super::work::PublishedState::Current => {}
