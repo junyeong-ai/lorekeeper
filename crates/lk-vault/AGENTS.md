@@ -2,8 +2,8 @@
 
 ## Writing
 
-- Publish pages through `MutationSession`. Write any other state file with `lk_core::fs::write_atomic`,
-  never `std::fs::write`, which a crash can leave torn.
+- Write a state file outside the mutation journal with `lk_core::fs::write_atomic`, never `std::fs::write`,
+  which a crash can leave torn.
 - Guards, recorded evidence and matched rereads read current bytes (`read_to_string`), never `page_text` or
   `kept_*`. A kept text can publish from bytes that changed under an unchanged stamp, and every ordinary
   test still passes.
@@ -12,8 +12,6 @@
   place.
 - A path that rewrites a review first archives its prior revision in the same plan. An earlier judgment may
   have pinned it.
-- In `finish`, remove and sync the plan before clearing progress. A crash between the two would otherwise
-  replay early steps over later state.
 
 ## Sections and templates
 
@@ -29,8 +27,10 @@
 ## Addresses
 
 - The filesystem decides whether two addresses are one entry (the resolvers in `address.rs`): symlink
-  spellings share an owner, hard links stay distinct, and no comparison of page addresses folds case or
-  Unicode. A lowercased or NFC comparison passes on macOS and merges distinct files on Linux.
+  spellings share an owner, hard links stay distinct, and no comparison of two page addresses folds case or
+  Unicode: one that does passes on macOS and merges distinct files on Linux. Only whether a page sits under
+  a configured directory (`vault_path::is_under`) folds, since a directory may be spelled otherwise on
+  disk.
 
 ## Search index and stored screening
 

@@ -6,8 +6,6 @@
   publish into another vault.
 - Every writer gives its session the pin of the configuration it loaded, so it cannot publish under a
   policy that was replaced.
-- Never retag saved Work to a new configuration revision. Its evidence was read under the old one.
-- The workflow lease has no PID, TTL or environment bypass and never guesses reentrancy.
 - Host permissions name the exact executable, with no wildcard prefix and no unrestricted Bash: the host
   runs unattended.
 

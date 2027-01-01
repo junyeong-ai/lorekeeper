@@ -232,10 +232,8 @@ pub fn quarter_of_month(month: u8) -> u8 {
 /// no such link, and the two real files at two real addresses were reported as one address with
 /// two files.
 ///
-/// Single-sourced here because the id is what a CITATION is counted as: `lore graph
-/// backlinks-sync` derives a concept's evidence set from these ids, and the ingest pipeline
-/// records the same set on a concept page it creates. Two derivations of the id would make the
-/// two disagree about whether a synthesis answers the evidence it was written from.
+/// It groups names that a convention makes one; it identifies no page or citation, which keep
+/// their exact address.
 pub fn path_slug(rel: &Path) -> String {
     let no_ext = rel.with_extension("");
     let s = no_ext

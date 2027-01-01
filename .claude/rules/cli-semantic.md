@@ -9,6 +9,10 @@ paths:
   - "crates/lk-cli/src/commands/queue.rs"
   - "crates/lk-cli/src/commands/queue/**"
   - "crates/lk-cli/src/commands/synthesis.rs"
+  - "crates/lk-cli/src/commands/synthesis/**"
+  - "crates/lk-cli/src/commands/workflow.rs"
+  - "crates/lk-cli/src/commands/workflow/**"
+  - "crates/lk-cli/src/commands/publication.rs"
   - "crates/lk-cli/src/commands/drift.rs"
   - "crates/lk-cli/src/commands/audit.rs"
   - "crates/lk-cli/src/commands/audit/**"
@@ -40,7 +44,6 @@ requests bound to it (`EvidenceHold`), and an unreadable queue target holds its 
   nothing can produce those bytes again.
 - A new store of semantic holds keeps the judgment in the record that holds the request, admits the
   request once its re-judgment is due, and refuses a different answer only before then.
-- Probe backoff has no terminal cutoff: a multi-day outage must not exhaust holds that only await their host.
 
 ## Paid results
 
@@ -64,8 +67,6 @@ requests bound to it (`EvidenceHold`), and an unreadable queue target holds its 
 - Reserve calls in the usage ledger before spawning. Never refund an ambiguous launch, reset usage on a
   config change or read corrupt accounting as zero.
 - An exact selection that empties plans nothing. Falling back to the corpus would pay for every subject.
-- A held audit judgment binds the skill sections named in `execution/audit.rs` (`SUPPLIED`,
-  `REPAIR_PROCEDURES`): editing one asks every held judgment again.
 
 ## Captures and guards
 
