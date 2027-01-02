@@ -4,7 +4,7 @@ description: Manages the Lorekeeper task board and daily knowledge brief. Record
   reminders and completion notes, and reports what was learned and which sources are stale. Use for this
   board or its brief, not unrelated questions or external task services.
 metadata:
-  version: 0.204.2
+  version: 0.205.0
 ---
 
 # Lorekeeper working day

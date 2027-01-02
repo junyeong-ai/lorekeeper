@@ -4,7 +4,7 @@ description: Processes Lorekeeper's pending semantic queue tasks. Stages typed s
   syntheses and review narratives, publishes them and verifies the result. Also explains a run's
   report and diagnoses held requests and paused scheduled jobs. Does not collect sources.
 metadata:
-  version: 0.204.2
+  version: 0.205.0
 ---
 
 # Lorekeeper semantic processing
