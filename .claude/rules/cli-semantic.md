@@ -105,4 +105,4 @@ requests bound to it (`EvidenceHold`), and an unreadable queue target holds its 
 
 Claim `workflow-admission` (`workflow-publication` to publish a collection, and for the daily run's work on
 it), `workflow`, the vault mutation claim, then the queue claim, in that order.
-Hold no writer claim across a host call, collection or a workflow wait.
+Hold no writer claim across a host call, collection or a workflow wait: every other writer waits for it.

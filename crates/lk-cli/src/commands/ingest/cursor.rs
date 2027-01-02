@@ -40,7 +40,6 @@ pub(super) async fn reserve_start(
     root: &Path,
     candidates: &BTreeSet<String>,
     dry_run: bool,
-    wait: bool,
     validate_config: impl Fn() -> miette::Result<()> + Clone + Send + Sync + 'static,
 ) -> miette::Result<Option<String>> {
     if candidates.is_empty() {
@@ -50,12 +49,8 @@ pub(super) async fn reserve_start(
         None
     } else {
         Some(
-            super::super::publication::acquire_mutation_checked(
-                root,
-                wait,
-                validate_config.clone(),
-            )
-            .await?,
+            super::super::publication::acquire_mutation_checked(root, validate_config.clone())
+                .await?,
         )
     };
     validate_config()?;
@@ -101,16 +96,13 @@ mod tests {
         root: &Path,
         candidates: &BTreeSet<String>,
         dry_run: bool,
-        wait: bool,
         validate: impl Fn() -> miette::Result<()> + Clone + Send + Sync + 'static,
     ) -> miette::Result<Option<String>> {
         tokio::runtime::Builder::new_current_thread()
             .enable_time()
             .build()
             .unwrap()
-            .block_on(super::reserve_start(
-                root, candidates, dry_run, wait, validate,
-            ))
+            .block_on(super::reserve_start(root, candidates, dry_run, validate))
     }
 
     fn select(root: &Path, candidates: &[&str], dry_run: bool) -> miette::Result<Option<String>> {
@@ -118,7 +110,6 @@ mod tests {
             root,
             &candidates.iter().map(|id| (*id).to_owned()).collect(),
             dry_run,
-            false,
             || Ok(()),
         )
     }
@@ -193,7 +184,6 @@ mod tests {
                 root.path(),
                 &["a".into(), "b".into()].into(),
                 false,
-                false,
                 || Err(miette::miette!("config drift"))
             )
             .is_err()
@@ -247,11 +237,9 @@ mod tests {
                 let barrier = barrier.clone();
                 std::thread::spawn(move || {
                     barrier.wait();
-                    reserve(&root, &["a".into(), "b".into()].into(), false, true, || {
-                        Ok(())
-                    })
-                    .unwrap()
-                    .unwrap()
+                    reserve(&root, &["a".into(), "b".into()].into(), false, || Ok(()))
+                        .unwrap()
+                        .unwrap()
                 })
             })
             .collect::<Vec<_>>();
@@ -264,14 +252,5 @@ mod tests {
             select(root.path(), &["a", "b"], true).unwrap().as_deref(),
             Some("a")
         );
-    }
-
-    #[test]
-    fn contention_refuses_without_wait_or_cursor_publication() {
-        let root = tempfile::tempdir().unwrap();
-        let _held = lk_vault::MutationSession::acquire(root.path()).unwrap();
-        let error = select(root.path(), &["a", "b"], false).err().unwrap();
-        assert!(error.to_string().contains("busy"));
-        assert!(!root.path().join(CURSOR).exists());
     }
 }

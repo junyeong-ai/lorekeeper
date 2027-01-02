@@ -4,19 +4,6 @@ use std::sync::Arc;
 
 use miette::IntoDiagnostic;
 
-/// Acquire without waiting. `pin` is the configuration the caller derived its writes from,
-/// or `Absent` when it loaded none.
-pub(super) fn acquire_mutation_now(
-    root: &Path,
-    pin: &super::ConfigurationPin,
-) -> miette::Result<lk_vault::MutationSession> {
-    pin.validate()?;
-    super::workflow::validate_root(root)?;
-    let claim = lk_vault::MutationClaim::acquire(root).into_diagnostic()?;
-    let pin = pin.clone();
-    finish_claim(claim, move || pin.validate())
-}
-
 /// The selection checked around acquisition and recovery also guards every publication
 /// through the session, so a plan derived after the selection changed never publishes.
 fn finish_claim(
@@ -36,35 +23,56 @@ fn finish_claim(
     }))
 }
 
+/// Waits for the vault writer, which no command holds across a model call or a workflow wait.
+/// `pin` is the configuration the caller derives its writes from, or `Absent` when it loaded none.
 pub(super) async fn acquire_mutation(
     root: &Path,
-    wait: bool,
     pin: &super::ConfigurationPin,
 ) -> miette::Result<lk_vault::MutationSession> {
     let pin = pin.clone();
-    acquire_mutation_checked(root, wait, move || pin.validate()).await
+    acquire_mutation_checked(root, move || pin.validate()).await
 }
 
+/// [`acquire_mutation`] under a selection of the caller's own, checked again while it waits.
 pub(super) async fn acquire_mutation_checked(
     root: &Path,
-    wait: bool,
     validate: impl Fn() -> miette::Result<()> + Send + Sync + 'static,
 ) -> miette::Result<lk_vault::MutationSession> {
-    let mut waiting = false;
-    loop {
+    let (claim, _) = claim_mutation(root, || {
         validate()?;
-        super::workflow::validate_root(root)?;
-        match lk_vault::MutationClaim::acquire(root) {
-            Ok(claim) => return finish_claim(claim, validate),
-            Err(lk_vault::VaultError::MutationBusy) if wait => {
-                if !waiting {
-                    eprintln!("Waiting for exclusive vault access...");
-                    waiting = true;
-                }
+        super::workflow::validate_root(root)
+    })
+    .await?;
+    finish_claim(claim, validate)
+}
+
+/// The vault writer's claim and whether it had to be waited for, under a selection `validate`
+/// checks before and during the wait. The wait blocks on the lock, which the next release grants:
+/// trying again at intervals misses the moments a run leaves between its consecutive writes, and
+/// waits for all of them.
+pub(super) async fn claim_mutation(
+    root: &Path,
+    validate: impl Fn() -> miette::Result<()>,
+) -> miette::Result<(lk_vault::MutationClaim, bool)> {
+    validate()?;
+    match lk_vault::MutationClaim::acquire(root) {
+        Ok(claim) => return Ok((claim, false)),
+        Err(lk_vault::VaultError::MutationBusy) => {}
+        Err(error) => return Err(error).into_diagnostic(),
+    }
+    eprintln!("Waiting for exclusive vault access...");
+    // A thread of its own: a dropped wait leaves it behind, and it releases what it is granted.
+    let (grant, mut granted) = tokio::sync::oneshot::channel();
+    let root = root.to_path_buf();
+    std::thread::spawn(move || grant.send(lk_vault::MutationClaim::acquire_waiting(&root)));
+    loop {
+        tokio::select! {
+            claim = &mut granted => {
+                let claim = claim.into_diagnostic()?.into_diagnostic()?;
+                return Ok((claim, true));
             }
-            Err(error) => return Err(error).into_diagnostic(),
+            () = tokio::time::sleep(std::time::Duration::from_millis(100)) => validate()?,
         }
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
 }
 
@@ -249,7 +257,7 @@ mod tests {
             config.clone(),
             lk_core::concept::file_revision(original),
         );
-        let session = acquire_mutation(&vault, false, &pin).await.unwrap();
+        let session = acquire_mutation(&vault, &pin).await.unwrap();
         let plan = || {
             let mut plan = lk_vault::MutationPlan::default();
             plan.create("page.md", "body".into());

@@ -161,7 +161,6 @@ fn assert_config_drift_while_waiting(filtered: bool) {
     }
     let mut child = Foreground(
         collection
-            .arg("--wait-for-vault")
             .stdout(Stdio::null())
             .stderr(stderr.reopen().unwrap())
             .spawn()

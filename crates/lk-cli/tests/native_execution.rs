@@ -2272,7 +2272,7 @@ fn maintenance_prunes_published_work_only_after_exclusive_access_without_changin
     let seen = || String::from_utf8_lossy(&std::fs::read(&stderr_log).unwrap()).into_owned();
     let mut waiting = fixture
         .command()
-        .args(["maintenance", "--wait-for-vault"])
+        .args(["maintenance", "--wait"])
         .stdout(Stdio::null())
         .stderr(std::fs::File::create(&stderr_log).unwrap())
         .spawn()
@@ -8049,7 +8049,7 @@ fn native_post_host_record_waits_then_revalidates_without_another_invocation() {
 }
 
 #[test]
-fn owned_publication_commands_keep_default_refusal_and_explicit_guarded_waiting() {
+fn publication_commands_waiting_for_the_vault_stop_on_a_signal_or_a_changed_configuration() {
     for command in ["schema", "apply", "backlinks", "refresh", "audit"] {
         for outcome in ["resume", "cancel", "config"] {
             let fixture = Fixture::new("codex", 30, "exit 91");
@@ -8082,12 +8082,6 @@ fn owned_publication_commands_keep_default_refusal_and_explicit_guarded_waiting(
             };
             let session =
                 lk_vault::MutationSession::acquire(&fixture.root().join("vault")).unwrap();
-            let refused = fixture.command().args(&arguments).output().unwrap();
-            assert!(
-                !refused.status.success(),
-                "{command}: default must refuse contention"
-            );
-            assert!(String::from_utf8_lossy(&refused.stderr).contains("vault mutation is busy"));
             if matches!(command, "apply" | "backlinks") {
                 let pending = fixture
                     .root()
@@ -8097,7 +8091,7 @@ fn owned_publication_commands_keep_default_refusal_and_explicit_guarded_waiting(
                 let dry = fixture
                     .command()
                     .args(&arguments)
-                    .args(["--dry-run", "--wait-for-vault"])
+                    .arg("--dry-run")
                     .output()
                     .unwrap();
                 assert!(
@@ -8123,7 +8117,6 @@ fn owned_publication_commands_keep_default_refusal_and_explicit_guarded_waiting(
             let mut child = fixture
                 .command()
                 .args(&arguments)
-                .arg("--wait-for-vault")
                 .stdout(std::fs::File::create(fixture.root().join("wait-out")).unwrap())
                 .stderr(std::fs::File::create(fixture.root().join("wait-error")).unwrap())
                 .spawn()

@@ -5,17 +5,18 @@ use super::{
     resolve_target_path, resolve_vault,
 };
 
-pub(super) fn run(
+pub(super) async fn run(
     opts: &super::super::GlobalOptions,
     root: Option<PathBuf>,
     task_id: String,
     dry_run: bool,
 ) -> miette::Result<()> {
     let (root, pin, config) = resolve_vault(opts, root)?;
-    let session = (!dry_run)
-        .then(|| crate::commands::publication::acquire_mutation_now(&root, &pin))
-        .transpose()
-        .map_err(|e| miette::miette!("{e}"))?;
+    let session = if dry_run {
+        None
+    } else {
+        Some(crate::commands::publication::acquire_mutation(&root, &pin).await?)
+    };
     let root = session
         .as_ref()
         .map(|session| session.root().to_path_buf())

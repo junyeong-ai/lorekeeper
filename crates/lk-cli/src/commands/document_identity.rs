@@ -251,7 +251,8 @@ pub async fn run(opts: &super::GlobalOptions, command: IdentityCommand) -> miett
     let session = if applying && !dry_run {
         let pin = super::ConfigurationPin::from_loaded(config_path.clone(), config_revision);
         Some(
-            crate::commands::publication::acquire_mutation_now(&config.vault.root_path(), &pin)
+            super::publication::acquire_mutation(&config.vault.root_path(), &pin)
+                .await
                 .map_err(failure)?,
         )
     } else {

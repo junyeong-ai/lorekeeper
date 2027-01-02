@@ -56,7 +56,7 @@ fn expired_log_lines(lines: &[&str], cutoff_secs: i64) -> HashSet<usize> {
 pub async fn run(
     opts: &super::GlobalOptions,
     dry_run: bool,
-    wait_for_vault: bool,
+    wait: bool,
     prune_queue: bool,
     log_dir: Option<&std::path::Path>,
 ) -> miette::Result<()> {
@@ -90,7 +90,7 @@ pub async fn run(
         || drafts_present)
         && !dry_run
     {
-        if wait_for_vault {
+        if wait {
             Some(
                 super::workflow::WorkflowLease::acquire_selected(
                     opts,
@@ -144,7 +144,7 @@ pub async fn run(
     } else {
         let pin = super::ConfigurationPin::from_loaded(config_path, config_revision);
         Some(
-            super::publication::acquire_mutation_checked(&vault_root, wait_for_vault, move || {
+            super::publication::acquire_mutation_checked(&vault_root, move || {
                 pin.validate()?;
                 #[cfg(unix)]
                 if let Some(root) = &root_pin {
@@ -443,11 +443,8 @@ pub async fn run(
         }
     }
 
-    let queue_blocked = match (prune_queue, &_mutation) {
-        (false, _) => false,
-        (true, Some(session)) => super::queue::prune_with_session(session, false)?,
-        (true, None) => super::queue::prune_reported(opts, None, false, true)?,
-    };
+    let queue_blocked =
+        prune_queue && super::queue::prune_reported(&vault_root, _mutation.as_ref(), false)?;
     let cutoff = std::time::UNIX_EPOCH
         .checked_add(std::time::Duration::from_secs(cutoff_secs as u64))
         .ok_or_else(|| miette::miette!("invalid projection cache retention cutoff"))?;

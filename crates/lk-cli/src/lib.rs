@@ -74,9 +74,6 @@ pub enum Command {
         /// Preview without writing to vault
         #[arg(long)]
         dry_run: bool,
-        /// Wait for exclusive vault access instead of refusing a busy writer (ignored for dry-run)
-        #[arg(long)]
-        wait_for_vault: bool,
         /// Collect first, then claim a publication workflow; refuse or wait on contention (ignored for dry-run)
         #[arg(long, value_enum)]
         publication_workflow: Option<commands::ingest::PublicationWorkflow>,
@@ -114,9 +111,6 @@ pub enum Command {
     },
     /// Generate synthesis reports
     Synthesis {
-        /// Wait for the vault writer instead of failing when another writer is active
-        #[arg(long, global = true)]
-        wait_for_vault: bool,
         #[command(subcommand)]
         period: commands::synthesis::Period,
     },
@@ -181,19 +175,15 @@ pub enum Command {
         /// Vault root override (default: vault.root from config)
         #[arg(long)]
         root: Option<PathBuf>,
-        /// Wait cancellably for vault writer access; configuration changes refuse
-        #[arg(long)]
-        wait_for_vault: bool,
     },
     /// Prune the ingest log and drained queue files past the configured retention (default 90 days); streaming event logs are permanent, and each source's latest log entry is kept whatever its age
     Maintenance {
         /// Also retire completed queue runs and prune stale pending tasks
         #[arg(long)]
         prune_queue: bool,
-        /// Wait for the workflow lease and vault writer instead of skipping work-store
-        /// retention or failing while another workflow or writer holds them
+        /// Wait for another workflow instead of leaving the work store for the next run
         #[arg(long)]
-        wait_for_vault: bool,
+        wait: bool,
         /// Also start a new log for each scheduled job whose log in this directory passed 10 MiB,
         /// and keep the full one as `.log.1` in place of the one before it
         #[arg(long, value_name = "DIR")]
@@ -348,24 +338,19 @@ async fn dispatch(
         Command::Input { cmd } => Box::pin(commands::input::run(&opts, cmd)).await,
         Command::Validate => Box::pin(commands::validate::run(&opts)).await,
         Command::Config { cmd } => Box::pin(commands::config::run(&opts, cmd)).await,
-        Command::Schema {
-            root,
-            wait_for_vault,
-        } => Box::pin(commands::schema::run_with_wait(&opts, root, wait_for_vault)).await,
+        Command::Schema { root } => Box::pin(commands::schema::run(&opts, root)).await,
         Command::Status { json } => Box::pin(commands::status::run(&opts, json)).await,
         Command::Ingest {
             source,
             date,
             recover,
             dry_run,
-            wait_for_vault,
             publication_workflow,
         } => {
             if recover {
                 Box::pin(commands::ingest::recovery::run(
                     &opts,
                     dry_run,
-                    wait_for_vault,
                     publication_workflow,
                 ))
                 .await
@@ -375,7 +360,6 @@ async fn dispatch(
                     source,
                     date,
                     dry_run,
-                    wait_for_vault,
                     publication_workflow,
                 ))
                 .await
@@ -385,10 +369,7 @@ async fn dispatch(
         Command::Fetch { url, source } => Box::pin(commands::fetch::run(&opts, &url, source)).await,
         Command::Brief { date, json } => Box::pin(commands::brief::run(&opts, date, json)).await,
         Command::Agenda { date, json } => Box::pin(commands::agenda::run(&opts, date, json)).await,
-        Command::Synthesis {
-            period,
-            wait_for_vault,
-        } => Box::pin(commands::synthesis::run(&opts, period, wait_for_vault)).await,
+        Command::Synthesis { period } => Box::pin(commands::synthesis::run(&opts, period)).await,
         Command::Health { strict, json } => {
             Box::pin(commands::health::run(&opts, strict, json)).await
         }
@@ -412,14 +393,14 @@ async fn dispatch(
         }
         Command::Maintenance {
             dry_run,
-            wait_for_vault,
+            wait,
             prune_queue,
             log_dir,
         } => {
             Box::pin(commands::maintenance::run(
                 &opts,
                 dry_run,
-                wait_for_vault,
+                wait,
                 prune_queue,
                 log_dir.as_deref(),
             ))

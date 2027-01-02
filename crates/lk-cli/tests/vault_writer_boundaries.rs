@@ -79,42 +79,64 @@ fn only_the_schema_command_starts_a_vault_where_none_is() {
 }
 
 #[test]
-fn all_page_writer_entrypoints_refuse_another_processes_vault_lease() {
+fn every_vault_writer_waits_for_the_one_before_it() {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
     let dir = fixture();
     let vault = dir.path().join("vault");
     let held = lk_vault::MutationSession::acquire(&vault).unwrap();
-    for args in [
+    let mut waiting = [
         vec!["ingest"],
         vec!["synthesis", "weekly"],
         vec!["maintenance", "--prune-queue"],
         vec!["schema"],
+        vec!["queue", "prune"],
+        vec!["wiki", "prepare"],
         vec!["wiki", "refresh"],
         vec!["wiki", "evidence", "wiki/concepts/example.md", "--archive"],
-    ] {
-        let out = run(dir.path(), &args);
-        assert!(!out.status.success(), "{args:?} ignored vault lease");
-        assert!(
-            String::from_utf8_lossy(&out.stderr).contains("vault mutation is busy"),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    ]
+    .map(|args| {
+        let stderr = tempfile::NamedTempFile::new().unwrap();
+        let mut command = home::lore_command();
+        for (key, _) in std::env::vars() {
+            if key.starts_with("LORE_") {
+                command.env_remove(key);
+            }
+        }
+        let child = command
+            .arg("--config")
+            .arg(dir.path().join("config.yaml"))
+            .args(&args)
+            .stdout(Stdio::null())
+            .stderr(stderr.reopen().unwrap())
+            .spawn()
+            .unwrap();
+        (args, child, stderr)
+    });
+    let deadline = Instant::now() + Duration::from_secs(60);
+    for (args, child, stderr) in &mut waiting {
+        while !std::fs::read_to_string(stderr.path())
+            .unwrap()
+            .contains("Waiting for exclusive vault access")
+        {
+            assert!(child.try_wait().unwrap().is_none(), "{args:?} did not wait");
+            assert!(Instant::now() < deadline, "{args:?} never waited");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
     assert!(!vault.join("wiki/index.md").exists());
     assert!(!vault.join("wiki/AGENTS.md").exists());
     assert!(!vault.join(".lorekeeper/queue").exists());
     drop(held);
-    // Refresh owns one lease across all views, rather than deadlocking on nested acquisition.
-    let out = run(dir.path(), &["wiki", "refresh"]);
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(vault.join("wiki/index.md").is_file());
-    assert!(vault.join(".lorekeeper/search.sqlite").is_file());
-    for page in ["log.md", "map.md"] {
-        assert!(!vault.join("wiki").join(page).exists());
+    for (args, mut child, stderr) in waiting {
+        assert!(
+            child.wait().unwrap().success(),
+            "{args:?}: {}",
+            std::fs::read_to_string(stderr.path()).unwrap()
+        );
     }
+    assert!(vault.join("wiki/index.md").is_file());
+    assert!(vault.join("wiki/AGENTS.md").is_file());
 }
 
 #[test]
@@ -125,12 +147,7 @@ fn observations_and_dry_run_neither_create_a_lease_nor_recover_a_journal() {
         vec!["wiki", "reviews"],
         vec!["wiki", "evidence", "wiki/concepts/example.md"],
         vec!["ingest", "--dry-run"],
-        vec![
-            "maintenance",
-            "--prune-queue",
-            "--dry-run",
-            "--wait-for-vault",
-        ],
+        vec!["maintenance", "--prune-queue", "--dry-run"],
     ] {
         let out = run(dir.path(), &args);
         assert!(
@@ -147,12 +164,7 @@ fn observations_and_dry_run_neither_create_a_lease_nor_recover_a_journal() {
         vec!["wiki", "reviews"],
         vec!["wiki", "evidence", "wiki/concepts/example.md"],
         vec!["ingest", "--dry-run"],
-        vec![
-            "maintenance",
-            "--prune-queue",
-            "--dry-run",
-            "--wait-for-vault",
-        ],
+        vec!["maintenance", "--prune-queue", "--dry-run"],
     ] {
         let out = run(dir.path(), &args);
         assert!(
@@ -165,46 +177,6 @@ fn observations_and_dry_run_neither_create_a_lease_nor_recover_a_journal() {
             "unreadable historical journal"
         );
         assert!(!state.join("lock").exists());
-    }
-}
-
-#[test]
-fn scheduled_writers_wait_then_read_after_the_previous_writer_finishes() {
-    use std::io::{BufRead, BufReader, Read};
-    use std::process::Stdio;
-    for args in [
-        vec!["synthesis", "weekly", "--wait-for-vault"],
-        vec!["maintenance", "--prune-queue", "--wait-for-vault"],
-    ] {
-        let dir = fixture();
-        let vault = dir.path().join("vault");
-        let held = lk_vault::MutationSession::acquire(&vault).unwrap();
-        let mut command = home::lore_command();
-        for (key, _) in std::env::vars() {
-            if key.starts_with("LORE_") {
-                command.env_remove(key);
-            }
-        }
-        let mut child = command
-            .arg("--config")
-            .arg(dir.path().join("config.yaml"))
-            .args(&args)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut stderr = BufReader::new(child.stderr.take().unwrap());
-        let mut line = String::new();
-        stderr.read_line(&mut line).unwrap();
-        assert!(
-            line.contains("Waiting for exclusive vault access"),
-            "{line}"
-        );
-        assert!(child.try_wait().unwrap().is_none());
-        drop(held);
-        let mut remaining = String::new();
-        stderr.read_to_string(&mut remaining).unwrap();
-        assert!(child.wait().unwrap().success(), "{args:?}: {remaining}");
     }
 }
 
@@ -240,7 +212,7 @@ fn maintenance_retires_unconfigured_intent_only_under_the_configuration_it_read(
     let mut child = command
         .arg("--config")
         .arg(&config)
-        .args(["maintenance", "--wait-for-vault"])
+        .arg("maintenance")
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()

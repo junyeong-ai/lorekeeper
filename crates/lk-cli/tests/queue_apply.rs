@@ -3346,26 +3346,6 @@ fn staged_sections_retain_work_when_the_target_declares_an_incompatible_format()
 }
 
 #[test]
-fn queue_apply_refuses_a_busy_vault_mutation_session_before_consuming_results() {
-    let ws = Workspace::new();
-    ws.write(".lorekeeper/queue/results/bad.section.json", "{truncated");
-    let _held = lk_vault::MutationSession::acquire(&ws.vault()).unwrap();
-    let out = ws.run(&["queue", "apply"]);
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("vault mutation"));
-    assert!(
-        ws.vault()
-            .join(".lorekeeper/queue/results/bad.section.json")
-            .exists()
-    );
-    assert!(
-        !ws.vault()
-            .join(".lorekeeper/queue/results/corrupt")
-            .exists()
-    );
-}
-
-#[test]
 fn explicit_regeneration_reuses_retained_input_and_stamps_policy_without_global_invalidation() {
     use lk_queue::TaskRequest;
     for scenario in [
