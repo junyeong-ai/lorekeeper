@@ -1,7 +1,8 @@
 # Query
 
-For one lookup use live commands. For several reads run `lore wiki prepare` once and pass its id as
-`--snapshot ID`; `context`, `citations` and `neighbors` need one.
+Search and read live. Run `lore wiki prepare` and pass its id as `--snapshot ID` only for `context`, `citations` and
+`neighbors`, which need one, or to read many pages as they stood at one moment: it reads the whole vault first, which
+takes longer than several searches.
 
 During other work, when the user did not ask for the wiki, one question and one rewording are enough. Name the page that
 shaped your answer; when none fits, go on without it.
