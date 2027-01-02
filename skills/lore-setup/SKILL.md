@@ -4,7 +4,7 @@ description: Sets up Lorekeeper or edits its config.yaml without disturbing exis
   adding or changing a Slack, Jira, Confluence, Gmail, Google Drive, Google Calendar, RSS, inbox or
   repository source, or its execution profiles, automation, task board, synthesis or audit settings.
 metadata:
-  version: 0.204.1
+  version: 0.204.2
 ---
 
 # Lorekeeper setup
