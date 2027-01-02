@@ -688,24 +688,15 @@ pub async fn run(
     opts: &super::GlobalOptions,
     root_override: Option<PathBuf>,
 ) -> miette::Result<()> {
-    run_with_wait(opts, root_override, false).await
-}
-
-pub async fn run_with_wait(
-    opts: &super::GlobalOptions,
-    root_override: Option<PathBuf>,
-    wait_for_vault: bool,
-) -> miette::Result<()> {
     // Single override semantics (shared with `wiki`/`graph`): a present config drives
     // locale/dirs/personal even under `--root`; defaults apply ONLY when no config file exists;
     // a present-but-broken config fails loudly (never silently emit AGENTS.md for the wrong dirs).
     let prepared = super::resolve_root_config(opts, root_override)?;
-    run_prepared(prepared, wait_for_vault, || Ok(())).await
+    run_prepared(prepared, || Ok(())).await
 }
 
 pub(super) async fn run_prepared(
     prepared: super::RootConfig,
-    wait_for_vault: bool,
     validate: impl Fn() -> miette::Result<()> + Send + Sync + 'static,
 ) -> miette::Result<()> {
     let super::RootConfig {
@@ -740,7 +731,7 @@ pub(super) async fn run_prepared(
 
     std::fs::create_dir_all(&vault_root).map_err(|e| miette::miette!("create vault: {e}"))?;
     let validate = std::sync::Arc::new(validate);
-    let mutation = super::publication::acquire_mutation_checked(&vault_root, wait_for_vault, {
+    let mutation = super::publication::acquire_mutation_checked(&vault_root, {
         let pin = pin.clone();
         let validate = std::sync::Arc::clone(&validate);
         move || {
@@ -798,13 +789,13 @@ mod tests {
             pin: super::super::ConfigurationPin::Absent,
         };
         let path = root.path().join("wiki/AGENTS.md");
-        run_prepared(prepared(), false, || Ok(())).await.unwrap();
+        run_prepared(prepared(), || Ok(())).await.unwrap();
         let inode = std::fs::metadata(&path).unwrap().ino();
-        run_prepared(prepared(), false, || Ok(())).await.unwrap();
+        run_prepared(prepared(), || Ok(())).await.unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().ino(), inode);
 
         std::fs::write(&path, "---\ntype: concept\n---\n# Authored\n").unwrap();
-        assert!(run_prepared(prepared(), false, || Ok(())).await.is_err());
+        assert!(run_prepared(prepared(), || Ok(())).await.is_err());
         assert_eq!(
             std::fs::read_to_string(path).unwrap(),
             "---\ntype: concept\n---\n# Authored\n"

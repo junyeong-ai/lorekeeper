@@ -392,13 +392,7 @@ fn build_jobs(config: &lk_core::config::Config, flags: &[String]) -> Vec<Job> {
         jobs.push(lore_job(
             "synthesis-weekly",
             schedule,
-            &[
-                "synthesis",
-                "weekly",
-                "--previous",
-                "--defer",
-                "--wait-for-vault",
-            ],
+            &["synthesis", "weekly", "--previous", "--defer"],
         ));
     }
     if let Some(personal) = &config.personal {
@@ -406,13 +400,7 @@ fn build_jobs(config: &lk_core::config::Config, flags: &[String]) -> Vec<Job> {
             jobs.push(lore_job(
                 &format!("synthesis-{period}"),
                 schedule,
-                &[
-                    "synthesis",
-                    period,
-                    "--previous",
-                    "--defer",
-                    "--wait-for-vault",
-                ],
+                &["synthesis", period, "--previous", "--defer"],
             ));
         }
         if personal.tasks.is_some() {
@@ -430,7 +418,7 @@ fn build_jobs(config: &lk_core::config::Config, flags: &[String]) -> Vec<Job> {
         jobs.push(lore_job(
             MAINTENANCE_JOB,
             schedule,
-            &["maintenance", "--prune-queue", "--wait-for-vault"],
+            &["maintenance", "--prune-queue", "--wait"],
         ));
     }
     jobs
@@ -959,19 +947,13 @@ mod tests {
         );
         assert_eq!(
             named("maintenance").args,
-            ["maintenance", "--prune-queue", "--wait-for-vault"]
+            ["maintenance", "--prune-queue", "--wait"]
         );
         assert!(!jobs.iter().any(|job| job.name == "queue-prune"));
         for period in ["weekly", "monthly", "quarterly", "annual"] {
             assert_eq!(
                 named(&format!("synthesis-{period}")).args,
-                [
-                    "synthesis",
-                    period,
-                    "--previous",
-                    "--defer",
-                    "--wait-for-vault"
-                ]
+                ["synthesis", period, "--previous", "--defer"]
             );
         }
         for (period, schedule) in config.personal.as_ref().unwrap().review_schedules() {

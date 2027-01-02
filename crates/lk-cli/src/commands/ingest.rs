@@ -106,36 +106,24 @@ pub enum PublicationWorkflow {
     Wait,
 }
 
-#[derive(Clone, Copy, Default)]
-struct IngestAccess {
-    wait_for_vault: bool,
+fn check_publication_workflow(
+    dry_run: bool,
     publication_workflow: Option<PublicationWorkflow>,
-}
-
-impl IngestAccess {
-    fn new(
-        dry_run: bool,
-        wait_for_vault: bool,
-        publication_workflow: Option<PublicationWorkflow>,
-    ) -> miette::Result<Self> {
-        #[cfg(not(unix))]
-        if !dry_run && publication_workflow.is_some() {
-            return Err(miette::miette!(
-                "publication workflow leases require Unix; Windows is unsupported"
-            ));
-        }
-        if !dry_run
-            && publication_workflow.is_some()
-            && std::env::var_os("LORE_WORKFLOW_ID").is_some()
-        {
-            return Err(miette::miette!(
-                "ingest --publication-workflow cannot nest a publication workflow; omit the option inside an existing workflow"
-            ));
-        }
-        Ok(Self {
-            wait_for_vault,
-            publication_workflow,
-        })
+) -> miette::Result<()> {
+    if dry_run || publication_workflow.is_none() {
+        return Ok(());
+    }
+    #[cfg(not(unix))]
+    return Err(miette::miette!(
+        "publication workflow leases require Unix; Windows is unsupported"
+    ));
+    #[cfg(unix)]
+    if std::env::var_os("LORE_WORKFLOW_ID").is_some() {
+        Err(miette::miette!(
+            "ingest --publication-workflow cannot nest a publication workflow; omit the option inside an existing workflow"
+        ))
+    } else {
+        Ok(())
     }
 }
 
@@ -144,13 +132,14 @@ pub async fn run(
     source: Option<String>,
     date_str: Option<String>,
     dry_run: bool,
-    wait_for_vault: bool,
     publication_workflow: Option<PublicationWorkflow>,
 ) -> miette::Result<()> {
-    let access = IngestAccess::new(dry_run, wait_for_vault, publication_workflow)?;
-    let collection = collect(opts, source, date_str, dry_run, access, None, None).await?;
+    check_publication_workflow(dry_run, publication_workflow)?;
+    let collection = collect(opts, source, date_str, dry_run, None, None).await?;
     #[cfg(unix)]
-    let _publication_workflow = collection.claim_workflow(opts).await?;
+    let _publication_workflow = collection
+        .claim_workflow(opts, publication_workflow)
+        .await?;
     publish(collection).await
 }
 
@@ -168,7 +157,6 @@ struct Collection {
     vault_root: std::path::PathBuf,
     #[cfg(unix)]
     root_pin: Option<super::workflow::VaultRootPin>,
-    access: IngestAccess,
     source: Option<String>,
     sources: Vec<(String, lk_core::config::SourceConfig)>,
     options: lk_pipeline::IngestOptions,
@@ -186,7 +174,6 @@ async fn collect(
     source: Option<String>,
     date_str: Option<String>,
     dry_run: bool,
-    access: IngestAccess,
     expected_identity: Option<&lk_source::CollectionIdentity>,
     expected_config_revision: Option<&str>,
 ) -> miette::Result<Collection> {
@@ -316,7 +303,6 @@ async fn collect(
             &vault_root,
             &candidates,
             dry_run,
-            access.wait_for_vault,
             config_check(&config_path, &config_revision),
         )
         .await?
@@ -405,7 +391,6 @@ async fn collect(
                     &source_ctx,
                     &pipeline,
                     dry_run,
-                    access.wait_for_vault,
                     config_check(&config_path, &config_revision),
                 )
                 .await
@@ -486,7 +471,6 @@ async fn collect(
         vault_root,
         #[cfg(unix)]
         root_pin,
-        access,
         source,
         sources,
         options,
@@ -504,12 +488,9 @@ impl Collection {
     async fn claim_workflow(
         &self,
         opts: &super::GlobalOptions,
+        publication_workflow: Option<PublicationWorkflow>,
     ) -> miette::Result<Option<super::workflow::WorkflowLease>> {
-        let Some(workflow) = self
-            .access
-            .publication_workflow
-            .filter(|_| !self.options.dry_run)
-        else {
+        let Some(workflow) = publication_workflow.filter(|_| !self.options.dry_run) else {
             return Ok(None);
         };
         let selected = super::GlobalOptions {
@@ -547,7 +528,6 @@ async fn publish(collection: Collection) -> miette::Result<()> {
         vault_root,
         #[cfg(unix)]
         root_pin,
-        access,
         source,
         sources,
         options,
@@ -593,18 +573,14 @@ async fn publish(collection: Collection) -> miette::Result<()> {
         let pin =
             super::ConfigurationPin::from_loaded(config_path.clone(), config_revision.clone());
         Some(
-            super::publication::acquire_mutation_checked(
-                &vault_root,
-                access.wait_for_vault,
-                move || {
-                    pin.validate()?;
-                    #[cfg(unix)]
-                    if let Some(root) = &root_pin {
-                        root.validate()?;
-                    }
-                    Ok(())
-                },
-            )
+            super::publication::acquire_mutation_checked(&vault_root, move || {
+                pin.validate()?;
+                #[cfg(unix)]
+                if let Some(root) = &root_pin {
+                    root.validate()?;
+                }
+                Ok(())
+            })
             .await?,
         )
     };
@@ -1306,7 +1282,6 @@ mod observation_log_tests {
             Some("notes".into()),
             Some("2020-01-01".into()),
             false,
-            super::IngestAccess::default(),
             None,
             Some(&expected),
         )

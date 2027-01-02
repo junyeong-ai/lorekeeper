@@ -551,7 +551,7 @@ concepts:
 #   retention_days: 90               # how long pruned history (ingest log entries,
 #                                    # drained queue/processed files) is kept
 #   schedule: "0 6 * * 0"            # cron for `lore schedule` to emit unattended
-#                                    # `lore maintenance --prune-queue --wait-for-vault`
+#                                    # `lore maintenance --prune-queue --wait`
 
 # Semantic work storage is independent of the agent that consumes it.
 # queue preserves typed requests; noop performs no LLM work.

@@ -1990,13 +1990,11 @@ fn require_current_roster<'a>(
 
 /// Store the completely decided roster a drafter is about to bind, unless it already is.
 fn seal_roster(
-    root: &Path,
-    pin: &super::ConfigurationPin,
+    session: &lk_vault::MutationSession,
     selection: &selection::Selection,
 ) -> miette::Result<lk_queue::ExtractionSelection> {
     let seal = selection.seal()?;
-    if !seal.is_published(root)? {
-        let session = super::publication::acquire_mutation_now(root, pin)?;
+    if !seal.is_published(session.root())? {
         let mut plan = lk_vault::MutationPlan::default();
         seal.plan(session.root(), &mut plan)?;
         session.apply(plan).map_err(crate::commands::typed_error)?;
@@ -5799,7 +5797,7 @@ fn progress_value(
 
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
-fn update_inspection_attempt(
+async fn update_inspection_attempt(
     root: &Path,
     pin: &super::ConfigurationPin,
     config: &lk_core::config::Config,
@@ -5825,7 +5823,7 @@ fn update_inspection_attempt(
     if dry_run {
         prepare(root)?.validate_addresses(root).into_diagnostic()?;
     } else {
-        let session = super::publication::acquire_mutation_now(root, pin)?;
+        let session = super::publication::acquire_mutation(root, pin).await?;
         session.apply(prepare(session.root())?).into_diagnostic()?;
     }
     Ok(())
@@ -5857,7 +5855,7 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
                     .validate_addresses(&root)
                     .into_diagnostic()?;
             } else {
-                let session = super::publication::acquire_mutation_now(&root, &pin)?;
+                let session = super::publication::acquire_mutation(&root, &pin).await?;
                 session.apply(prepare(session.root())?).into_diagnostic()?;
             }
             json!({"task_id":task_id,"input_revision":input_revision,"dry_run":dry_run})
@@ -5925,7 +5923,7 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
                     .validate_addresses(&root)
                     .into_diagnostic()?;
             } else {
-                let session = super::publication::acquire_mutation_now(&root, &pin)?;
+                let session = super::publication::acquire_mutation(&root, &pin).await?;
                 session.apply(prepare(session.root())?).into_diagnostic()?;
             }
             json!({"task_id":task_id,"path":path,"input_revision":input_revision,"dry_run":dry_run})
@@ -5947,7 +5945,7 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
                     .validate_addresses(&root)
                     .into_diagnostic()?;
             } else {
-                let session = super::publication::acquire_mutation_now(&root, &pin)?;
+                let session = super::publication::acquire_mutation(&root, &pin).await?;
                 session.apply(prepare(session.root())?).into_diagnostic()?;
             }
             json!({"task_id":task_id,"dry_run":dry_run})
@@ -5977,13 +5975,14 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
             }
         }
         WorkCommand::Select { task_id } => {
+            let session = super::publication::acquire_mutation(&root, &pin).await?;
+            let root = session.root().to_path_buf();
             match current_screening(&root, &config, &config_revision, &task_id)? {
                 ScreeningPreparation::Capacity(capacity) => return Err(capacity.into()),
                 ScreeningPreparation::SourceBlocked { work, .. } => {
                     return Err(miette::miette!("{}", source_blocked_reason(&work.plan.id)));
                 }
                 ScreeningPreparation::Source { work, mut prepared } => {
-                    let session = super::publication::acquire_mutation_now(&root, &pin)?;
                     persist_prepared(&session, &config, &config_revision, &mut prepared)?;
                     json!({
                         "status":"needs-source-observations",
@@ -6011,7 +6010,7 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
                         "ready"
                     };
                     let selection = (status == "ready")
-                        .then(|| seal_roster(&root, &pin, &screening.selection))
+                        .then(|| seal_roster(&session, &screening.selection))
                         .transpose()?;
                     json!({"status":status,"admission":admission,"progress":progress,
                         "request":request,"hold":hold,"selection":selection})
@@ -6025,7 +6024,7 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
             if output.task_id != task_id {
                 return Err(miette::miette!("screening output answers another task"));
             }
-            let session = super::publication::acquire_mutation_now(&root, &pin)?;
+            let session = super::publication::acquire_mutation(&root, &pin).await?;
             let screening = current_screening(session.root(), &config, &config_revision, &task_id)?
                 .into_candidates()?;
             let request = screening.selection.request_for(&output)?;
@@ -6036,7 +6035,7 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
             json!({"recorded_decisions":recorded,"next_command":["lore","work","select","--task-id",task_id]})
         }
         WorkCommand::SourcePlan { task_id } => {
-            let session = super::publication::acquire_mutation_now(&root, &pin)?;
+            let session = super::publication::acquire_mutation(&root, &pin).await?;
             let mut prepared = resources::source_task(&root, &config, &task_id)?;
             let work = persist_prepared(&session, &config, &config_revision, &mut prepared)?;
             progress(&work, &root, &prepared, 20, 0)?
@@ -6044,7 +6043,7 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
         WorkCommand::Discover { task_id, file } => {
             let request = serde_json::from_slice(&std::fs::read(file).into_diagnostic()?)
                 .into_diagnostic()?;
-            let session = super::publication::acquire_mutation_now(&root, &pin)?;
+            let session = super::publication::acquire_mutation(&root, &pin).await?;
             discovery::record(&session, &task_id, request)?;
             json!({"recorded":true,"task_id":task_id})
         }
@@ -6067,7 +6066,7 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
             path,
             discovery_file,
         } => {
-            let session = super::publication::acquire_mutation_now(&root, &pin)?;
+            let session = super::publication::acquire_mutation(&root, &pin).await?;
             let discovery = discovery_file.as_deref().map(load_discovery).transpose()?;
             let mut prepared = match (task_id, path) {
                 (Some(id), None) => {
@@ -6129,7 +6128,7 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
                 mutation.validate_addresses(&root).into_diagnostic()?;
                 preview
             } else {
-                let session = super::publication::acquire_mutation_now(&root, &pin)?;
+                let session = super::publication::acquire_mutation(&root, &pin).await?;
                 let (mutation, preview) = prepare(session.root())?;
                 session
                     .apply(mutation)
@@ -6161,7 +6160,8 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
                 &node_id,
                 state::AttemptUpdate::Retry,
                 dry_run,
-            )?;
+            )
+            .await?;
             json!({"work_id":work_id,"node_id":node_id,"dry_run":dry_run})
         }
         #[cfg(unix)]
@@ -6180,7 +6180,8 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
                 &node_id,
                 state::AttemptUpdate::Hold(reason),
                 dry_run,
-            )?;
+            )
+            .await?;
             json!({"work_id":work_id,"node_id":node_id,"dry_run":dry_run})
         }
         #[cfg(not(unix))]
@@ -6205,7 +6206,7 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
             let output: WorkOutput =
                 serde_json::from_slice(&std::fs::read(file).into_diagnostic()?)
                     .into_diagnostic()?;
-            let session = super::publication::acquire_mutation_now(&root, &pin)?;
+            let session = super::publication::acquire_mutation(&root, &pin).await?;
             let (work, prepared) = load(&root, &config, &config_revision, &output.work_id)?;
             let mut mutation = work.plan_observation(&session, output, &prepared.resources)?;
             prepared.guard_pages(&mut mutation);
@@ -6224,7 +6225,7 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
             from_work,
             from_node,
         } => {
-            let session = super::publication::acquire_mutation_now(&root, &pin)?;
+            let session = super::publication::acquire_mutation(&root, &pin).await?;
             let (work, prepared) = load(&root, &config, &config_revision, &work_id)?;
             let prior = Work::load(&root, &from_work)?;
             let mut mutation =
@@ -6246,7 +6247,7 @@ pub async fn run(opts: &GlobalOptions, command: WorkCommand) -> miette::Result<(
         } => {
             let result = lk_core::json::decode_object(&std::fs::read(file).into_diagnostic()?)
                 .into_diagnostic()?;
-            let session = super::publication::acquire_mutation_now(&root, &pin)?;
+            let session = super::publication::acquire_mutation(&root, &pin).await?;
             let (work, prepared) = load(&root, &config, &config_revision, &work_id)?;
             #[cfg(unix)]
             {
@@ -7218,8 +7219,8 @@ mod tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn work_planned_on_exact_context_bytes_resumes_with_its_observations_and_holds() {
+    #[tokio::test]
+    async fn work_planned_on_exact_context_bytes_resumes_with_its_observations_and_holds() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         let (config, revision) = context_audit_fixture(&root);
@@ -7269,6 +7270,7 @@ mod tests {
             state::AttemptUpdate::Hold("Operator review before another invocation.".into()),
             false,
         )
+        .await
         .unwrap();
 
         let mut resumed = resources::audit(&root, &config, path).unwrap();
@@ -10090,8 +10092,7 @@ mod tests {
             "a decided roster is not ready until it is sealed"
         );
         let binding = seal_roster(
-            &root,
-            &super::super::ConfigurationPin::Absent,
+            &lk_vault::MutationSession::acquire(&root).unwrap(),
             &current_screening(&root, &config, &config_revision, &task.task_id)
                 .unwrap()
                 .into_candidates()

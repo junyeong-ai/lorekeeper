@@ -349,28 +349,13 @@ impl Supervisor {
         }
         use miette::IntoDiagnostic;
         let acquisition = async {
-            let mut waited = false;
-            loop {
-                validate()?;
-                match lk_vault::MutationClaim::acquire(root) {
-                    Ok(claim) => {
-                        validate()?;
-                        let session = claim.into_session().into_diagnostic()?;
-                        validate()?;
-                        let session = session
-                            .with_precondition(move || validate().map_err(|e| e.to_string()));
-                        return Ok(Some((session, waited)));
-                    }
-                    Err(lk_vault::VaultError::MutationBusy) => {
-                        if !waited {
-                            eprintln!("Waiting for exclusive vault access...");
-                        }
-                        waited = true;
-                    }
-                    Err(error) => return Err(error).into_diagnostic(),
-                }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
+            let (claim, waited) = super::publication::claim_mutation(root, &validate).await?;
+            validate()?;
+            let session = claim.into_session().into_diagnostic()?;
+            validate()?;
+            let session =
+                session.with_precondition(move || validate().map_err(|error| error.to_string()));
+            Ok(Some((session, waited)))
         };
         tokio::select! {
             biased;

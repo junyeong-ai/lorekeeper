@@ -78,11 +78,7 @@ pub enum Period {
     },
 }
 
-pub async fn run(
-    opts: &super::GlobalOptions,
-    period: Period,
-    wait_for_vault: bool,
-) -> miette::Result<()> {
+pub async fn run(opts: &super::GlobalOptions, period: Period) -> miette::Result<()> {
     let config_path = find_config(opts)?;
     let (config, revision) = super::load_config_with_revision(&config_path)?;
     let pin = super::ConfigurationPin::from_loaded(config_path, revision);
@@ -100,7 +96,7 @@ pub async fn run(
     super::require_vault(&vault_root)?;
     // Hold the shared vault writer lease before reading evidence or existing pages.
     // External editors do not participate; publication still validates its own inputs.
-    let _mutation = super::publication::acquire_mutation(&vault_root, wait_for_vault, &pin).await?;
+    let _mutation = super::publication::acquire_mutation(&vault_root, &pin).await?;
     let vault_root = _mutation.root().to_path_buf();
     if let Period::Pending {
         reconcile: true,

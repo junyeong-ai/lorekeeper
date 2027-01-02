@@ -161,9 +161,6 @@ pub enum GraphCommand {
         /// Report what would change without writing
         #[arg(long)]
         dry_run: bool,
-        /// Wait cancellably for vault writer access (ignored for dry-run)
-        #[arg(long)]
-        wait_for_vault: bool,
     },
     /// Request a fresh synthesis for one exact concept from its current citations.
     Resynthesize {
@@ -529,25 +526,18 @@ async fn run_inner(
     {
         return Err("suggest-links requires a limit between 1 and 100".into());
     }
-    let wait_for_vault = matches!(
-        &cmd,
-        GraphCommand::BacklinksSync {
-            wait_for_vault: true,
-            ..
-        }
-    );
     let (rc, pin) = resolve_config_full(opts, root_override)?;
     let mutation = if matches!(
         &cmd,
         GraphCommand::Normalize { fix: true }
             | GraphCommand::Merge { dry_run: false, .. }
-            | GraphCommand::BacklinksSync { dry_run: false, .. }
+            | GraphCommand::BacklinksSync { dry_run: false }
             | GraphCommand::Resynthesize { dry_run: false, .. }
             | GraphCommand::RetractCitation { dry_run: false, .. }
             | GraphCommand::RepairLink { dry_run: false, .. }
     ) {
         Some(
-            super::publication::acquire_mutation(&rc.root, wait_for_vault, &pin)
+            super::publication::acquire_mutation(&rc.root, &pin)
                 .await
                 .map_err(|error| error.to_string())?,
         )
@@ -1388,10 +1378,7 @@ mod tests {
         assert!(
             !run_resolved(
                 config,
-                GraphCommand::BacklinksSync {
-                    dry_run: false,
-                    wait_for_vault: false,
-                },
+                GraphCommand::BacklinksSync { dry_run: false },
                 true,
                 Some(session),
             )

@@ -57,9 +57,6 @@ pub enum QueueCommand {
         /// Emit typed task outcomes and retained rejection scopes as JSON.
         #[arg(long)]
         json: bool,
-        /// Wait cancellably for vault writer access (ignored for dry-run)
-        #[arg(long)]
-        wait_for_vault: bool,
     },
     /// Regenerate one retained task from its original input, without remote fetching.
     Regenerate {
@@ -334,7 +331,7 @@ pub async fn run(opts: &super::GlobalOptions, cmd: QueueCommand) -> miette::Resu
             task_id,
             root,
             dry_run,
-        } => regenerate::run(opts, root, task_id, dry_run),
+        } => regenerate::run(opts, root, task_id, dry_run).await,
         QueueCommand::Packet {
             task_ids,
             root,
@@ -350,8 +347,7 @@ pub async fn run(opts: &super::GlobalOptions, cmd: QueueCommand) -> miette::Resu
             root,
             dry_run,
             json,
-            wait_for_vault,
-        } => apply(opts, root, dry_run, json, wait_for_vault).await,
+        } => apply(opts, root, dry_run, json).await,
         QueueCommand::Prune {
             root,
             json,
@@ -1027,9 +1023,8 @@ async fn apply(
     root: Option<PathBuf>,
     dry_run: bool,
     json: bool,
-    wait_for_vault: bool,
 ) -> miette::Result<()> {
-    let report = match open_application(opts, root, dry_run, wait_for_vault).await {
+    let report = match open_application(opts, root, dry_run).await {
         Ok((root, mutation, config, config_revision)) => {
             apply_staged(
                 opts,
@@ -1073,7 +1068,6 @@ async fn open_application(
     opts: &super::GlobalOptions,
     root: Option<PathBuf>,
     dry_run: bool,
-    wait_for_vault: bool,
 ) -> miette::Result<(
     PathBuf,
     Option<lk_vault::MutationSession>,
@@ -1087,7 +1081,7 @@ async fn open_application(
     if dry_run {
         return Ok((vault_root, None, config, config_revision));
     }
-    let session = super::publication::acquire_mutation(&vault_root, wait_for_vault, &pin).await?;
+    let session = super::publication::acquire_mutation(&vault_root, &pin).await?;
     Ok((
         session.root().to_path_buf(),
         Some(session),
@@ -2242,25 +2236,6 @@ struct PruneSummary {
 /// A file with nothing retained held only dead tasks, so it never edited a page and there
 /// is nothing to archive; it is deleted. Queue and sidecar retirement share one guarded
 /// journal prepared before mutation; unchanged files remain byte-identical.
-fn prune_queue(
-    vault_root: &Path,
-    pin: &super::ConfigurationPin,
-    queue_dir: &Path,
-    dry_run: bool,
-) -> miette::Result<PruneSummary> {
-    let session = (!dry_run)
-        .then(|| crate::commands::publication::acquire_mutation_now(vault_root, pin))
-        .transpose()
-        .map_err(|error| miette::miette!("claim vault mutation: {error}"))?;
-    prune_queue_with_session(
-        vault_root,
-        queue_dir,
-        session.as_ref(),
-        retention::Reach::Sidecars,
-        &lk_vault::ReadControl::default(),
-    )
-}
-
 fn prune_queue_with_session(
     vault_root: &Path,
     queue_dir: &Path,
@@ -2293,40 +2268,33 @@ async fn prune(
     json: bool,
     dry_run: bool,
 ) -> miette::Result<()> {
-    if prune_reported(opts, root, json, dry_run)? {
+    let (vault_root, pin) = resolve_vault_root(opts, root)?;
+    let session = if dry_run {
+        None
+    } else {
+        Some(super::publication::acquire_mutation(&vault_root, &pin).await?)
+    };
+    if prune_reported(&vault_root, session.as_ref(), json)? {
         std::process::exit(1);
     }
     Ok(())
 }
 
-/// Prunes the queue and reports it; returns whether it kept anything only a repair can release.
+/// Prunes the queue inside `session`, or previews it without one, and reports it; returns
+/// whether it kept anything only a repair can release.
 pub(super) fn prune_reported(
-    opts: &super::GlobalOptions,
-    root: Option<PathBuf>,
-    json: bool,
-    dry_run: bool,
-) -> miette::Result<bool> {
-    let (vault_root, pin) = resolve_vault_root(opts, root)?;
-    let queue_dir = vault_root.join(".lorekeeper").join("queue");
-    let summary = prune_queue(&vault_root, &pin, &queue_dir, dry_run)?;
-    Ok(report_prune(summary, json, dry_run))
-}
-
-/// Prunes the queue inside `session` and reports it; returns whether it kept anything only a
-/// repair can release.
-pub(super) fn prune_with_session(
-    session: &lk_vault::MutationSession,
+    vault_root: &Path,
+    session: Option<&lk_vault::MutationSession>,
     json: bool,
 ) -> miette::Result<bool> {
-    let root = session.root();
     let summary = prune_queue_with_session(
-        root,
-        &root.join(".lorekeeper/queue"),
-        Some(session),
+        vault_root,
+        &vault_root.join(".lorekeeper/queue"),
+        session,
         retention::Reach::Sidecars,
         &lk_vault::ReadControl::default(),
     )?;
-    Ok(report_prune(summary, json, false))
+    Ok(report_prune(summary, json, session.is_none()))
 }
 
 /// Retire the pending rows a run no longer owes inside its own writer session, under its read
@@ -3138,9 +3106,23 @@ fn classify_parsed_page(
 }
 
 #[cfg(test)]
+fn prune_queue(vault_root: &Path, queue_dir: &Path, dry_run: bool) -> miette::Result<PruneSummary> {
+    let session = (!dry_run)
+        .then(|| lk_vault::MutationSession::acquire(vault_root))
+        .transpose()
+        .map_err(|error| miette::miette!("{error}"))?;
+    prune_queue_with_session(
+        vault_root,
+        queue_dir,
+        session.as_ref(),
+        retention::Reach::Sidecars,
+        &lk_vault::ReadControl::default(),
+    )
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use crate::commands::ConfigurationPin;
     use lk_queue::{TargetKind, TaskKind, TaskTarget};
     use strum::IntoEnumIterator;
     use tempfile::TempDir;
@@ -3157,18 +3139,16 @@ mod tests {
         assert!(matches!(claim, lk_queue::QueueClaim::Held(_)));
         let pending = queue.join("empty.jsonl");
         std::fs::write(&pending, "").unwrap();
-        assert!(prune_queue(dir.path(), &ConfigurationPin::Absent, &queue, false).is_err());
+        assert!(prune_queue(dir.path(), &queue, false).is_err());
         assert!(pending.exists());
         assert_eq!(
-            prune_queue(dir.path(), &ConfigurationPin::Absent, &queue, true)
-                .unwrap()
-                .files_deleted,
+            prune_queue(dir.path(), &queue, true).unwrap().files_deleted,
             1
         );
         assert!(pending.exists());
         drop(claim);
         assert_eq!(
-            prune_queue(dir.path(), &ConfigurationPin::Absent, &queue, false)
+            prune_queue(dir.path(), &queue, false)
                 .unwrap()
                 .files_deleted,
             1
@@ -3231,19 +3211,15 @@ mod tests {
         .to_string();
         std::fs::write(&recipe, &original).unwrap();
 
-        assert!(prune_queue(root, &ConfigurationPin::Absent, &queue, false).is_err());
         let claim = lk_queue::claim_queue(&queue).unwrap();
         assert!(matches!(claim, lk_queue::QueueClaim::Held(_)));
-        let error = super::prune_with_session(&session, false).unwrap_err();
+        let error = super::prune_reported(root, Some(&session), false).unwrap_err();
         assert!(error.to_string().contains("another queue writer"));
-        assert_eq!(
-            prune_queue(root, &ConfigurationPin::Absent, &queue, true).unwrap(),
-            Default::default()
-        );
+        assert_eq!(prune_queue(root, &queue, true).unwrap(), Default::default());
         assert_eq!(std::fs::read_to_string(&recipe).unwrap(), original);
         drop(claim);
 
-        super::prune_with_session(&session, false).unwrap();
+        super::prune_reported(root, Some(&session), false).unwrap();
         assert!(!recipe.exists());
         assert!(lk_vault::MutationSession::acquire(root).is_err());
         assert!(!root.join(".lorekeeper/mutation/pending.json").exists());
@@ -3274,7 +3250,7 @@ mod tests {
         std::fs::write(&queue, "not a directory").unwrap();
         assert!(pending_queue_files(&queue).is_err());
         assert!(queue_load(dir.path()).is_err());
-        assert!(prune_queue(dir.path(), &ConfigurationPin::Absent, &queue, true).is_err());
+        assert!(prune_queue(dir.path(), &queue, true).is_err());
         assert!(
             synthesis::apply(
                 dir.path(),
@@ -3334,8 +3310,7 @@ mod tests {
         assert_eq!(statuses, vec!["current", "unreadable"]);
 
         // Retained, not pruned: repairing the page brings the task back.
-        let summary =
-            prune_queue(dir.path(), &ConfigurationPin::Absent, &queue_dir, false).unwrap();
+        let summary = prune_queue(dir.path(), &queue_dir, false).unwrap();
         assert_eq!(summary.kept_unreadable, 1);
         assert_eq!(summary.kept_current, 1);
         assert_eq!(
@@ -4035,8 +4010,7 @@ mod tests {
                 let queue = dir.path().join(".lorekeeper/queue");
                 let pending = write_queue_file(&queue, "run.jsonl", &[task]);
                 let before = std::fs::read(&pending).unwrap();
-                let report =
-                    prune_queue(dir.path(), &ConfigurationPin::Absent, &queue, false).unwrap();
+                let report = prune_queue(dir.path(), &queue, false).unwrap();
                 assert_eq!(report.kept_unreadable, 1);
                 assert_eq!(report.files_archived, 0);
                 assert_eq!(report.files_deleted, 0);
@@ -4375,8 +4349,7 @@ mod tests {
             ],
         );
 
-        let summary =
-            prune_queue(dir.path(), &ConfigurationPin::Absent, &queue_dir, false).unwrap();
+        let summary = prune_queue(dir.path(), &queue_dir, false).unwrap();
         assert_eq!(
             summary,
             PruneSummary {
@@ -4524,12 +4497,11 @@ mod tests {
             &[task("daily/s/2026-05-23.md", "live")],
         );
 
-        let dry = prune_queue(dir.path(), &ConfigurationPin::Absent, &queue_dir, true).unwrap();
+        let dry = prune_queue(dir.path(), &queue_dir, true).unwrap();
         assert_eq!(dry.files_archived, 1, "dry-run reports the same retirement");
         assert!(file.exists(), "dry-run archives nothing");
 
-        let summary =
-            prune_queue(dir.path(), &ConfigurationPin::Absent, &queue_dir, false).unwrap();
+        let summary = prune_queue(dir.path(), &queue_dir, false).unwrap();
         assert_eq!(summary.retired_done, 1);
         assert_eq!(summary.files_archived, 1);
         assert_eq!(summary.kept_current, 0);
@@ -4570,8 +4542,7 @@ mod tests {
             ],
         );
 
-        let summary =
-            prune_queue(dir.path(), &ConfigurationPin::Absent, &queue_dir, false).unwrap();
+        let summary = prune_queue(dir.path(), &queue_dir, false).unwrap();
         assert_eq!(summary.files_archived, 1);
         assert_eq!(summary.pruned_stale, 1);
         assert_eq!(summary.pruned_missing_target, 1);
@@ -4625,7 +4596,7 @@ mod tests {
         )
         .unwrap();
 
-        assert!(prune_queue(dir.path(), &ConfigurationPin::Absent, &queue_dir, false).is_err());
+        assert!(prune_queue(dir.path(), &queue_dir, false).is_err());
         assert_eq!(
             std::fs::read_to_string(&file).unwrap(),
             before,
@@ -4655,14 +4626,14 @@ mod tests {
             before.push(std::fs::read_to_string(path).unwrap());
         }
         assert_eq!(
-            prune_queue(dir.path(), &ConfigurationPin::Absent, &queue_dir, true)
+            prune_queue(dir.path(), &queue_dir, true)
                 .unwrap()
                 .files_archived,
             2
         );
         assert!(!processed.join("run.1.jsonl").exists());
         assert_eq!(
-            prune_queue(dir.path(), &ConfigurationPin::Absent, &queue_dir, false)
+            prune_queue(dir.path(), &queue_dir, false)
                 .unwrap()
                 .files_archived,
             2
@@ -4681,7 +4652,7 @@ mod tests {
         archived.sort();
         assert_eq!(archived, before);
         assert_eq!(
-            prune_queue(dir.path(), &ConfigurationPin::Absent, &queue_dir, false)
+            prune_queue(dir.path(), &queue_dir, false)
                 .unwrap()
                 .files_archived,
             0
@@ -4716,8 +4687,7 @@ mod tests {
             ],
         );
 
-        let summary =
-            prune_queue(dir.path(), &ConfigurationPin::Absent, &queue_dir, false).unwrap();
+        let summary = prune_queue(dir.path(), &queue_dir, false).unwrap();
         assert_eq!(summary.retired_done, 1);
         assert_eq!(summary.kept_current, 1);
         assert_eq!(summary.pruned_missing_target, 1);
@@ -4747,8 +4717,7 @@ mod tests {
             &[task("daily/s/2026-05-23.md", "x")], // missing-target
         );
 
-        let summary =
-            prune_queue(dir.path(), &ConfigurationPin::Absent, &queue_dir, false).unwrap();
+        let summary = prune_queue(dir.path(), &queue_dir, false).unwrap();
         assert_eq!(summary.pruned_missing_target, 1);
         assert_eq!(summary.files_deleted, 1);
         assert!(!file.exists(), "an all-dead file must be deleted");
@@ -4782,8 +4751,7 @@ mod tests {
         let settlement = check::inspect(dir.path()).unwrap();
         assert_eq!(settlement.invalid_target, 2);
         assert!(!settlement.is_settled(), "check reports the row for repair");
-        let summary =
-            prune_queue(dir.path(), &ConfigurationPin::Absent, &queue_dir, false).unwrap();
+        let summary = prune_queue(dir.path(), &queue_dir, false).unwrap();
         assert_eq!(summary.kept_invalid_target, 2);
         assert_eq!(summary.pruned_missing_target, 0);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
@@ -4850,7 +4818,7 @@ mod tests {
         )
         .unwrap();
 
-        let summary = prune_queue(dir.path(), &ConfigurationPin::Absent, &queue_dir, false)
+        let summary = prune_queue(dir.path(), &queue_dir, false)
             .expect("a file that raced away is not a failure");
         assert_eq!(
             summary.pruned_missing_target, 1,
@@ -4883,8 +4851,7 @@ mod tests {
             &[task("daily/s/2026-05-23.md", "live")],
         );
 
-        let summary =
-            prune_queue(dir.path(), &ConfigurationPin::Absent, &queue_dir, false).unwrap();
+        let summary = prune_queue(dir.path(), &queue_dir, false).unwrap();
         assert_eq!(summary.kept_unreadable, 1);
         assert_eq!(summary.files_archived, 0, "not retired");
         assert!(
@@ -4926,8 +4893,7 @@ mod tests {
             &[task("daily/s/2026-05-23.md", "stale-hash")],
         );
 
-        let summary =
-            prune_queue(dir.path(), &ConfigurationPin::Absent, &queue_dir, false).unwrap();
+        let summary = prune_queue(dir.path(), &queue_dir, false).unwrap();
         assert_eq!(summary.kept_unparseable, 1);
         assert_eq!(summary.pruned_stale, 1, "the healthy file is still pruned");
         assert_eq!(
@@ -4945,12 +4911,11 @@ mod tests {
         let queue_dir = dir.path().join(".lorekeeper").join("queue");
         let file = write_queue_file(&queue_dir, "run-1.jsonl", &[]);
 
-        let dry = prune_queue(dir.path(), &ConfigurationPin::Absent, &queue_dir, true).unwrap();
+        let dry = prune_queue(dir.path(), &queue_dir, true).unwrap();
         assert_eq!(dry.files_deleted, 1, "dry-run reports the same retirement");
         assert!(file.exists(), "and deletes nothing");
 
-        let summary =
-            prune_queue(dir.path(), &ConfigurationPin::Absent, &queue_dir, false).unwrap();
+        let summary = prune_queue(dir.path(), &queue_dir, false).unwrap();
         assert_eq!(summary.files_deleted, 1);
         assert!(!file.exists());
     }
@@ -4971,8 +4936,7 @@ mod tests {
         );
         let before = std::fs::read_to_string(&file).unwrap();
 
-        let summary =
-            prune_queue(dir.path(), &ConfigurationPin::Absent, &queue_dir, false).unwrap();
+        let summary = prune_queue(dir.path(), &queue_dir, false).unwrap();
         assert_eq!(summary.kept_current, 1);
         assert_eq!(summary.files_rewritten, 0);
         assert_eq!(summary.files_deleted, 0);
@@ -4990,7 +4954,7 @@ mod tests {
         );
         let before = std::fs::read_to_string(&file).unwrap();
 
-        let summary = prune_queue(dir.path(), &ConfigurationPin::Absent, &queue_dir, true).unwrap();
+        let summary = prune_queue(dir.path(), &queue_dir, true).unwrap();
         assert_eq!(summary.pruned_missing_target, 1);
         assert_eq!(
             summary.files_deleted, 1,
@@ -5004,8 +4968,7 @@ mod tests {
     fn prune_without_queue_dir_is_a_clean_noop() {
         let dir = TempDir::new().unwrap();
         let queue_dir = dir.path().join(".lorekeeper").join("queue");
-        let summary =
-            prune_queue(dir.path(), &ConfigurationPin::Absent, &queue_dir, false).unwrap();
+        let summary = prune_queue(dir.path(), &queue_dir, false).unwrap();
         assert_eq!(summary, PruneSummary::default());
     }
 }

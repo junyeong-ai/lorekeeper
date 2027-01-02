@@ -2503,11 +2503,7 @@ mod native {
             if args == ["wiki", "refresh"] {
                 return self.refresh_navigation(name).await;
             }
-            let mut command_args = args.to_vec();
-            if args == ["schema"] || args.starts_with(&["wiki", "audit-record"]) {
-                command_args.push("--wait-for-vault");
-            }
-            match execution::lore_command(self.opts, &command_args) {
+            match execution::lore_command(self.opts, args) {
                 Ok(command) => self.child(name, command, None).await,
                 Err(error) => self.failure(name, error),
             }
@@ -2517,10 +2513,7 @@ mod native {
         /// An external edit during that capture defers it: the previous snapshot stays, a later
         /// run refreshes, and independent work continues without halting or pausing.
         async fn refresh_navigation(&mut self, name: &str) -> bool {
-            let mut command = match execution::lore_command(
-                self.opts,
-                &["wiki", "refresh", "--wait-for-vault"],
-            ) {
+            let mut command = match execution::lore_command(self.opts, &["wiki", "refresh"]) {
                 Ok(command) => command,
                 Err(error) => return self.failure(name, error),
             };
@@ -7374,10 +7367,7 @@ mod native {
         async fn resume_periods(&mut self) {
             if self.config.synthesis.recovery.is_some()
                 && !self
-                    .native(
-                        "period recovery",
-                        &["synthesis", "pending", "--reconcile", "--wait-for-vault"],
-                    )
+                    .native("period recovery", &["synthesis", "pending", "--reconcile"])
                     .await
             {
                 return;
@@ -7398,7 +7388,7 @@ mod native {
                 if !self
                     .native(
                         &format!("period resume {stage}"),
-                        &["synthesis", "pending", "--stage", stage, "--wait-for-vault"],
+                        &["synthesis", "pending", "--stage", stage],
                     )
                     .await
                 {
@@ -7412,7 +7402,7 @@ mod native {
                 if !self
                     .native(
                         &format!("period settle {stage}"),
-                        &["synthesis", "pending", "--stage", stage, "--wait-for-vault"],
+                        &["synthesis", "pending", "--stage", stage],
                     )
                     .await
                 {
@@ -9887,7 +9877,6 @@ mod native {
                         &[
                             "ingest",
                             "--recover",
-                            "--wait-for-vault",
                             "--publication-workflow",
                             publication_workflow,
                         ],
@@ -9897,12 +9886,7 @@ mod native {
             runner
                 .native(
                     "ingest",
-                    &[
-                        "ingest",
-                        "--wait-for-vault",
-                        "--publication-workflow",
-                        publication_workflow,
-                    ],
+                    &["ingest", "--publication-workflow", publication_workflow],
                 )
                 .await;
         }

@@ -69,10 +69,9 @@ fn plan(
 pub async fn run(
     opts: &GlobalOptions,
     dry_run: bool,
-    wait_for_vault: bool,
     publication_workflow: Option<super::PublicationWorkflow>,
 ) -> miette::Result<()> {
-    let access = super::IngestAccess::new(dry_run, wait_for_vault, publication_workflow)?;
+    super::check_publication_workflow(dry_run, publication_workflow)?;
     let config_path = find_config(opts)?;
     let (config, revision) = load_config_with_revision(&config_path)?;
     let today = jiff::Timestamp::now()
@@ -134,7 +133,6 @@ pub async fn run(
                 Some(source.id.clone()),
                 Some(date.to_string()),
                 false,
-                access,
                 Some(identity),
                 Some(&revision),
             )
@@ -152,7 +150,11 @@ pub async fn run(
     // A claim can wait for another workflow's whole turn, so every collected day shares one.
     #[cfg(unix)]
     let _publication_workflow = match collections.first() {
-        Some((_, _, collection)) => collection.claim_workflow(&pinned_opts).await?,
+        Some((_, _, collection)) => {
+            collection
+                .claim_workflow(&pinned_opts, publication_workflow)
+                .await?
+        }
         None => None,
     };
     for (id, date, collection) in collections {

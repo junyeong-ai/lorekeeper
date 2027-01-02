@@ -485,7 +485,7 @@ impl Protection {
         let config = self.config.clone();
         #[cfg(unix)]
         let root_pin = self.root_pin.clone();
-        crate::commands::schema::run_prepared(prepared, false, move || {
+        crate::commands::schema::run_prepared(prepared, move || {
             recheck(
                 config.as_ref(),
                 #[cfg(unix)]

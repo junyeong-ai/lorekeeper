@@ -1,4 +1,4 @@
-//! Explicit ingest writer waiting must not change refusal or read-only defaults.
+//! Ingest waits for the vault writer, and for a publication workflow only when asked to.
 
 #[path = "support/home.rs"]
 mod home;
@@ -66,21 +66,12 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 
 #[test]
-fn busy_ingest_refuses_by_default_and_waiting_dry_run_remains_read_only() {
+fn a_dry_run_neither_waits_for_a_held_vault_nor_writes() {
     let ws = Workspace::new();
     let _held = lk_vault::MutationSession::acquire(&ws.vault()).unwrap();
     let before = snapshot(&ws.vault());
 
-    let refused = ws.command().output().unwrap();
-    assert!(!refused.status.success());
-    assert!(String::from_utf8_lossy(&refused.stderr).contains("vault mutation is busy"));
-    assert_eq!(snapshot(&ws.vault()), before);
-
-    let preview = ws
-        .command()
-        .args(["--dry-run", "--wait-for-vault"])
-        .output()
-        .unwrap();
+    let preview = ws.command().arg("--dry-run").output().unwrap();
     assert!(
         preview.status.success(),
         "{}",
@@ -98,7 +89,6 @@ fn filtered_ingest_collects_then_derives_from_pages_after_the_writer_releases() 
     let mut child = ws
         .command()
         .arg("notes")
-        .arg("--wait-for-vault")
         .stdout(Stdio::null())
         .stderr(stderr.reopen().unwrap())
         .spawn()
@@ -325,7 +315,6 @@ fn acquisition_wait_refuses_config_drift_before_recovering_cursor_or_manual_stat
         }
         let mut child = Foreground(
             command
-                .arg("--wait-for-vault")
                 .stdout(Stdio::null())
                 .stderr(stderr.reopen().unwrap())
                 .spawn()
@@ -435,7 +424,6 @@ fn publication_workflow_wait_collects_network_first_and_preserves_cancel_and_con
         let mut child = Foreground(
             command
                 .args([
-                    "--wait-for-vault",
                     "--publication-workflow",
                     if outcome == "refuse" {
                         "refuse"
@@ -542,12 +530,7 @@ fn publication_wait_is_inert_in_dry_run_and_refuses_nested_workflows() {
     let before = snapshot(&ws.vault());
     let preview = ws
         .command()
-        .args([
-            "--dry-run",
-            "--wait-for-vault",
-            "--publication-workflow",
-            "wait",
-        ])
+        .args(["--dry-run", "--publication-workflow", "wait"])
         .output()
         .unwrap();
     assert!(

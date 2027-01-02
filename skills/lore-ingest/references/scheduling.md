@@ -19,9 +19,9 @@ lore schedule --format launchd --bin /absolute/path/to/lore
 - Every start reads the rest of the configuration: a new daily call limit applies without registering again, and so does
   `execution.automation.knowledge_hours`, the hours in which scheduled audits may start. Edit between runs: a run in
   progress ends when the configuration changes, and the replies it waits for are lost.
-- After every binary update on macOS, when no job is running, boot each job out and bootstrap its plist again. launchd
-  can refuse to start a job registered before the update, and the job's own log stays silent: `launchctl print` shows
-  `OS_REASON_CODESIGNING`, or `spawn failed` with exit code 78.
+- After every binary update, when no job is running, print the definitions again and replace the registered jobs. A
+  release can change the command a job runs, and launchd can refuse to start a job registered before the update while
+  the job's own log stays silent: `launchctl print` shows `OS_REASON_CODESIGNING`, or `spawn failed` with exit code 78.
 - Confirm a registration with `launchctl print` and one real launch.
 
 ## A job that fails

@@ -68,7 +68,7 @@ Read the report of that run: a second one does not repeat what was applied or dr
 | `rejected` | Refused for the reason given. If the task is still current, read it again and overwrite the same staged file: a second result for one task is a conflict. Otherwise report it |
 | `orphaned` | Its request is gone; it moved to `results/orphaned/`. Report it |
 | `fatal` with `unreadable` above 0 | A result file did not parse and moved to `results/corrupt/`, and nothing was published. Write that result again and repeat apply |
-| `fatal` because inputs changed or the queue was busy | Repeat apply |
+| `fatal` because inputs changed | Repeat apply |
 | `fatal` otherwise | Stop and report: ownership or safety is unknown. Results already published stay published |
 
 ## Finish a drain

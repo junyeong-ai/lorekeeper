@@ -165,9 +165,6 @@ pub enum WikiCommand {
         /// JSON assessments with exact subject and semantic input revisions
         #[arg(long)]
         file: PathBuf,
-        /// Wait cancellably for vault writer access; configuration changes refuse
-        #[arg(long)]
-        wait_for_vault: bool,
     },
     /// Publish authored pages, reviewed concept metadata and durable reviews with exact guards
     Curate {
@@ -245,9 +242,6 @@ pub enum WikiCommand {
         /// Vault root override (default: vault.root from config)
         #[arg(long)]
         root: Option<PathBuf>,
-        /// Wait cancellably for vault writer access; configuration changes refuse
-        #[arg(long)]
-        wait_for_vault: bool,
     },
     /// List all concept pages in the vault
     Concepts {
@@ -657,8 +651,7 @@ pub async fn run(opts: &super::GlobalOptions, cmd: WikiCommand) -> miette::Resul
             )
             .map_err(|error| miette::miette!("{error}"))?;
             let root = config.vault.root_path();
-            let session = crate::commands::publication::acquire_mutation_now(&root, &pin)
-                .map_err(|error| miette::miette!("{error}"))?;
+            let session = super::publication::acquire_mutation(&root, &pin).await?;
             let root = session.root().to_path_buf();
             let read = lk_vault::ReadControl::default().with_page_reuse(&root);
             let pages = lk_graph::scan::scan_vault_controlled(
@@ -724,10 +717,8 @@ pub async fn run(opts: &super::GlobalOptions, cmd: WikiCommand) -> miette::Resul
                 &std::fs::read(file).map_err(|error| miette::miette!("{error}"))?,
             )
             .map_err(|error| miette::miette!("{error}"))?;
-            let session = crate::commands::publication::acquire_mutation_now(
-                &config.vault.root_path(),
-                &pin,
-            )?;
+            let session =
+                super::publication::acquire_mutation(&config.vault.root_path(), &pin).await?;
             let read = lk_vault::ReadControl::default().with_page_reuse(session.root());
             let pages = lk_graph::scan::scan_vault_controlled(
                 session.root(),
@@ -756,10 +747,7 @@ pub async fn run(opts: &super::GlobalOptions, cmd: WikiCommand) -> miette::Resul
             println!("{}", serde_json::json!({"recorded":changed}));
             Ok(())
         }
-        WikiCommand::AuditRecord {
-            file,
-            wait_for_vault,
-        } => {
+        WikiCommand::AuditRecord { file } => {
             let config_path = find_config(opts)?;
             let (config, config_revision) = super::load_config_with_revision(&config_path)?;
             let pin = super::ConfigurationPin::from_loaded(config_path, config_revision.clone());
@@ -768,7 +756,7 @@ pub async fn run(opts: &super::GlobalOptions, cmd: WikiCommand) -> miette::Resul
             )
             .map_err(|error| miette::miette!("{error}"))?;
             let root = config.vault.root_path();
-            let session = super::publication::acquire_mutation(&root, wait_for_vault, &pin).await?;
+            let session = super::publication::acquire_mutation(&root, &pin).await?;
             let recorded =
                 super::audit::record(&session, &config, &config_revision, results, |_, _, _| {
                     Ok(())
@@ -793,11 +781,8 @@ pub async fn run(opts: &super::GlobalOptions, cmd: WikiCommand) -> miette::Resul
                     request,
                 )
             } else {
-                let session = crate::commands::publication::acquire_mutation_now(
-                    &config.vault.root_path(),
-                    &pin,
-                )
-                .map_err(|error| miette::miette!("{error}"))?;
+                let session =
+                    super::publication::acquire_mutation(&config.vault.root_path(), &pin).await?;
                 lk_vault::curate(
                     &session,
                     &config.vault.dirs,
@@ -871,8 +856,7 @@ pub async fn run(opts: &super::GlobalOptions, cmd: WikiCommand) -> miette::Resul
         WikiCommand::Prepare => {
             let (config, pin) = super::load_pinned_config(opts)?;
             let session =
-                crate::commands::publication::acquire_mutation_now(&config.vault.root_path(), &pin)
-                    .map_err(|error| miette::miette!("{error}"))?;
+                super::publication::acquire_mutation(&config.vault.root_path(), &pin).await?;
             let snapshot = prepare_discovery_snapshot(
                 &session,
                 &config.vault.dirs,
@@ -965,10 +949,7 @@ pub async fn run(opts: &super::GlobalOptions, cmd: WikiCommand) -> miette::Resul
             let (config, pin) = super::load_pinned_config(opts)?;
             let root = config.vault.root_path();
             let mutation = if archive {
-                Some(
-                    crate::commands::publication::acquire_mutation_now(&root, &pin)
-                        .map_err(|e| miette::miette!("vault mutation: {e}"))?,
-                )
+                Some(super::publication::acquire_mutation(&root, &pin).await?)
             } else {
                 None
             };
@@ -1040,10 +1021,7 @@ pub async fn run(opts: &super::GlobalOptions, cmd: WikiCommand) -> miette::Resul
             );
             Ok(())
         }
-        WikiCommand::Refresh {
-            root,
-            wait_for_vault,
-        } => run_refresh_with_wait(opts, root, wait_for_vault).await,
+        WikiCommand::Refresh { root } => run_refresh(opts, root).await,
         WikiCommand::Concepts { json } => run_concepts(opts, json).await,
         WikiCommand::Search {
             query,
@@ -1330,14 +1308,6 @@ pub async fn run_refresh(
     opts: &super::GlobalOptions,
     root_override: Option<PathBuf>,
 ) -> miette::Result<()> {
-    run_refresh_with_wait(opts, root_override, false).await
-}
-
-pub async fn run_refresh_with_wait(
-    opts: &super::GlobalOptions,
-    root_override: Option<PathBuf>,
-    wait_for_vault: bool,
-) -> miette::Result<()> {
     let super::RootConfig { root, config, pin } = super::resolve_root_config(opts, root_override)?;
     refuse_navigation_inbox_overlap(&root, config.as_ref())?;
     let locale = config
@@ -1349,7 +1319,7 @@ pub async fn run_refresh_with_wait(
         .map(|config| config.vault.dirs.clone())
         .unwrap_or_default();
     super::require_vault(&root)?;
-    let session = super::publication::acquire_mutation(&root, wait_for_vault, &pin).await?;
+    let session = super::publication::acquire_mutation(&root, &pin).await?;
     let plan = lk_vault::plan_navigation_entry(session.root(), locale, &dirs)
         .map_err(|error| miette::miette!("validate navigation entry: {error}"))?;
     let snapshot = match prepare_discovery_snapshot(
