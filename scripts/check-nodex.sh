@@ -18,7 +18,7 @@ if [ -n "${LORE_TEST_NODEX_SUPPORTED:-}" ] || [ -n "$unsupported" ]; then
     supported=("$LORE_TEST_NODEX_SUPPORTED")
 else
     # The unsupported release first; each host's checksums follow the same order.
-    versions=(0.68.0 0.69.4 0.70.1 0.71.0 0.72.0 0.73.0 0.74.0 0.75.0 0.76.0 0.77.1 0.78.1)
+    versions=(0.68.0 0.69.4 0.70.1 0.71.0 0.72.0 0.73.0 0.74.0 0.75.0 0.76.0 0.77.1 0.78.1 0.79.0)
     case "$(uname -s)-$(uname -m)" in
         Darwin-*)
             target=universal-apple-darwin
@@ -35,6 +35,7 @@ else
                 48d8a8d6495278cf93b45d684eff392496611f42f44a3458db590023229a666c
                 3c1a646d49e94ed3ccf6a3acafb9dc5fe81d31a8042be159af499cd039139a97
                 32e17a74315b94a6b1505abb3e237101f43194c269c784a7d1d4b6044056e46e
+                1a14838bec441c12145de95d4424198844e101c0a70aef5c645de30e3e833986
             )
             ;;
         Linux-x86_64)
@@ -52,6 +53,7 @@ else
                 56ce6811bf163647ea7e2267b18315f3ca971953b2b3c1cc3bc8f363188f3485
                 59ba277bce34053b20156d5b6faf38f85285b068ef5ed02976de52437b24cf6b
                 cb3431f6e2d144e55304a2e05482e2f6f763c3c1ea7e0c412f0bd1ff2159bfaa
+                3e265f236f47dd2a5afd04998f83ae18f6e7d2fc71246c68b27297f78382ea1d
             )
             ;;
         MINGW*-x86_64|MSYS*-x86_64)
@@ -69,6 +71,7 @@ else
                 8fcc1c49602f634f4c2ee9903e7228d8265169832fa9d37a571f8fb6b3c86db6
                 07a6ed1d9b17dc8c6383b72ee6e1fcfb091acb50bd58c7ae6401f57b0129216d
                 ede9b1e8f8066a55b7e3c03c243392162f3e3b82f5aac3381b5c58765301e571
+                e0bd71494a53f6270766395ecd27dbdf57666a7b38b4a1f16d51262c06b4b0e1
             )
             ;;
         *)
